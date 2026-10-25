@@ -8690,6 +8690,23 @@
           },
           "transfer": "",
           "lower_bound": 0.5887040186524746
+        },
+        {
+          "id": "b20261024-f57e87",
+          "kind": "control",
+          "row": "lap:oob_surrender",
+          "config": "4/net/mesh/direct",
+          "platform": "any",
+          "planned": 10,
+          "probe": "^EXPOSED: ",
+          "candidate": "",
+          "build": "77AF53CDA9D2951F650C9CA",
+          "variant": "SURRENDER=0 (pr_surrender=0 on V: the node never registers its key again, as before the fix)",
+          "state": "open",
+          "leaves_cluster": false,
+          "support": [],
+          "created": "2026-10-24",
+          "why": "the fix taken out: an out-of-band key removal leaves the prover at KEY_ABSENT_UNPROVEN and the fence series runs into RECOVERY_BLOCKED"
         }
       ],
       "rates": [
@@ -9614,7 +9631,139 @@
       "summary": "A calibration or verification batch declared with no variant counts no lap that runs as a variant (tools/defects.py unplanned_variant), but neither run.sh nor tools/batch_lap.py told the queue the lap's variant, so batch-check admitted such a lap and it ran and was recorded, counting nothing; a lane that exported MXFS_TEST_ENV for every step spent a whole verification that way",
       "evidence": "Lane tests/evidence/lanes/g8b_a22_20261024T204638Z (queue line 17 'export MXFS_TEST_ENV=PF_KEEP_KMSG=1', every step) ran verification b20261024-802114 of D-CAWMPATH-NLINK1-FILE-NAMED-TWICE-AFTER-ANSWER-LOST (chk_clean at 8/disk/caw/mpath, 39 laps planned, variant '') from 2026-10-24T22:10:05Z: 25 ledger lines in data/criteria.runs.jsonl carry batch b20261024-802114 and variant 'MXFS_TEST_ENV=PF_KEEP_KMSG=1' (e.g. 2026-10-25T00:57:25Z, 01:04:40Z, 01:11:54Z, all chk_clean PASS CLEAN), and unplanned_variant (tools/defects.py:979-996) returns True for each (batch variant empty, run variant not), so none counts toward the plan. Nothing refused or warned: run.sh's batch-check call (run.sh:734-735) passes rows, configuration and candidate only, and step5.log prints only '--- batch b20261024-802114: one lap of chk_clean ...' per lap. About 3 h of the 8-node group's rig time. The lane was ended by hand after its 25th lap on 2026-10-25.",
       "next": "Fix drafted for attempt 23: tests/evidence/drafts/tree/tools/defects.py batch-check takes --variant (the lap's own) and refuses a lap of a calibration or verification declared with no variant ('would count nothing'), MXFS_BATCH_VARIANT_REFUSE=0 admits it as before (the control); tests/evidence/drafts/tree/run.sh passes its VARIANT; tests/evidence/drafts/tree/tools/batch_lap.py passes the lap's environment variant (its marker's module arguments left out, since the lap's own prep may replace them). Lap tests/evidence/drafts/tree/tests/batch_variant_refuse_lap.sh (host only, a scratch copy of tools and data): on a fake tree carrying the drafts, fix PASS (batch-check refused, batch_lap recorded nothing) and MXFS_BATCH_VARIANT_REFUSE=0 FAIL (admitted, one lap recorded). Next, on attempt 23: control (MXFS_BATCH_VARIANT_REFUSE=0) and verification of lap:batch_variant_refuse (queue_g2_a23.txt), then remove --fixed; run.sh's own call is exercised only on the rig, by any lap of a batch run under a variant.",
-      "reproducer": "tests/batch_variant_refuse_lap.sh <label> (host only, about 1 s): declares a two-lap calibration with no variant on a scratch queue and asks batch-check, then tools/batch_lap.py, with MXFS_TEST_ENV=PF_KEEP_KMSG=1; FAIL when either admits the lap"
+      "reproducer": "tests/batch_variant_refuse_lap.sh <label> (host only, about 1 s): declares a two-lap calibration with no variant on a scratch queue and asks batch-check, then tools/batch_lap.py, with MXFS_TEST_ENV=PF_KEEP_KMSG=1; FAIL when either admits the lap",
+      "batches": [
+        {
+          "id": "b20261024-cfdb70",
+          "kind": "control",
+          "row": "lap:batch_variant_refuse",
+          "config": "2/net/mesh/direct",
+          "platform": "any",
+          "planned": 10,
+          "probe": "^EXPOSED: ",
+          "candidate": "",
+          "build": "77AF53CDA9D2951F650C9CA",
+          "variant": "MXFS_BATCH_VARIANT_REFUSE=0 (batch-check admits a lap whose variant the batch does not declare, as before the fix)",
+          "state": "closed",
+          "leaves_cluster": false,
+          "support": [],
+          "created": "2026-10-24",
+          "why": "the fix taken out: a calibration or verification lap run as a variant is admitted and recorded, counting nothing"
+        },
+        {
+          "id": "b20261024-70cf4d",
+          "kind": "verify",
+          "row": "lap:batch_variant_refuse",
+          "config": "2/net/mesh/direct",
+          "platform": "any",
+          "planned": 6,
+          "probe": "^EXPOSED: ",
+          "candidate": "0.90.134",
+          "build": "77AF53CDA9D2951F650C9CA",
+          "variant": "",
+          "state": "open",
+          "leaves_cluster": false,
+          "support": [],
+          "created": "2026-10-24",
+          "rate": {
+            "row": "lap:batch_variant_refuse",
+            "config": "2/net/mesh/direct",
+            "platform": "any",
+            "kind": "control",
+            "batch": "b20261024-cfdb70",
+            "k": 10,
+            "n": 10,
+            "candidate": "",
+            "variant": "MXFS_BATCH_VARIANT_REFUSE=0 (batch-check admits a lap whose variant the batch does not declare, as before the fix)",
+            "builds": [
+              "77AF53CDA9D2951F650C9CA"
+            ],
+            "date": "2026-10-24"
+          },
+          "transfer": "",
+          "lower_bound": 0.5887040186524746
+        }
+      ],
+      "updated": "2026-10-24",
+      "rates": [
+        {
+          "row": "lap:batch_variant_refuse",
+          "config": "2/net/mesh/direct",
+          "platform": "any",
+          "kind": "control",
+          "batch": "b20261024-cfdb70",
+          "k": 10,
+          "n": 10,
+          "candidate": "",
+          "variant": "MXFS_BATCH_VARIANT_REFUSE=0 (batch-check admits a lap whose variant the batch does not declare, as before the fix)",
+          "builds": [
+            "77AF53CDA9D2951F650C9CA"
+          ],
+          "date": "2026-10-24"
+        }
+      ],
+      "cells": [
+        {
+          "config": "2/net/mesh/direct",
+          "row": "lap:batch_variant_refuse",
+          "iso": "2026-10-25T01:31:18Z"
+        },
+        {
+          "config": "2/net/mesh/direct",
+          "row": "lap:batch_variant_refuse",
+          "iso": "2026-10-25T01:31:16Z"
+        },
+        {
+          "config": "2/net/mesh/direct",
+          "row": "lap:batch_variant_refuse",
+          "iso": "2026-10-25T01:31:14Z"
+        },
+        {
+          "config": "2/net/mesh/direct",
+          "row": "lap:batch_variant_refuse",
+          "iso": "2026-10-25T01:31:12Z"
+        },
+        {
+          "config": "2/net/mesh/direct",
+          "row": "lap:batch_variant_refuse",
+          "iso": "2026-10-25T01:31:10Z"
+        },
+        {
+          "config": "2/net/mesh/direct",
+          "row": "lap:batch_variant_refuse",
+          "iso": "2026-10-25T01:31:08Z"
+        },
+        {
+          "config": "2/net/mesh/direct",
+          "row": "lap:batch_variant_refuse",
+          "iso": "2026-10-25T01:31:06Z"
+        },
+        {
+          "config": "2/net/mesh/direct",
+          "row": "lap:batch_variant_refuse",
+          "iso": "2026-10-25T01:31:03Z"
+        },
+        {
+          "config": "2/net/mesh/direct",
+          "row": "lap:batch_variant_refuse",
+          "iso": "2026-10-25T01:31:01Z"
+        },
+        {
+          "config": "2/net/mesh/direct",
+          "row": "lap:batch_variant_refuse",
+          "iso": "2026-10-25T01:30:59Z"
+        }
+      ]
+    },
+    {
+      "id": "D-RUN-SH-RECORDS-A-NON-DEFAULT-MKFS-AS-NO-VARIANT-SO-IT-GRADES-A-CANDIDATE",
+      "severity": "minor",
+      "nodes": 1,
+      "config": "*/*/*",
+      "opened": "2026-10-24",
+      "summary": "run.sh's variant list (run.sh:697: MXFS_EXTRA_MODARGS MXFS_RETIRE_CONTRACT MXFS_TEST_ENV MXFS_RIG_BUDGETS MXFS_STRACE_RANK MXFS_MPATH_TMO, plus RULE0_CALIBRATE and MXFS_SETTLE_MS) does not name MXFS_MKFS_OPTS, which run.sh passes to every prep's mkfs_mxfs (run.sh:1380, tests/setup/prep_fs.sh:109-112). A run formatted with a non-default geometry (-t <ledger records>, -d <data size>, ...) is therefore recorded with no variant and grades the release candidate's board as if the volume had the default layout.",
+      "evidence": "Read from the code on candidate 0.90.134 attempt 23 (frozen 2026-10-25, module 77AF53CDA9D2951F650C9CA): run.sh:691-702 builds VARIANT from the names above only; run.sh:1380 sends MXFS_MKFS_OPTS='${MXFS_MKFS_OPTS:-}' to prep_fs.sh, which formats with \"$MKFS\" -f -n \"$MXFS_LOG_SLICES\" $MXFS_MKFS_OPTS \"$MXFS_DEV\". No lane queue under tests/evidence/lanes names MXFS_MKFS_OPTS, so no recorded run is known to have graded a candidate this way: the record is a hazard read from the code. Found while queueing lane g4b_a23nq (tests/evidence/lanes/queue_g4b_a23nq.txt), which formats with -t 65536 and tags its runs with MXFS_TEST_ENV so they grade nothing.",
+      "next": "Add MXFS_MKFS_OPTS to run.sh's variant names (a same-build switch keeping it out, as before, for the control), with a host-only lap that runs run.sh's variant computation with MXFS_MKFS_OPTS set and requires the recorded variant to name it; then a control and a verification of that lap on a frozen candidate."
     }
   ]
 }
