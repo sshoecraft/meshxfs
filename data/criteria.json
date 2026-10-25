@@ -1132,17 +1132,37 @@
         },
         "2/net/mesh/direct": {
           "status": "PASS",
-          "measured": "elapsed=34s (fresh prep)",
+          "measured": "elapsed=42s (fresh prep)",
           "reason": "",
-          "iso": "2026-10-25T01:40:29Z",
+          "iso": "2026-10-25T01:45:51Z",
           "recorded": "2026-10-24",
-          "elapsed_s": 34,
+          "elapsed_s": 42,
           "build": "77AF53CDA9D2951F650C9CA",
           "outcome": "PASS",
           "budget_s": 300,
-          "run_id": "20261025T013934Z-g2",
+          "run_id": "20261025T014453Z-g2",
           "candidate": "0.90.134",
           "history": [
+            {
+              "status": "PASS",
+              "iso": "2026-10-25T01:43:22Z",
+              "measured": "elapsed=37s (fresh prep)",
+              "reason": "",
+              "build": "77AF53CDA9D2951F650C9CA",
+              "outcome": "PASS",
+              "candidate": "0.90.134",
+              "run_id": "20261025T014200Z-g2"
+            },
+            {
+              "status": "PASS",
+              "iso": "2026-10-25T01:40:29Z",
+              "measured": "elapsed=34s (fresh prep)",
+              "reason": "",
+              "build": "77AF53CDA9D2951F650C9CA",
+              "outcome": "PASS",
+              "candidate": "0.90.134",
+              "run_id": "20261025T013934Z-g2"
+            },
             {
               "status": "PASS",
               "iso": "2026-10-25T01:38:05Z",
@@ -1222,42 +1242,42 @@
               "outcome": "PASS",
               "candidate": "0.90.134",
               "run_id": "20261025T005919Z-g2"
-            },
-            {
-              "status": "PASS",
-              "iso": "2026-10-25T00:57:26Z",
-              "measured": "skipped (marker matched 2/net/mesh/direct)",
-              "reason": "",
-              "build": "A7E90BC5313192108E35B80",
-              "outcome": "PASS",
-              "candidate": "0.90.134",
-              "run_id": "20261025T005712Z-g2"
-            },
-            {
-              "status": "PASS",
-              "iso": "2026-10-25T00:57:10Z",
-              "measured": "elapsed=35s (fresh prep)",
-              "reason": "",
-              "build": "A7E90BC5313192108E35B80",
-              "outcome": "PASS",
-              "candidate": "0.90.134",
-              "run_id": "20261025T005620Z-g2"
             }
           ]
         },
         "4/net/mesh/direct": {
           "status": "PASS",
-          "measured": "elapsed=33s (fresh prep)",
+          "measured": "elapsed=36s (fresh prep)",
           "reason": "",
-          "iso": "2026-10-25T01:38:37Z",
+          "iso": "2026-10-25T01:46:36Z",
           "recorded": "2026-10-24",
-          "elapsed_s": 33,
+          "elapsed_s": 36,
           "build": "77AF53CDA9D2951F650C9CA",
           "outcome": "PASS",
           "budget_s": 300,
-          "run_id": "20261025T013743Z-g4",
+          "run_id": "20261025T014540Z-g4",
           "candidate": "0.90.134",
           "history": [
+            {
+              "status": "PASS",
+              "iso": "2026-10-25T01:42:39Z",
+              "measured": "elapsed=35s (fresh prep)",
+              "reason": "",
+              "build": "77AF53CDA9D2951F650C9CA",
+              "outcome": "PASS",
+              "candidate": "0.90.134",
+              "run_id": "20261025T014144Z-g4"
+            },
+            {
+              "status": "PASS",
+              "iso": "2026-10-25T01:38:37Z",
+              "measured": "elapsed=33s (fresh prep)",
+              "reason": "",
+              "build": "77AF53CDA9D2951F650C9CA",
+              "outcome": "PASS",
+              "candidate": "0.90.134",
+              "run_id": "20261025T013743Z-g4"
+            },
             {
               "status": "PASS",
               "iso": "2026-10-25T01:34:43Z",
@@ -1337,26 +1357,6 @@
               "outcome": "PASS",
               "candidate": "0.90.134",
               "run_id": "20261024T212941Z-g4"
-            },
-            {
-              "status": "PASS",
-              "iso": "2026-10-24T21:26:45Z",
-              "measured": "elapsed=47s (fresh prep)",
-              "reason": "",
-              "build": "A7E90BC5313192108E35B80",
-              "outcome": "PASS",
-              "candidate": "0.90.134",
-              "run_id": "20261024T212533Z-g4"
-            },
-            {
-              "status": "PASS",
-              "iso": "2026-10-24T21:22:39Z",
-              "measured": "elapsed=48s (fresh prep)",
-              "reason": "",
-              "build": "A7E90BC5313192108E35B80",
-              "outcome": "PASS",
-              "candidate": "0.90.134",
-              "run_id": "20261024T212130Z-g4"
             }
           ]
         },
@@ -1803,17 +1803,37 @@
         },
         "8/net/mesh/mpath": {
           "status": "PASS",
-          "measured": "elapsed=45s (fresh prep)",
+          "measured": "elapsed=55s (fresh prep)",
           "reason": "",
-          "iso": "2026-10-25T01:39:16Z",
+          "iso": "2026-10-25T01:45:55Z",
           "recorded": "2026-10-24",
-          "elapsed_s": 45,
+          "elapsed_s": 55,
           "build": "77AF53CDA9D2951F650C9CA",
           "outcome": "PASS",
           "budget_s": 300,
-          "run_id": "20261025T013801Z-g8",
+          "run_id": "20261025T014430Z-g8",
           "candidate": "0.90.134",
           "history": [
+            {
+              "status": "PASS",
+              "iso": "2026-10-25T01:42:32Z",
+              "measured": "elapsed=49s (fresh prep)",
+              "reason": "",
+              "build": "77AF53CDA9D2951F650C9CA",
+              "outcome": "PASS",
+              "candidate": "0.90.134",
+              "run_id": "20261025T014113Z-g8"
+            },
+            {
+              "status": "PASS",
+              "iso": "2026-10-25T01:39:16Z",
+              "measured": "elapsed=45s (fresh prep)",
+              "reason": "",
+              "build": "77AF53CDA9D2951F650C9CA",
+              "outcome": "PASS",
+              "candidate": "0.90.134",
+              "run_id": "20261025T013801Z-g8"
+            },
             {
               "status": "PASS",
               "iso": "2026-10-25T01:36:08Z",
@@ -1893,26 +1913,6 @@
               "outcome": "PASS",
               "candidate": "0.90.134",
               "run_id": "20261024T184847Z-g8b"
-            },
-            {
-              "status": "PASS",
-              "iso": "2026-10-24T18:47:10Z",
-              "measured": "elapsed=53s (fresh prep)",
-              "reason": "",
-              "build": "1BC77CFB15EF4A988DD1F56",
-              "outcome": "PASS",
-              "candidate": "0.90.134",
-              "run_id": "20261024T184547Z-g8b"
-            },
-            {
-              "status": "PASS",
-              "iso": "2026-10-24T18:44:18Z",
-              "measured": "elapsed=49s (fresh prep)",
-              "reason": "",
-              "build": "1BC77CFB15EF4A988DD1F56",
-              "outcome": "PASS",
-              "candidate": "0.90.134",
-              "run_id": "20261024T184259Z-g8b"
             }
           ]
         },
@@ -2389,17 +2389,67 @@
         },
         "2/net/mesh/direct4k": {
           "status": "PASS",
-          "measured": "skipped (marker matched 2/net/mesh/direct4k)",
+          "measured": "elapsed=34s (fresh prep)",
           "reason": "",
-          "iso": "2026-10-25T01:40:56Z",
+          "iso": "2026-10-25T01:47:30Z",
           "recorded": "2026-10-24",
-          "elapsed_s": 0,
+          "elapsed_s": 34,
           "build": "77AF53CDA9D2951F650C9CA",
           "outcome": "PASS",
           "budget_s": 300,
-          "run_id": "20261025T014040Z-g2c",
+          "run_id": "20261025T014641Z-g2c",
           "candidate": "0.90.134",
           "history": [
+            {
+              "status": "PASS",
+              "iso": "2026-10-25T01:44:48Z",
+              "measured": "elapsed=32s (fresh prep)",
+              "reason": "",
+              "build": "77AF53CDA9D2951F650C9CA",
+              "outcome": "PASS",
+              "candidate": "0.90.134",
+              "run_id": "20261025T014401Z-g2c"
+            },
+            {
+              "status": "PASS",
+              "iso": "2026-10-25T01:43:28Z",
+              "measured": "skipped (marker matched 2/net/mesh/direct4k)",
+              "reason": "",
+              "build": "77AF53CDA9D2951F650C9CA",
+              "outcome": "PASS",
+              "candidate": "0.90.134",
+              "run_id": "20261025T014312Z-g2c"
+            },
+            {
+              "status": "PASS",
+              "iso": "2026-10-25T01:42:37Z",
+              "measured": "skipped (marker matched 2/net/mesh/direct4k)",
+              "reason": "",
+              "build": "77AF53CDA9D2951F650C9CA",
+              "outcome": "PASS",
+              "candidate": "0.90.134",
+              "run_id": "20261025T014219Z-g2c"
+            },
+            {
+              "status": "PASS",
+              "iso": "2026-10-25T01:41:45Z",
+              "measured": "skipped (marker matched 2/net/mesh/direct4k)",
+              "reason": "",
+              "build": "77AF53CDA9D2951F650C9CA",
+              "outcome": "PASS",
+              "candidate": "0.90.134",
+              "run_id": "20261025T014130Z-g2c"
+            },
+            {
+              "status": "PASS",
+              "iso": "2026-10-25T01:40:56Z",
+              "measured": "skipped (marker matched 2/net/mesh/direct4k)",
+              "reason": "",
+              "build": "77AF53CDA9D2951F650C9CA",
+              "outcome": "PASS",
+              "candidate": "0.90.134",
+              "run_id": "20261025T014040Z-g2c"
+            },
             {
               "status": "PASS",
               "iso": "2026-10-25T01:40:07Z",
@@ -2449,56 +2499,6 @@
               "outcome": "PASS",
               "candidate": "0.90.134",
               "run_id": "20261025T013623Z-g2c"
-            },
-            {
-              "status": "PASS",
-              "iso": "2026-10-25T01:35:50Z",
-              "measured": "skipped (marker matched 2/net/mesh/direct4k)",
-              "reason": "",
-              "build": "77AF53CDA9D2951F650C9CA",
-              "outcome": "PASS",
-              "candidate": "0.90.134",
-              "run_id": "20261025T013534Z-g2c"
-            },
-            {
-              "status": "PASS",
-              "iso": "2026-10-25T01:35:20Z",
-              "measured": "elapsed=31s (fresh prep)",
-              "reason": "",
-              "build": "77AF53CDA9D2951F650C9CA",
-              "outcome": "PASS",
-              "candidate": "0.90.134",
-              "run_id": "20261025T013409Z-g2c"
-            },
-            {
-              "status": "PASS",
-              "iso": "2026-10-25T01:33:55Z",
-              "measured": "elapsed=30s (fresh prep)",
-              "reason": "",
-              "build": "77AF53CDA9D2951F650C9CA",
-              "outcome": "PASS",
-              "candidate": "0.90.134",
-              "run_id": "20261025T013310Z-g2c"
-            },
-            {
-              "status": "PASS",
-              "iso": "2026-10-25T01:32:58Z",
-              "measured": "elapsed=29s (fresh prep)",
-              "reason": "",
-              "build": "77AF53CDA9D2951F650C9CA",
-              "outcome": "PASS",
-              "candidate": "0.90.134",
-              "run_id": "20261025T013159Z-g2c"
-            },
-            {
-              "status": "PASS",
-              "iso": "2026-10-25T01:31:58Z",
-              "measured": "elapsed=32s (fresh prep)",
-              "reason": "",
-              "build": "77AF53CDA9D2951F650C9CA",
-              "outcome": "PASS",
-              "candidate": "0.90.134",
-              "run_id": "20261025T013111Z-g2c"
             }
           ]
         },
@@ -2506,16 +2506,60 @@
           "status": "PASS",
           "measured": "skipped (marker matched 4/net/mesh/direct4k)",
           "reason": "",
-          "iso": "2026-10-25T01:39:50Z",
+          "iso": "2026-10-25T01:47:19Z",
           "recorded": "2026-10-24",
           "elapsed_s": 0,
           "build": "77AF53CDA9D2951F650C9CA",
           "outcome": "PASS",
           "budget_s": 300,
-          "run_id": "20261025T013929Z-g4b",
+          "run_id": "20261025T014658Z-g4b",
           "candidate": "0.90.134",
-          "variant": "MXFS_TEST_ENV=NQFILL_TAUTH_RECORDS=65536",
+          "variant": "MXFS_TEST_ENV=NQFILL_AB=1",
           "history": [
+            {
+              "status": "PASS",
+              "iso": "2026-10-25T01:46:57Z",
+              "measured": "elapsed=41s (fresh prep)",
+              "reason": "",
+              "build": "77AF53CDA9D2951F650C9CA",
+              "outcome": "PASS",
+              "candidate": "0.90.134",
+              "run_id": "20261025T014555Z-g4b",
+              "variant": "MXFS_TEST_ENV=NQFILL_AB=1"
+            },
+            {
+              "status": "PASS",
+              "iso": "2026-10-25T01:44:05Z",
+              "measured": "skipped (marker matched 4/net/mesh/direct4k)",
+              "reason": "",
+              "build": "77AF53CDA9D2951F650C9CA",
+              "outcome": "PASS",
+              "candidate": "0.90.134",
+              "run_id": "20261025T014343Z-g4b",
+              "variant": "MXFS_TEST_ENV=NQFILL_AB=1"
+            },
+            {
+              "status": "PASS",
+              "iso": "2026-10-25T01:43:42Z",
+              "measured": "elapsed=41s (fresh prep)",
+              "reason": "",
+              "build": "77AF53CDA9D2951F650C9CA",
+              "outcome": "PASS",
+              "candidate": "0.90.134",
+              "run_id": "20261025T014225Z-g4b",
+              "variant": "MXFS_TEST_ENV=NQFILL_AB=1"
+            },
+            {
+              "status": "PASS",
+              "iso": "2026-10-25T01:39:50Z",
+              "measured": "skipped (marker matched 4/net/mesh/direct4k)",
+              "reason": "",
+              "build": "77AF53CDA9D2951F650C9CA",
+              "outcome": "PASS",
+              "candidate": "0.90.134",
+              "run_id": "20261025T013929Z-g4b",
+              "variant": "MXFS_TEST_ENV=NQFILL_TAUTH_RECORDS=65536"
+            },
             {
               "status": "PASS",
               "iso": "2026-10-25T01:39:28Z",
@@ -15983,17 +16027,47 @@
         },
         "2/net/mesh/direct4k": {
           "status": "PASS",
-          "measured": "nodes_pass=2/2 hostload=6.26 checks=5 passed=5 failed=0",
+          "measured": "nodes_pass=2/2 hostload=6.02 checks=5 passed=5 failed=0",
           "reason": "",
-          "iso": "2026-10-25T01:41:13Z",
+          "iso": "2026-10-25T01:43:45Z",
           "recorded": "2026-10-24",
-          "elapsed_s": 3,
+          "elapsed_s": 2,
           "build": "77AF53CDA9D2951F650C9CA",
           "outcome": "PASS",
           "budget_s": 30,
-          "run_id": "20261025T014040Z-g2c",
+          "run_id": "20261025T014312Z-g2c",
           "candidate": "0.90.134",
           "history": [
+            {
+              "status": "PASS",
+              "iso": "2026-10-25T01:42:54Z",
+              "measured": "nodes_pass=2/2 hostload=6.80 checks=5 passed=5 failed=0",
+              "reason": "",
+              "build": "77AF53CDA9D2951F650C9CA",
+              "outcome": "PASS",
+              "candidate": "0.90.134",
+              "run_id": "20261025T014219Z-g2c"
+            },
+            {
+              "status": "PASS",
+              "iso": "2026-10-25T01:42:02Z",
+              "measured": "nodes_pass=2/2 hostload=6.25 checks=5 passed=5 failed=0",
+              "reason": "",
+              "build": "77AF53CDA9D2951F650C9CA",
+              "outcome": "PASS",
+              "candidate": "0.90.134",
+              "run_id": "20261025T014130Z-g2c"
+            },
+            {
+              "status": "PASS",
+              "iso": "2026-10-25T01:41:13Z",
+              "measured": "nodes_pass=2/2 hostload=6.26 checks=5 passed=5 failed=0",
+              "reason": "",
+              "build": "77AF53CDA9D2951F650C9CA",
+              "outcome": "PASS",
+              "candidate": "0.90.134",
+              "run_id": "20261025T014040Z-g2c"
+            },
             {
               "status": "PASS",
               "iso": "2026-10-25T01:40:24Z",
@@ -16063,36 +16137,6 @@
               "outcome": "PASS",
               "candidate": "0.90.134",
               "run_id": "20261025T000727Z-g2c"
-            },
-            {
-              "status": "PASS",
-              "iso": "2026-10-25T00:07:11Z",
-              "measured": "nodes_pass=2/2 hostload=4.79 checks=5 passed=5 failed=0",
-              "reason": "",
-              "build": "A7E90BC5313192108E35B80",
-              "outcome": "PASS",
-              "candidate": "0.90.134",
-              "run_id": "20261025T000639Z-g2c"
-            },
-            {
-              "status": "PASS",
-              "iso": "2026-10-25T00:06:23Z",
-              "measured": "nodes_pass=2/2 hostload=6.06 checks=5 passed=5 failed=0",
-              "reason": "",
-              "build": "A7E90BC5313192108E35B80",
-              "outcome": "PASS",
-              "candidate": "0.90.134",
-              "run_id": "20261025T000551Z-g2c"
-            },
-            {
-              "status": "PASS",
-              "iso": "2026-10-25T00:05:35Z",
-              "measured": "nodes_pass=2/2 hostload=5.52 checks=5 passed=5 failed=0",
-              "reason": "",
-              "build": "A7E90BC5313192108E35B80",
-              "outcome": "PASS",
-              "candidate": "0.90.134",
-              "run_id": "20261025T000503Z-g2c"
             }
           ]
         }
@@ -17414,17 +17458,47 @@
         },
         "2/net/mesh/direct4k": {
           "status": "PASS",
-          "measured": "nodes_pass=2/2 hostload=5.60 checks=6 passed=6 failed=0",
+          "measured": "nodes_pass=2/2 hostload=5.93 checks=6 passed=6 failed=0",
           "reason": "",
-          "iso": "2026-10-25T01:41:29Z",
+          "iso": "2026-10-25T01:43:59Z",
           "recorded": "2026-10-24",
           "elapsed_s": 5,
           "build": "77AF53CDA9D2951F650C9CA",
           "outcome": "PASS",
           "budget_s": 30,
-          "run_id": "20261025T014040Z-g2c",
+          "run_id": "20261025T014312Z-g2c",
           "candidate": "0.90.134",
           "history": [
+            {
+              "status": "PASS",
+              "iso": "2026-10-25T01:43:11Z",
+              "measured": "nodes_pass=2/2 hostload=6.19 checks=6 passed=6 failed=0",
+              "reason": "",
+              "build": "77AF53CDA9D2951F650C9CA",
+              "outcome": "PASS",
+              "candidate": "0.90.134",
+              "run_id": "20261025T014219Z-g2c"
+            },
+            {
+              "status": "PASS",
+              "iso": "2026-10-25T01:42:17Z",
+              "measured": "nodes_pass=2/2 hostload=6.81 checks=6 passed=6 failed=0",
+              "reason": "",
+              "build": "77AF53CDA9D2951F650C9CA",
+              "outcome": "PASS",
+              "candidate": "0.90.134",
+              "run_id": "20261025T014130Z-g2c"
+            },
+            {
+              "status": "PASS",
+              "iso": "2026-10-25T01:41:29Z",
+              "measured": "nodes_pass=2/2 hostload=5.60 checks=6 passed=6 failed=0",
+              "reason": "",
+              "build": "77AF53CDA9D2951F650C9CA",
+              "outcome": "PASS",
+              "candidate": "0.90.134",
+              "run_id": "20261025T014040Z-g2c"
+            },
             {
               "status": "PASS",
               "iso": "2026-10-25T01:40:39Z",
@@ -17494,36 +17568,6 @@
               "outcome": "PASS",
               "candidate": "0.90.134",
               "run_id": "20261025T000727Z-g2c"
-            },
-            {
-              "status": "PASS",
-              "iso": "2026-10-25T00:07:26Z",
-              "measured": "nodes_pass=2/2 hostload=4.81 checks=6 passed=6 failed=0",
-              "reason": "",
-              "build": "A7E90BC5313192108E35B80",
-              "outcome": "PASS",
-              "candidate": "0.90.134",
-              "run_id": "20261025T000639Z-g2c"
-            },
-            {
-              "status": "PASS",
-              "iso": "2026-10-25T00:06:38Z",
-              "measured": "nodes_pass=2/2 hostload=5.76 checks=6 passed=6 failed=0",
-              "reason": "",
-              "build": "A7E90BC5313192108E35B80",
-              "outcome": "PASS",
-              "candidate": "0.90.134",
-              "run_id": "20261025T000551Z-g2c"
-            },
-            {
-              "status": "PASS",
-              "iso": "2026-10-25T00:05:50Z",
-              "measured": "nodes_pass=2/2 hostload=6.13 checks=6 passed=6 failed=0",
-              "reason": "",
-              "build": "A7E90BC5313192108E35B80",
-              "outcome": "PASS",
-              "candidate": "0.90.134",
-              "run_id": "20261025T000503Z-g2c"
             }
           ]
         }
@@ -45877,20 +45921,40 @@
           ]
         },
         "4/net/mesh/direct4k": {
-          "status": "PASS",
-          "measured": "nodes_pass=4/4 hostload=6.31 coverage=PASS floors=partition:PASS,own_ag:PASS,overlap:PASS,breadth:PASS,relaxed:PASS,release:PASS,reuse:PASS,finobt:PASS,cohort:PASS run=20261025T013929Z-g4b fsid=440ddfdd-ebb0-458c-ad30-97be0290e142 witness=tests/evidence/alloc_witness/20261025T013929Z-g4b/witness.txt",
-          "reason": "",
-          "iso": "2026-10-25T01:41:06Z",
+          "status": "PENDING",
+          "measured": "",
+          "reason": "executing 20261025T014658Z-g4b",
+          "iso": "2026-10-25T01:47:23Z",
           "recorded": "2026-10-24",
-          "elapsed_s": 58,
           "build": "77AF53CDA9D2951F650C9CA",
-          "outcome": "PASS",
-          "budget_s": 120,
-          "run_id": "20261025T013929Z-g4b",
           "candidate": "0.90.134",
-          "variant": "MXFS_TEST_ENV=NQFILL_TAUTH_RECORDS=65536",
-          "evidence": "tests/evidence/run_alloc_witness_20261025T013929Z-g4b",
+          "variant": "MXFS_TEST_ENV=NQFILL_AB=1",
+          "run_id": "20261025T014658Z-g4b",
           "history": [
+            {
+              "status": "PASS",
+              "iso": "2026-10-25T01:45:25Z",
+              "measured": "nodes_pass=4/4 hostload=6.43 coverage=PASS floors=partition:PASS,own_ag:PASS,overlap:PASS,breadth:PASS,relaxed:PASS,release:PASS,reuse:PASS,finobt:PASS,cohort:PASS run=20261025T014343Z-g4b fsid=e331afdb-13ad-481c-bf76-01eb31be207f witness=tests/evidence/alloc_witness/20261025T014343Z-g4b/witness.txt",
+              "reason": "",
+              "build": "77AF53CDA9D2951F650C9CA",
+              "outcome": "PASS",
+              "candidate": "0.90.134",
+              "run_id": "20261025T014343Z-g4b",
+              "variant": "MXFS_TEST_ENV=NQFILL_AB=1",
+              "evidence": "tests/evidence/run_alloc_witness_20261025T014343Z-g4b"
+            },
+            {
+              "status": "PASS",
+              "iso": "2026-10-25T01:41:06Z",
+              "measured": "nodes_pass=4/4 hostload=6.31 coverage=PASS floors=partition:PASS,own_ag:PASS,overlap:PASS,breadth:PASS,relaxed:PASS,release:PASS,reuse:PASS,finobt:PASS,cohort:PASS run=20261025T013929Z-g4b fsid=440ddfdd-ebb0-458c-ad30-97be0290e142 witness=tests/evidence/alloc_witness/20261025T013929Z-g4b/witness.txt",
+              "reason": "",
+              "build": "77AF53CDA9D2951F650C9CA",
+              "outcome": "PASS",
+              "candidate": "0.90.134",
+              "run_id": "20261025T013929Z-g4b",
+              "variant": "MXFS_TEST_ENV=NQFILL_TAUTH_RECORDS=65536",
+              "evidence": "tests/evidence/run_alloc_witness_20261025T013929Z-g4b"
+            },
             {
               "status": "PASS",
               "iso": "2026-10-25T01:37:52Z",
@@ -47477,20 +47541,40 @@
           ]
         },
         "4/net/mesh/direct4k": {
-          "status": "PASS",
-          "measured": "nodes_pass=4/4 hostload=5.60 verdict=CLEAN release=CLEAN rc=0 errors=0 remounted=1 icount=9664 ledger_holders=477 umount_ms=2905 remount_ms=5082 Chunk/free-space aliasing . OK (no inode-chunk block is also free) evidence=/src/mxfs/tests/evidence/chk_clean_4node_20261025T014117Z.log release=CLEAN coverage=PASS cohort=PASS finobt=PASS targets=PASS accounting=PASS witness=/src/mxfs/tests/evidence/alloc_witness/20261025T013929Z-g4b/witness.txt",
-          "reason": "",
-          "iso": "2026-10-25T01:41:32Z",
+          "status": "PENDING",
+          "measured": "",
+          "reason": "running 20261025T014658Z-g4b",
+          "iso": "2026-10-25T01:47:23Z",
           "recorded": "2026-10-24",
-          "elapsed_s": 14,
           "build": "77AF53CDA9D2951F650C9CA",
-          "outcome": "PASS",
-          "budget_s": 180,
-          "run_id": "20261025T013929Z-g4b",
           "candidate": "0.90.134",
-          "variant": "MXFS_TEST_ENV=NQFILL_TAUTH_RECORDS=65536",
-          "evidence": "tests/evidence/run_chk_clean_20261025T013929Z-g4b",
+          "variant": "MXFS_TEST_ENV=NQFILL_AB=1",
+          "run_id": "20261025T014658Z-g4b",
           "history": [
+            {
+              "status": "PASS",
+              "iso": "2026-10-25T01:45:52Z",
+              "measured": "nodes_pass=4/4 hostload=7.12 verdict=CLEAN release=CLEAN rc=0 errors=0 remounted=1 icount=8896 ledger_holders=1002 umount_ms=1883 remount_ms=4952 Chunk/free-space aliasing . OK (no inode-chunk block is also free) evidence=/src/mxfs/tests/evidence/chk_clean_4node_20261025T014536Z.log release=CLEAN coverage=PASS cohort=PASS finobt=PASS targets=PASS accounting=PASS witness=/src/mxfs/tests/evidence/alloc_witness/20261025T014343Z-g4b/witness.txt",
+              "reason": "",
+              "build": "77AF53CDA9D2951F650C9CA",
+              "outcome": "PASS",
+              "candidate": "0.90.134",
+              "run_id": "20261025T014343Z-g4b",
+              "variant": "MXFS_TEST_ENV=NQFILL_AB=1",
+              "evidence": "tests/evidence/run_chk_clean_20261025T014343Z-g4b"
+            },
+            {
+              "status": "PASS",
+              "iso": "2026-10-25T01:41:32Z",
+              "measured": "nodes_pass=4/4 hostload=5.60 verdict=CLEAN release=CLEAN rc=0 errors=0 remounted=1 icount=9664 ledger_holders=477 umount_ms=2905 remount_ms=5082 Chunk/free-space aliasing . OK (no inode-chunk block is also free) evidence=/src/mxfs/tests/evidence/chk_clean_4node_20261025T014117Z.log release=CLEAN coverage=PASS cohort=PASS finobt=PASS targets=PASS accounting=PASS witness=/src/mxfs/tests/evidence/alloc_witness/20261025T013929Z-g4b/witness.txt",
+              "reason": "",
+              "build": "77AF53CDA9D2951F650C9CA",
+              "outcome": "PASS",
+              "candidate": "0.90.134",
+              "run_id": "20261025T013929Z-g4b",
+              "variant": "MXFS_TEST_ENV=NQFILL_TAUTH_RECORDS=65536",
+              "evidence": "tests/evidence/run_chk_clean_20261025T013929Z-g4b"
+            },
             {
               "status": "PASS",
               "iso": "2026-10-25T01:38:20Z",
