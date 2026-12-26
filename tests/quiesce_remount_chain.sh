@@ -32,7 +32,7 @@ INJECT_LAPS=${5:-0}
 INJECT_N=${INJECT_N:-100000}
 QR_NODES=${QR_NODES:-}
 cd "$(dirname "$0")/.." || exit 2
-E=tests/evidence/quiesce_remount_access
+E=/mxfs/evidence/quiesce_remount_access
 mkdir -p "$E"
 SUM=$E/chain_$TAG.summary
 echo "CHAIN-BEGIN tag=$TAG laps=$LAPS control=$CONTROL tenant_control=$TENANT_CONTROL inject_laps=$INJECT_LAPS nodes=[${QR_NODES:-default}] sv=$(modinfo mxfs.ko | sed -n 's/^srcversion: *//p') $(date -u +%FT%TZ)" > "$SUM"

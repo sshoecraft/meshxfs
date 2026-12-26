@@ -1040,6 +1040,13 @@ xfs_alloc_read_agfl(
 	struct xfs_buf		*bp;
 	int			error;
 
+	/* the read-time tenure check xfs_read_agf has (mxfs_agfl_read_gen):
+	 * a sibling nested on a fresh grant before its invalidation walk must
+	 * not index a fresh AGF into an earlier tenure's free list */
+	mxfs_agfl_read_gen(mp, pag,
+			XFS_AG_DADDR(mp, pag_agno(pag), XFS_AGFL_DADDR(mp)),
+			XFS_FSS_TO_BB(mp, 1));
+
 	error = xfs_trans_read_buf(mp, tp, mp->m_ddev_targp,
 			XFS_AG_DADDR(mp, pag_agno(pag), XFS_AGFL_DADDR(mp)),
 			XFS_FSS_TO_BB(mp, 1), 0, &bp, &xfs_agfl_buf_ops);
@@ -1360,6 +1367,48 @@ xfs_alloc_cntbt_iter(
  * contents of the last freespace record, or allocate space from the freelist if
  * there is nothing in the tree.
  */
+/*
+ * TEST ONLY (D-AGFL-POP-AND-DIRSHARD-HOLDER-GETBUF-FREES-CAPTURE-AN-UNTYPED-
+ * CANCEL, the reach of the AGFL-pop site): mxfs.dbg_agfl_pop_userdata=N sends
+ * the next N user-data allocations that meet the freelist branch's own
+ * conditions (minlen 1, alignment 1, not an AGFL refill, more AGFL blocks than
+ * minleft) to the freelist branch below, as an empty by-size btree does: one
+ * block popped off the AG free list, taken with xfs_trans_get_buf and
+ * invalidated (site=agfl-userdata).  Nothing reaches that branch otherwise: an
+ * empty by-size btree means pagf_freeblks is 0, and xfs_alloc_space_available
+ * refuses such an AG before any allocation in it is tried.  Each diversion
+ * logs P-DBG-AGFL-POP-USERDATA.  0 (the default): off.
+ */
+static int mxfs_dbg_agfl_pop_userdata;
+module_param_named(dbg_agfl_pop_userdata, mxfs_dbg_agfl_pop_userdata, int, 0644);
+MODULE_PARM_DESC(dbg_agfl_pop_userdata,
+		 "TEST ONLY: send the next N user-data allocations the AG free list could serve to its freelist branch (default 0 = off)");
+
+static bool
+mxfs_dbg_agfl_pop_take(
+	struct xfs_alloc_arg	*args)
+{
+	struct xfs_agf		*agf = args->agbp->b_addr;
+	int			n;
+
+	if (likely(!READ_ONCE(mxfs_dbg_agfl_pop_userdata)))
+		return false;
+	if (!(args->datatype & XFS_ALLOC_USERDATA) || args->minlen != 1 ||
+	    args->alignment != 1 || args->resv == XFS_AG_RESV_AGFL ||
+	    be32_to_cpu(agf->agf_flcount) <= args->minleft)
+		return false;
+	do {
+		n = READ_ONCE(mxfs_dbg_agfl_pop_userdata);
+		if (n <= 0)
+			return false;
+	} while (cmpxchg(&mxfs_dbg_agfl_pop_userdata, n, n - 1) != n);
+	xfs_notice(args->mp,
+		"MXFS P-DBG-AGFL-POP-USERDATA agno=%u flcount=%u minleft=%u maxlen=%u left=%d comm=%s -- INJECTED: this user-data allocation takes one block off the AG free list, as with an empty by-size btree",
+		pag_agno(args->pag), be32_to_cpu(agf->agf_flcount),
+		args->minleft, args->maxlen, n - 1, current->comm);
+	return true;
+}
+
 STATIC int			/* error */
 xfs_alloc_ag_vextent_small(
 	struct xfs_alloc_arg	*args,	/* allocation argument structure */
@@ -1419,12 +1468,30 @@ xfs_alloc_ag_vextent_small(
 				args->mp->m_bsize, 0, &bp);
 		if (error)
 			goto error;
-		xfs_trans_binval(args->tp, bp);
+		/*
+		 * The block's old contents name no owner, so its CANCEL proof
+		 * is the disposition itself: the block this transaction just
+		 * popped off the AG's free list, under the AGF it holds
+		 * (mxfs_trans_binval_bound re-checks both).
+		 */
+		{
+			struct mxfs_binval_bind bind = {
+				.kind	= MXFS_BIND_AGFL_POP,
+				.pag	= args->pag,
+				.agbp	= args->agbp,
+				.agbno	= fbno,
+				.site	= "agfl-userdata",
+			};
+
+			mxfs_trans_binval_bound(args->tp, bp, &bind);
+		}
 	}
 	*fbnop = args->agbno = fbno;
 	*flenp = args->len = 1;
 	if (XFS_IS_CORRUPT(args->mp, fbno >= be32_to_cpu(agf->agf_length))) {
-		xfs_btree_mark_sick(ccur);
+		/* the cursor is optional (mxfs_dbg_agfl_pop_take passes none) */
+		if (ccur)
+			xfs_btree_mark_sick(ccur);
 		error = -EFSCORRUPTED;
 		goto error;
 	}
@@ -1838,6 +1905,7 @@ xfs_alloc_ag_vextent_near(
 	int			i;		/* result code, temporary */
 	xfs_agblock_t		bno;
 	xfs_extlen_t		len;
+	bool			diverted;
 
 	/* handle uninitialized agbno range so caller doesn't have to */
 	if (!args->min_agbno && !args->max_agbno)
@@ -1861,9 +1929,13 @@ restart:
 	 * empty.
 	 */
 	error = xfs_alloc_cur_setup(args, &acur);
+	/* TEST ONLY (mxfs.dbg_agfl_pop_userdata): as if no extent were free */
+	diverted = (!error || error == -ENOSPC) && mxfs_dbg_agfl_pop_take(args);
+	if (diverted)
+		error = -ENOSPC;
 	if (error == -ENOSPC) {
-		error = xfs_alloc_ag_vextent_small(args, acur.cnt, &bno,
-				&len, &i);
+		error = xfs_alloc_ag_vextent_small(args,
+				diverted ? NULL : acur.cnt, &bno, &len, &i);
 		if (error)
 			goto out;
 		if (i == 0 || len == 0) {
@@ -1960,6 +2032,7 @@ xfs_alloc_ag_vextent_size(
 	unsigned		busy_gen;
 	int			error;
 	int			i;
+	bool			diverted;
 
 	/* Retry once quickly if we find busy extents before blocking. */
 	alloc_flags |= XFS_ALLOC_FLAG_TRYFLUSH;
@@ -1985,9 +2058,13 @@ restart:
 	 * large extents, this will return the largest small extent unless there
 	 * are no smaller extents available.
 	 */
+	/* TEST ONLY (mxfs.dbg_agfl_pop_userdata): as if the tree were empty */
+	diverted = mxfs_dbg_agfl_pop_take(args);
+	if (diverted)
+		i = 0;
 	if (!i) {
-		error = xfs_alloc_ag_vextent_small(args, cnt_cur,
-						   &fbno, &flen, &i);
+		error = xfs_alloc_ag_vextent_small(args,
+				diverted ? NULL : cnt_cur, &fbno, &flen, &i);
 		if (error)
 			goto error0;
 		if (i == 0 || flen == 0) {
@@ -2191,6 +2268,76 @@ out_nominleft:
 }
 
 /*
+ * MXFS (D-2CAW-SOAK-FREE-FROM-A-STALE-EXTENT-MAP-SKIPPED-ONLY-BECAUSE-STILL-FREE):
+ * the stale-map guard below skipped a free whose blocks the free-space btree
+ * already holds free.  The guard catches such a free only while nobody has
+ * reallocated the blocks; once they belong to another file the same free
+ * releases that file's live blocks silently.  So every skip names the
+ * freeing inode and its history from the snapshot xfs_defer_extent_free took
+ * at queue time (struct mxfs_free_origin), and is counted in
+ * skip_dblfree_count.  Not rate-limited: a dropped line would hide a free
+ * from a dead tenure, and the counter covers any line the log ring loses.
+ * origin=inode: queued from an inode's extent map; origin=noinode: queued by
+ * a path with no inode (btree block, AGFL, log recovery); origin=untracked:
+ * not freed by the extent-free intent finish (obligation engine, AGFL put).
+ * Log-only: nothing decides on any of it.
+ */
+static void
+mxfs_skip_dblfree_report(
+	struct xfs_trans		*tp,
+	xfs_agnumber_t			agno,
+	xfs_agblock_t			bno,
+	xfs_extlen_t			len,
+	xfs_agblock_t			ltbno,
+	xfs_extlen_t			ltlen,
+	void				*fcaller)
+{
+	extern atomic_t			mxfs_skip_dblfree_count;
+	static const struct mxfs_free_origin none;
+	const struct mxfs_free_origin	*fo = tp->t_mxfs_free_origin;
+	const char			*origin;
+	u64				now = ktime_get_ns();
+	long long			q_age_ms = -1, rl_before_q_ms = -1;
+	int				n;
+
+	BUILD_BUG_ON(MXFS_FREE_ORIGIN_FRAMES != 10);	/* the QSTACK format */
+	n = atomic_inc_return(&mxfs_skip_dblfree_count);
+	if (!fo) {
+		origin = "untracked";
+		fo = &none;
+	} else if (!fo->fo_ino) {
+		origin = "noinode";
+	} else {
+		origin = "inode";
+		q_age_ms = (long long)(now - fo->fo_ns) / 1000000;
+		if (fo->fo_rl_ns)
+			rl_before_q_ms = (long long)(fo->fo_ns - fo->fo_rl_ns) /
+					1000000;
+	}
+	pr_warn("mxfs: P3-SKIP-DBLFREE n=%d agno=%u bno=%u len=%u already-free ltbno=%u ltlen=%u comm=%s pid=%d fcaller=%pS origin=%s ino=%llu gen=%u fork=%u dlm_mode=%u dlm_stale=%u stale_src=%u noino_released=%u incarn_stale=%u rl_src=%u rl_gen=%u rl_prev_src=%u rl_prev_gen=%u rl_before_q_ms=%lld qpid=%d q_age_ms=%lld -- stale-map redundant free skipped (no shutdown)\n",
+		n, (unsigned)agno, (unsigned)bno, (unsigned)len,
+		(unsigned)ltbno, (unsigned)ltlen, current->comm,
+		current->pid, fcaller, origin,
+		(unsigned long long)fo->fo_ino, fo->fo_gen,
+		(unsigned)fo->fo_fork, fo->fo_dlm_mode,
+		(unsigned)fo->fo_dlm_stale, (unsigned)fo->fo_dlm_stale_src,
+		(unsigned)fo->fo_noino_released,
+		(unsigned)fo->fo_incarn_stale,
+		(unsigned)fo->fo_rl_src, fo->fo_rl_gen,
+		(unsigned)fo->fo_rl_prev_src, fo->fo_rl_prev_gen,
+		rl_before_q_ms, fo->fo_pid, q_age_ms);
+	if (fo->fo_nframes)
+		pr_warn("mxfs: P3-SKIP-DBLFREE-QSTACK n=%d ino=%llu frames=%u %pS %pS %pS %pS %pS %pS %pS %pS %pS %pS\n",
+			n, (unsigned long long)fo->fo_ino,
+			(unsigned)fo->fo_nframes,
+			(void *)fo->fo_frames[0], (void *)fo->fo_frames[1],
+			(void *)fo->fo_frames[2], (void *)fo->fo_frames[3],
+			(void *)fo->fo_frames[4], (void *)fo->fo_frames[5],
+			(void *)fo->fo_frames[6], (void *)fo->fo_frames[7],
+			(void *)fo->fo_frames[8], (void *)fo->fo_frames[9]);
+}
+
+/*
  * Free the extent starting at agno/bno for length.
  */
 int
@@ -2297,14 +2444,12 @@ xfs_free_ag_extent(
 				extern int mxfs_ag_skip_dblfree;
 				if (mxfs_ag_skip_dblfree && ltbno + ltlen > bno &&
 				    mp->m_mxfs_dlm &&
-				    !mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm) &&
+				    !mxfs_v5_dlm_alone_skips(mp->m_mxfs_dlm, MXFS_SS_FREE_EXTENT_DBLFREE) &&
 				    (uint64_t)ltbno + ltlen >= (uint64_t)bno + len) {
-					pr_warn_ratelimited(
-					    "mxfs: P3-SKIP-DBLFREE agno=%u bno=%u len=%u already-free ltbno=%u ltlen=%u comm=%s -- stale-map redundant free skipped (no shutdown)\n",
-						(unsigned)pag_agno(pag),
-						(unsigned)bno, (unsigned)len,
-						(unsigned)ltbno, (unsigned)ltlen,
-						current->comm);
+					mxfs_skip_dblfree_report(tp,
+						pag_agno(pag), bno, len,
+						ltbno, ltlen,
+						__builtin_return_address(0));
 					error = 0;
 					goto error0;
 				}
@@ -3046,7 +3191,9 @@ xfs_defer_extent_free(
 	const struct xfs_owner_info	*oinfo,
 	enum xfs_ag_resv_type		type,
 	unsigned int			free_flags,
-	struct xfs_defer_pending	**dfpp)
+	struct xfs_defer_pending	**dfpp,
+	struct xfs_inode		*ip,
+	int				whichfork)
 {
 	struct xfs_extent_free_item	*xefi;
 	struct xfs_mount		*mp = tp->t_mountp;
@@ -3072,6 +3219,11 @@ xfs_defer_extent_free(
 	xefi->xefi_startblock = bno;
 	xefi->xefi_blockcount = (xfs_extlen_t)len;
 	xefi->xefi_agresv = type;
+	if (ip) {
+		mxfs_free_origin_fill(&xefi->xefi_origin, ip, whichfork);
+		mxfs_free_owner_check(tp, ip, whichfork, bno, len,
+				      &xefi->xefi_origin);
+	}
 	if (free_flags & XFS_FREE_EXTENT_SKIP_DISCARD)
 		xefi->xefi_flags |= XFS_EFI_SKIP_DISCARD;
 	if (free_flags & XFS_FREE_EXTENT_REALTIME)
@@ -3104,7 +3256,24 @@ xfs_free_extent_later(
 	struct xfs_defer_pending	*dontcare = NULL;
 
 	return xfs_defer_extent_free(tp, bno, len, oinfo, type, free_flags,
-			&dontcare);
+			&dontcare, NULL, 0);
+}
+
+int
+xfs_free_extent_later_from(
+	struct xfs_trans		*tp,
+	xfs_fsblock_t			bno,
+	xfs_filblks_t			len,
+	const struct xfs_owner_info	*oinfo,
+	enum xfs_ag_resv_type		type,
+	unsigned int			free_flags,
+	struct xfs_inode		*ip,
+	int				whichfork)
+{
+	struct xfs_defer_pending	*dontcare = NULL;
+
+	return xfs_defer_extent_free(tp, bno, len, oinfo, type, free_flags,
+			&dontcare, ip, whichfork);
 }
 
 /*
@@ -3134,7 +3303,8 @@ xfs_alloc_schedule_autoreap(
 	int				error;
 
 	error = xfs_defer_extent_free(args->tp, args->fsbno, args->len,
-			&args->oinfo, args->resv, free_flags, &aarp->dfp);
+			&args->oinfo, args->resv, free_flags, &aarp->dfp,
+			NULL, 0);
 	if (error)
 		return error;
 
@@ -3414,6 +3584,32 @@ xfs_alloc_fix_freelist(
 				goto out_agflbp_relse;
 		}
 	}
+	/*
+	 * TEST ONLY (dbg_agfl_cycle_every=N, default 0): every Nth call takes
+	 * the first block off the free list and puts it straight back -- the
+	 * free set and the counters are unchanged, but the AGFL sector gets a
+	 * new entry, as any refill or btree-block free writes one, through the
+	 * same get/put functions and in this transaction.  It makes a node's
+	 * tenure change the AGFL a peer may have cached, which the 2-node
+	 * workloads otherwise almost never do (agfl_put_n 0 in lapq_agt4).
+	 */
+	if (unlikely(READ_ONCE(mxfs_dbg_agfl_cycle_every) > 0) &&
+	    pag->pagf_flcount > 0 && !(alloc_flags & XFS_ALLOC_FLAG_FREEING) &&
+	    atomic_inc_return(&mxfs_dbg_agfl_cycle_seq) %
+	    READ_ONCE(mxfs_dbg_agfl_cycle_every) == 0) {
+		xfs_agblock_t	cbno;
+
+		error = xfs_alloc_get_freelist(pag, tp, agbp, &cbno, 0);
+		if (error)
+			goto out_agflbp_relse;
+		if (cbno != NULLAGBLOCK) {
+			error = xfs_alloc_put_freelist(pag, tp, agbp, agflbp,
+						       cbno, 0);
+			if (error)
+				goto out_agflbp_relse;
+			atomic_inc(&mxfs_dbg_agfl_cycle_n);
+		}
+	}
 	xfs_trans_brelse(tp, agflbp);
 	args->agbp = agbp;
 	return 0;
@@ -3425,6 +3621,56 @@ out_agbp_relse:
 		xfs_trans_brelse(tp, agbp);
 out_no_agbp:
 	args->agbp = NULL;
+	return error;
+}
+
+/*
+ * TEST ONLY: the obligation-completion engine's re-run positive control
+ * (mxfs.dbg_obl_engine_reuse, xfs_mxfs_recov_obl.c).  The freelist refill in
+ * xfs_alloc_fix_freelist, with its choice made for it: exactly
+ * [bno, bno + len) leaves the free-space btrees and goes onto the AGFL, as
+ * xfs_alloc_ag_vextent_size takes an extent there when it is the best fit.
+ * The extent must be free and not busy (the caller forces the log first);
+ * -ENOSPC otherwise, with nothing changed.  A failure after the extent left
+ * the btrees leaves the transaction dirty.
+ */
+int
+mxfs_dbg_alloc_agfl_exact(
+	struct xfs_trans	*tp,
+	struct xfs_perag	*pag,
+	struct xfs_buf		*agbp,
+	xfs_agblock_t		bno,
+	xfs_extlen_t		len)
+{
+	struct xfs_alloc_arg	targs;
+	struct xfs_buf		*agflbp = NULL;
+	xfs_agblock_t		b;
+	int			error;
+
+	if (len == 0 ||
+	    pag->pagf_flcount + len > xfs_agfl_size(tp->t_mountp))
+		return -ENOSPC;
+	memset(&targs, 0, sizeof(targs));
+	targs.tp = tp;
+	targs.mp = tp->t_mountp;
+	targs.agbp = agbp;
+	targs.pag = pag;
+	targs.oinfo = XFS_RMAP_OINFO_AG;
+	targs.resv = XFS_AG_RESV_AGFL;
+	targs.alignment = targs.prod = 1;
+	targs.minlen = targs.maxlen = len;
+	targs.agbno = bno;
+	error = xfs_alloc_read_agfl(pag, tp, &agflbp);
+	if (error)
+		return error;
+	error = xfs_alloc_ag_vextent_exact(&targs);
+	if (!error && (targs.agbno != bno || targs.len != len))
+		error = -ENOSPC;
+	if (!error)
+		error = xfs_alloc_update_counters(tp, agbp, -((long)len));
+	for (b = bno; !error && b < bno + len; b++)
+		error = xfs_alloc_put_freelist(pag, tp, agbp, agflbp, b, 0);
+	xfs_trans_brelse(tp, agflbp);
 	return error;
 }
 
@@ -3571,6 +3817,9 @@ xfs_alloc_put_freelist(
 		if (error)
 			return error;
 	}
+	/* every put writes an AGFL entry: what makes a peer's cached AGFL
+	 * stale (agfl_put_n, xfs_mxfs_ag_meta.c) */
+	atomic_inc(&mxfs_agfl_put_n);
 
 	be32_add_cpu(&agf->agf_fllast, 1);
 	if (be32_to_cpu(agf->agf_fllast) == xfs_agfl_size(mp))
@@ -3811,6 +4060,11 @@ xfs_read_agf(
 			XFS_AG_DADDR(mp, pag_agno(pag), XFS_AGF_DADDR(mp)),
 			XFS_FSS_TO_BB(mp, 1));
 
+	/* TEST ONLY (p47_dbg_selfwalk, default 0): a non-logging holder of
+	 * this AGF meets the census invalidation walk (xfs/xfs_mxfs_buf.c) */
+	if (unlikely(READ_ONCE(mxfs_p47_dbg_selfwalk)))
+		mxfs_p47_dbg_selfwalk_run(pag);
+
 	error = xfs_trans_read_buf(mp, tp, mp->m_ddev_targp,
 			XFS_AG_DADDR(mp, pag_agno(pag), XFS_AGF_DADDR(mp)),
 			XFS_FSS_TO_BB(mp, 1), flags, agfbpp, &xfs_agf_buf_ops);
@@ -3997,6 +4251,180 @@ xfs_alloc_vextent_check_args(
  * XXX(dgc): The complexity of "need_pag" will go away as all caller paths are
  * modified to hold their own perag references.
  */
+/*
+ * An AG lock refused -EHOSTDOWN is held or mastered by a dead node whose
+ * recovery is RECOVERY_BLOCKED (P-RBLK-DENY-*): nothing releases it while the
+ * block stands, and other AGs are unaffected.  It used to end the AG walk with
+ * that error, so a create whose directory had to grow inside its dirty
+ * transaction cancelled it and shut the node down (8/net/mesh/direct rby1b:
+ * P-CREATE-ERR2 dir_create_child err=-112 trans_dirty=1, 'Corruption of
+ * in-memory data' at xfs_trans_cancel;
+ * D-RBLK-DENY-INSIDE-A-DIRTY-CREATE-TRANSACTION-SHUTS-THE-SURVIVOR-DOWN).
+ * 1: the AG is skipped like a busy one and the walk goes on to the next.
+ * 0: the error ends the walk, as before: the same-build control.
+ */
+int mxfs_alloc_rblk_skip_ag = 1;
+module_param_named(alloc_rblk_skip_ag, mxfs_alloc_rblk_skip_ag, int, 0644);
+MODULE_PARM_DESC(alloc_rblk_skip_ag,
+		 "an AG whose lock a RECOVERY_BLOCKED dead node holds or masters is skipped by the block allocator (1, default); 0 = the refusal ends the allocation (test control)");
+
+/* a print budget per transaction state: the clean-transaction refusals ran
+ * the one shared budget of 200 out 0.4 s before the control's dirty-cancel
+ * shutdown in rbzA0c, so the dirty=1 line that H-RBLK-AG is tested on could
+ * not print */
+#define MXFS_ALLOC_RBLK_LOG_MAX	200
+static atomic_t mxfs_alloc_rblk_logged[2] = { ATOMIC_INIT(0), ATOMIC_INIT(0) };
+
+/*
+ * TEST ONLY (D-CREATE-ENOSPC-CANCELS-A-DIRTY-TRANSACTION-AND-SHUTS-THE-NODE-DOWN-8N-BENCH):
+ * 1 refuses, -EAGAIN at once, every lock a dirty transaction's allocation asks
+ * for an AG the transaction does not already hold until commit (trylock and
+ * bounded alike), as a peer that leaves the bounded acquire unanswered would;
+ * and every such lock the directory-room check asks for (mxfs_secure_dir_room
+ * through mxfs_alloc_dirty_ag_lock), dirty or not yet dirty: that check takes
+ * the AG for an insert that allocates in a dirty transaction, with the same
+ * bounded acquire a silent peer defeats, and a link's or a rename's check runs
+ * before anything is dirtied.  The reproducer arms it around a create, symlink,
+ * link or rename whose directory insert must allocate while the AG its inode or
+ * directory is in is full.  0 (default) = off.
+ */
+int mxfs_dbg_dirty_ag_refuse;
+module_param_named(dbg_dirty_ag_refuse, mxfs_dbg_dirty_ag_refuse, int, 0644);
+MODULE_PARM_DESC(dbg_dirty_ag_refuse,
+		 "TEST ONLY: a dirty transaction's allocation lock, or the directory-room check's lock, of an AG the transaction does not already hold is refused -EAGAIN at once (1); 0 = off (default)");
+
+/*
+ * TEST ONLY: the AG number dbg_dirty_ag_refuse never refuses.  A create's or a
+ * symlink's transaction already holds the AG its inode came from, which the
+ * refusal spares; a link's or a rename's holds none, so the reproducer names
+ * here the full AG the directory is in, which leaves the insert that AG and no
+ * other, as the create is left.  -1 (default) = none.
+ */
+int mxfs_dbg_dirty_ag_spare = -1;
+module_param_named(dbg_dirty_ag_spare, mxfs_dbg_dirty_ag_spare, int, 0644);
+MODULE_PARM_DESC(dbg_dirty_ag_spare,
+		 "TEST ONLY: the AG number dbg_dirty_ag_refuse never refuses; -1 = none (default)");
+
+static bool
+mxfs_dbg_dirty_ag_refused(
+	struct xfs_trans	*tp,
+	struct xfs_perag	*pag,
+	bool			room_check)
+{
+	static atomic_t		n_refused = ATOMIC_INIT(0);
+	int			n;
+
+	if (likely(!READ_ONCE(mxfs_dbg_dirty_ag_refuse)) || !tp ||
+	    (!room_check && !(tp->t_flags & XFS_TRANS_DIRTY)) ||
+	    mxfs_trans_holds_ag(tp, pag) ||
+	    (long long)pag_agno(pag) ==
+			(long long)READ_ONCE(mxfs_dbg_dirty_ag_spare))
+		return false;
+	n = atomic_inc_return(&n_refused);
+	if (n <= 200)
+		pr_warn("mxfs: P-DBG-DIRTY-AG-REFUSE agno=%u dirty=%d room=%d n=%d comm=%s pid=%d -- TEST ONLY: a dirty transaction's lock (room=0) or the directory-room check's lock (room=1) of an AG the transaction does not hold is refused\n",
+			pag_agno(pag), (tp->t_flags & XFS_TRANS_DIRTY) ? 1 : 0,
+			room_check ? 1 : 0, n, current->comm, current->pid);
+	return true;
+}
+
+/*
+ * The AG lock the directory-room check takes for an insert that allocates in a
+ * dirty transaction (mxfs_secure_dir_room): bounded (the ABBA edge-2 bound in
+ * mxfs_ag_dlm_lock_bounded), so a peer holding the AG cannot park a
+ * transaction that will have nothing it can undo; -EAGAIN means try another AG.
+ */
+int
+mxfs_alloc_dirty_ag_lock(
+	struct xfs_trans	*tp,
+	struct xfs_perag	*pag)
+{
+	if (mxfs_dbg_dirty_ag_refused(tp, pag, true))
+		return -EAGAIN;
+	return mxfs_ag_dlm_lock_bounded(pag_mount(pag), pag);
+}
+
+/*
+ * The same lock taken only if it is grantable at once: held or cached here, or
+ * granted by its master without a wait.  -EAGAIN when a peer holds it.  The
+ * directory-room check's first pass (dir_room_trylock_first), so no AG a peer
+ * holds is waited on while an AG this node can take at once has the room.
+ */
+int
+mxfs_alloc_dirty_ag_trylock(
+	struct xfs_trans	*tp,
+	struct xfs_perag	*pag)
+{
+	if (mxfs_dbg_dirty_ag_refused(tp, pag, true))
+		return -EAGAIN;
+	return mxfs_ag_dlm_trylock(pag_mount(pag), pag);
+}
+
+/*
+ * WHICH AG A RESTARTED ALLOCATION WAITS FOR NEXT.
+ *
+ * An allocation that may be restarted (t_mxfs_ag_restart_ok) and finds no
+ * space in the AGs it can lock at once waits for one it could not, holding
+ * nothing, and starts again.  It asked for the first AG its walk had missed,
+ * every time, and a missed locality attempt (the exact block after the file's
+ * last extent, args->mxfs_ag_trylock) restarted it like a failed walk.  With
+ * every AG cached by some node, the AG won by the wait was often gone again by
+ * the restart, so an operation went back and forth between two AGs: while it
+ * waited for one, the other went to a node doing the same.  Measured on 16
+ * nodes overwriting trees over the network lock manager: one write() took AGs
+ * 2 and 3 in turn, 140 grants each in 27 s and about 6 ms a grant, two peers
+ * taking them back each time, and ended after more than 30 s; no wait in it was
+ * long.
+ *
+ * ag_restart_rotate=1 (default): the operation carries the AG it last waited
+ * for.  Once it has waited, a missed locality attempt no longer restarts it, so
+ * the walk after it can use the AG just won; and a walk that fails names the
+ * missed AG that follows the last one asked for, so successive waits visit
+ * every AG a peer holds.  0 = as before (the same-build control).
+ */
+static int mxfs_ag_restart_rotate = 1;
+module_param_named(ag_restart_rotate, mxfs_ag_restart_rotate, int, 0644);
+MODULE_PARM_DESC(ag_restart_rotate,
+		 "a restarted allocation waits for the next peer-held AG each time and a missed locality attempt restarts it only once (1, default); 0 = it asks for the first missed AG every time (same-build control)");
+static atomic_t mxfs_ag_restart_spared_n = ATOMIC_INIT(0);
+module_param_named(ag_restart_spared_n, mxfs_ag_restart_spared_n.counter, int, 0644);
+MODULE_PARM_DESC(ag_restart_spared_n,
+		 "missed locality attempts that did not restart an allocation which had already waited for an AG");
+
+/* a missed locality attempt of an operation that has waited already */
+static bool
+mxfs_ag_restart_spared(
+	struct xfs_alloc_arg	*args)
+{
+	return args->mxfs_ag_trylock &&
+	       args->tp->t_mxfs_ag_asked != NULLAGNUMBER &&
+	       READ_ONCE(mxfs_ag_restart_rotate);
+}
+
+/* args->agno was missed: is it the one to wait for? */
+static void
+mxfs_ag_restart_note_miss(
+	struct xfs_alloc_arg	*args)
+{
+	struct xfs_trans	*tp = args->tp;
+	xfs_agnumber_t		agcount = args->mp->m_sb.sb_agcount;
+	xfs_agnumber_t		asked = tp->t_mxfs_ag_asked;
+	xfs_agnumber_t		cur = tp->t_mxfs_wouldblock_agno;
+
+	if (mxfs_ag_restart_spared(args))
+		return;
+	if (cur == NULLAGNUMBER) {
+		tp->t_mxfs_wouldblock_agno = args->agno;
+		return;
+	}
+	if (asked == NULLAGNUMBER || !READ_ONCE(mxfs_ag_restart_rotate))
+		return;
+	/* the distance past the last one asked for; that one itself is last */
+	if ((args->agno + agcount - asked - 1) % agcount <
+	    (cur + agcount - asked - 1) % agcount)
+		tp->t_mxfs_wouldblock_agno = args->agno;
+}
+
 static int
 xfs_alloc_vextent_prepare_ag(
 	struct xfs_alloc_arg	*args,
@@ -4016,7 +4444,9 @@ xfs_alloc_vextent_prepare_ag(
 	 * inode ILOCKs held — this breaks the block-alloc hold-and-wait
 	 * deadlock.  The blocking second pass (no TRYLOCK) waits as before.
 	 */
-	if ((alloc_flags & XFS_ALLOC_FLAG_TRYLOCK) || args->mxfs_ag_trylock)
+	if (mxfs_dbg_dirty_ag_refused(args->tp, args->pag, false))
+		error = -EAGAIN;
+	else if ((alloc_flags & XFS_ALLOC_FLAG_TRYLOCK) || args->mxfs_ag_trylock)
 		error = mxfs_ag_dlm_trylock_alloc(args->mp, args->pag,
 						  &args->mxfs_mute_master);
 	else if (args->tp && args->tp->t_mxfs_ag_restart_ok &&
@@ -4045,12 +4475,26 @@ xfs_alloc_vextent_prepare_ag(
 		error = mxfs_ag_dlm_lock_bounded(args->mp, args->pag);
 	else
 		error = mxfs_ag_dlm_lock(args->mp, args->pag);
+	if (error == -EHOSTDOWN) {
+		int dirty = args->tp && (args->tp->t_flags & XFS_TRANS_DIRTY) ? 1 : 0;
+		int n = atomic_inc_return(&mxfs_alloc_rblk_logged[dirty]);
+
+		if (n <= MXFS_ALLOC_RBLK_LOG_MAX)
+			pr_warn("mxfs: P-ALLOC-RBLK agno=%u dirty=%d skip=%d n=%d comm=%s pid=%d -- this AG's lock is held or mastered by a dead node whose recovery is RECOVERY_BLOCKED\n",
+				args->agno, dirty,
+				READ_ONCE(mxfs_alloc_rblk_skip_ag), n,
+				current->comm, current->pid);
+	}
 	if (error) {
-		if (error == -EAGAIN) {
-			/* peer holds AG under TRYLOCK: skip, iterate to next AG */
-			if (args->tp && args->tp->t_mxfs_ag_restart_ok &&
-			    args->tp->t_mxfs_wouldblock_agno == NULLAGNUMBER)
-				args->tp->t_mxfs_wouldblock_agno = args->agno;
+		if (error == -EAGAIN ||
+		    (error == -EHOSTDOWN && READ_ONCE(mxfs_alloc_rblk_skip_ag))) {
+			/* peer holds AG under TRYLOCK, or a blocked dead node
+			 * holds or masters it: skip, iterate to next AG.  The
+			 * restart protocol's pregrant would only be refused
+			 * again, so a blocked AG is not its wouldblock AG. */
+			if (error == -EAGAIN && args->tp &&
+			    args->tp->t_mxfs_ag_restart_ok)
+				mxfs_ag_restart_note_miss(args);
 			if (need_pag)
 				xfs_perag_put(args->pag);
 			args->agbno = NULLAGBLOCK;
@@ -4132,6 +4576,10 @@ xfs_alloc_vextent_finish(
 	 * is dirty (cancel would shut down the fs).
 	 */
 	if (!alloc_error && args->agbno == NULLAGBLOCK && args->tp &&
+	    args->tp->t_mxfs_ag_restart_ok &&
+	    mxfs_ag_restart_spared(args))
+		atomic_inc(&mxfs_ag_restart_spared_n);
+	else if (!alloc_error && args->agbno == NULLAGBLOCK && args->tp &&
 	    args->tp->t_mxfs_ag_restart_ok &&
 	    args->tp->t_mxfs_wouldblock_agno != NULLAGNUMBER &&
 	    !(args->tp->t_flags & XFS_TRANS_DIRTY)) {
@@ -4745,6 +5193,83 @@ restart:
 }
 
 /*
+ * As far as this node's in-core counts tell, has @agno the space @args asks
+ * for?  An AG whose counts are not in core counts as one that has.  Counts of
+ * an AG a peer has used since are old: this only picks where a walk starts.
+ */
+static bool
+mxfs_alloc_ag_may_serve(
+	struct xfs_alloc_arg	*args,
+	xfs_agnumber_t		agno)
+{
+	struct xfs_perag	*pag = xfs_perag_get(args->mp, agno);
+	bool			ok = true;
+
+	if (!pag)
+		return false;
+	if (xfs_perag_initialised_agf(pag)) {
+		args->pag = pag;
+		ok = xfs_alloc_space_available(args,
+				xfs_alloc_min_freelist(args->mp, pag),
+				XFS_ALLOC_FLAG_CHECK);
+		args->pag = NULL;
+	}
+	xfs_perag_put(pag);
+	return ok;
+}
+
+/*
+ * The AG a block walk aimed at @start_agno begins at: that AG, unless it is
+ * full, and then this node's overflow AG or the first after it that is not
+ * (ag_spill_home, xfs_mxfs_ag_lock.c).  Only while the transaction holds no
+ * AGF: with one held the walk must go up from it.  And never for a walk aimed
+ * at block 0 with nothing to leave over: that is a btree split's last try, which
+ * starts at AG 0 so that the splits after it have the most AGs above them.
+ *
+ * The counts of an AG this node no longer holds are refreshed only by locking it
+ * again, which a walk that starts elsewhere never does, so a peer could empty the
+ * AG and this node go on passing it by.  One walk every 10 s goes there.
+ */
+static xfs_agnumber_t
+mxfs_alloc_spill_from(
+	struct xfs_alloc_arg	*args,
+	xfs_fsblock_t		target,
+	xfs_agnumber_t		start_agno)
+{
+	struct xfs_mount	*mp = args->mp;
+	xfs_agnumber_t		agcount = mp->m_sb.sb_agcount;
+	xfs_agnumber_t		spill, agno, i;
+	struct xfs_perag	*pag;
+	unsigned long		last;
+	bool			held;
+
+	if (args->tp->t_highest_agno != NULLAGNUMBER || !mxfs_ag_spill_on(mp) ||
+	    (target == 0 && args->minleft == 0) ||
+	    mxfs_alloc_ag_may_serve(args, start_agno))
+		return start_agno;
+	pag = xfs_perag_get(mp, start_agno);
+	held = pag && (READ_ONCE(pag->pag_dlm_cached) ||
+		       READ_ONCE(pag->pag_dlm_holders) > 0);
+	if (pag)
+		xfs_perag_put(pag);
+	last = READ_ONCE(mp->m_mxfs_spill_recheck);
+	if (!held && (!last || time_after(jiffies, last + 10 * HZ))) {
+		WRITE_ONCE(mp->m_mxfs_spill_recheck, jiffies);
+		return start_agno;
+	}
+	spill = mxfs_ag_spill_start(mp);
+	for (i = 0; i < agcount; i++) {
+		agno = (spill + i) % agcount;
+		if (agno == start_agno || mxfs_quarantine_covers_agno(mp, agno) ||
+		    !mxfs_alloc_ag_may_serve(args, agno))
+			continue;
+		mxfs_ag_spill_note(mp, agno, true);
+		return agno;
+	}
+	return start_agno;
+}
+
+/*
  * Iterate from the AGs from the start AG to the end of the filesystem, trying
  * to allocate blocks. It starts with a near allocation attempt in the initial
  * AG, then falls back to anywhere-in-ag after the first AG fails. It will wrap
@@ -4760,6 +5285,7 @@ xfs_alloc_vextent_start_ag(
 	struct xfs_mount	*mp = args->mp;
 	xfs_agnumber_t		minimum_agno;
 	xfs_agnumber_t		start_agno;
+	xfs_agnumber_t		walk_agno;
 	xfs_agnumber_t		rotorstep = xfs_rotorstep;
 	bool			bump_rotor = false;
 	uint32_t		alloc_flags = XFS_ALLOC_FLAG_TRYLOCK;
@@ -4788,8 +5314,11 @@ xfs_alloc_vextent_start_ag(
 	}
 
 	start_agno = max(minimum_agno, XFS_FSB_TO_AGNO(mp, target));
-	error = xfs_alloc_vextent_iterate_ags(args, minimum_agno, start_agno,
-			XFS_FSB_TO_AGBNO(mp, target), alloc_flags);
+	walk_agno = mxfs_alloc_spill_from(args, target, start_agno);
+	/* the target block means nothing in another AG */
+	error = xfs_alloc_vextent_iterate_ags(args, minimum_agno, walk_agno,
+			walk_agno == start_agno ?
+				XFS_FSB_TO_AGBNO(mp, target) : 0, alloc_flags);
 
 	if (bump_rotor) {
 		if (args->agno == start_agno)

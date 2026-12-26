@@ -4,8 +4,8 @@
 #   ubsweep ~330 s (bound 400); prep 300
 cd /src/mxfs || exit 1
 LABEL=${1:-s436h}
-LOG=tests/evidence/sess436_chain8_ubsweep_clean_$LABEL.log
-GATE=tests/evidence/sess436_chain7_s420_queue_s436g.log
+LOG=/mxfs/evidence/sess436_chain8_ubsweep_clean_$LABEL.log
+GATE=/mxfs/evidence/sess436_chain7_s420_queue_s436g.log
 {
   echo "=== sess436 chain8 start $(date -u +%FT%TZ) sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') ==="
   for t in $(seq 1 900); do grep -q '^DONE' "$GATE" 2>/dev/null && break; sleep 10; done

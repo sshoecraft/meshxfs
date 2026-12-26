@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Census extractor for D-DIR-LEAF-HASH-INDEX-LOSES-ENTRIES-MASKED-BY-DATASCAN-HEAL-0496.
 
-Scans kernlog_test*.gz under tests/evidence/run_*<DAY>T*/ and counts the
+Scans kernlog_test*.gz under /mxfs/evidence/run_*<DAY>T*/ and counts the
 instrumentation markers relevant to the dir-fence / datascan-heal interaction.
 Counts only; never prints raw log lines.
 """
@@ -9,7 +9,7 @@ import glob, os, re, subprocess, sys
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
 
-EVID = "/src/mxfs/tests/evidence"
+EVID = "/mxfs/evidence"
 DAY = sys.argv[1] if len(sys.argv) > 1 else "20260904"
 MARKERS = ["P123-DIRFENCE-SKIP", "P-FENCE-AILLEAK", "P22-DATASCAN-HIT",
            "P287-F4-SUPPRESSED-COMPLETION", "P285-F4-CENSUS"]

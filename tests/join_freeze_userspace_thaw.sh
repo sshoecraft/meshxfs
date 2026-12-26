@@ -41,7 +41,7 @@ MODULE="${3:-}"   # read before `set -- $NODES` below replaces the arguments
 HOLD_MS=20000
 SRCDIR="$(cd "$(dirname "$0")/.." && pwd)"
 SSH="$SRCDIR/tools/mxfs_sshpass.sh"
-EV="$SRCDIR/tests/evidence/join_freeze_userspace_thaw/${PLAT}_${ARM}_$(date +%Y%m%dT%H%M%S)"
+EV="/mxfs/evidence/join_freeze_userspace_thaw/${PLAT}_${ARM}_$(date +%Y%m%dT%H%M%S)"
 mkdir -p "$EV"
 exec > >(tee -a "$EV/run.log") 2>&1
 say() { echo "[$(date +%T)] $*"; }

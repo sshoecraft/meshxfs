@@ -72,6 +72,29 @@ sub mxfs_device_mounted_at {
     return undef;
 }
 
+# One activation of a device at a time.  Activation is a check of the mount
+# table followed by mount(8), and pvestatd's status pass activates every
+# storage while a pvesm or GUI call may be activating the same one: both found
+# it unmounted and both mounted it, so the path held two mounts of the one
+# filesystem, stacked, and one umount (Proxmox's deactivate, or an admin's)
+# left the storage mounted.  The lock is keyed by the device's number, so two
+# names for one device share it, and the mount table is read again once it is
+# held.
+my $mxfs_lock_dir = '/run/mxfs';
+# How long an activation waits for another one's mount.  The longest wait a
+# mount makes by design is the bootstrap's heartbeat-table scan, one dead
+# window (62 s on a DRBD or shared attachment, dlm/disklock.h), on top of the
+# ~5 s every mount takes; twice that.  A waiter that runs out fails its
+# activation and leaves the other one's mount alone.
+my $mxfs_activate_wait_s = 134;
+sub mxfs_activation_lock {
+    my ($device) = @_;
+
+    my $rdev = -b $device ? (stat($device))[6] : undef;
+    my $key = defined($rdev) ? "dev$rdev" : ($device =~ s/[^A-Za-z0-9_.-]/_/gr);
+    return "$mxfs_lock_dir/activate-$key.lock";
+}
+
 sub mxfs_mount {
     my ($device, $mountpoint, $options) = @_;
 
@@ -81,6 +104,40 @@ sub mxfs_mount {
     }
 
     run_command($cmd, errmsg => "mount error");
+}
+
+# The marker `mxfs_admin offline` left for this device, or undef.  An admin
+# took the volume out of service on this node (to reload the module, say), and
+# only `mxfs_admin online` brings it back: mounting it here, or loading the
+# module for it, is exactly what the maintenance keeps out.  Matched by the
+# names the admin used and, for a device renamed since (sdc to sdd across a
+# boot), by the volume's UUID.
+my $mxfs_offline_dir = '/var/lib/mxfs/offline';
+sub mxfs_offline_marker {
+    my ($device) = @_;
+
+    opendir(my $dh, $mxfs_offline_dir) or return undef;
+    my @names = grep { !/^\./ } readdir($dh);
+    closedir($dh);
+    return undef if !@names;
+    my $uuid;
+    for my $name (@names) {
+        open(my $fh, '<', "$mxfs_offline_dir/$name") or next;
+        my %mark = map { chomp; split(/=/, $_, 2) } grep { /=/ } <$fh>;
+        close($fh);
+        return $name if ($mark{device} && mxfs_same_device($mark{device}, $device))
+            || ($mark{realdev} && mxfs_same_device($mark{realdev}, $device));
+        if (!defined($uuid)) {
+            $uuid = '';
+            eval {
+                run_command(['mxfs_admin', '-u', $device], timeout => 10, outfunc => sub {
+                    $uuid = $1 if $_[0] =~ /^UUID = (\S+)/;
+                }, errfunc => sub {});
+            };
+        }
+        return $name if $uuid ne '' && $uuid eq $name;
+    }
+    return undef;
 }
 
 sub mxfs_ensure_module {
@@ -188,30 +245,47 @@ sub activate_storage {
     my $device = $scfg->{blockdevice};
 
     if (!mxfs_is_mounted($device, $path, $cache->{mountdata})) {
-        mxfs_ensure_module();
-
-        # If device is mounted at a different path (e.g. stale mount from
-        # before config removal), unmount it first so we can remount at
-        # the correct path.
-        my $stale = mxfs_device_mounted_at($device, $cache->{mountdata});
-        if ($stale) {
-            run_command(['/bin/umount', $stale],
-                        errmsg => "unmount stale $stale");
-            # Refresh mount data after unmount
+        mkpath($mxfs_lock_dir);
+        PVE::Tools::lock_file(mxfs_activation_lock($device), $mxfs_activate_wait_s, sub {
+            # another activation may have mounted it while this one waited
             $cache->{mountdata} = PVE::ProcFSTools::parse_proc_mounts();
-        }
+            return if mxfs_is_mounted($device, $path, $cache->{mountdata});
 
-        $class->config_aware_base_mkdir($scfg, $path);
+            die "storage '$storeid' is offline on this node (mxfs_admin offline); "
+                . "mxfs_admin online $device brings it back\n"
+                if mxfs_offline_marker($device);
 
-        die "unable to activate storage '$storeid' - "
-            . "directory '$path' does not exist\n"
-            if !-d $path;
+            mxfs_ensure_module();
 
-        die "unable to activate storage '$storeid' - "
-            . "block device '$device' does not exist\n"
-            if !-b $device;
+            # If device is mounted at a different path (e.g. stale mount from
+            # before config removal), unmount it first so we can remount at
+            # the correct path.
+            my $stale = mxfs_device_mounted_at($device, $cache->{mountdata});
+            if ($stale) {
+                run_command(['/bin/umount', $stale],
+                            errmsg => "unmount stale $stale");
+                # Refresh mount data after unmount
+                $cache->{mountdata} = PVE::ProcFSTools::parse_proc_mounts();
+            }
 
-        mxfs_mount($device, $path, $scfg->{options});
+            $class->config_aware_base_mkdir($scfg, $path);
+
+            die "unable to activate storage '$storeid' - "
+                . "directory '$path' does not exist\n"
+                if !-d $path;
+
+            die "unable to activate storage '$storeid' - "
+                . "block device '$device' does not exist\n"
+                if !-b $device;
+
+            mxfs_mount($device, $path, $scfg->{options});
+            # Proxmox's storage_info passes this same $cache to status() right
+            # after this activation, and the table read above predates the
+            # mount: left as it was, the pvesm status that mounted the storage
+            # reported it inactive.
+            $cache->{mountdata} = PVE::ProcFSTools::parse_proc_mounts(); # post-mount refresh
+        });
+        die $@ if $@;
     }
 
     $class->SUPER::activate_storage($storeid, $scfg, $cache);

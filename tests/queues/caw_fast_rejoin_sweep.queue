@@ -1,0 +1,10 @@
+# issue #4 delay sweep: the rig recovers a power-cut node in ~17 s (fence +10 s, replay to +17 s), so
+# REJOIN_DELAY_S=30 mounted W after recovery (laps r1l1-3 vacuous for the window).  0 s and 4 s land
+# W's mount at ~+12 s (before death is declared) and ~+16 s (during replay).
+scripts/lane_after.sh cawrejoin 1 700
+export GROUP=g2c
+export CONFIG=2/disk/caw/direct
+export REJOIN_DELAY_S=0
+tests/caw_fast_rejoin_lap.sh d0 3
+export REJOIN_DELAY_S=4
+tests/caw_fast_rejoin_lap.sh d4 3

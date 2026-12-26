@@ -133,6 +133,9 @@ int mxfs_tauth_ledger_open(struct mxfs_tauth_ledger *l, mxfs_bdev_t *dev,
 			return -ENOMEM;
 		}
 	}
+	/* the per-resource tally (P-TAUTH-HOT-STATS); without it nothing is tallied */
+	l->hot_lock = mxfs_pal_spinlock_create();
+	memset(l->hot, 0, sizeof(l->hot));
 	/* the group commit's queue; without it every commit is written alone */
 	l->gc_lock = mxfs_pal_mutex_create();
 	l->gc_cond = mxfs_pal_cond_create();
@@ -147,6 +150,11 @@ int mxfs_tauth_ledger_open(struct mxfs_tauth_ledger *l, mxfs_bdev_t *dev,
 		l->gc_cond = NULL;
 		l->gc_vec = NULL;
 	}
+	/* the store's base cache (tauth_base_cache): one pointer a page, filled
+	 * only while the switch is on; without it the cache is simply off */
+	l->store.pcache = mxfs_pal_alloc(sizeof(*l->store.pcache) * l->npages);
+	if (l->store.pcache)
+		memset(l->store.pcache, 0, sizeof(*l->store.pcache) * l->npages);
 	mxfs_pal_log(MXFS_LOG_DEBUG,
 		     "tauth: P-TAUTH-LEDGER-OPEN node=%u inc=%llu slot=%u pages=%u "
 		     "base=%llu",
@@ -165,7 +173,7 @@ void mxfs_tauth_ledger_stats(struct mxfs_tauth_ledger *l, const char *why)
 		     "rel_ex=%llu rel_pr=%llu stale=%llu busy=%llu coll=%llu "
 		     "poison=%llu recon=%llu uncommitted=%llu purged=%llu "
 		     "genref=%llu authref=%llu prep=%llu act=%llu "
-		     "gc_batches=%llu gc_pages=%llu gc_max=%llu",
+		     "gc_batches=%llu gc_pages=%llu gc_max=%llu direct=%llu",
 		     why, l->local_node, (unsigned long long)l->commits,
 		     (unsigned long long)l->noop_commits,
 		     (unsigned long long)(l->commits ? l->commit_ms_total / l->commits : 0),
@@ -179,8 +187,15 @@ void mxfs_tauth_ledger_stats(struct mxfs_tauth_ledger *l, const char *why)
 		     (unsigned long long)l->authority_refusals,
 		     (unsigned long long)l->prepares, (unsigned long long)l->activates,
 		     (unsigned long long)l->gc_batches, (unsigned long long)l->gc_pages,
-		     (unsigned long long)l->gc_max);
-	/* (D-0349): where a commit's milliseconds go, by phase */
+		     (unsigned long long)l->gc_max,
+		     (unsigned long long)l->takeovers_direct);
+	/*
+	 * (D-0349): where a commit's time goes, by phase.  The milliseconds
+	 * (avg/max) keep the fields the graders read; the phases are
+	 * sub-millisecond, so the same totals follow in microseconds (us_avg/max:
+	 * D-TAUTH-RECOVERY-SCANS-SCALE-WITH-LUN-SIZE-NOT-LEDGER-USE's decomposition
+	 * of a page takeover's ~9 ms).
+	 */
 	{
 		struct mxfs_tauth_store *s = &l->store;
 		uint64_t n = s->ph_commits ? s->ph_commits : 1;
@@ -190,29 +205,168 @@ void mxfs_tauth_ledger_stats(struct mxfs_tauth_ledger *l, const char *why)
 			     "read_avg/max=%llu/%llu ticket=%llu/%llu body=%llu/%llu "
 			     "publish=%llu/%llu flush=%llu/%llu stale_base=%llu busy=%llu "
 			     "takeover=%llu resume=%llu stolen=%llu superseded=%llu "
-				 "page_full=%llu probes=%llu span=%llu",
-				     why, l->local_node, (unsigned long long)s->ph_commits,
-				     (unsigned long long)(s->ph_read_ms / n),
-				     (unsigned long long)s->ph_read_max,
-				     (unsigned long long)(s->ph_ticket_ms / n),
-				     (unsigned long long)s->ph_ticket_max,
-				     (unsigned long long)(s->ph_body_ms / n),
-				     (unsigned long long)s->ph_body_max,
-				     (unsigned long long)(s->ph_publish_ms / n),
-				     (unsigned long long)s->ph_publish_max,
-				     (unsigned long long)(s->ph_flush_ms / n),
-				     (unsigned long long)s->ph_flush_max,
-				     (unsigned long long)s->stale_bases,
-				     (unsigned long long)s->ticket_busy,
-				     (unsigned long long)s->ticket_takeovers,
-				     (unsigned long long)s->ticket_resumes,
-				     (unsigned long long)s->stolen,
-				     (unsigned long long)s->superseded,
-				     (unsigned long long)l->page_full,
-				     (unsigned long long)l->probes,
-				     (unsigned long long)s->span_commits);
+			     "page_full=%llu probes=%llu span=%llu us_avg/max: read=%llu/%llu "
+			     "ticket=%llu/%llu body=%llu/%llu publish=%llu/%llu flush=%llu/%llu "
+			     "verify=%llu/%llu",
+			     why, l->local_node, (unsigned long long)s->ph_commits,
+			     (unsigned long long)(s->ph_read_us / n / 1000),
+			     (unsigned long long)(s->ph_read_max_us / 1000),
+			     (unsigned long long)(s->ph_ticket_us / n / 1000),
+			     (unsigned long long)(s->ph_ticket_max_us / 1000),
+			     (unsigned long long)(s->ph_body_us / n / 1000),
+			     (unsigned long long)(s->ph_body_max_us / 1000),
+			     (unsigned long long)(s->ph_publish_us / n / 1000),
+			     (unsigned long long)(s->ph_publish_max_us / 1000),
+			     (unsigned long long)(s->ph_flush_us / n / 1000),
+			     (unsigned long long)(s->ph_flush_max_us / 1000),
+			     (unsigned long long)s->stale_bases,
+			     (unsigned long long)s->ticket_busy,
+			     (unsigned long long)s->ticket_takeovers,
+			     (unsigned long long)s->ticket_resumes,
+			     (unsigned long long)s->stolen,
+			     (unsigned long long)s->superseded,
+			     (unsigned long long)l->page_full,
+			     (unsigned long long)l->probes,
+			     (unsigned long long)s->span_commits,
+			     (unsigned long long)(s->ph_read_us / n),
+			     (unsigned long long)s->ph_read_max_us,
+			     (unsigned long long)(s->ph_ticket_us / n),
+			     (unsigned long long)s->ph_ticket_max_us,
+			     (unsigned long long)(s->ph_body_us / n),
+			     (unsigned long long)s->ph_body_max_us,
+			     (unsigned long long)(s->ph_publish_us / n),
+			     (unsigned long long)s->ph_publish_max_us,
+			     (unsigned long long)(s->ph_flush_us / n),
+			     (unsigned long long)s->ph_flush_max_us,
+			     (unsigned long long)(s->ph_verify_us / n),
+			     (unsigned long long)s->ph_verify_max_us);
+		mxfs_tauth_store_cache_stats(s, why, l->local_node);
 	}
+	/* entry ops by lock type (mxfs_lock_type: 1 inode, 2 extent, 3 AG, 4 journal,
+	 * 5 super, 6 icluster, 7 flock, 8 plock, ...) */
+	mxfs_pal_log(MXFS_LOG_DEBUG,
+		     "tauth: P-TAUTH-TYPE-STATS why=%s node=%u t1=%llu t2=%llu t3=%llu t4=%llu "
+		     "t5=%llu t6=%llu t7=%llu t8=%llu t9=%llu t10=%llu t0=%llu -- entry ops "
+		     "applied by lock type",
+		     why, l->local_node,
+		     (unsigned long long)l->ops_by_type[1], (unsigned long long)l->ops_by_type[2],
+		     (unsigned long long)l->ops_by_type[3], (unsigned long long)l->ops_by_type[4],
+		     (unsigned long long)l->ops_by_type[5], (unsigned long long)l->ops_by_type[6],
+		     (unsigned long long)l->ops_by_type[7], (unsigned long long)l->ops_by_type[8],
+		     (unsigned long long)l->ops_by_type[9], (unsigned long long)l->ops_by_type[10],
+		     (unsigned long long)l->ops_by_type[0]);
+	/* ... and the resources that took the most of them (the copy is taken
+	 * under the tally's lock, printed outside it) */
+	if (l->hot_lock) {
+		/* heap, not stack: this function's frame is already large */
+		struct mxfs_tauth_hot *hot = mxfs_pal_alloc(sizeof(l->hot));
+		int i, j;
+
+		if (!hot)
+			goto hot_done;
+		mxfs_pal_spinlock_lock(l->hot_lock);
+		memcpy(hot, l->hot, sizeof(l->hot));
+		mxfs_pal_spinlock_unlock(l->hot_lock);
+		for (i = 0; i < 8; i++) {
+			int best = -1;
+
+			for (j = 0; j < 16; j++)
+				if (hot[j].count &&
+				    (best < 0 || hot[j].count > hot[best].count))
+					best = j;
+			if (best < 0)
+				break;
+			mxfs_pal_log(MXFS_LOG_DEBUG,
+				     "tauth: P-TAUTH-HOT-STATS why=%s node=%u rank=%d type=%u ino=%llu "
+				     "ag=%u ops=%llu err=%llu -- entry ops applied to this resource (an "
+				     "upper bound; err is the most it can be over)",
+				     why, l->local_node, i + 1, hot[best].type,
+				     (unsigned long long)hot[best].ino, hot[best].ag,
+				     (unsigned long long)hot[best].count,
+				     (unsigned long long)hot[best].err);
+			hot[best].count = 0;
+		}
+		mxfs_pal_free(hot);
+	}
+hot_done:
 	l->commit_ms_last_report = l->commits;
+	/*
+	 * The teardown window: what the unmount's DLM teardown committed, from
+	 * "DLM shutting down" to this close.  commits counts page transitions
+	 * committed, store_commits the store commits that wrote them (a batch is
+	 * one), ms_total their summed wall (concurrent committers can sum past
+	 * window_ms; serial ones cannot), ms_max the slowest.
+	 */
+	if (l->td_marked) {
+		mxfs_pal_log(MXFS_LOG_INFO,
+			     "tauth: P-TAUTH-TEARDOWN-STATS why=%s node=%u commits=%llu "
+			     "store_commits=%llu ms_total=%llu ms_max=%llu window_ms=%llu "
+			     "-- ledger commits this node made after its unmount's DLM "
+			     "teardown began (D-2TCP-SURVIVOR-RX-THREAD-HELD-IN-GOODBYE-DRAIN)",
+			     why, l->local_node,
+			     (unsigned long long)(l->commits - l->td_commits0),
+			     (unsigned long long)(l->store.ph_commits - l->td_store_commits0),
+			     (unsigned long long)(l->commit_ms_total - l->td_ms_total0),
+			     (unsigned long long)l->td_ms_max,
+			     (unsigned long long)(mxfs_pal_time_ms() - l->td_mark_ms));
+	}
+	/*
+	 * The unmount window, from put_super's entry to this close, and its
+	 * pre-DLM part (put_super's entry to "DLM shutting down"): the same
+	 * fields, so an unmount wall that is serial commit latency shows
+	 * ms_total close to window_ms, and pre_dlm_ms_total close to pre_dlm_ms
+	 * for the put_super half.  pre_dlm_* are zero when the teardown was
+	 * never marked.
+	 */
+	if (l->um_marked) {
+		uint64_t pre_c = 0, pre_sc = 0, pre_mst = 0, pre_ms = 0;
+
+		if (l->td_marked && l->td_mark_ms >= l->um_mark_ms) {
+			pre_c = l->td_commits0 - l->um_commits0;
+			pre_sc = l->td_store_commits0 - l->um_store_commits0;
+			pre_mst = l->td_ms_total0 - l->um_ms_total0;
+			pre_ms = l->td_mark_ms - l->um_mark_ms;
+		}
+		mxfs_pal_log(MXFS_LOG_INFO,
+			     "tauth: P-TAUTH-UNMOUNT-STATS why=%s node=%u commits=%llu "
+			     "store_commits=%llu ms_total=%llu ms_max=%llu window_ms=%llu "
+			     "pre_dlm_commits=%llu pre_dlm_store_commits=%llu "
+			     "pre_dlm_ms_total=%llu pre_dlm_ms=%llu -- ledger commits this "
+			     "node made from put_super's entry, and the part before its DLM "
+			     "teardown began (D-2TCP-SURVIVOR-RX-THREAD-HELD-IN-GOODBYE-DRAIN)",
+			     why, l->local_node,
+			     (unsigned long long)(l->commits - l->um_commits0),
+			     (unsigned long long)(l->store.ph_commits - l->um_store_commits0),
+			     (unsigned long long)(l->commit_ms_total - l->um_ms_total0),
+			     (unsigned long long)l->um_ms_max,
+			     (unsigned long long)(mxfs_pal_time_ms() - l->um_mark_ms),
+			     (unsigned long long)pre_c, (unsigned long long)pre_sc,
+			     (unsigned long long)pre_mst, (unsigned long long)pre_ms);
+	}
+}
+
+void mxfs_tauth_ledger_mark_unmount(struct mxfs_tauth_ledger *l)
+{
+	if (!l || l->um_marked)
+		return;
+	l->um_mark_ms = mxfs_pal_time_ms();
+	l->um_commits0 = l->commits;
+	l->um_store_commits0 = l->store.ph_commits;
+	l->um_ms_total0 = l->commit_ms_total;
+	l->um_ms_max = 0;
+	l->um_marked = true;
+}
+
+void mxfs_tauth_ledger_mark_teardown(struct mxfs_tauth_ledger *l)
+{
+	if (!l)
+		return;
+	l->td_mark_ms = mxfs_pal_time_ms();
+	l->td_commits0 = l->commits;
+	l->td_store_commits0 = l->store.ph_commits;
+	l->td_ms_total0 = l->commit_ms_total;
+	l->td_ms_max = 0;
+	l->td_marked = true;
 }
 
 void mxfs_tauth_ledger_close(struct mxfs_tauth_ledger *l)
@@ -231,6 +385,7 @@ void mxfs_tauth_ledger_close(struct mxfs_tauth_ledger *l)
 	mxfs_pal_free(l->pages);
 	l->pages = NULL;
 	l->npages = 0;
+	mxfs_tauth_store_release(&l->store);
 	if (l->gc_lock)
 		mxfs_pal_mutex_destroy(l->gc_lock);
 	if (l->gc_cond)
@@ -239,6 +394,9 @@ void mxfs_tauth_ledger_close(struct mxfs_tauth_ledger *l)
 	l->gc_lock = NULL;
 	l->gc_cond = NULL;
 	l->gc_vec = NULL;
+	if (l->hot_lock)
+		mxfs_pal_spinlock_destroy(l->hot_lock);
+	l->hot_lock = NULL;
 }
 
 void mxfs_tauth_ledger_set_owner_gen(struct mxfs_tauth_ledger *l, uint64_t gen)
@@ -315,6 +473,44 @@ static int lpage_reconcile_locked(struct mxfs_tauth_ledger *l, uint32_t page_id,
 	return 0;
 }
 
+/*
+ * (D-2NETMESH-DRBD-NODE-SYNC-WEDGED-AFTER-FIO-PERF-OVERRAN-RECORDED-AS-INFRA)
+ * INSTRUMENT, log only.  On the DRBD attachment with +100 ms on every backing
+ * reply (lapq_dsil8 lap 4), tasks waited 35-155 s on ledger page mutexes in
+ * ensure, activate and commit while the holder sat in the page's emulated
+ * swap.  Whether that wait is a convoy (many committers served one swap at a
+ * time) or one swap's own cost is what these lines decide: every wait of 5 s
+ * or more at those three takes is logged with its page and site, and every
+ * commit whose store I/O took 1 s or more with its page and wall
+ * (P-TAUTH-COMMIT-SLOW, lpage_commit_locked).  A page with many commit lines
+ * of a few seconds each, and waits of tens of seconds, is a convoy.  Counts
+ * are per module load; the line caps (200) never stop the counting.
+ */
+static uint64_t tauth_page_wait_ge5s_n, tauth_page_wait_max_ms;
+static uint64_t tauth_commit_slow_n, tauth_commit_slow_max_ms;
+
+static void lpage_lock_timed(struct mxfs_tauth_ledger *l, struct mxfs_tauth_lpage *pg,
+			     const char *site)
+{
+	uint64_t t0 = mxfs_pal_time_ms(), w;
+
+	mxfs_pal_mutex_lock(pg->lock);
+	w = mxfs_pal_time_ms() - t0;
+	if (w > tauth_page_wait_max_ms)
+		tauth_page_wait_max_ms = w;
+	if (w >= 5000) {
+		uint64_t n = ++tauth_page_wait_ge5s_n;
+
+		if (n <= 200)
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "tauth: P-TAUTH-PAGE-WAIT page=%u site=%s wait_ms=%llu n=%llu max_ms=%llu commit_slow_n=%llu",
+				     (uint32_t)(pg - l->pages), site, (unsigned long long)w,
+				     (unsigned long long)n,
+				     (unsigned long long)tauth_page_wait_max_ms,
+				     (unsigned long long)tauth_commit_slow_n);
+	}
+}
+
 int mxfs_tauth_ledger_ensure(struct mxfs_tauth_ledger *l, uint32_t page_id,
 			     uint64_t gen)
 {
@@ -328,7 +524,7 @@ int mxfs_tauth_ledger_ensure(struct mxfs_tauth_ledger *l, uint32_t page_id,
 		return -ESTALE;
 	}
 	pg = &l->pages[page_id];
-	mxfs_pal_mutex_lock(pg->lock);
+	lpage_lock_timed(l, pg, "ensure");
 	if (pg->poisoned)
 		rc = lpage_reconcile_locked(l, page_id, pg);
 	if (rc == 0 && (!pg->img || pg->load_gen != gen))
@@ -555,6 +751,104 @@ int mxfs_tauth_ledger_collect_ex_holder(struct mxfs_tauth_ledger *l,
 			     "fence-time manifest cannot be complete (fail closed)",
 			     node, slot, c.scanned, c.unknown, c.io_err, c.first_bad,
 			     c.found, rc);
+	}
+	return rc;
+}
+
+/* ─── the records a grant may still be writing under (rblk_shadow_read) ─── */
+
+struct tauth_writers {
+	uint32_t                skip_node;
+	uint64_t                skip_inc;
+	mxfs_tauth_holder_cb    cb;
+	void                    *data;
+	uint32_t                scanned, unknown, io_err, unknown_recs, found;
+	uint32_t                first_bad;      /* first UNKNOWN/unreadable page */
+};
+
+/* a shared mode its holders may write under: anything but PR, CR and NL, so a
+ * value this code does not know counts as one */
+static inline bool tauth_shared_mode_writes(uint8_t mode)
+{
+	return mode != MXFS_LOCK_PR && mode != MXFS_LOCK_CR && mode != MXFS_LOCK_NL;
+}
+
+static void tauth_writers_page(void *data, uint32_t page_id,
+			       const struct mxfs_tauth_page *pg, int rc)
+{
+	struct tauth_writers *w = data;
+	uint32_t i;
+
+	w->scanned++;
+	if (rc) {
+		if (rc == -EIO)
+			w->io_err++;
+		else
+			w->unknown++;
+		if (w->unknown + w->io_err == 1)
+			w->first_bad = page_id;
+		return;
+	}
+	for (i = 0; i < MXFS_TAUTH_ENTRIES_PER_PAGE; i++) {
+		const struct mxfs_tauth_entry *e = &pg->ent[i];
+		bool writer = false;
+
+		if (e->state == MXFS_TAUTH_ST_UNKNOWN) {
+			if (w->unknown + w->io_err + w->unknown_recs == 0)
+				w->first_bad = page_id;
+			w->unknown_recs++;
+			continue;
+		}
+		if (e->state != MXFS_TAUTH_ST_ACTIVE)
+			continue;
+		/* any exclusive holder but this incarnation: the holder field is
+		 * written only for EX and PW, so its mode is not consulted */
+		if (e->ex_node &&
+		    !(e->ex_node == w->skip_node && e->ex_inc == w->skip_inc))
+			writer = true;
+		if (e->holders && tauth_shared_mode_writes(e->shared_mode))
+			writer = true;
+		if (!writer)
+			continue;
+		w->found++;
+		w->cb(w->data, page_id * MXFS_TAUTH_ENTRIES_PER_PAGE + i, e);
+	}
+}
+
+int mxfs_tauth_ledger_collect_writers(struct mxfs_tauth_ledger *l,
+				      uint32_t skip_node, uint64_t skip_inc,
+				      mxfs_tauth_holder_cb cb, void *data,
+				      uint32_t *scanned, uint32_t *bad)
+{
+	struct tauth_writers w;
+	int rc;
+
+	if (scanned)
+		*scanned = 0;
+	if (bad)
+		*bad = 0;
+	if (!l || !cb)
+		return -EINVAL;
+	memset(&w, 0, sizeof(w));
+	w.skip_node = skip_node;
+	w.skip_inc = skip_inc;
+	w.cb = cb;
+	w.data = data;
+	rc = mxfs_tauth_store_scan(&l->store, 0, l->npages, tauth_writers_page, &w);
+	if (scanned)
+		*scanned = w.scanned;
+	if (bad)
+		*bad = w.unknown + w.io_err + w.unknown_recs;
+	if (rc == 0 && (w.unknown || w.io_err || w.unknown_recs)) {
+		/* fail closed: what could not be read may name a writer */
+		rc = w.io_err ? -EIO : -EUCLEAN;
+		mxfs_pal_log(MXFS_LOG_ERR,
+			     "tauth: P-TAUTH-WRITERS-INCOMPLETE pages=%u unknown=%u "
+			     "unreadable=%u unknown_records=%u first_bad=%u found=%u "
+			     "rc=%d -- the records a grant may still be writing under "
+			     "cannot be listed completely (fail closed)",
+			     w.scanned, w.unknown, w.io_err, w.unknown_recs,
+			     w.first_bad, w.found, rc);
 	}
 	return rc;
 }
@@ -901,7 +1195,7 @@ int mxfs_tauth_ledger_prepare_unowned(struct mxfs_tauth_ledger *l, uint32_t page
 	if (!img)
 		return -ENOMEM;
 	pg = &l->pages[page_id];
-	mxfs_pal_mutex_lock(pg->lock);
+	lpage_lock_timed(l, pg, "prepare-unowned");
 	rc = mxfs_tauth_page_read(&l->store, page_id, img, NULL);
 	if (rc)
 		goto out;
@@ -977,7 +1271,7 @@ int mxfs_tauth_ledger_activate(struct mxfs_tauth_ledger *l, uint32_t page_id,
 	if (!img)
 		return -ENOMEM;
 	pg = &l->pages[page_id];
-	mxfs_pal_mutex_lock(pg->lock);
+	lpage_lock_timed(l, pg, "activate");
 	rc = mxfs_tauth_page_read(&l->store, page_id, img, NULL);
 	if (rc)
 		goto out;
@@ -1037,6 +1331,168 @@ int mxfs_tauth_ledger_activate(struct mxfs_tauth_ledger *l, uint32_t page_id,
 out:
 	mxfs_pal_mutex_unlock(pg->lock);
 	mxfs_pal_free(img);
+	return rc;
+}
+
+/*
+ * A departed authority's page taken over to THIS node in ONE durable
+ * transition: ACTIVE(victim), or PREPARED(victim -> a target) when the caller
+ * has proved that target gone (retarget), straight to ACTIVE(self).  The two
+ * transitions it replaces, PREPARE(victim -> self) then ACTIVATE(self), are
+ * each a whole store commit, and on the unmount path they are serial: a clean
+ * unmount of the second node measured 15.4 s for one summary-key acquire on a
+ * page its departed peer had mastered — the PREPARE, the ACTIVATE and the grant,
+ * 5.1 s each under a 5 s store (lapq_gbd8w4b f3, test25).
+ *
+ * Why the PREPARED image in between buys nothing when the target is the
+ * writer itself (the reasoning of prepare_unowned's single transition, D-0349):
+ *  - Exclusivity.  The write is a compare-and-write conditioned on the
+ *    complete FRESH image read under pg->lock, exactly as the prepare's is, so
+ *    of two nodes taking the same page over only one succeeds and the other
+ *    sees -ESTALE/-EBUSY and re-reads, as it does after a lost prepare.
+ *  - The authority checks are the prepare's: the image must name the victim
+ *    incarnation as authority; a PREPARED image only with retarget; never an
+ *    UNOWNED one.
+ *  - What a crash leaves.  Between the old two writes a crash left
+ *    PREPARED(victim -> self), which the next takeover retargets because its
+ *    target died; after this write a crash leaves ACTIVE(self), which the next
+ *    takeover of THIS node's incarnation takes like any other of its pages.
+ *    Either way exactly one dead authority is named and the records on the page
+ *    are untouched by the transition itself.
+ *  - Records.  Neither path changes an entry: the departed authority's records
+ *    stay on the page until the caller's per-page purge, after the activation,
+ *    as before.  A reader in between sees ACTIVE(self) with the victim's
+ *    records, the state the old path also reached at its ACTIVATE.
+ *  - Readers of the intermediate state.  A PREPARED page refuses commits and
+ *    routes requests to its target; the target here is the writer, which
+ *    activates at once, so no reader was ever served by the intermediate image.
+ * Returns 0 when this call wrote the transition; 1 when the image was already
+ * ACTIVE(self) and was adopted with nothing written (another takeover on this
+ * node won the race between the caller's read and this one, and owns the purge
+ * and import); <0 refused or failed, as the prepare's.
+ */
+int mxfs_tauth_ledger_takeover_self(struct mxfs_tauth_ledger *l, uint32_t page_id,
+				    uint64_t gen, uint32_t victim_node,
+				    uint64_t victim_inc, bool retarget,
+				    uint64_t *activated_seq)
+{
+	struct mxfs_tauth_lpage *pg;
+	struct mxfs_tauth_page *img;
+	uint8_t from = 0;
+	uint64_t t0, t_lock = 0, t_read = 0, t_end;
+	int rc;
+
+	if (!l || !l->pages || page_id >= l->npages || !victim_node)
+		return -EINVAL;
+	/* TEST FAULT (usermode): the activate's refusal of one named page, once.
+	 * This transition IS the activation here, so a pass running it must
+	 * account a refusal exactly as a refused ACTIVATE (the page stays under the
+	 * departed authority, not counted as taken over). */
+	if (l->fail_activate_once_page == page_id + 1) {
+		l->fail_activate_once_page = 0;
+		return l->fail_activate_once_rc ? l->fail_activate_once_rc : -EIO;
+	}
+	if (gen != l->owner_gen) {
+		l->gen_refusals++;
+		return -ESTALE;
+	}
+	img = mxfs_pal_alloc(sizeof(*img));
+	if (!img)
+		return -ENOMEM;
+	pg = &l->pages[page_id];
+	t0 = mxfs_pal_time_ms();
+	mxfs_pal_mutex_lock(pg->lock);
+	t_lock = mxfs_pal_time_ms();
+	/* from a FRESH two-copy read, never the cache (as the prepare) */
+	rc = mxfs_tauth_page_read(&l->store, page_id, img, NULL);
+	t_read = mxfs_pal_time_ms();
+	if (rc)
+		goto out;
+	from = img->hdr.auth_state;
+	if (from == MXFS_TAUTH_PG_ACTIVE && img->hdr.auth_node == l->local_node &&
+	    img->hdr.authority_epoch == l->local_inc) {
+		/* already ours (a retry after a lost response): adopt the image */
+		if (!pg->img)
+			pg->img = mxfs_pal_alloc(sizeof(*pg->img));
+		if (!pg->img) {
+			rc = -ENOMEM;
+			goto out;
+		}
+		memcpy(pg->img, img, sizeof(*img));
+		pg->load_gen = gen;
+		pg->poisoned = false;
+		if (activated_seq)
+			*activated_seq = img->hdr.seq;
+		rc = 1;
+		goto out;
+	}
+	if (from == MXFS_TAUTH_PG_UNOWNED) {
+		/* UNOWNED pages are never taken over: the bootstrap node activates
+		 * (refused uncounted, as the prepare refuses one) */
+		rc = -EPERM;
+		goto out;
+	}
+	if (img->hdr.auth_node != victim_node || img->hdr.authority_epoch != victim_inc) {
+		l->authority_refusals++;
+		rc = -EPERM;
+		goto out;
+	}
+	if (from == MXFS_TAUTH_PG_PREPARED) {
+		/* prepared to us already: consuming it is the ordinary activation;
+		 * prepared elsewhere: only on the caller's proof the target is gone */
+		if ((img->hdr.target_node != l->local_node ||
+		     img->hdr.target_inc != l->local_inc) && !retarget) {
+			l->authority_refusals++;
+			rc = -EPERM;
+			goto out;
+		}
+	} else if (from != MXFS_TAUTH_PG_ACTIVE) {
+		rc = -EPERM;    /* no other state is defined; refuse it */
+		goto out;
+	}
+	img->hdr.auth_state = MXFS_TAUTH_PG_ACTIVE;
+	img->hdr.auth_node = l->local_node;
+	img->hdr.authority_epoch = l->local_inc;
+	img->hdr.target_node = 0;
+	img->hdr.target_inc = 0;
+	rc = lpage_write_fresh_locked(l, pg, img, gen);
+	if (rc == 0) {
+		l->activates++;
+		l->takeovers_direct++;
+		if (activated_seq)
+			*activated_seq = pg->img->hdr.seq;
+		if (!mxfs_tauth_pass_quiet)
+			mxfs_pal_log(MXFS_LOG_DEBUG,
+				 "tauth: P-TAUTH-ACTIVATE page=%u seq=%llu from=%s-DIRECT auth=%u/%llu "
+				 "departed=%u/%llu cfg=%#llx",
+				 page_id, (unsigned long long)pg->img->hdr.seq,
+				 from == MXFS_TAUTH_PG_PREPARED ? "PREPARED" : "ACTIVE",
+				 l->local_node, (unsigned long long)l->local_inc, victim_node,
+				 (unsigned long long)victim_inc,
+				 (unsigned long long)l->config_id);
+	}
+out:
+	mxfs_pal_mutex_unlock(pg->lock);
+	mxfs_pal_free(img);
+	/*
+	 * Where a slow direct takeover spent its time: waiting for the page's
+	 * lock (another takeover, the hand-off worker or a grant holding it),
+	 * the fresh two-copy read, or the write and its read-back.  A remount
+	 * under the host storm waited 20 s for its root inode's page here
+	 * (lapq_vf2 vf2_s1, D-2TCP-REMOUNT-ROOT-INODE-EIO-AT-25S-DEADLINE) and
+	 * nothing said which.
+	 */
+	t_end = mxfs_pal_time_ms();
+	if (t_end - t0 >= 1000)
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "tauth: P-TAUTH-TAKEOVER-SELF-SLOW page=%u rc=%d from=%u lock_ms=%llu "
+			     "read_ms=%llu write_ms=%llu total_ms=%llu -- one direct takeover's "
+			     "page-lock wait, fresh read and write",
+			     page_id, rc, from,
+			     (unsigned long long)(t_lock - t0),
+			     (unsigned long long)(t_read ? t_read - t_lock : 0),
+			     (unsigned long long)(t_read ? t_end - t_read : 0),
+			     (unsigned long long)(t_end - t0));
 	return rc;
 }
 
@@ -1520,6 +1976,37 @@ static int lpage_write_grouped(struct mxfs_tauth_ledger *l, struct mxfs_tauth_pa
 	return rc;
 }
 
+/* One applied entry op on `res`, into the per-resource tally (space-saving:
+ * a resource not in the table takes the smallest slot, starting at that
+ * slot's count + 1, and remembers the inherited count as its error). */
+static void
+tauth_hot_note(struct mxfs_tauth_ledger *l, const struct mxfs_resource_id *res)
+{
+	int	i, min = 0;
+
+	if (!l->hot_lock)
+		return;
+	mxfs_pal_spinlock_lock(l->hot_lock);
+	for (i = 0; i < 16; i++) {
+		struct mxfs_tauth_hot *h = &l->hot[i];
+
+		if (h->count && h->type == res->type && h->ino == res->ino &&
+		    h->ag == res->ag_number) {
+			h->count++;
+			goto out;
+		}
+		if (l->hot[i].count < l->hot[min].count)
+			min = i;
+	}
+	l->hot[min].err = l->hot[min].count;
+	l->hot[min].count++;
+	l->hot[min].type = res->type;
+	l->hot[min].ino = res->ino;
+	l->hot[min].ag = res->ag_number;
+out:
+	mxfs_pal_spinlock_unlock(l->hot_lock);
+}
+
 /* Caller holds pg->lock; `img` is the patched scratch image.  Write it and
  * decide what happened.  Returns 0 (durable, cache updated), -EIO (proven
  * not committed, cache untouched), -ENOTRECOVERABLE (uncertain; poisoned). */
@@ -1538,16 +2025,42 @@ static int lpage_commit_locked(struct mxfs_tauth_ledger *l, struct mxfs_tauth_lp
 	 * only ever written by the ACTIVE authority itself.  A torn-write test
 	 * commit is written alone: the fault is the store's single-page one.  So
 	 * is every commit while the group commit is off (mxfs_tauth_group_commit,
-	 * tauth_ledger.h says why it is off by default). */
-	if (torn || !l->gc_lock || !mxfs_tauth_group_commit)
+	 * tauth_ledger.h says why it is off by default), and every commit on a
+	 * device whose block is larger than the ticket's sector, where the group
+	 * commit's ticket protocol refuses every page (page_swap_only,
+	 * tauth_store.h). */
+	if (torn)
 		rc = mxfs_tauth_page_write(&l->store, img, img->hdr.authority_epoch,
 					   l->config_id, torn);
+	else if (!l->gc_lock || !mxfs_tauth_group_commit ||
+		 (l->store.page_swap_only && mxfs_pal_flag_get(&mxfs_tauth_page_swap_batch)))
+		/* an entry transition by the active authority: the one caller
+		 * the store's base cache serves (tauth_base_cache) */
+		rc = mxfs_tauth_page_write_entry(&l->store, img, img->hdr.authority_epoch,
+						 l->config_id);
 	else
 		rc = lpage_write_grouped(l, img);
 	dt = mxfs_pal_time_ms() - t0;
 	l->commit_ms_total += dt;
 	if (dt > l->commit_ms_max)
 		l->commit_ms_max = dt;
+	if (l->td_marked && dt > l->td_ms_max)
+		l->td_ms_max = dt;
+	if (l->um_marked && dt > l->um_ms_max)
+		l->um_ms_max = dt;
+	if (dt >= 1000) {
+		/* the instrument above lpage_lock_timed: one swap's own cost */
+		uint64_t n = ++tauth_commit_slow_n;
+
+		if (dt > tauth_commit_slow_max_ms)
+			tauth_commit_slow_max_ms = dt;
+		if (n <= 200)
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "tauth: P-TAUTH-COMMIT-SLOW page=%u dt_ms=%llu rc=%d n=%llu max_ms=%llu",
+				     (uint32_t)(pg - l->pages), (unsigned long long)dt, rc,
+				     (unsigned long long)n,
+				     (unsigned long long)tauth_commit_slow_max_ms);
+	}
 	return lpage_commit_settle_locked(l, pg, img, old_seq, rc);
 }
 
@@ -1578,6 +2091,10 @@ static void lpage_commit_many_locked(struct mxfs_tauth_ledger *l,
 	l->commit_ms_total += dt;
 	if (dt > l->commit_ms_max)
 		l->commit_ms_max = dt;
+	if (l->td_marked && dt > l->td_ms_max)
+		l->td_ms_max = dt;
+	if (l->um_marked && dt > l->um_ms_max)
+		l->um_ms_max = dt;
 	for (i = 0; i < n; i++)
 		rcs[i] = lpage_commit_settle_locked(l, pgs[i], imgs[i], pgs[i]->img->hdr.seq,
 						    rc ? rc : w[i].rc);
@@ -1625,7 +2142,7 @@ int mxfs_tauth_ledger_commit(struct mxfs_tauth_ledger *l,
 	if (!img)
 		return -ENOMEM;
 
-	mxfs_pal_mutex_lock(pg->lock);
+	lpage_lock_timed(l, pg, "commit");
 	if (pg->poisoned) {
 		rc = -ENOTRECOVERABLE;
 		goto out;
@@ -1647,6 +2164,8 @@ int mxfs_tauth_ledger_commit(struct mxfs_tauth_ledger *l,
 
 		if (r == 0) {
 			applied++;
+			l->ops_by_type[ops[i].res.type & 15]++;
+			tauth_hot_note(l, &ops[i].res);
 		} else if (r != -ESTALE) {
 			rc = r;
 			goto out;
@@ -1683,7 +2202,152 @@ out:
 	}
 	mxfs_pal_mutex_unlock(pg->lock);
 	mxfs_pal_free(img);
+	if (l->commit_return_hold_once_ms) {
+		uint32_t d = l->commit_return_hold_once_ms;
+
+		l->commit_return_hold_once_ms = 0;
+		mxfs_pal_sleep_ms(d);
+	}
 	return rc;
+}
+
+/* mxfs_tauth_ledger_commit_pages' working set, off the stack (the call sits
+ * deep in a request worker's lock path, as the purge's batch does) */
+struct tauth_cpages {
+	struct mxfs_tauth_lpage	*pgs[MXFS_TAUTH_WRITE_BATCH];	/* written, locked */
+	struct mxfs_tauth_page	*imgs[MXFS_TAUTH_WRITE_BATCH];	/* by group */
+	struct mxfs_tauth_wreq	 w[MXFS_TAUTH_WRITE_BATCH];
+	int			 widx[MXFS_TAUTH_WRITE_BATCH];	/* written -> group */
+	int			 wrcs[MXFS_TAUTH_WRITE_BATCH];
+	uint32_t		 pid[MXFS_TAUTH_WRITE_BATCH];
+};
+
+int mxfs_tauth_ledger_commit_pages(struct mxfs_tauth_ledger *l,
+				   struct mxfs_tauth_pgroup *g, int ng,
+				   uint64_t gen, uint64_t config_epoch)
+{
+	struct tauth_cpages *c;
+	uint64_t stamp;
+	int i, k, nw = 0;
+
+	if (!l || !l->pages || !g || ng <= 0 || ng > (int)MXFS_TAUTH_WRITE_BATCH)
+		return -EINVAL;
+	c = mxfs_pal_alloc(sizeof(*c));
+	if (!c)
+		return -ENOMEM;
+	memset(c, 0, sizeof(*c));
+	for (i = 0; i < ng; i++) {
+		if (!g[i].ops || g[i].nops <= 0)
+			goto inval;
+		c->pid[i] = mxfs_tauth_ledger_page(l, &g[i].ops[0].res);
+		for (k = 1; k < g[i].nops; k++)
+			if (mxfs_tauth_ledger_page(l, &g[i].ops[k].res) != c->pid[i])
+				goto inval;
+		if (i && c->pid[i] <= c->pid[i - 1])
+			goto inval;     /* distinct, ascending: the lock order */
+		for (k = 0; k < g[i].nops; k++)
+			g[i].ops[k].rc = -ECANCELED;
+		g[i].rc = 0;
+	}
+	/* a test fault knob acts on one page's commit: each group alone */
+	if (l->fail_commit_once_rc || l->torn_after_bytes || l->commit_delay_once_ms) {
+		mxfs_pal_free(c);
+		for (i = 0; i < ng; i++)
+			g[i].rc = mxfs_tauth_ledger_commit(l, g[i].ops, g[i].nops, gen,
+							   config_epoch);
+		return 0;
+	}
+	if (gen != l->owner_gen) {
+		l->gen_refusals++;
+		for (i = 0; i < ng; i++)
+			g[i].rc = -ESTALE;
+		mxfs_pal_free(c);
+		return -ESTALE;
+	}
+	stamp = mxfs_pal_time_ms();
+	for (i = 0; i < ng; i++) {
+		struct mxfs_tauth_lpage *pg = &l->pages[c->pid[i]];
+		struct mxfs_tauth_page *img;
+		int applied = 0, rc = 0;
+
+		img = mxfs_pal_alloc(sizeof(*img));
+		if (!img) {
+			g[i].rc = -ENOMEM;
+			continue;
+		}
+		c->imgs[i] = img;
+		mxfs_pal_mutex_lock(pg->lock);
+		if (pg->poisoned) {
+			rc = -ENOTRECOVERABLE;
+		} else if (!pg->img || pg->load_gen != gen || gen != l->owner_gen) {
+			l->gen_refusals++;
+			rc = -ESTALE;
+		} else if (!lpage_mine_locked(l, pg)) {
+			l->authority_refusals++;
+			rc = -EPERM;
+		} else {
+			memcpy(img, pg->img, sizeof(*img));
+			for (k = 0; k < g[i].nops && !rc; k++) {
+				int r = apply_op(l, img, &g[i].ops[k], config_epoch, stamp);
+
+				if (r == 0) {
+					applied++;
+					l->ops_by_type[g[i].ops[k].res.type & 15]++;
+					tauth_hot_note(l, &g[i].ops[k].res);
+				} else if (r != -ESTALE)
+					rc = r;
+			}
+			if (!rc && applied == 0) {
+				l->noop_commits++;      /* nothing to write: done */
+			} else if (!rc && (img->hdr.transition_seq_next == 0 ||
+					   img->hdr.transition_seq_next == ~0ULL)) {
+				l->exhausted++;
+				rc = -ENOSPC;
+			} else if (!rc) {
+				uint64_t tseq = img->hdr.transition_seq_next++;
+
+				for (k = 0; k < g[i].nops; k++)
+					if (g[i].ops[k].rc == 0) {
+						struct mxfs_tauth_entry *te =
+							page_find_entry(NULL, img, &g[i].ops[k].res,
+									false, NULL);
+
+						if (te)
+							te->transition_seq64 = tseq;
+					}
+				c->pgs[nw] = pg;
+				c->widx[nw] = i;
+				nw++;
+				continue;       /* stays locked until settled */
+			}
+		}
+		g[i].rc = rc;
+		mxfs_pal_mutex_unlock(pg->lock);
+	}
+	if (nw) {
+		struct mxfs_tauth_page *wimg[MXFS_TAUTH_WRITE_BATCH];
+
+		for (k = 0; k < nw; k++)
+			wimg[k] = c->imgs[c->widx[k]];
+		lpage_commit_many_locked(l, c->pgs, wimg, nw, c->w, c->wrcs);
+		l->page_batches++;
+		for (k = 0; k < nw; k++) {
+			g[c->widx[k]].rc = c->wrcs[k];
+			mxfs_pal_mutex_unlock(c->pgs[k]->lock);
+		}
+	}
+	for (i = 0; i < ng; i++) {
+		if (g[i].rc)    /* nothing of the group applied */
+			for (k = 0; k < g[i].nops; k++)
+				if (g[i].ops[k].rc == 0)
+					g[i].ops[k].rc = g[i].rc;
+		mxfs_pal_free(c->imgs[i]);
+	}
+	mxfs_pal_free(c);
+	return 0;
+inval:
+	mxfs_pal_free(c);
+	return -EINVAL;
 }
 
 /* ─── recovery purge ─── */
@@ -1761,10 +2425,32 @@ static int tauth_purge_prepare(struct mxfs_tauth_ledger *l, uint32_t p, uint32_t
 	int i, changed = 0, rc;
 
 	rc = mxfs_tauth_ledger_ensure(l, p, gen);
-	if (rc)
+	if (rc) {
+		/* (D-4TCP4K-ROOT-PARKED-AFTER-CRASH-AUDIT-UMOUNT-HUNG-90S) a
+		 * recovery's purge looped 5,159 times on rc=-116 at one page with
+		 * no counted refusal and no store line; name the step that refused */
+		static int pens_n;
+
+		if (pens_n++ < 40)
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "tauth: P-TAUTH-PURGE-PREP-REFUSE page=%u step=ensure rc=%d gen=%#llx owner_gen=%#llx img=%d load_gen=%#llx poisoned=%d dropped=%d",
+				     p, rc, (unsigned long long)gen,
+				     (unsigned long long)l->owner_gen, pg->img ? 1 : 0,
+				     (unsigned long long)pg->load_gen, pg->poisoned ? 1 : 0,
+				     pg->dropped ? 1 : 0);
 		return rc;
+	}
 	mxfs_pal_mutex_lock(pg->lock);
 	if (!pg->img || pg->load_gen != gen || pg->poisoned) {
+		static int pchk_n;
+
+		if (pchk_n++ < 40)
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "tauth: P-TAUTH-PURGE-PREP-REFUSE page=%u step=image rc=-116 gen=%#llx owner_gen=%#llx img=%d load_gen=%#llx poisoned=%d dropped=%d",
+				     p, (unsigned long long)gen,
+				     (unsigned long long)l->owner_gen, pg->img ? 1 : 0,
+				     (unsigned long long)pg->load_gen, pg->poisoned ? 1 : 0,
+				     pg->dropped ? 1 : 0);
 		mxfs_pal_mutex_unlock(pg->lock);
 		return -ESTALE;
 	}
@@ -2117,11 +2803,11 @@ int mxfs_tauth_ledger_purge_owner_keep(struct mxfs_tauth_ledger *l, uint32_t nod
 	if (!img)
 		return -ENOMEM;
 	s = &l->store;
-	ph0_read = s->ph_read_ms;
-	ph0_ticket = s->ph_ticket_ms;
-	ph0_body = s->ph_body_ms;
-	ph0_publish = s->ph_publish_ms;
-	ph0_flush = s->ph_flush_ms;
+	ph0_read = s->ph_read_us;
+	ph0_ticket = s->ph_ticket_us;
+	ph0_body = s->ph_body_us;
+	ph0_publish = s->ph_publish_us;
+	ph0_flush = s->ph_flush_us;
 	t0 = mxfs_pal_time_ms();
 	memset(&sc, 0, sizeof(sc));
 	sc.l = l;
@@ -2253,6 +2939,13 @@ int mxfs_tauth_ledger_purge_owner_keep(struct mxfs_tauth_ledger *l, uint32_t nod
 		for (k = 0; k < nb; k++) {
 			mxfs_pal_mutex_unlock(b->pg[k]->lock);
 			if (b->rc[k]) {
+				static int pcom_n;
+
+				if (pcom_n++ < 40)
+					mxfs_pal_log(MXFS_LOG_WARN,
+						     "tauth: P-TAUTH-PURGE-COMMIT-REFUSE page=%u rc=%d gen=%#llx owner_gen=%#llx -- the purge batch's store commit refused this page",
+						     b->pid[k], b->rc[k], (unsigned long long)gen,
+						     (unsigned long long)l->owner_gen);
 				if (!commit_rc) {
 					/* the lowest page that failed: below any
 					 * page a prepare stopped at */
@@ -2294,15 +2987,21 @@ done:
 		     "tauth: P-TAUTH-PURGE node=%u slot=%d cleared=%d pages=%u cand=%u "
 		     "bad=%u notmine=%u visited=%u committed=%u batches=%u selective=%d "
 		     "kept_total=%llu scan_ms=%llu total_ms=%llu store_ms: read=%llu "
+		     "ticket=%llu body=%llu publish=%llu flush=%llu store_us: read=%llu "
 		     "ticket=%llu body=%llu publish=%llu flush=%llu",
 		     node, slot, cleared, l->npages, sc.ncand, sc.bad, sc.notmine,
 		     visited, committed, batches, keep ? 1 : 0,
 		     (unsigned long long)l->purge_kept,
 		     (unsigned long long)scan_ms, (unsigned long long)total_ms,
-		     (unsigned long long)(s->ph_read_ms - ph0_read),
-		     (unsigned long long)(s->ph_ticket_ms - ph0_ticket),
-		     (unsigned long long)(s->ph_body_ms - ph0_body),
-		     (unsigned long long)(s->ph_publish_ms - ph0_publish),
-		     (unsigned long long)(s->ph_flush_ms - ph0_flush));
+		     (unsigned long long)((s->ph_read_us - ph0_read) / 1000),
+		     (unsigned long long)((s->ph_ticket_us - ph0_ticket) / 1000),
+		     (unsigned long long)((s->ph_body_us - ph0_body) / 1000),
+		     (unsigned long long)((s->ph_publish_us - ph0_publish) / 1000),
+		     (unsigned long long)((s->ph_flush_us - ph0_flush) / 1000),
+		     (unsigned long long)(s->ph_read_us - ph0_read),
+		     (unsigned long long)(s->ph_ticket_us - ph0_ticket),
+		     (unsigned long long)(s->ph_body_us - ph0_body),
+		     (unsigned long long)(s->ph_publish_us - ph0_publish),
+		     (unsigned long long)(s->ph_flush_us - ph0_flush));
 	return cleared;
 }

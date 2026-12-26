@@ -5,7 +5,7 @@
 # LUN (arms sweep-umount first) — run a prep before any board.
 cd /src/mxfs || exit 1
 LABEL=${1:-s433c}
-LOG=tests/evidence/sess433_lap2_d0355_$LABEL.log
+LOG=/mxfs/evidence/sess433_lap2_d0355_$LABEL.log
 {
   echo "=== lap2 start $(date -u +%FT%TZ) sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') ==="
   timeout 60  tests/lone_mount_create.sh ${LABEL}_fixed test1 32 fixed;             echo "STAGE fixed rc=$?"

@@ -55,7 +55,7 @@ MOUNT_BOUND=${MOUNT_BOUND:-270}
 # out its 120 s budget after the death was recorded
 RETURN_BOUND=${RETURN_BOUND:-100}
 P=/sys/module/mxfs/parameters
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_pbd_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_pbd_$LABEL
 mkdir -p "$OUT"
 fails=0
 . "$(dirname "$0")/lib/rig.sh"

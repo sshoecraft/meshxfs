@@ -43,7 +43,7 @@ VIRSH="sudo virsh -c qemu:///system"
 IMG=$(tools/mxfs_host_image.sh) || { echo "$IMG"; exit 2; }
 MNT=${MXFS_MNT:-/mnt/shared}
 MARK="ZEROINC-$LABEL-$(date -u +%H%M%S)"
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_zeroinc
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_zeroinc
 mkdir -p "$OUT"
 TREE_SV=$(modinfo mxfs.ko 2>/dev/null | awk '/srcversion/{print $2}')
 fails=0

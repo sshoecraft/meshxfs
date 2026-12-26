@@ -32,6 +32,7 @@
 #include <sys/socket.h>
 #include <sys/ioctl.h>
 #include <linux/fs.h>
+#include <linux/sockios.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
@@ -326,14 +327,51 @@ struct mxfs_thread {
 	pthread_t tid;
 	void (*fn)(void *);
 	void *arg;
+	/* mxfs_pal_thread_wake: the thread's interruptible sleeps wait on
+	 * wake_cond, and a wake is kept in wake_pending until a sleep takes it */
+	pthread_mutex_t wake_lock;
+	pthread_cond_t wake_cond;
+	int wake_pending;
 };
+
+/* the PAL thread this code runs on; NULL on any thread not created here */
+static __thread struct mxfs_thread *mxfs_thread_self;
 
 static void *thread_wrapper(void *arg)
 {
 	struct mxfs_thread *t = arg;
 
+	mxfs_thread_self = t;
 	t->fn(t->arg);
 	return NULL;
+}
+
+static void mxfs_thread_free(struct mxfs_thread *t)
+{
+	pthread_cond_destroy(&t->wake_cond);
+	pthread_mutex_destroy(&t->wake_lock);
+	free(t);
+}
+
+void mxfs_pal_thread_wake(mxfs_thread_t *t)
+{
+	if (!t)
+		return;
+	pthread_mutex_lock(&t->wake_lock);
+	t->wake_pending = 1;
+	pthread_cond_signal(&t->wake_cond);
+	pthread_mutex_unlock(&t->wake_lock);
+}
+
+/* user mode: the thread's I/O priority is not this layer's to change */
+int mxfs_pal_io_prio_raise(void)
+{
+	return 0;
+}
+
+void mxfs_pal_io_prio_restore(int token)
+{
+	(void)token;
 }
 
 mxfs_thread_t *mxfs_pal_thread_create(void (*fn)(void *), void *arg)
@@ -350,10 +388,21 @@ mxfs_thread_t *mxfs_pal_thread_create(void (*fn)(void *), void *arg)
 
 	t->fn = fn;
 	t->arg = arg;
+	{
+		pthread_condattr_t ca;
+
+		/* the sleep's deadline is on the monotonic clock: a wall-clock
+		 * step must not stretch or cut a worker's idle slice */
+		pthread_mutex_init(&t->wake_lock, NULL);
+		pthread_condattr_init(&ca);
+		pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+		pthread_cond_init(&t->wake_cond, &ca);
+		pthread_condattr_destroy(&ca);
+	}
 
 	ret = pthread_create(&t->tid, NULL, thread_wrapper, t);
 	if (ret != 0) {
-		free(t);
+		mxfs_thread_free(t);
 		return NULL;
 	}
 
@@ -388,7 +437,7 @@ void mxfs_pal_thread_join(mxfs_thread_t *t)
 	if (!t)
 		return;
 	pthread_join(t->tid, NULL);
-	free(t);
+	mxfs_thread_free(t);
 }
 
 int mxfs_pal_thread_join_timeout(mxfs_thread_t *t, uint32_t timeout_ms)
@@ -411,7 +460,7 @@ int mxfs_pal_thread_join_timeout(mxfs_thread_t *t, uint32_t timeout_ms)
 	if (ret == ETIMEDOUT)
 		return -ETIMEDOUT;
 
-	free(t);
+	mxfs_thread_free(t);
 	return 0;
 }
 
@@ -717,6 +766,11 @@ void mxfs_pal_cond_broadcast(mxfs_cond_t *c)
 struct mxfs_sock {
 	int fd;
 	int is_udp;
+	/* mxfs_pal_tcp_inject_partial: bytes the next send puts in the socket
+	 * before it takes the full socket's EAGAIN (0 = off) */
+	uint32_t inject_partial;
+	/* mxfs_pal_tcp_inject_partial_hard: one EIO after those bytes instead */
+	int inject_hard;
 };
 
 mxfs_sock_t *mxfs_pal_tcp_connect(const char *host, uint16_t port)
@@ -843,26 +897,118 @@ mxfs_sock_t *mxfs_pal_tcp_accept(mxfs_sock_t *listener)
 	return s;
 }
 
+/*
+ * D-TCP-SEND-RETURNS-MID-MESSAGE-SO-THE-RETRY-MISFRAMES-THE-LOCK-STREAM, the
+ * kernel PAL's tcp_send_whole_msg as a plain global (user mode has no module
+ * parameters).  Once part of a message is in the socket, returning from the
+ * middle of it leaves a fragment the peer reads as the start of a message, and
+ * a caller that resends the whole message puts it behind that fragment.  1 =
+ * once done > 0 an EAGAIN send keeps going (a dead peer's connection ends with
+ * a hard error from the socket itself) and any other error returns -EPROTO, a
+ * broken stream, which TCP's own send never returns, so the caller can tear
+ * the connection down instead of resending (the default, as the kernel PAL's);
+ * 0 = the control.
+ */
+static int mxfs_tcp_send_whole_msg = 1;
+
+/* the next send on s puts `bytes` of its message in the socket and then takes
+ * the EAGAIN of a full socket seven times in a row, as seven send timeouts
+ * would; it sends nothing more meanwhile (the kernel PAL's injector, the same
+ * here so the DLM's peer layer builds and behaves alike in both) */
+void mxfs_pal_tcp_inject_partial(mxfs_sock_t *s, uint32_t bytes)
+{
+	if (s) {
+		s->inject_hard = 0;
+		s->inject_partial = bytes;
+	}
+}
+
+void mxfs_pal_tcp_inject_partial_hard(mxfs_sock_t *s, uint32_t bytes)
+{
+	if (s) {
+		s->inject_hard = 1;
+		s->inject_partial = bytes;
+	}
+}
+
 int mxfs_pal_tcp_send(mxfs_sock_t *s, const void *buf, uint32_t len)
 {
 	size_t done = 0;
 	ssize_t n;
+	uint32_t cut;
+	int injected_eagain = 0;
+	int eagain_n = 0;
+	int hard;
 
 	if (!s || !buf)
 		return -EINVAL;
+	cut = s->inject_partial;
+	hard = s->inject_hard;
+	s->inject_partial = 0;
+	s->inject_hard = 0;
+	if (cut >= len)
+		cut = 0;
+	if (!cut)
+		hard = 0;
 
 	while (done < len) {
-		n = send(s->fd, (const char *)buf + done, len - done,
-			 MSG_NOSIGNAL);
+		if (cut && done > 0 && hard) {
+			/* one shot: a hard error mid-message (either arm returns) */
+			hard = 0;
+			n = -1;
+			errno = EIO;
+		} else if (cut && done > 0 && injected_eagain < 7) {
+			injected_eagain++;
+			n = -1;
+			errno = EAGAIN;
+		} else {
+			n = send(s->fd, (const char *)buf + done,
+				 cut && done == 0 ? cut : len - done,
+				 MSG_NOSIGNAL);
+		}
 		if (n < 0) {
 			if (errno == EINTR)
+				continue;
+			if (done > 0 && mxfs_tcp_send_whole_msg > 0) {
+				if (errno == EAGAIN || errno == EWOULDBLOCK)
+					continue;
+				return -EPROTO;
+			}
+			/* the control: an injected full socket gives up as the
+			 * kernel PAL does after its seventh send timeout */
+			if (injected_eagain && ++eagain_n >= 7)
+				return -ETIMEDOUT;
+			if (injected_eagain)
 				continue;
 			return -errno;
 		}
 		if (n == 0)
-			return -ECONNRESET;
+			return done > 0 && mxfs_tcp_send_whole_msg > 0 ?
+			       -EPROTO : -ECONNRESET;
 		done += (size_t)n;
 	}
+	return 0;
+}
+
+/* TCP_INFO's tcpi_unacked, tcpi_retransmits and tcpi_last_ack_recv: the kernel
+ * PAL reads the same three fields from the socket directly. */
+int mxfs_pal_tcp_ack_state(mxfs_sock_t *s, uint32_t *unacked,
+			   uint32_t *retransmits, uint32_t *last_ack_ms,
+			   uint32_t *probes)
+{
+	struct tcp_info ti;
+	socklen_t tl = sizeof(ti);
+
+	if (!s || s->is_udp || s->fd < 0 || !unacked || !retransmits ||
+	    !last_ack_ms || !probes)
+		return -EINVAL;
+	memset(&ti, 0, sizeof(ti));
+	if (getsockopt(s->fd, IPPROTO_TCP, TCP_INFO, &ti, &tl) < 0)
+		return -errno;
+	*unacked = ti.tcpi_unacked;
+	*retransmits = ti.tcpi_retransmits;
+	*last_ack_ms = ti.tcpi_last_ack_recv;
+	*probes = ti.tcpi_probes;
 	return 0;
 }
 
@@ -888,10 +1034,47 @@ int mxfs_pal_tcp_recv(mxfs_sock_t *s, void *buf, uint32_t len)
 	return 0;
 }
 
-void mxfs_pal_tcp_set_opts(mxfs_sock_t *s)
+/*
+ * User mode keeps the fixed liveness values it always set, whatever the
+ * profile: aggressive keepalive that detects a dead peer in ~25 seconds (10 s
+ * idle + 3 probes x 5 s) instead of the Linux default of ~2+ hours, and a
+ * TCP_USER_TIMEOUT of 120 s for a hard-powered-off peer (no RST/FIN).  The
+ * two-node profile is the kernel's (pal/linux/kern.c).
+ */
+#define MXFS_USER_TCP_KEEPIDLE_S	10
+#define MXFS_USER_TCP_KEEPINTVL_S	5
+#define MXFS_USER_TCP_KEEPCNT		3
+#define MXFS_USER_TCP_USER_TIMEOUT_MS	120000
+
+void mxfs_pal_tcp_liveness_values(bool two_node, int *keepidle_s, int *keepintvl_s,
+				  int *keepcnt, int *user_timeout_ms)
+{
+	(void)two_node;
+	*keepidle_s = MXFS_USER_TCP_KEEPIDLE_S;
+	*keepintvl_s = MXFS_USER_TCP_KEEPINTVL_S;
+	*keepcnt = MXFS_USER_TCP_KEEPCNT;
+	*user_timeout_ms = MXFS_USER_TCP_USER_TIMEOUT_MS;
+}
+
+void mxfs_pal_tcp_set_liveness(mxfs_sock_t *s, bool two_node)
+{
+	int keepidle, keepintvl, keepcnt, user_timeout;
+	unsigned int timeout;
+
+	if (!s)
+		return;
+	mxfs_pal_tcp_liveness_values(two_node, &keepidle, &keepintvl, &keepcnt,
+				     &user_timeout);
+	setsockopt(s->fd, IPPROTO_TCP, TCP_KEEPIDLE, &keepidle, sizeof(keepidle));
+	setsockopt(s->fd, IPPROTO_TCP, TCP_KEEPINTVL, &keepintvl, sizeof(keepintvl));
+	setsockopt(s->fd, IPPROTO_TCP, TCP_KEEPCNT, &keepcnt, sizeof(keepcnt));
+	timeout = (unsigned int)user_timeout;
+	setsockopt(s->fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &timeout, sizeof(timeout));
+}
+
+void mxfs_pal_tcp_set_opts(mxfs_sock_t *s, bool two_node)
 {
 	int opt = 1;
-	unsigned int timeout = 120000;
 
 	if (!s)
 		return;
@@ -905,21 +1088,7 @@ void mxfs_pal_tcp_set_opts(mxfs_sock_t *s)
 
 	setsockopt(s->fd, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt));
 	setsockopt(s->fd, SOL_SOCKET, SO_KEEPALIVE, &opt, sizeof(opt));
-	/* Aggressive keepalive: detect dead peers in ~25 seconds
-	 * (10s idle + 3 probes * 5s interval) instead of the
-	 * Linux default of ~2+ hours. */
-	opt = 10;
-	setsockopt(s->fd, IPPROTO_TCP, TCP_KEEPIDLE, &opt, sizeof(opt));
-	opt = 5;
-	setsockopt(s->fd, IPPROTO_TCP, TCP_KEEPINTVL, &opt, sizeof(opt));
-	opt = 3;
-	setsockopt(s->fd, IPPROTO_TCP, TCP_KEEPCNT, &opt, sizeof(opt));
-
-	/* TCP_USER_TIMEOUT: abort connection after 120s of unacked data
-	 * or failed keepalive probes.  Required for reliable dead-peer
-	 * detection when a node is hard-powered-off (no RST/FIN). */
-	setsockopt(s->fd, IPPROTO_TCP, TCP_USER_TIMEOUT,
-		   &timeout, sizeof(timeout));
+	mxfs_pal_tcp_set_liveness(s, two_node);
 }
 
 void mxfs_pal_tcp_shutdown(mxfs_sock_t *s)
@@ -936,6 +1105,22 @@ void mxfs_pal_tcp_close(mxfs_sock_t *s)
 	shutdown(s->fd, SHUT_RDWR);
 	close(s->fd);
 	free(s);
+}
+
+int mxfs_pal_tcp_queued(mxfs_sock_t *s, uint32_t *inq, uint32_t *outq, uint32_t *unsent)
+{
+	int v;
+
+	*inq = *outq = *unsent = 0;
+	if (!s || s->is_udp || s->fd < 0)
+		return -EINVAL;
+	if (ioctl(s->fd, SIOCINQ, &v) == 0 && v > 0)
+		*inq = (uint32_t)v;
+	if (ioctl(s->fd, SIOCOUTQ, &v) == 0 && v > 0)
+		*outq = (uint32_t)v;
+	if (ioctl(s->fd, SIOCOUTQNSD, &v) == 0 && v > 0)
+		*unsent = (uint32_t)v;
+	return 0;
 }
 
 int mxfs_pal_tcp_getpeername(mxfs_sock_t *s, char *buf, size_t buf_len)
@@ -1119,6 +1304,14 @@ uint64_t mxfs_pal_time_ms(void)
 	return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
 }
 
+uint64_t mxfs_pal_time_us(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
+}
+
 uint64_t mxfs_pal_time_real_ms(void)
 {
 	struct timespec ts;
@@ -1138,11 +1331,45 @@ void mxfs_pal_sleep_ms(uint32_t ms)
 		; /* retry on signal */
 }
 
+void mxfs_pal_sleep_us(uint32_t us)
+{
+	struct timespec ts;
+
+	ts.tv_sec = us / 1000000;
+	ts.tv_nsec = (long)(us % 1000000) * 1000L;
+
+	while (nanosleep(&ts, &ts) < 0 && errno == EINTR)
+		; /* retry on signal */
+}
+
 /* User-mode has no TASK_UNINTERRUPTIBLE distinction; the kernel backend's
- * D-state hazard (see pal.h) does not exist here. */
+ * D-state hazard (see pal.h) does not exist here.  What is kept is the wake:
+ * on a PAL thread the sleep waits on the thread's own condition, so
+ * mxfs_pal_thread_wake ends it early as wake_up_process does in the kernel;
+ * on any other thread it is the plain sleep. */
 void mxfs_pal_sleep_ms_interruptible(uint32_t ms)
 {
-	mxfs_pal_sleep_ms(ms);
+	struct mxfs_thread *t = mxfs_thread_self;
+	struct timespec ts;
+
+	if (!t) {
+		mxfs_pal_sleep_ms(ms);
+		return;
+	}
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	ts.tv_sec += ms / 1000;
+	ts.tv_nsec += (long)(ms % 1000) * 1000000L;
+	if (ts.tv_nsec >= 1000000000L) {
+		ts.tv_sec++;
+		ts.tv_nsec -= 1000000000L;
+	}
+	pthread_mutex_lock(&t->wake_lock);
+	while (!t->wake_pending) {
+		if (pthread_cond_timedwait(&t->wake_cond, &t->wake_lock, &ts) == ETIMEDOUT)
+			break;
+	}
+	t->wake_pending = 0;
+	pthread_mutex_unlock(&t->wake_lock);
 }
 
 void mxfs_pal_cond_resched(void)
@@ -1509,6 +1736,16 @@ int mxfs_pal_scsi_pr_own_nexuses(mxfs_bdev_t *dev, uint64_t key, uint32_t type,
 	return 1;
 }
 
+/* One file descriptor is one path: no per-path registrations to ask. */
+int mxfs_pal_scsi_pr_known_paths_preempted(mxfs_bdev_t *dev, uint64_t key,
+					   int *known, int *preempted,
+					   int *unanswered)
+{
+	(void)dev; (void)key;
+	*known = *preempted = *unanswered = 0;
+	return 1;
+}
+
 int mxfs_pal_scsi_pr_collapse_to_one_nexus(mxfs_bdev_t *dev, uint64_t key,
 					   uint32_t type)
 {
@@ -1535,6 +1772,23 @@ int mxfs_pal_scsi_pr_register_swap(mxfs_bdev_t *dev, uint64_t old_key,
 	 * nexus holds old_key; RESERVATION CONFLICT (-EBUSY from scsi_pr_out)
 	 * means it does not and nothing changed. */
 	ret = scsi_pr_out(dev->fd, PR_SA_REGISTER, old_key, new_key, 0);
+	return ret == -EBUSY ? -ENOKEY : ret;
+}
+
+int mxfs_pal_scsi_pr_register_rest(mxfs_bdev_t *dev, uint64_t key)
+{
+	/* one nexus per descriptor: the swap covered it */
+	return (!dev || !key) ? -EINVAL : 0;
+}
+
+int mxfs_pal_scsi_pr_unregister_key(mxfs_bdev_t *dev, uint64_t key)
+{
+	int ret;
+
+	if (!dev || !key)
+		return -EINVAL;
+	/* REGISTER rk=key sark=0: executed only if this nexus holds key */
+	ret = scsi_pr_out(dev->fd, PR_SA_REGISTER, key, 0, 0);
 	return ret == -EBUSY ? -ENOKEY : ret;
 }
 
@@ -1876,6 +2130,13 @@ int mxfs_pal_fence_req_boot_confirmed(const uint8_t fs_uuid[16],
 	return 0;
 }
 
+uint64_t mxfs_pal_fence_req_id_for_boot(const uint8_t fs_uuid[16],
+					const uint8_t host[16], const uint8_t boot[16])
+{
+	(void)fs_uuid; (void)host; (void)boot;
+	return 0;
+}
+
 bool mxfs_pal_fence_confirm_channel(void)
 {
 	return false;
@@ -1985,7 +2246,15 @@ int mxfs_pal_lu_paths_offline(const uint8_t *ident, int len, int *npaths)
 }
 
 /* user mode: one file or device, no paths to choose between */
-int mxfs_pal_bdev_path_unanswered(mxfs_bdev_t *dev)
+int mxfs_pal_bdev_path_unanswered(mxfs_bdev_t *dev, unsigned long issued)
+{
+	(void)dev;
+	(void)issued;
+	return 0;
+}
+
+/* user mode: no path cache */
+unsigned long mxfs_pal_bdev_cached_path(mxfs_bdev_t *dev)
 {
 	(void)dev;
 	return 0;
@@ -2043,6 +2312,182 @@ int mxfs_pal_bdev_set_record_regions(mxfs_bdev_t *dev, uint32_t lbs, int n,
 	(void)start;
 	(void)units;
 	return lbs == 512 ? 0 : -EOPNOTSUPP;
+}
+
+/*
+ * 0.90.138 — the target's retirement class (pal.h mxfs_pal_scsi_retire_class).
+ * User mode holds one descriptor and cannot enumerate a multipath map's paths:
+ * SG_IO on a map goes down whichever path the map picks.  So a device-mapper
+ * device reads as unread (never proven), and a plain SCSI disk is read as the
+ * kernel reads one path.  Each INQUIRY is bounded by timeout_ms with no retry.
+ */
+/* one data-in command; the bytes transferred, or a negative errno with
+ * *illegal set when the target answered ILLEGAL REQUEST */
+static int retire_sg_in(int fd, uint8_t *cdb, uint8_t cdb_len, uint8_t *resp,
+			uint32_t resp_len, unsigned int timeout_ms, bool *illegal)
+{
+	struct sg_io_hdr io;
+	uint8_t sense[32];
+
+	*illegal = false;
+	memset(resp, 0, resp_len);
+	memset(sense, 0, sizeof(sense));
+	memset(&io, 0, sizeof(io));
+	io.interface_id = 'S';
+	io.dxfer_direction = SG_DXFER_FROM_DEV;
+	io.cmd_len = cdb_len;
+	io.cmdp = cdb;
+	io.dxfer_len = resp_len;
+	io.dxferp = resp;
+	io.sbp = sense;
+	io.mx_sb_len = sizeof(sense);
+	io.timeout = timeout_ms ? timeout_ms : 3000;
+	if (ioctl(fd, SG_IO, &io) < 0)
+		return -errno;
+	if (io.status == 0x02 && io.sb_len_wr > 2) {
+		/* fixed (0x70/0x71) or descriptor (0x72/0x73) sense */
+		uint8_t key = (sense[0] & 0x7f) >= 0x72 ? (sense[1] & 0x0f) :
+			      (sense[2] & 0x0f);
+
+		*illegal = key == 0x05;
+	}
+	if (io.status != 0 || io.host_status != 0 || io.driver_status != 0)
+		return -EIO;
+	if (io.resid < 0 || (uint32_t)io.resid > resp_len)
+		return -EIO;
+	return (int)(resp_len - (uint32_t)io.resid);
+}
+
+static int retire_inquiry(int fd, uint8_t page, uint8_t *resp, uint32_t resp_len,
+			  unsigned int timeout_ms, bool *illegal)
+{
+	uint8_t cdb[6] = { 0x12, 0x01, page, (uint8_t)(resp_len >> 8),
+			   (uint8_t)resp_len, 0 };
+
+	return retire_sg_in(fd, cdb, sizeof(cdb), resp, resp_len, timeout_ms,
+			    illegal);
+}
+
+/* PERSISTENT RESERVE IN / REPORT CAPABILITIES, bytes 0-5 into b[], with the
+ * kernel PAL's return codes (kern.c mxfs_retire_prcap_read) */
+static int retire_prcap(int fd, unsigned int timeout_ms, uint8_t *b)
+{
+	uint8_t cdb[10] = { 0x5e, 0x02, 0, 0, 0, 0, 0, 0,
+			    MXFS_RETIRE_LIO_PRCAP_LEN, 0 };
+	uint8_t buf[MXFS_RETIRE_LIO_PRCAP_LEN];
+	bool illegal;
+	int got;
+
+	memset(b, 0, 6);
+	got = retire_sg_in(fd, cdb, sizeof(cdb), buf, sizeof(buf), timeout_ms,
+			   &illegal);
+	if (got < 0)
+		return illegal ? -EOPNOTSUPP : got;
+	if (got < 6)
+		return -EIO;
+	memcpy(b, buf, 6);
+	return 0;
+}
+
+int mxfs_pal_scsi_retire_class(mxfs_bdev_t *dev, unsigned int timeout_ms,
+			       struct mxfs_pal_retire_class *out)
+{
+	struct mxfs_pal_retire_path *pp;
+	uint8_t std[96], vpd[512], page[MXFS_RETIRE_VPD_LEN];
+	char sysdm[64];
+	struct stat st;
+	uint32_t page_len, off;
+	bool illegal;
+	int got;
+
+	if (!out)
+		return -EINVAL;
+	memset(out, 0, sizeof(*out));
+	if (!dev)
+		return -EINVAL;
+	if (fstat(dev->fd, &st) < 0)
+		return -errno;
+	if (!S_ISBLK(st.st_mode))
+		return -EOPNOTSUPP;
+	out->npaths = 1;
+	pp = &out->p[0];
+	snprintf(pp->name, sizeof(pp->name), "%u:%u", major(st.st_rdev),
+		 minor(st.st_rdev));
+	snprintf(sysdm, sizeof(sysdm), "/sys/dev/block/%u:%u/dm", major(st.st_rdev),
+		 minor(st.st_rdev));
+	if (access(sysdm, F_OK) == 0) {
+		pp->page_rc = -EOPNOTSUPP;
+		pp->caps_rc = -EOPNOTSUPP;
+		out->unread = true;
+		out->caps_unread = true;
+		return 0;
+	}
+
+	if (scsi_inquiry(dev->fd, 0, 0x00, std, sizeof(std)) != 0)
+		return -EIO;
+	inquiry_field(pp->vendor, sizeof(pp->vendor), std + 8, 8);
+	inquiry_field(pp->model, sizeof(pp->model), std + 16, 16);
+	if (!strcmp(pp->vendor, "LIO-ORG") || !strcmp(pp->model, "IBLOCK") ||
+	    !strcmp(pp->model, "FILEIO") || !strncmp(pp->model, "RAMDISK", 7))
+		pp->lio = true;
+	pp->ctl = mxfs_retire_ident_is_ctl(pp->vendor, pp->model);
+
+	if (retire_inquiry(dev->fd, 0x83, vpd, sizeof(vpd), timeout_ms, &illegal) >= 4) {
+		page_len = ((uint32_t)vpd[2] << 8) | vpd[3];
+		if (page_len + 4 > sizeof(vpd))
+			page_len = sizeof(vpd) - 4;
+		for (off = 4; off + 4 <= page_len + 4; ) {
+			const uint8_t *d = vpd + off;
+
+			if (off + 4 + d[3] > page_len + 4)
+				break;
+			if ((d[1] & 0x30) == 0) {
+				pp->same_lu = true;
+				if ((d[1] & 0x0f) == 3 && d[3] >= 4 &&
+				    ((d[4] >> 4) == 5 || (d[4] >> 4) == 6) &&
+				    ((((uint32_t)(d[4] & 0x0f)) << 20) | ((uint32_t)d[5] << 12) |
+				     ((uint32_t)d[6] << 4) | (d[7] >> 4)) == 0x001405)
+					pp->lio = true;
+			}
+			off += 4 + d[3];
+		}
+	}
+	if (!pp->same_lu)
+		out->mismatch = true;
+	/* LIO's and CTL's PR emulations by their compiled-in answers (pal.h) */
+	pp->caps_rc = retire_prcap(dev->fd, timeout_ms, pp->prcap);
+	if (pp->caps_rc == 0 && mxfs_retire_prcap_is_lio(pp->prcap)) {
+		pp->lio_pr = true;
+		pp->lio = true;
+	} else if (pp->caps_rc == 0 && mxfs_retire_prcap_is_ctl(pp->prcap)) {
+		pp->ctl_pr = true;
+		pp->ctl = true;
+	} else if (pp->caps_rc != 0 && pp->caps_rc != -EOPNOTSUPP) {
+		out->caps_unread = true;
+	}
+	out->lio = pp->lio;
+	out->ctl = pp->ctl;
+
+	got = retire_inquiry(dev->fd, MXFS_RETIRE_VPD_PAGE, page, sizeof(page),
+			     timeout_ms, &illegal);
+	if (got < 0) {
+		pp->page_rc = illegal ? -EOPNOTSUPP : got;
+		if (!illegal)
+			out->unread = true;
+	} else if (got < 21 || page[1] != MXFS_RETIRE_VPD_PAGE ||
+		   (((uint32_t)page[2] << 8) | page[3]) < 17 ||
+		   memcmp(&page[4], MXFS_RETIRE_VPD_TOKEN, sizeof(MXFS_RETIRE_VPD_TOKEN))) {
+		pp->page_rc = -EOPNOTSUPP;
+	} else {
+		pp->page_rc = 0;
+		pp->caps = page[20];
+		memcpy(pp->build, &page[21], sizeof(pp->build) - 1);
+		pp->build[sizeof(pp->build) - 1] = '\0';
+	}
+	out->caps = pp->caps;
+	if (out->lio || out->ctl || out->unread || out->mismatch)
+		out->caps = 0;
+	return 0;
 }
 
 int mxfs_pal_scsi_target_id(mxfs_bdev_t *dev, struct mxfs_pal_target_id *out)

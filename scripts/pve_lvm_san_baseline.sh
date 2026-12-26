@@ -21,7 +21,7 @@ set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 SSHP="$REPO/tools/mxfs_sshpass.sh"
 read -r -a PAIR <<<"${PVE_PAIR:-192.168.1.80 192.168.1.81}"
-SAN_DEV=${SAN_DEV:-/dev/disk/by-path/ip-192.168.1.166:3260-iscsi-iqn.2026-05.local.mxfs:pve-caw-01-lun-0}
+SAN_DEV=${SAN_DEV:-/dev/disk/by-path/ip-192.168.0.26:3260-iscsi-iqn.2026-05.local.mxfs:pve-caw-01-lun-0}
 VG=${VG:-sanvg}; STORE=${STORE:-sanlvm}
 
 on() {  # <host> <cmd> [timeout]

@@ -5,6 +5,22 @@
 #define MXFS_TU_ID 12	/* igrab/iput call-site file id */
 #include "xfs_mxfs_dlm_priv.h"
 
+/* whether mxfs_dir_buf_owned_by could say yes: b_ops only, so the hash walk
+ * reads it without a hold and enters the payload only for candidates */
+static bool
+mxfs_dir_buf_owned_ops(struct xfs_buf *bp)
+{
+	const struct xfs_buf_ops *ops = READ_ONCE(bp->b_ops);
+
+	return ops == &xfs_bmbt_buf_ops ||
+	       ops == &xfs_dir3_data_buf_ops ||
+	       ops == &xfs_dir3_block_buf_ops ||
+	       ops == &xfs_dir3_free_buf_ops ||
+	       ops == &xfs_dir3_leaf1_buf_ops ||
+	       ops == &xfs_dir3_leafn_buf_ops ||
+	       ops == &xfs_da3_node_buf_ops;
+}
+
 static bool
 mxfs_dir_buf_owned_by(struct xfs_buf *bp, uint64_t ino)
 {
@@ -51,7 +67,11 @@ mxfs_dir_collect_owned_bufs(struct xfs_inode *ip, struct xfs_buf **out,
 					continue;
 				break;
 			}
-			if (!mxfs_dir_buf_owned_by(bp, ip->i_ino))
+			/* the walk holds no reference: the owner test reads
+			 * the payload, so it runs under b_lock */
+			if (!mxfs_dir_buf_owned_ops(bp) ||
+			    !MXFS_WALK_PAYLOAD_TEST(bp,
+					mxfs_dir_buf_owned_by(bp, ip->i_ino)))
 				continue;
 			if (n >= max) {
 				*overflow = true;
@@ -187,6 +207,82 @@ int mxfs_dir_force_evict = 1;
 module_param_named(dir_force_evict, mxfs_dir_force_evict, int, 0644);
 MODULE_PARM_DESC(dir_force_evict,
 	"force cross-node dir clean-block evict on every modify (not local-gen-gated); 1=on");
+
+/*
+ * dir_force_evict_tenure (the per-create cost,
+ * D-2NETMESH-MDTEST-PRIVATE-CREATE-168-OPS-210X-SLOWER-THAN-XFS-0-90-132).
+ * With dir_force_evict on, every lookup and every modify of a directory on a
+ * multinode mount drops every clean cached block of the directory, even while
+ * this node holds the directory's exclusive grant without a break.  Measured
+ * (lapq_cbw1: 2 nodes on TCP, one node creating 2000 empty files in its own
+ * directory, the peer mounted and idle): 1.22 metadata reads per create — the
+ * directory's index block twice per create (the VFS lookup before the create
+ * and the existence re-check inside it), and its data blocks read back by the
+ * leaf rebuild the evict arms when it meets this node's own dirty leaf — and
+ * 1 read in 2000 creates with the peer unmounted.
+ *
+ * A peer can modify a directory only while it holds the directory's EX, and
+ * it can be granted that only once this node's EX grant is gone.  So after a
+ * refresh has evicted every cached block of the directory (a complete evict)
+ * under an exclusive grant, a later refresh under the SAME grant has nothing
+ * to drop that a peer could have made stale: every block cached since was
+ * read from the platter under that grant or written by this node under it.
+ * With this switch on, a refresh skips the evict when the live settled EX
+ * grant still carries the durable id {authority_epoch, grant_seq} recorded at
+ * the last complete evict, and i_dlm_epoch (bumped whenever the grant is lost
+ * or marked stale), the incarnation and the dir gen are still those of that
+ * evict.  Any other state runs the evict exactly as before, and an evict that
+ * left a block behind records nothing.  A new grant mints a new id, and its
+ * slow-path acquire already drain-evicts the directory.  TCP only: CAW's slot
+ * carries no durable grant id, so the gate never opens there.  0 is the
+ * same-build control: the evict on every lookup and every modify.
+ */
+int mxfs_dir_force_evict_tenure;
+module_param_named(dir_force_evict_tenure, mxfs_dir_force_evict_tenure, int, 0644);
+MODULE_PARM_DESC(dir_force_evict_tenure,
+	"with dir_force_evict on, skip a lookup's or modify's whole-directory clean-block evict while the directory's settled EX grant still carries the durable id recorded at its last complete evict (TCP only); 0=off (default), 1=on");
+
+bool
+mxfs_dir_evict_tenure_held(struct xfs_inode *dp)
+{
+	uint64_t	ae, gs, rec_gs;
+
+	if (!READ_ONCE(mxfs_dir_force_evict_tenure))
+		return false;
+	rec_gs = READ_ONCE(dp->i_dlm_dir_clean_grant_seq);
+	if (!rec_gs)
+		return false;
+	smp_rmb();	/* the record's other fields were stored before its grant_seq */
+	if (dp->i_dlm_dir_evicted_incarn != VFS_I(dp)->i_generation ||
+	    dp->i_dlm_dir_gen != dp->i_dlm_dir_evicted_gen)
+		return false;
+	if (dp->i_dlm_mode != MXFS_LOCK_EX || dp->i_dlm_stale ||
+	    dp->i_dlm_epoch != READ_ONCE(dp->i_dlm_dir_clean_epoch))
+		return false;
+	if (!mxfs_v5_dlm_inode_ex_grant_id(dp->i_mount->m_mxfs_dlm, dp->i_ino,
+					   &ae, &gs))
+		return false;
+	return gs == rec_gs &&
+	       ae == READ_ONCE(dp->i_dlm_dir_clean_auth_epoch);
+}
+
+void
+mxfs_dir_evict_tenure_record(struct xfs_inode *dp)
+{
+	uint64_t	ae = 0, gs = 0;
+
+	WRITE_ONCE(dp->i_dlm_dir_clean_grant_seq, 0);
+	if (!READ_ONCE(mxfs_dir_force_evict_tenure) ||
+	    dp->i_dlm_mode != MXFS_LOCK_EX || dp->i_dlm_stale ||
+	    !mxfs_v5_dlm_inode_ex_grant_id(dp->i_mount->m_mxfs_dlm, dp->i_ino,
+					   &ae, &gs))
+		return;
+	WRITE_ONCE(dp->i_dlm_dir_clean_auth_epoch, ae);
+	WRITE_ONCE(dp->i_dlm_dir_clean_epoch, dp->i_dlm_epoch);
+	smp_wmb();	/* a reader that sees the grant_seq sees the fields above */
+	WRITE_ONCE(dp->i_dlm_dir_clean_grant_seq, gs);
+	atomic_inc(&mxfs_dfet_recorded);
+}
 
 /*
  * 0.75.39 (2/tcp, tests/hot_inode_peer_unlink_2node.sh) — a REGULAR
@@ -503,7 +599,7 @@ mxfs_dir_evict_data_blocks(struct xfs_inode *ip, bool rmw_base)
 	 * of a fresh tenure and our in-AIL-undestaged blocks are durable-but-stale.
 	 */
 	if (mxfs_dir_newtenure_evict && mp->m_mxfs_dlm &&
-	    !mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm)) {
+	    !mxfs_v5_dlm_alone_skips(mp->m_mxfs_dlm, MXFS_SS_DIR_EVICT_TENURE)) {
 		cur_mep = mxfs_v5_dlm_inode_dir_epoch(mp->m_mxfs_dlm, ip->i_ino);
 		new_tenure = (cur_mep != 0 && cur_mep != ip->i_dlm_dir_evict_mep);
 		/*
@@ -1555,6 +1651,135 @@ mxfs_dir_release_invalidate_data_blocks(struct xfs_inode *ip)
 }
 
 /*
+ * dir_lookup_one_lock (D-16CAW-SAMEFILE-RENAMES-BETWEEN-TWO-SHARED-DIRS-TAKE-
+ * 17-32S-ON-EVERY-NODE).  One pass of a name lookup took the parent's cluster
+ * lock shared twice: in the consumer refresh below, only to drop the
+ * directory's cached blocks, and again in xfs_dir_lookup to read the entry.
+ * While a peer waits to change the directory a shared grant is given back
+ * after one use, so each take waits for a cluster-wide shared phase of its own.
+ * Measured with 16 nodes renaming one file between two shared directories
+ * (on-disk lock manager): the refresh's take was 32-33 % of the time the
+ * renames spent in the filesystem.  The pass also sampled i_dlm_epoch between
+ * the two, so giving back the refresh's grant moved it, and the lookup went
+ * round again although it still held the grant the entry was read under: 47-48 %
+ * of all second readings (P-LKUP-REBIND with the epoch moved by one and dp's
+ * grant still in place).  A sum of:
+ *   1  the refresh leaves the drop to the read's own lock, which does it after
+ *      its grant and before it looks at a block.  Every block the read finds
+ *      cached was then read under the read's own tenure; before, one the
+ *      refresh had re-read could be a tenure older.  (Not in a btree-format
+ *      directory whose acquire has just reloaded the inode: its extent list is
+ *      not read in yet, so there is nothing to walk, and the check
+ *      xfs_da_read_buf makes on each block does this, as it did after the
+ *      refresh.)
+ *   2  (with 1) the epoch a lookup compares once it has the inode is the one
+ *      sampled under that lock.  No grant can be lost between that sample and
+ *      the read, so an epoch that has not moved since proves what it proved
+ *      before.  Not when the drop had to leave a block (locked, or with changes
+ *      of this node not yet on the platter): the earlier sample then stands.
+ * Only the name lookup does this: the readdir path and the other callers of
+ * xfs_dir_lookup keep their own refresh.  0 is the same-build control.
+ */
+int mxfs_dir_lookup_one_lock = MXFS_DIR_LOOKUP_ONE_EVICT |
+			       MXFS_DIR_LOOKUP_ONE_EPOCH;
+atomic_t mxfs_dir_lookup_epoch_moved_n = ATOMIC_INIT(0);
+static atomic_t mxfs_dir_lookup_one_lock_n = ATOMIC_INIT(0);
+static atomic_t mxfs_dir_lookup_drop_short_n = ATOMIC_INIT(0);
+static int
+dir_lookup_one_lock_set(const char *val, const struct kernel_param *kp)
+{
+	int rc = param_set_int(val, kp);
+
+	if (!rc) {
+		atomic_set(&mxfs_dir_lookup_one_lock_n, 0);
+		atomic_set(&mxfs_dir_lookup_drop_short_n, 0);
+		atomic_set(&mxfs_dir_lookup_epoch_moved_n, 0);
+	}
+	return rc;
+}
+static const struct kernel_param_ops dir_lookup_one_lock_ops = {
+	.set = dir_lookup_one_lock_set,
+	.get = param_get_int,
+};
+module_param_cb(dir_lookup_one_lock, &dir_lookup_one_lock_ops, &mxfs_dir_lookup_one_lock, 0644);
+MODULE_PARM_DESC(dir_lookup_one_lock,
+	"a name lookup locks its directory once per pass: 1 = drops the cached blocks under the lock it reads the entry under, 2 = with 1, samples the grant epoch under it; a sum, default 3; 0 = control; writing it resets its counters");
+module_param_named(dir_lookup_one_lock_n, mxfs_dir_lookup_one_lock_n.counter, int, 0444);
+MODULE_PARM_DESC(dir_lookup_one_lock_n,
+	"lookup passes that dropped the directory's cached blocks under the read's own lock, since dir_lookup_one_lock was last written");
+module_param_named(dir_lookup_drop_short_n, mxfs_dir_lookup_drop_short_n.counter, int, 0444);
+MODULE_PARM_DESC(dir_lookup_drop_short_n,
+	"of those, the ones whose drop had to leave a block cached, since dir_lookup_one_lock was last written");
+module_param_named(dir_lookup_epoch_moved_n, mxfs_dir_lookup_epoch_moved_n.counter, int, 0444);
+MODULE_PARM_DESC(dir_lookup_epoch_moved_n,
+	"lookup passes whose directory lost a grant after the refresh and before the lock the entry was read under, in either setting, since dir_lookup_one_lock was last written");
+
+/*
+ * The clean-block drop of a directory read.  The caller holds the directory's
+ * ILOCK, in either mode, and its grant.  False when a block had to be left.
+ */
+static bool
+mxfs_dir_consumer_evict(struct xfs_inode *dp, bool new_incarn)
+{
+	bool	complete = true;
+
+	/* Only mark this gen "refreshed" if EVERY cached dir block was
+	 * durable and evicted.  If any block was undurable (pinned/
+	 * in-AIL) it was left stale and skipped — leave
+	 * i_dlm_dir_evicted_gen behind so the next read retries it once
+	 * durable (else it survives until the gen next advances = the
+	 * residual unlink/create-visibility survivor).
+	 * dir_force_evict_tenure: decided with the lock held, so the grant it
+	 * compares cannot move before the read that follows under it, or takes
+	 * the lock again under the same tenure. */
+	if (mxfs_dir_evict_tenure_held(dp)) {
+		atomic_inc(&mxfs_dfet_skip_lookup);
+	} else {
+		atomic_inc(&mxfs_dfet_evict_run);
+		complete = mxfs_dir_evict_data_blocks(dp, false);
+		if (complete) {
+			dp->i_dlm_dir_evicted_gen = dp->i_dlm_dir_gen;
+			dp->i_dlm_dir_evicted_incarn = VFS_I(dp)->i_generation;
+			mxfs_dir_evict_tenure_record(dp);
+		}
+	}
+	if (unlikely(mxfs_dirwr_enabled || mxfs_instr_enabled))
+		mxfs_probe_ratelimited("mxfs: P104-CONSUMER-REFRESH ino=%llu gen=%u evicted_gen=%u incarn=%u new_incarn=%d\n",
+			(unsigned long long)dp->i_ino, dp->i_dlm_dir_gen,
+			dp->i_dlm_dir_evicted_gen,
+			VFS_I(dp)->i_generation, new_incarn);
+	return complete;
+}
+
+/* May the cached blocks of this directory be served as they are?  With
+ * dir_force_evict off, yes while neither the dir gen nor the incarnation has
+ * moved since the last complete drop. */
+static bool
+mxfs_dir_blocks_current(struct xfs_inode *dp, bool new_incarn)
+{
+	return !mxfs_dir_force_evict && !new_incarn &&
+	       dp->i_dlm_dir_gen == dp->i_dlm_dir_evicted_gen;
+}
+
+/* dir_lookup_one_lock: the drop mxfs_dlm_dir_consumer_refresh_lookup left to
+ * the lock the entry is read under (mxfs_dir_lookup_granted).  False when a block
+ * had to be left cached. */
+bool
+mxfs_dir_lookup_evict_owed(struct xfs_inode *dp)
+{
+	bool	new_incarn = dp->i_dlm_dir_evicted_incarn !=
+			     VFS_I(dp)->i_generation;
+
+	if (mxfs_dir_blocks_current(dp, new_incarn))
+		return true;
+	atomic_inc(&mxfs_dir_lookup_one_lock_n);
+	if (mxfs_dir_consumer_evict(dp, new_incarn))
+		return true;
+	atomic_inc(&mxfs_dir_lookup_drop_short_n);
+	return false;
+}
+
+/*
  * CONSUMER-side eager dir-block refresh (the reader half of the
  * publish-before-notify coherency fix).
  *
@@ -1587,7 +1812,8 @@ mxfs_dir_release_invalidate_data_blocks(struct xfs_inode *ip)
  * xfs_file_readdir) for extent-list stability across the evict walk.
  */
 static int
-mxfs_dlm_dir_consumer_refresh_impl(struct xfs_inode *dp, int fallible)
+mxfs_dlm_dir_consumer_refresh_impl(struct xfs_inode *dp, int fallible,
+				   bool *evict_owed)
 {
 	struct xfs_mount	*mp;
 	bool			new_incarn;
@@ -1677,8 +1903,14 @@ mxfs_dlm_dir_consumer_refresh_impl(struct xfs_inode *dp, int fallible)
 	 * current image.  SAFE: the evict skips undurable (dirty/pinned/in-AIL)
 	 * blocks, so this node never loses its own un-checkpointed work.
 	 */
-	if (!mxfs_dir_force_evict &&
-	    !new_incarn && dp->i_dlm_dir_gen == dp->i_dlm_dir_evicted_gen)
+	if (evict_owed && (READ_ONCE(mxfs_dir_lookup_one_lock) &
+			   MXFS_DIR_LOOKUP_ONE_EVICT)) {
+		/* the read that follows asks the question below again, and
+		 * drops the blocks, under the lock it reads the entry under */
+		*evict_owed = true;
+		return 0;
+	}
+	if (mxfs_dir_blocks_current(dp, new_incarn))
 		return 0;				/* fresh AND same incarnation */
 
 	{
@@ -1717,21 +1949,7 @@ mxfs_dlm_dir_consumer_refresh_impl(struct xfs_inode *dp, int fallible)
 		} else {
 			xfs_ilock(dp, refresh_mode);
 		}
-		/* Only mark this gen "refreshed" if EVERY cached dir block was
-		 * durable and evicted.  If any block was undurable (pinned/
-		 * in-AIL) it was left stale and skipped — leave
-		 * i_dlm_dir_evicted_gen behind so the next read retries it once
-		 * durable (else it survives until the gen next advances = the
-		 * residual unlink/create-visibility survivor). */
-		if (mxfs_dir_evict_data_blocks(dp, false)) {
-			dp->i_dlm_dir_evicted_gen = dp->i_dlm_dir_gen;
-			dp->i_dlm_dir_evicted_incarn = VFS_I(dp)->i_generation;
-		}
-		if (unlikely(mxfs_dirwr_enabled || mxfs_instr_enabled))
-			mxfs_probe_ratelimited("mxfs: P104-CONSUMER-REFRESH ino=%llu gen=%u evicted_gen=%u incarn=%u new_incarn=%d\n",
-				(unsigned long long)dp->i_ino, dp->i_dlm_dir_gen,
-				dp->i_dlm_dir_evicted_gen,
-				VFS_I(dp)->i_generation, new_incarn);
+		mxfs_dir_consumer_evict(dp, new_incarn);
 		xfs_iunlock(dp, refresh_mode);
 	}
 	return 0;
@@ -1742,7 +1960,7 @@ mxfs_dlm_dir_consumer_refresh_impl(struct xfs_inode *dp, int fallible)
 void
 mxfs_dlm_dir_consumer_refresh(struct xfs_inode *dp)
 {
-	mxfs_dlm_dir_consumer_refresh_impl(dp, 0);
+	mxfs_dlm_dir_consumer_refresh_impl(dp, 0, NULL);
 }
 EXPORT_SYMBOL(mxfs_dlm_dir_consumer_refresh);
 
@@ -1750,16 +1968,17 @@ EXPORT_SYMBOL(mxfs_dlm_dir_consumer_refresh);
 int
 mxfs_dlm_dir_consumer_refresh_fallible(struct xfs_inode *dp)
 {
-	return mxfs_dlm_dir_consumer_refresh_impl(dp, 1);
+	return mxfs_dlm_dir_consumer_refresh_impl(dp, 1, NULL);
 }
 EXPORT_SYMBOL(mxfs_dlm_dir_consumer_refresh_fallible);
 
 /* 0.84.13: the lookup path's form — the acquire may be refused and the
- * lookup fails, named as the lookup's own refusal. */
+ * lookup fails, named as the lookup's own refusal.  *evict_owed (false on
+ * entry) says the block drop is left to the read (dir_lookup_one_lock). */
 int
-mxfs_dlm_dir_consumer_refresh_lookup(struct xfs_inode *dp)
+mxfs_dlm_dir_consumer_refresh_lookup(struct xfs_inode *dp, bool *evict_owed)
 {
-	return mxfs_dlm_dir_consumer_refresh_impl(dp, 2);
+	return mxfs_dlm_dir_consumer_refresh_impl(dp, 2, evict_owed);
 }
 EXPORT_SYMBOL(mxfs_dlm_dir_consumer_refresh_lookup);
 int mxfs_dir_iflush_fence;	/* when 1, skip an iflush that would publish a dir block0 HIGHER than disk's canonical (lowest-block0-wins) — prevents the inode extent[0] divergence that loses node1_f1. */
@@ -1796,6 +2015,328 @@ int mxfs_dino_clobber_check;
 module_param_named(dino_clobber_check, mxfs_dino_clobber_check, int, 0644);
 MODULE_PARM_DESC(dino_clobber_check, "FUA-verify every inode-cluster write against the platter and log P-DINO-CLOBBER on a changecount regression (LAB)");
 atomic_t mxfs_dino_clobber_n = ATOMIC_INIT(0);
+
+/*
+ * r7_census (D-32CAWMPATH-DIR-REUSE-ROUND7-RANK9-FAILED-WITH-READDIR-AND-LOOKUPS-WHOLE,
+ * item round7-open-challenge-counters): count-only instruments for that record's
+ * open questions.
+ *   A6a  directory DATA/LEAF buffers still IN_AIL right after an EX release's
+ *        data-block flush (the P38 zombie count, which otherwise runs only under
+ *        mxfs.dirwr, a switch that also changes the release path);
+ *   A6b  inode-cluster writes carrying a regular-file slot, and regular-file
+ *        slots written while behind the platter, by how the slot got into the
+ *        write (logged, buffer-logged only, recovery-owned, whole/merged path);
+ *   B6   live mode-0 shells reloaded in place by xfs_iget_cache_hit, those
+ *        still holding page-cache pages, and those that come out of the reload
+ *        a live regular file with the pages still attached;
+ *   A1Q2 regular files retired by the P119/P17B flush skips, the EX releases
+ *        that take the regular-file early-out (not IN_AIL, unpinned), the
+ *        early-outs of a retired file, and those whose platter core is behind;
+ *   A8   new lives whose change-count seed came from a P91-protected cached
+ *        cluster copy, and those whose platter change count is higher.
+ * 0 (default): none of it runs, and every path is today's.  1: it runs.  It
+ * changes no decision, but it is not free: each side read is one synchronous
+ * FUA read of the inode's cluster from the platter, the A6b check is the
+ * dino_clobber_check FUA read per cluster write, and the A6a count takes the
+ * directory's i_lock shared and trylocks its buffers.  The control arm is the
+ * same build at 0.  The counters are read-only and start at 0 with each
+ * module load.
+ */
+int mxfs_r7_census;
+module_param_named(r7_census, mxfs_r7_census, int, 0644);
+MODULE_PARM_DESC(r7_census,
+	"count-only instruments for the round-7 dir_reuse record's open questions A6a/A6b/B6/A1Q2/A8 (default 0 = off, today's paths)");
+
+static int
+mxfs_r7_ctr_set(const char *val, const struct kernel_param *kp)
+{
+	int	v;
+	int	rc = kstrtoint(val, 0, &v);
+
+	if (rc)
+		return rc;
+	atomic_set((atomic_t *)kp->arg, v);
+	return 0;
+}
+
+static int
+mxfs_r7_ctr_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%d\n", atomic_read((atomic_t *)kp->arg));
+}
+
+static const struct kernel_param_ops mxfs_r7_ctr_ops = {
+	.set = mxfs_r7_ctr_set,
+	.get = mxfs_r7_ctr_get,
+};
+
+/*
+ * Read-only (0444): run.sh's stale-prep check compares every owner-writable
+ * parameter with the prep's, and these move with the workload (a writable
+ * census counter refused the second row of lapq_r7c1 as 'marker stale').
+ * They start at 0 with each module load, i.e. each prep.
+ */
+#define MXFS_R7_CTR(name, desc)						\
+	atomic_t mxfs_r7_##name = ATOMIC_INIT(0);			\
+	module_param_cb(r7_##name, &mxfs_r7_ctr_ops, &mxfs_r7_##name, 0444); \
+	MODULE_PARM_DESC(r7_##name, "r7_census (read-only, 0 at module load): " desc)
+
+MXFS_R7_CTR(zombie_rel_n, "A6a: EX directory releases whose post-flush zombie count ran");
+MXFS_R7_CTR(zombie_rel_hit_n, "A6a: of those, releases with a DATA/LEAF buffer still IN_AIL");
+MXFS_R7_CTR(zombie_buf_n, "A6a: DATA/LEAF buffers found IN_AIL after the release flush");
+MXFS_R7_CTR(clwr_n, "A6b: inode-cluster writes FUA-verified against the platter");
+MXFS_R7_CTR(clwr_reg_n, "A6b: of those, writes carrying at least one regular-file slot");
+MXFS_R7_CTR(clob_reg_logged_n, "A6b: regular-file slots written behind the platter, logged this round");
+MXFS_R7_CTR(clob_reg_bli_n, "A6b: regular-file slots written behind the platter, buffer-logged only");
+MXFS_R7_CTR(clob_reg_recov_n, "A6b: regular-file slots written behind the platter, recovery-owned");
+MXFS_R7_CTR(clob_reg_other_n, "A6b: regular-file slots written behind the platter by the whole path, or in none of the three masks");
+MXFS_R7_CTR(clob_nonreg_n, "A6b: non-regular slots written behind the platter");
+MXFS_R7_CTR(liveshell_n, "B6: live mode-0 shells reloaded in place in xfs_iget_cache_hit");
+MXFS_R7_CTR(liveshell_pages_n, "B6: of those, shells holding page-cache pages at the reload");
+MXFS_R7_CTR(liveshell_reg_pages_n, "B6: of those, shells adopted as a live regular file with the pages still attached");
+MXFS_R7_CTR(reg_retire_p119_n, "A1Q2: regular files retired by the P119 non-EX flush skip");
+MXFS_R7_CTR(reg_retire_p17b_n, "A1Q2: regular files retired by the P17B epoch-ghost flush skip");
+MXFS_R7_CTR(reg_earlyout_n, "A1Q2: EX releases of a regular file taking the not-IN_AIL/unpinned early-out");
+MXFS_R7_CTR(reg_earlyout_joined_n, "A1Q2: of those, the file had been retired by P119/P17B since its last early-out");
+MXFS_R7_CTR(reg_earlyout_behind_n, "A1Q2: of the joined, platter core behind the in-core one");
+MXFS_R7_CTR(reg_earlyout_readfail_n, "A1Q2: of the joined, platter side read failed");
+MXFS_R7_CTR(seed_protected_n, "A8: change-count seeds taken from a P91-protected cached cluster copy");
+MXFS_R7_CTR(seed_behind_n, "A8: of those, the platter change count is higher than the seed");
+MXFS_R7_CTR(seed_readfail_n, "A8: of those, platter side read failed");
+/*
+ * Class 1 (item round7-cached-cluster-install-loop): an iget cache miss that
+ * installs a regular file's in-core image from a CACHED inode-cluster buffer
+ * with no platter read, at the P91-CLUSTER-PROTECT keep or the
+ * inode_cluster_owned_skip case of xfs_iget_cache_miss.  Each install is
+ * side-read against the platter; the file is then followed to its first
+ * xfs_read_iomap_begin, which records whether a completed reload ran in
+ * between and side-reads the platter again against the in-core image the read
+ * maps from.
+ */
+MXFS_R7_CTR(cinst_p91_n, "class 1: regular-file installs from a P91-protected cached cluster buffer");
+MXFS_R7_CTR(cinst_owned_n, "class 1: regular-file installs from a cached buffer under inode_cluster_owned_skip");
+MXFS_R7_CTR(cinst_readfail_n, "class 1: installs whose platter side read failed");
+MXFS_R7_CTR(cinst_gen_n, "class 1: installs whose cached di_gen differs from the platter's");
+MXFS_R7_CTR(cinst_gen_pfree_n, "class 1: of those, the platter slot is free (mode 0)");
+MXFS_R7_CTR(cinst_cc_behind_n, "class 1: installs, same di_gen, platter di_changecount above the cached one");
+MXFS_R7_CTR(cinst_cc_ahead_n, "class 1: installs, same di_gen, cached di_changecount above the platter's");
+MXFS_R7_CTR(cinst_size_n, "class 1: installs whose cached di_size differs from the platter's");
+MXFS_R7_CTR(cinst_gen_ahead_n, "class 1: of the di_gen differences, the cached changecount is above the platter's (this node's own unlanded new life)");
+MXFS_R7_CTR(cinst_reload_n, "class 1: installs followed, before their first data map, by a completed reload that read the platter and adopted it");
+MXFS_R7_CTR(cinst_reload_kept_n, "class 1: installs followed only by completed reloads that kept the image (protected/owned cached buffer, or in-core judged ahead)");
+MXFS_R7_CTR(fmap_n, "class 1: first data maps (xfs_read_iomap_begin) of a cached-install file");
+MXFS_R7_CTR(fmap_noreload_n, "class 1: of those, no completed reload since the install");
+MXFS_R7_CTR(fmap_diff_n, "class 1: of those, the install differed from the platter (gen or changecount)");
+MXFS_R7_CTR(fmap_diff_noreload_n, "class 1: of those, the install differed and no completed reload ran");
+MXFS_R7_CTR(fmap_ex_n, "class 1: first maps under this node's own EX grant (in-core is the holder's, not compared)");
+MXFS_R7_CTR(fmap_behind_n, "class 1: first maps, not EX, whose in-core image the platter has moved past: same di_gen and a higher platter changecount, or another di_gen with a platter changecount at or above the in-core one");
+MXFS_R7_CTR(fmap_behind_pfree_n, "class 1: of those, the platter slot is free (mode 0: the number freed after the lookup, e.g. the next round's rm)");
+MXFS_R7_CTR(fmap_gen_ahead_n, "class 1: first maps, not EX, another di_gen with the in-core changecount above the platter's (in-core ahead, not counted behind)");
+MXFS_R7_CTR(fmap_eof_n, "class 1: of the first maps, reads at or past the in-core size that map nothing (seen at xfs_file_read_iter)");
+MXFS_R7_CTR(fmap_size_n, "class 1: first maps, not EX, same life and changecount, in-core di_size differs from the platter's");
+MXFS_R7_CTR(fmap_readfail_n, "class 1: first maps whose platter side read failed");
+
+/*
+ * One synchronous FUA read of @ip's inode cluster from the platter; on
+ * success copies @ip's dinode (core fields only: sizeof(struct xfs_dinode))
+ * to @out.  Takes no lock and touches no buffer-cache buffer.
+ */
+int
+mxfs_r7_platter_dinode(
+	struct xfs_inode	*ip,
+	struct xfs_dinode	*out)
+{
+	struct xfs_mount	*mp = ip->i_mount;
+	struct xfs_buftarg	*btp = mp->m_ddev_targp;
+	unsigned int		len = BBTOB(ip->i_imap.im_len);
+	void			*tmp;
+	int			rc;
+
+	if (!btp || !btp->bt_bdev || !len ||
+	    ip->i_imap.im_boffset + sizeof(*out) > len)
+		return -EINVAL;
+	tmp = kmalloc(len, GFP_NOFS);
+	if (!tmp)
+		return -ENOMEM;
+	rc = mxfs_pal_scsi_read_fua_bdev(btp->bt_bdev,
+			(uint64_t)ip->i_imap.im_blkno + btp->bt_sector_offset,
+			tmp, len);
+	if (!rc)
+		memcpy(out, tmp + ip->i_imap.im_boffset, sizeof(*out));
+	kfree(tmp);
+	return rc;
+}
+
+/*
+ * r7_census class 1, at the install: @ip's core was just built by
+ * xfs_inode_from_disk from a cached cluster buffer (@site 1 = P91 keep, 2 =
+ * inode_cluster_owned_skip) with no platter read.  Count it, mark the file for
+ * its first data map, side-read the platter and count how the cached image
+ * differs.  Count-only: nothing here changes @ip's state but the telemetry
+ * bits.
+ */
+void
+mxfs_r7_cinst_note(
+	struct xfs_inode	*ip,
+	int			site)
+{
+	struct inode		*inode = VFS_I(ip);
+	struct xfs_dinode	pd;
+	u32			igen = inode->i_generation, pgen;
+	u64			icc = inode_peek_iversion(inode), pcc;
+	bool			diff = false;
+
+	atomic_inc(site == 1 ? &mxfs_r7_cinst_p91_n : &mxfs_r7_cinst_owned_n);
+	xfs_iflags_clear(ip, MXFS_IF_R7_CDIFF | MXFS_IF_R7_CRELOAD);
+	xfs_iflags_set(ip, MXFS_IF_R7_CINST);
+	if (mxfs_r7_platter_dinode(ip, &pd) ||
+	    pd.di_magic != cpu_to_be16(MXFS_DINODE_MAGIC) || pd.di_version < 3) {
+		atomic_inc(&mxfs_r7_cinst_readfail_n);
+		return;
+	}
+	pgen = be32_to_cpu(pd.di_gen);
+	pcc = be64_to_cpu(pd.di_changecount);
+	if (pgen != igen) {
+		atomic_inc(&mxfs_r7_cinst_gen_n);
+		if (pd.di_mode == 0)
+			atomic_inc(&mxfs_r7_cinst_gen_pfree_n);
+		/* a new life continues the freed core's count (ccprev), so a
+		 * cached count above the platter's is this node's own unlanded
+		 * life, ahead, not stale */
+		if (icc > pcc)
+			atomic_inc(&mxfs_r7_cinst_gen_ahead_n);
+		else
+			diff = true;
+	} else if (pcc > icc) {
+		atomic_inc(&mxfs_r7_cinst_cc_behind_n);
+		diff = true;
+	} else if (pcc < icc) {
+		atomic_inc(&mxfs_r7_cinst_cc_ahead_n);
+	}
+	if (be64_to_cpu(pd.di_size) != (u64)ip->i_disk_size)
+		atomic_inc(&mxfs_r7_cinst_size_n);
+	if (diff) {
+		static atomic_t	shown = ATOMIC_INIT(0);
+
+		xfs_iflags_set(ip, MXFS_IF_R7_CDIFF);
+		if (atomic_inc_return(&shown) <= 200)
+			pr_warn("mxfs: P-R7-CINST-DIFF ino=%llu site=%s cached_gen=%u platter_gen=%u cached_cc=%llu platter_cc=%llu cached_size=%lld platter_size=%llu cached_next=%llu platter_next=%u platter_mode=0%o stale=%d comm=%s -- a regular file installed from a cached cluster buffer that differs from the platter (r7_census)\n",
+				(unsigned long long)ip->i_ino,
+				site == 1 ? "p91" : "owned", igen, pgen,
+				(unsigned long long)icc, (unsigned long long)pcc,
+				(long long)ip->i_disk_size,
+				(unsigned long long)be64_to_cpu(pd.di_size),
+				(unsigned long long)ip->i_df.if_nextents,
+				be32_to_cpu(pd.di_nextents),
+				be16_to_cpu(pd.di_mode),
+				ip->i_dlm_stale ? 1 : 0, current->comm);
+	}
+}
+
+/*
+ * r7_census class 1, at a completed reload (one that did not reject the
+ * platter image): note that a reload ran between the install and the first
+ * data map.
+ */
+void
+mxfs_r7_cinst_reloaded(
+	struct xfs_inode	*ip,
+	bool			replaced)
+{
+	if (!(READ_ONCE(ip->i_flags) & MXFS_IF_R7_CINST))
+		return;
+	spin_lock(&ip->i_flags_lock);
+	if ((ip->i_flags & (MXFS_IF_R7_CINST | MXFS_IF_R7_CRELOAD)) ==
+	    MXFS_IF_R7_CINST) {
+		if (replaced) {
+			ip->i_flags |= MXFS_IF_R7_CRELOAD;
+			atomic_inc(&mxfs_r7_cinst_reload_n);
+		} else {
+			atomic_inc(&mxfs_r7_cinst_reload_kept_n);
+		}
+	}
+	spin_unlock(&ip->i_flags_lock);
+}
+
+/*
+ * r7_census class 1, at the file's first xfs_read_iomap_begin after a cached
+ * install (called after the mapping, with no inode lock held): count whether a
+ * completed reload preceded it and whether the install had differed, then
+ * side-read the platter and compare the in-core image the read just mapped
+ * from.  Under this node's own EX grant the in-core image is the holder's and
+ * may lawfully be ahead of the platter, so it is counted and not compared.
+ */
+void
+mxfs_r7_cinst_firstmap(
+	struct xfs_inode	*ip,
+	bool			eof)	/* a read at/past the in-core size: maps nothing */
+{
+	struct inode		*inode = VFS_I(ip);
+	struct xfs_dinode	pd;
+	unsigned long		f;
+	bool			reloaded, diff;
+	u32			igen, pgen;
+	u64			icc, pcc;
+	int			mode;
+
+	spin_lock(&ip->i_flags_lock);
+	f = ip->i_flags & (MXFS_IF_R7_CINST | MXFS_IF_R7_CDIFF |
+			   MXFS_IF_R7_CRELOAD);
+	ip->i_flags &= ~(MXFS_IF_R7_CINST | MXFS_IF_R7_CDIFF |
+			 MXFS_IF_R7_CRELOAD);
+	spin_unlock(&ip->i_flags_lock);
+	if (!(f & MXFS_IF_R7_CINST))
+		return;
+	reloaded = (f & MXFS_IF_R7_CRELOAD) != 0;
+	diff = (f & MXFS_IF_R7_CDIFF) != 0;
+	atomic_inc(&mxfs_r7_fmap_n);
+	if (eof)
+		atomic_inc(&mxfs_r7_fmap_eof_n);
+	if (!reloaded)
+		atomic_inc(&mxfs_r7_fmap_noreload_n);
+	if (diff) {
+		atomic_inc(&mxfs_r7_fmap_diff_n);
+		if (!reloaded)
+			atomic_inc(&mxfs_r7_fmap_diff_noreload_n);
+	}
+	mode = READ_ONCE(ip->i_dlm_mode);
+	if (mode == MXFS_LOCK_EX) {
+		atomic_inc(&mxfs_r7_fmap_ex_n);
+		return;
+	}
+	igen = inode->i_generation;
+	icc = inode_peek_iversion(inode);
+	if (mxfs_r7_platter_dinode(ip, &pd) ||
+	    pd.di_magic != cpu_to_be16(MXFS_DINODE_MAGIC) || pd.di_version < 3) {
+		atomic_inc(&mxfs_r7_fmap_readfail_n);
+		return;
+	}
+	pgen = be32_to_cpu(pd.di_gen);
+	pcc = be64_to_cpu(pd.di_changecount);
+	if (pgen != igen && icc > pcc) {
+		atomic_inc(&mxfs_r7_fmap_gen_ahead_n);
+	} else if (pgen != igen || pcc > icc) {
+		static atomic_t	shown = ATOMIC_INIT(0);
+
+		atomic_inc(&mxfs_r7_fmap_behind_n);
+		if (pd.di_mode == 0)
+			atomic_inc(&mxfs_r7_fmap_behind_pfree_n);
+		if (atomic_inc_return(&shown) <= 200)
+			pr_warn("mxfs: P-R7-CINST-BEHIND ino=%llu reloaded=%d install_diff=%d dlm_mode=%d stale=%d incore_gen=%u platter_gen=%u incore_cc=%llu platter_cc=%llu incore_size=%lld platter_size=%llu incore_next=%llu platter_next=%u platter_mode=0%o comm=%s -- a read mapped a cached-install file from an image the platter has moved past (r7_census)\n",
+				(unsigned long long)ip->i_ino, reloaded ? 1 : 0,
+				diff ? 1 : 0, mode, ip->i_dlm_stale ? 1 : 0,
+				igen, pgen, (unsigned long long)icc,
+				(unsigned long long)pcc,
+				(long long)ip->i_disk_size,
+				(unsigned long long)be64_to_cpu(pd.di_size),
+				(unsigned long long)ip->i_df.if_nextents,
+				be32_to_cpu(pd.di_nextents),
+				be16_to_cpu(pd.di_mode), current->comm);
+	} else if (pcc == icc &&
+		   be64_to_cpu(pd.di_size) != (u64)ip->i_disk_size) {
+		atomic_inc(&mxfs_r7_fmap_size_n);
+	}
+}
 MODULE_PARM_DESC(dir_postread_reread,
 	"read-path under-buffer-lock dir-block coherency backstop: 1=on (default), "
 	"0=off. Re-reads a stale clean cached dir DATA/leaf block the pre-read "

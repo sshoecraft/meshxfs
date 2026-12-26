@@ -26,7 +26,7 @@
 # Usage: tests/tcp_rsync_offcpu.sh <label> [A=test1] [B=test2]
 #   The group must already be prepared (2/net/mesh/direct) and both nodes
 #   mounted; the bench unmounts only A, and A's peer stays mounted.
-# Output: tests/evidence/tcp_rsync_offcpu/<stamp>-<label>/: offcpu.txt (the
+# Output: /mxfs/evidence/tcp_rsync_offcpu/<stamp>-<label>/: offcpu.txt (the
 # bpftrace maps as printed at exit, the stack maps cut to their 40 largest
 # entries), bench.txt, attach.txt.  It grades nothing.
 #
@@ -36,7 +36,7 @@ set -u
 LABEL=${1:?label}; A=${2:-test1}; B=${3:-test2}
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd); cd "$REPO" || exit 2
 SSH=tools/mxfs_sshpass.sh
-EVID=tests/evidence/tcp_rsync_offcpu/$(date -u +%Y%m%dT%H%M%SZ)-$LABEL
+EVID=/mxfs/evidence/tcp_rsync_offcpu/$(date -u +%Y%m%dT%H%M%SZ)-$LABEL
 mkdir -p "$EVID"
 # @c marks an rsync task inside xfs_create; @r/@rino time the create path's
 # reserve; the first two sched_switch probes open and close an off-CPU

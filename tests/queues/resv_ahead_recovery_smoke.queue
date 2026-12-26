@@ -1,0 +1,5 @@
+# reserve-ahead recovery laps (TCP ledger; mpath so it does not share 2/net/mesh/direct)
+export GROUP=g2d
+export CONFIG=2/net/mesh/mpath
+export MODE=powercut
+tests/resv_ahead_recovery_lap.sh pcsmoke 1

@@ -20,8 +20,11 @@ MXFS_DEV="${MXFS_DEV:-/dev/sda}"
 MXFS_MOUNT="${MXFS_MOUNT:-/mnt/shared}"
 NFS_SERVER="${NFS_SERVER:-192.168.120.1:/src}"
 NFS_MOUNT="${NFS_MOUNT:-/src}"
-MKFS="$MXFS_REPO/tools/mkfs_mxfs"
-CHK="$MXFS_REPO/tools/chk_mxfs"
+# MXFS_TOOLS_DIR: the build under test's own tools (run.sh passes it; an old release's
+# module must be formatted by that release's mkfs), else the checkout's.
+MXFS_TOOLS_DIR="${MXFS_TOOLS_DIR:-$MXFS_REPO/tools}"
+MKFS="$MXFS_TOOLS_DIR/mkfs_mxfs"
+CHK="$MXFS_TOOLS_DIR/chk_mxfs"
 
 fail() { echo "FS_PREP_FAIL: $*" >&2; exit 1; }
 

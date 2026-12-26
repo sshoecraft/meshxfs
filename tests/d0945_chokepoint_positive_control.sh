@@ -84,7 +84,7 @@ GATE=/sys/module/mxfs/parameters/poison_gate_ino_free
 # death never frees an inode while poisoned, so it cannot exercise this path.
 DIALLOC_SHUT=/sys/module/mxfs/parameters/dbg_dialloc_shutdown
 MNTD=/mnt/shared
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0945ctl_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0945ctl_$LABEL
 mkdir -p "$OUT"
 filt() { grep -av '^Unauthorized\|^Warning:\|^If you\|^$'; }
 rs() { timeout "$1" $SSH "$2" "$3" 2>/dev/null | filt; }

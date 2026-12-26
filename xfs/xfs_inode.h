@@ -59,6 +59,9 @@ struct mxfs_inact_cert_id {
 	uint8_t			kind;
 };
 
+/* tasks i_mxfs_ilk_rd_slot names exactly before it counts in its overflow */
+#define MXFS_ILK_RD_SLOTS	4
+
 typedef struct xfs_inode {
 	/* Inode linking and identification information. */
 	struct xfs_mount	*i_mount;	/* fs mount struct ptr */
@@ -235,6 +238,8 @@ typedef struct xfs_inode {
 	bool			i_dlm_dir_contended; /* STICKY — set on ANY BAST received for this dir inode; gates mxfs_dir_ail_push_defer so a SHARED dir defers background dir-block destages to the release-drain even during the create-phase cold window (dir_gen still 0 on a fresh incarnation since the create path never bumps dir_gen — only reads do).  A truly private dir is never BAST'd → stays false → destages normally (no log-tail starvation).  Reset at inode init. */
 	bool			i_dlm_dir_want_ex; /*  (design review design): set when a peer BAST requested EX (a MODIFIER) on this dir since the last grant.  Distinct from i_dlm_dir_contended (set on ANY BAST incl PR readers / MHT self-demote / noino).  Gates the release-time dir-buffer invalidation (mxfs_dir_release_invalidate_data_blocks) under mxfs_dir_release_skip_nonex: a dir released while NO peer wants EX keeps its cached blocks (no peer can modify what it holds only ≥PR on), killing the 32-node dlm_scaling cold-reread storm.  Cleared at inode init and on each fresh grant. */
 	u64			i_dlm_ex_acquire_ns; /* ktime of the most recent FRESH inode-EX grant (start of the MHT window) */
+	u64			i_dlm_tenure_acq_ns; /* contended_tenure_x (xfs/xfs_mxfs_bast.c): how long the slow-path acquire that started the current EX tenure took (0 = not measured); set at the fresh-EX stamps */
+	bool			i_dlm_tenure_floored; /* contended_tenure_x: the floor has kept this tenure at least once (telemetry for ops per floored tenure) */
 	u64			i_dlm_tenure_firstop_ns; /* (D-503 ruling step 1): ktime of the FIRST ilock_end served by the current EX tenure (0 = none yet).  Tenure decomposition input: grant→firstop = adoption/setup cost, (lastop-firstop)/(ops-1) = marginal per-op cost, entry→lastop gap = idle tail.  Reset to 0 at every fresh-EX stamp alongside i_dlm_tenure_ops. */
 	u64			i_dlm_tenure_lastop_ns; /* ktime of the most recent ilock_end on this inode — the last moment the current tenure was CONSUMED.  Quiet-age input for the MHT dwork: with a peer parked (bast_pending), a young-window tenure releases at the first sample where now-max(this,acquire_ns) >= the batch grace, instead of sleeping out the full 300ms window on an idle grant (cc@32 rv: 32-node rotation at 300ms/hop = 3-7.7s peer waits). */
 	uint8_t			i_dlm_mode;	/* cached mode: NL/PR/EX */
@@ -253,6 +258,24 @@ typedef struct xfs_inode {
 	 * 0 = no open_protect ride in flight / arm not recorded. */
 	pid_t			i_mxfs_openprot_pid;
 	u32			i_mxfs_openprot_arm;
+	/*
+	 * D-OPEN-OF-A-FILE-A-PEER-DELETED-RETURNS-ESTALE-NOT-ENOENT, H-E5: where
+	 * the last two reloads of this inode took the image they compared the
+	 * shell against (MXFS_RL_SRC_*), the generation that image carried, when
+	 * (ktime ns; 0 = no such reload) and by which task.  Set by
+	 * mxfs_dlm_reload_inode_core, printed by P-ADOPT-OVER-POISON and
+	 * P-OPEN-ESTALE, so an application ESTALE says whether the reload before
+	 * it read a cached cluster still holding the condemned incarnation.
+	 * Log-only: nothing decides on them.
+	 */
+	uint8_t			i_mxfs_rl_src;
+	uint8_t			i_mxfs_rl_prev_src;
+	uint32_t		i_mxfs_rl_gen;
+	uint32_t		i_mxfs_rl_prev_gen;
+	pid_t			i_mxfs_rl_pid;
+	pid_t			i_mxfs_rl_prev_pid;
+	u64			i_mxfs_rl_ns;
+	u64			i_mxfs_rl_prev_ns;
 	/* shadow-ledger provenance: return address of the last
 	 * nlink-0 install and of the last MXFS_IF_RMC_ACCT clear — printed
 	 * (%pS) by mxfs_rmc_unpaired so the unpaired 0->N dec names the
@@ -294,8 +317,9 @@ typedef struct xfs_inode {
 	 * corpse unowned; the recycle that finally runs reads the grant the
 	 * release left behind unsampled and clears it. */
 	uint8_t			i_mxfs_noino_waited;
-	bool			i_dlm_stale;	/* needs reload from disk after BAST */ uint8_t i_dlm_stale_src; /* code of the LAST i_dlm_stale=true setter (1=readdir 2=consumer_refresh 3=modify_prelock 4=adopt_fmt 5=bast_process_rel 6=bast_notify_acq 7=ilock_slow_prereload 8=fastpath_rearm 9-13=dlm_misc 14-17=iget 18-20=inode_misc 21-23=super 24=iflush_deadincarn 25=iflush_dirvalid_epoch 26=reload_identical_keepfork 27=file_rw_bail 29=recycle_phantom) — P11-ACQSTALE-SELFBAST forensics */ uint8_t i_dlm_bastq_src; /* site that queued the last bast_work/dwork (1=ilock_end_refire 2=demwait_redrive 3=notify_idle 4=notify_orphan 5=notify_immediate 6=ilock_begin_recov 7=acq_selfbast 9=mht_arm 10=stranded_arm 11=batch_arm 12=sf_tenure_arm 13=grantwin_park 14=close_release 15=pr_idle_release 16=dir_ex_sweep) */
+	bool			i_dlm_stale;	/* needs reload from disk after BAST */ uint8_t i_dlm_stale_src; /* code of the LAST i_dlm_stale=true setter (1=readdir 2=consumer_refresh 3=modify_prelock 4=adopt_fmt 5=bast_process_rel 6=bast_notify_acq 7=ilock_slow_prereload 8=fastpath_rearm 9-13=dlm_misc 14-17=iget 18-20=inode_misc 21-23=super 24=iflush_deadincarn 25=iflush_dirvalid_epoch 26=reload_identical_keepfork 27=file_rw_bail 29=recycle_phantom 30=reload_readfail_refuse 31=file_reload_refuse) — P11-ACQSTALE-SELFBAST forensics */ uint8_t i_dlm_bastq_src; /* site that queued the last bast_work/dwork (1=ilock_end_refire 2=demwait_redrive 3=notify_idle 4=notify_orphan 5=notify_immediate 6=ilock_begin_recov 7=acq_selfbast 9=mht_arm 10=stranded_arm 11=batch_arm 12=sf_tenure_arm 13=grantwin_park 14=close_release 15=pr_idle_release 16=dir_ex_sweep) */
 	u64			i_dlm_bastq_qns; /* P296-BASTQLAT (D-503 instrumented): expected-run ktime of the last SUCCESSFUL bast work/dwork arm — queue time for the immediate work, queue time + delay for the dwork (so work-fn-entry minus this = pure queue-to-run EXCESS, not the intended MHT delay).  Stamped under m_mxfs_arm_lock only when queue(_delayed)_work returned true (a false = already pending — the earlier stamp stays authoritative).  Read+cleared locklessly at both work-fn entries; a re-arm racing that read can make the delta negative, which the probe discards. */
+	u64			i_dlm_stale_rq_ns; /* when a BAST work that found this object not yet in the inode cache first handed its release and reference to a fresh instance (mxfs_dlm_work_stale_dispose); 0 = none since the last instance that found it in the cache.  Bounds those hand-offs in time. */
 	bool			i_dlm_bast_during_acq; /* a peer BAST arrived while this node was in ISTATE_ACQUIRING (slow-path DLM acquire in flight).  SEPARATE flag from i_dlm_stale: the post-acquire reload CLEARS i_dlm_stale before the post-publish reads it, so reusing i_dlm_stale to defer the BAST silently SWALLOWED the revoke — the holder kept the grant cached idle and the peer's request stalled the full 6000ms MXFS_LOCK_ACQUIRE_WAIT_MS until its retry re-fired the BAST (the dir_reuse 2/tcp ~6s handoff, PROVEN 9 ACQUIRING-EX BASTs lost/run).  Set by bast_notify's ACQUIRING branch; honored at the slow-path post-publish (-> ISTATE_BAST + drain) regardless of reload; cleared there. */
 	struct task_struct	*i_dlm_tries_owner; /* ABBA breaker: task for which the NEXT slow-path acquire of THIS inode is retry-bounded (set by xfs_lock_two_inodes around its SECOND ilock_begin while it holds the first inode's grant-hold).  Gating by task means a concurrent acquirer of the same inode never inherits the bound. */
 	int			i_dlm_tries;       /* retry budget for the bounded acquire (0 = unbounded/normal) */
@@ -306,7 +330,41 @@ typedef struct xfs_inode {
 	 * this inode stand back for it.  See mxfs_ilock_upgrade_pending. */
 	pid_t			i_dlm_upg_pid;
 	u64			i_dlm_upg_until_ns;
+	/* Releases of this inode's grant that are committed (the in-core mode is
+	 * NL) and have not finished: their unlock has not returned.  Until it
+	 * has, the lock manager answers this node with the very grant that is
+	 * being given away, so nobody but the release itself may ask for it or
+	 * install it (mxfs_rel_open_blocks), and no second run may touch the
+	 * state.  i_dlm_rel_seq moves at every such commit: an answer asked for
+	 * before one is no grant after it.  i_dlm_rel_task runs the release, and
+	 * is not held by it.  All under i_dlm_lock. */
+	uint16_t		i_dlm_rel_open;
+	uint32_t		i_dlm_rel_seq;
+	/* The task that installed a fresh grant's mode on this file and has not
+	 * finished reading the inode again (mxfs_acq_reload_gate); under
+	 * i_dlm_lock. */
+	struct task_struct	*i_dlm_reload_task;
+	struct task_struct	*i_dlm_rel_task;
+	/* moves each time the state becomes BAST (mxfs_dlmtr_rec): what a request
+	 * nested in a hold of this node waits for (mxfs_nested_wake) */
+	uint32_t		i_dlm_bast_seq;
 	bool			i_dlm_self_demote; /* the next mxfs_dlm_bast_process for this inode is a SELF-demote (the P109 EDEADLK upgrade-conflict recovery dropping our own cached PR->NL to re-request EX from a clean state), NOT a peer handoff.  No peer reads our state across a self-demote, so a clean (read-only) self-demote needs no durability drain — skipping it kills the tcp_dlm_scaling PR->EX upgrade-livelock amplifier WITHOUT removing the coherency-masking barrier on genuine peer handoffs (dir_reuse/rsync_paired).  Set in the EDEADLK recovery before queuing bast_work; read+cleared at bast_process entry. */
+	/* the grant generation (mxfs_v5_dlm_inode_grant_gen) this node held when
+	 * the EDEADLK recovery asked for that self-demote: the grant it is to
+	 * drop.  A bast_process that finds another generation is releasing a grant
+	 * the request never named -- the acquirer's retry converted the lower mode
+	 * into the one it asked for (D-ACQUIRE-IN-FLIGHT-COMPLETES-ON-THE-EX-ITS-
+	 * OWN-NODE-RELEASED); see mxfs_selfdemote_gen_check.  Read+cleared with
+	 * i_dlm_self_demote. */
+	u32			i_dlm_self_demote_gen;
+	/* the in-core mode (the shared grant) this node held when the EDEADLK
+	 * recovery asked for that self-demote.  On a transport with no grant
+	 * generation (CAW reports 0) a bast_process that finds a HIGHER mode is
+	 * releasing a grant the request never named, the same staleness the
+	 * generation shows elsewhere; it arms the test-only levers and is named by
+	 * P-SELFDEMOTE-STALE by=mode, and decides nothing.  Read+cleared with
+	 * i_dlm_self_demote. */
+	u8			i_dlm_self_demote_mode;
 	bool			i_dlm_unpublished; /* brand-new inode granted LOCALLY (i_dlm_mode=EX) with NO on-disk CAW slot yet; published lazily on a peer dir/AGI BAST or dropped silently on local eviction.  See notes/sess43_deferred_publish_design.md */
 	struct list_head	i_dlm_unpub_link;  /* linkage on mp->m_mxfs_unpub_list while i_dlm_unpublished */
 	u64			i_mxfs_unpub_seq;  /* the order this inode joined m_mxfs_unpub_list, set at each list add: an AG release's drain takes only the entries listed before it began (pub_drain_bound) */
@@ -364,10 +422,16 @@ typedef struct xfs_inode {
 	unsigned long		i_dlm_adopt_ok_epoch; /* (create pace): i_dlm_epoch at the last mxfs_dir_modify_adopt_disk_format FUA read that found the platter NOT ahead of in-core while this node held the dir EX.  While the epoch, the incarnation and the dir gen below are unchanged and the EX grant is still held (mode==EX, !stale), no peer can have written the dir inode, so the next modify's adopt check needs no read.  0 = never checked. */
 	uint32_t		i_dlm_adopt_ok_incarn;	/* VFS i_generation at that clean check */
 	uint32_t		i_dlm_adopt_ok_dir_gen;	/* i_dlm_dir_gen at that clean check (a late DIR_MODIFY ring notification re-arms the read) */
+	unsigned long		i_dlm_dscan_ok_epoch;	/* (fresh shared-dir create pace): i_dlm_epoch at the last mxfs_dir2_datascan_lookup that found nothing the leaf/node hash index missed, taken while this node held the dir EX (mode==EX, !stale).  While the epoch and the incarnation are unchanged and EX is still held, every later modification of the dir is this node's own (each inserts its name into the data block and the hash index in one transaction), so a hash miss is a genuine miss and the O(dir) data-block scan is skipped.  i_mxfs_dscan_clean_key cannot carry this: this node's own creates move i_dlm_dir_gen and loaded_gen, so it never matched inside a create tenure.  0 = no clean scan under EX yet; a real fork adopt resets it. */
+	uint32_t		i_dlm_dscan_ok_incarn;	/* VFS i_generation at that clean scan */
+	uint32_t		i_dlm_gg_seen_epoch;	/* (fresh shared-dir create pace, CAW): the grant token (the slot's dir_epoch, mxfs_v5_dlm_inode_grant_handoff) the cached-EX fast path last compared, written only by that path and zeroed at every slow-path EX grant.  On CAW, i_dlm_cached_grant_gen is stamped by the slow path and the reload with the grant-SEQUENCE token (mxfs_v5_dlm_inode_grant_gen), a different counter, so comparing the fast path's dir_epoch against it never matched and every dir-EX xfs_ilock reloaded the directory.  0 = no fast-path compare since the last slow-path EX grant (the next one refreshes once). */
 	unsigned long		i_dlm_leaf_scan_epoch;	/* 0.75.61: i_dlm_epoch at the last completed mxfs_dir_refresh_stale_data_blocks LEAF-range scan taken while this node held the dir EX (mode==EX, !stale).  While the epoch and the incarnation are unchanged and EX is still held, no peer can have written a leaf block, so the per-modify scan (1-3 plain reads + memcmp per leaf block, measured 0.7-1.2 ms per create in a >400-entry dir) is skipped.  0 = never scanned under EX. */
 	uint32_t		i_dlm_leaf_scan_incarn;	/* 0.75.61: VFS i_generation at that scan */
 	bool			i_mxfs_dir_hole_known;	/* 0.75.63: this directory's data-region extent map is KNOWN to hold a legitimate hole: this node punched a non-last data block (xfs_dir2_shrink_inode, the node-format removename path frees emptied middle blocks) or adopted a holey canonical disk image at acquire (P-RELOAD-HOLEY-ADOPT).  The flush-time hole detector (P-IFLUSH-GAP-DETECT) stays silent for such a map; a hole that appears with this false is the divergent-grow signature the detector exists for.  Reset with the other per-incarnation DLM fields. */
 	uint32_t		i_dlm_dir_evict_mep; /* NEW-TENURE evict: the master dir epoch (mxfs_v5_dlm_inode_dir_epoch) observed at this dir's last modify-path clean-block evict.  When the master epoch ADVANCES past this, a peer held EX since our last evict (a genuine cross-node handoff) — so our cached dir blocks, INCLUDING ones lingering in-AIL, are durable-but-stale (Inv 1 drained them at the release that preceded the peer's tenure) and must be force-evicted so the first RMW of this new tenure cold-reads the peer's durable image.  Unlike valid_epoch (synced mid-tenure -> mis-flags this tenure's own earlier blocks -> readdir=0), this is compared at the EVICT-CALL granularity: same epoch => same tenure => keep genuine in-flight work. */
+	uint64_t		i_dlm_dir_clean_auth_epoch; /* dir_force_evict_tenure: authority epoch of the durable id of the EXCLUSIVE grant this node held at this dir's last COMPLETE whole-directory clean-block evict (lookup or modify refresh, every cached block evicted).  0s = none recorded. */
+	uint64_t		i_dlm_dir_clean_grant_seq; /* grant_seq of that id; 0 = no record.  While the live settled EX grant still carries this id, with i_dlm_epoch, the incarnation and the dir gen unchanged, no peer can have written this dir since that evict, so the next refresh's evict is skipped. */
+	unsigned long		i_dlm_dir_clean_epoch; /* i_dlm_epoch at that evict (a grant loss or stale mark bumps i_dlm_epoch, so a changed value voids the record) */
 	uint64_t		*i_dlm_dir_removed; /* inumbers REMOVED from this dir during the CURRENT EX tenure (since the last valid_epoch change) — the drain-merge removed-set.  At the release drain a disk-only dirent (on disk, absent in-core) is AMBIGUOUS: our own pending remove (don't graft) vs a peer's add we never refreshed (graft).  Its inumber being in this set proves it is OUR remove → never resurrect it; absent → a peer add → graft (fixes dir_reuse readdir=799 without the dir_write_merge over-graft to 803).  kmalloc'd, freed in xfs_inode_free_callback. */
 	uint32_t		i_dlm_dir_removed_n;	/* used entries */
 	uint32_t		i_dlm_dir_removed_cap;	/* allocated entries */
@@ -562,8 +626,10 @@ typedef struct xfs_inode {
 	 * the earlier incarnations stamped still name the grant.  The eviction
 	 * reads this when the certificate carries no epoch, so that grant
 	 * leaves with its clean-release marker whichever incarnation is the
-	 * last.  Written under i_dlm_lock by the reset, cleared under it when
-	 * the wire loses the grant; 0 = nothing kept.
+	 * last; a release that finds no epoch either takes it for its marker.
+	 * Written under i_dlm_lock by the reset, and by a release that puts its
+	 * unlock off before its marker is written; cleared under it when a release
+	 * takes it and when the wire loses the grant; 0 = nothing kept.
 	 */
 	uint64_t		i_mxfs_rearm_res;
 	uint64_t		i_mxfs_rearm_epoch;
@@ -763,6 +829,24 @@ typedef struct xfs_inode {
 	pid_t			i_dlm_acq_pid;	/* ISTATE_ACQUIRING setter forensics — stamped at the (single) ACQUIRING set site in mxfs_dlm_ilock_begin.  b54r1 dir 131 sat in ACQUIRING 184s with zero local holders and no live acquirer anywhere on the node; every peer BAST was deferred to an acquire-completion that no longer existed -> peer -110 -> dirty-cancel shutdown.  These name the leaker on the next firing. */
 	char			i_dlm_acq_comm[16];
 	u64			i_dlm_acq_set_ns;
+	/* instrument (D-2TCP-NOINO-SOAK-OPS-STALL-OVER-30S-WITH-LOCK-TIMEOUTS-ON-
+	 * THE-SHARED-DIR): the last successful cluster acquire of this inode --
+	 * when, by which task and inside which syscall (-1: a kernel thread) --
+	 * printed by P138-BAST when a peer's demand takes the grant away, so a
+	 * grant released before the syscall that took it had used it shows. */
+	u64			i_dlm_grant_ns;
+	/* Judging a recall that arrived while an acquire was in flight
+	 * (mxfs_ilock_recall_spent; all under i_dlm_lock, mxfs_pal_time_us):
+	 * the mode that acquire asked for, the last recall received then that
+	 * conflicts with a shared hold, and, of the last grant, when the slot
+	 * image it was made or read from was read (0 = not recorded) and whether
+	 * that image showed another node waiting for the lock exclusively. */
+	u64			i_dlm_acq_xrecall_us;
+	u64			i_dlm_grant_img_us;
+	bool			i_dlm_grant_contested;
+	uint8_t			i_dlm_acq_mode;
+	pid_t			i_dlm_grant_pid;
+	int			i_dlm_grant_sys;
 	uint16_t		i_dlm_acq_strikes; /* consecutive bast_notify ACQUIRING-deferrals observed with i_dlm_acq_inflight==0.  A live slow-path acquirer ALWAYS holds inflight>=1 (bumped before ACQUIRING is set, dropped at every exit, all under i_dlm_lock), so ACQUIRING+inflight==0 is a leaked state: nothing will ever honor the deferred BAST.  At the strike threshold the notify path reclaims via DEMOTING + bast_process (same machinery as P-DEMWAIT-REDRIVE). */
 	pid_t			i_dlm_exh_pid;	/* EX-admission holder forensics — stamped at every i_dlm_ex_holders 0->1 transition (all under i_dlm_lock).  b58r1: both nodes -110'd after 184s with a single live rm holding an EX admission (ex=1) the whole stall, blocked on something invisible to the DLM probes (cleared only by the shutdown).  P36-MHT-REARM prints these and dumps the holder's kernel stack at sustained-refusal strike thresholds, so the blocked holder names itself and its wait site on the next occurrence. */
 	char			i_dlm_exh_comm[16];
@@ -772,6 +856,18 @@ typedef struct xfs_inode {
 	uint64_t		i_mxfs_lastrel_ns;   /* instrumented last-release ledger: ktime_get_real_ns at the end of the most recent release-path __mxfs_dlm_dir_inode_durable decision for this dir (bast_process sd stage or per-op wrapper).  Printed by P-SFDIR-REVERT so a platter-lags-commit event shows when the last durable-at-release ran relative to the stale reload.  0 = never. */
 	uint64_t		i_mxfs_lastrel_size; /* i_disk_size at that decision point. */
 	uint32_t		i_mxfs_lastrel_flag; /* 1=durable helper RAN, 2=SKIPPED by the pr_release_fast clean-release gate, 3=helper ran but self-guard bailed (not LOCAL handled elsewhere/…).  0 = never. */
+	/*
+	 * D-NEW-INODE-FIRST-FLUSH-DROPPED-AS-A-RESURRECTION-THEN-EVICT-OBLIGATION-
+	 * SHUTDOWN (instrument, log only): the last four stores to
+	 * VFS_I(ip)->i_generation, oldest first from i_mxfs_gen_hidx, each the
+	 * writer (MXFS_GEN_SRC_*) and the value stored; and the value xfs_icreate
+	 * assigned.  Printed by P25-RESURRECT-SKIP, so a dropped first flush names
+	 * the path that gave the inode its generation.
+	 */
+	uint8_t			i_mxfs_gen_hsrc[4];
+	uint32_t		i_mxfs_gen_hval[4];
+	uint8_t			i_mxfs_gen_hidx;
+	uint32_t		i_mxfs_gen_create;
 	bool			i_mxfs_self_created; /* v0.5.4: this inode was CREATED by this node this mount and no peer BAST has arrived for it.  Gates the per-mkdir shortform-parent cluster-durability barrier in xfs_create (mxfs_dlm_dir_inode_durable): a dir we created ourselves with zero observed peer interest cannot be mid-cold-read by a coordinated peer (peers reach it only through a shared ancestor, whose own barrier fired, or by taking its DLM lock — which BASTs us and clears this flag before the release-path flush).  Cleared on any peer BAST (mxfs_dlm_bast_notify); false for every inode igot from disk, so pre-existing/shared dirs always keep the barrier. */
 
 	/*
@@ -1048,6 +1144,21 @@ typedef struct xfs_inode {
 	uint64_t		i_mxfs_freepub_seq;
 	uint32_t		i_mxfs_freepub_gen;
 	bool			i_mxfs_fork_rejected; /* a reload's xfs_inode_from_disk rejected the platter image after the data fork was destroyed: core fields already carry the rejected image and the fork is torn (BTREE with no root).  Nothing in core is worth keeping, so the next reload must rebuild from the platter even when every field it compares matches; xfs_iread_extents refuses the fork until then.  Cleared by a successful from_disk. */
+	/*
+	 * A directory reload that bailed at its fork-rebuild lock (i_lock
+	 * contended, or held by the reload's own caller) and has not landed
+	 * since: MXFS_RELOAD_OWED plus the bailed call's arguments.  The fork
+	 * is older than the grant that asked for the reload -- a lookup on it
+	 * resolves a name a peer removed to whatever now holds that inode
+	 * number, and a modification on it maps a peer-grown block as a hole or
+	 * commits over the peer's extents.  mxfs_dlm_ilock_begin retries it,
+	 * with these arguments and i_mxfs_reload_owed_src, before it serves any
+	 * operation from the directory.  Cleared when a reload passes the
+	 * rebuild lock, or returns with i_dlm_stale clear.
+	 */
+	uint8_t			i_mxfs_reload_owed;
+	uint8_t			i_mxfs_reload_owed_src;	/* i_dlm_stale_src of the bailed reload: its guards key on it */
+	pid_t			i_mxfs_owed_gate_pid;	/* the task retrying the owed reload, 0 = none (one at a time) */
 	uint8_t			i_mxfs_forkreset_src; /* the last MXFS site that rebuilt i_df outside xfs_iformat_data_fork, times 2, plus 1 when if_needextents was still set as it ran (1=icache_adopt 2=icache_deadshell 3=reload_adopt 4=reload_fromdisk_fail 5=reset4create); read by P-IREAD-NOROOT */
 	uint32_t		i_mxfs_dead_incarn_gen; /* D3 ROOT FIX: the di_gen of a NEWER on-disk incarnation of this ino, recorded when a reload dirent-validated a genuine type-flip (RELOAD-TYPEFLIP-DIRENT-OK: disk+parent-dirent agree the number was freed and reused) but had to bail because a release drain raced it (P34J-RELOAD-RACE-BAIL).  While set, this in-core object is a DEAD PRIOR INCARNATION: the drain's clean-but-unlanded re-log (P146V) and xfs_iflush MUST NOT write its core over the peer's live slot (the proven ino-167 cluster clobber: stale storm-dir dinode re-logged at NL and iflush_cluster'd over the peer's current file — 22/32 nodes lost the rename).  Cleared when a reload successfully adopts the disk incarnation, and at init. */
 
@@ -1084,6 +1195,29 @@ typedef struct xfs_inode {
 	unsigned long		i_mxfs_ilk_un_ret;  /* last iunlock caller IP */
 	pid_t			i_mxfs_ilk_wr_pid;
 	pid_t			i_mxfs_ilk_rd_pid;
+	/*
+	 * Who holds i_lock SHARED, exactly enough to answer "does THIS task"
+	 * (mxfs_ilk_rd_held_by_current): the last task to take it shared in
+	 * the low 32 bits, and how many of its shared holds that task has not
+	 * released in the high 32.  A shared take by another task overwrites
+	 * it; a release by the recorded task counts it down and clears it at
+	 * zero.  i_mxfs_ilk_rd_pid is never cleared, so a task that took the
+	 * lock after another reader, and had released it, read as a holder
+	 * for as long as that reader still held it.
+	 */
+	atomic64_t		i_mxfs_ilk_rd_self;
+	/*
+	 * Who holds i_lock SHARED, exactly, for the trans-free punt
+	 * (mxfs_ilk_rd_holds_current; D-ILOCK-PUNT-OVERLAPPING-READER-CLAIM-
+	 * NEVER-CLEARED).  Each slot is (holds << 32) | pid of one task holding
+	 * it shared; a task with no free slot counts in _overflow instead.  A
+	 * slot naming a task is written only by that task, so the task itself
+	 * reads its own holds exactly: a slot with its pid, or (when _overflow
+	 * is not 0) possibly one counted there.  The record above loses a
+	 * holder whenever two readers interleave; this does not.
+	 */
+	atomic64_t		i_mxfs_ilk_rd_slot[MXFS_ILK_RD_SLOTS];
+	atomic_t		i_mxfs_ilk_rd_overflow;
 	char			i_mxfs_ilk_wr_comm[16];
 	char			i_mxfs_ilk_rd_comm[16];
 	u64			i_mxfs_ilk_wr_t0;   /* when the EXCL holder took it (ns) */
@@ -1239,6 +1373,37 @@ typedef struct xfs_inode {
 	unsigned long		i_mxfs_zero_jiffies;
 } xfs_inode_t;
 
+/* i_mxfs_rl_src: where a reload took the dinode image it judged the shell by */
+#define MXFS_RL_SRC_NONE	0	/* no reload recorded */
+#define MXFS_RL_SRC_READ	1	/* no cluster buffer cached: read from the device */
+#define MXFS_RL_SRC_REREAD	2	/* the cached cluster buffer invalidated and read again */
+#define MXFS_RL_SRC_PROTECTED	3	/* the cached cluster buffer kept, carrying this node's
+					 * uncheckpointed changes to a co-resident inode
+					 * (P91-RELOAD-PROTECT); its private read failed */
+#define MXFS_RL_SRC_FRESH	4	/* that protected arm's private read of the cluster */
+#define MXFS_RL_SRC_OWNED	5	/* the cached cluster buffer kept: no peer handoff since
+					 * this node freed the number (P-RELOAD-SKIP-OWNED) */
+
+static inline const char *
+mxfs_rl_src_name(uint8_t src)
+{
+	switch (src) {
+	case MXFS_RL_SRC_READ:		return "read";
+	case MXFS_RL_SRC_REREAD:	return "reread";
+	case MXFS_RL_SRC_PROTECTED:	return "protected";
+	case MXFS_RL_SRC_FRESH:		return "fresh";
+	case MXFS_RL_SRC_OWNED:		return "owned";
+	default:			return "none";
+	}
+}
+
+/* milliseconds since a reload stamp, -1 when there is none */
+static inline long long
+mxfs_rl_age_ms(u64 ns)
+{
+	return ns ? (long long)((ktime_get_ns() - ns) / NSEC_PER_MSEC) : -1LL;
+}
+
 /* global live-xfs_inode registry — see i_mxfs_live_link above. */
 extern spinlock_t		mxfs_live_inodes_lock;
 extern struct list_head		mxfs_live_inodes;
@@ -1322,6 +1487,29 @@ static inline struct xfs_inode *XFS_I(struct inode *inode)
 static inline struct inode *VFS_I(struct xfs_inode *ip)
 {
 	return &ip->i_vnode;
+}
+
+/* writers of i_generation, for i_mxfs_gen_hsrc (see its comment) */
+enum {
+	MXFS_GEN_SRC_NONE = 0,
+	MXFS_GEN_SRC_FROM_DISK,		/* xfs_inode_from_disk */
+	MXFS_GEN_SRC_IGET_RANDOM,	/* xfs_iget cache-miss create */
+	MXFS_GEN_SRC_PRE_GEN,		/* iget reload, pre_gen restored */
+	MXFS_GEN_SRC_SANITIZE,		/* iget recycle sanitize: di_gen */
+	MXFS_GEN_SRC_R4C_PLATTER,	/* reset for create: platter di_gen */
+	MXFS_GEN_SRC_R4C_BUMP,		/* reset for create: old + 1 */
+	MXFS_GEN_SRC_ICREATE,		/* xfs_icreate random */
+	MXFS_GEN_SRC_REINIT,		/* xfs_reinit_inode, preserved */
+	MXFS_GEN_SRC_IFREE,		/* xfs_ifree, + 1 */
+};
+
+static inline void mxfs_gen_note(struct xfs_inode *ip, uint8_t src)
+{
+	uint8_t	i = ip->i_mxfs_gen_hidx & 3;
+
+	ip->i_mxfs_gen_hsrc[i] = src;
+	ip->i_mxfs_gen_hval[i] = ip->i_vnode.i_generation;
+	ip->i_mxfs_gen_hidx = (i + 1) & 3;
 }
 
 /*
@@ -1928,6 +2116,17 @@ mxfs_inode_incarn_estale(struct xfs_inode *ip)
  */
 extern int mxfs_incarn_poison_unexposed;
 bool mxfs_incarn_refused_locked(struct xfs_inode *ip, const char *op);
+/*
+ * The same check after a MAP lock (xattr get/list/set, readlink, readdir, the
+ * file iomap paths), counted in either setting; true only with
+ * incarn_refuse_map=1, when the caller must unlock and fail -ESTALE before it
+ * reads the fork (D-GETXATTR-THROUGH-A-JUST-POISONED-DEAD-INCARNATION-...).
+ */
+bool mxfs_incarn_map_refused(struct xfs_inode *ip, const char *op);
+/* xfs/xfs_mxfs_reload.c: counts inode-cluster writes that carry a kept slot a
+ * protected reload left stale (kept_slot_stale_written); counting only */
+struct xfs_buf;
+void mxfs_kept_slot_stale_write_check(struct xfs_buf *bp);
 
 /*
  * (D-QUARANTINED-DIR-NAMESPACE-OPS-PROCEED-WITHOUT-DLM-GRANT-0515):
@@ -1935,7 +2134,7 @@ bool mxfs_incarn_refused_locked(struct xfs_inode *ip, const char *op);
  * unlink/rmdir/symlink/rename/setattr/update_time/lookup/readlink).  The DLM
  * entry hook refuses the acquire on a quarantined inode (P240-QUAR-REFUSE)
  * but is void: xfs_ilock still takes the local lock and, measured on chain 48
- * (tests/evidence/20260829T121933Z_umountquar_s446e), xfs_create then committed
+ * (/mxfs/evidence/20260829T121933Z_umountquar_s446e), xfs_create then committed
  * a dirent into the quarantined root directory on two nodes with no cluster
  * grant at all.  Every namespace entry point calls this on each inode it will
  * touch BEFORE any transaction; the transaction helpers that lock+join call
@@ -1953,9 +2152,9 @@ mxfs_quar_gate_op(struct xfs_inode *ip, const char *op)
 	if (unlikely(error))
 		/* 0.75.22: name the predicate that refused (s515d: the refusal
 		 * fired with none of the DLM's blocked-recovery lines) */
-		pr_warn_ratelimited("mxfs: P240-QUAR-NSOP-REFUSE op=%s ino=%llu rc=%d comm=%s incarn_stale=%d rblk=%d quar_flag=%d quar_map=%d -- inode in a quarantined victim domain, a stale incarnation, or held/mastered by a node in blocked recovery; namespace op refused before any transaction\n",
+		pr_warn_ratelimited("mxfs: P240-QUAR-NSOP-REFUSE op=%s ino=%llu rc=%d comm=%s pid=%d incarn_stale=%d rblk=%d quar_flag=%d quar_map=%d -- inode in a quarantined victim domain, a stale incarnation, or held/mastered by a node in blocked recovery; namespace op refused before any transaction\n",
 				    op, (unsigned long long)ip->i_ino, error,
-				    current->comm,
+				    current->comm, current->pid,
 				    xfs_iflags_test(ip, MXFS_IF_INCARN_STALE) ? 1 : 0,
 				    mxfs_recovery_blocked_covers_ino(ip->i_mount, ip->i_ino) ? 1 : 0,
 				    xfs_iflags_test(ip, MXFS_IF_QUAR_EIO) ? 1 : 0,
@@ -1976,14 +2175,19 @@ mxfs_quar_gate_op(struct xfs_inode *ip, const char *op)
  * acquire attempt — never by the pre-lock entry gate, which would otherwise
  * refuse the operation before the acquire that clears the flag can run.
  *
- * The backstop honours it only while the inode demonstrably has NO
- * authority: multi-node membership, cached mode NL and no local EX admission
- * (the same authority sensor as P234-LOG-NOEX).  Any other state means an
- * admission happened after the denial — a grant installed by another thread,
- * or the single-node bypass of a sole survivor, which installs nothing (the
- * s520d shape: a refused victim leaves the view, the survivor is alone, and
- * every acquire is bypassed) — and the stale flag is cleared, never allowed
- * to refuse a directory for the rest of the mount.
+ * The backstop honours it only while the inode demonstrably lacks the
+ * authority the denied acquire would have given: multi-node membership, a
+ * cached mode that cannot write and no local EX admission (the same authority
+ * sensor as P234-LOG-NOEX; mxfs_quar_backstop_no_authority).  A denied
+ * conversion from a shared grant leaves the mode at PR, and the transaction
+ * behind this backstop is about to modify the inode, which PR does not
+ * authorise (rblk_backstop_needs_write; 0 honours it only at mode NL, as
+ * before).  Any other state means an admission happened after the denial —
+ * a grant installed by another thread, or the single-node bypass of a sole
+ * survivor, which installs nothing (the s520d shape: a refused victim leaves
+ * the view, the survivor is alone, and every acquire is bypassed) — and the
+ * stale flag is cleared, never allowed to refuse a directory for the rest of
+ * the mount.
  */
 /*
  * 0.90.14 (D-INODE-FLAG-BIT-28-SHARED-BY-ACQ-REFUSED-AND-ADOPTED-UNLINK): this
@@ -2007,12 +2211,83 @@ mxfs_quar_gate_op(struct xfs_inode *ip, const char *op)
  */
 #define MXFS_IF_NOINO_RELEASED	(1UL << 33)
 
+/*
+ * mxfs (bast_irele_defer, xfs/xfs_mxfs_bast.c): a BAST notification is
+ * dropping what looks like this inode's last reference.  Set just before that
+ * release; xfs_inode_mark_reclaimable test-and-clears it and inactivates the
+ * inode through the inodegc worker instead of inline, so the receive thread
+ * never waits on a cluster lock whose grant only it can deliver.  Bits 0..33
+ * are taken.
+ */
+#define MXFS_IF_BAST_LAST_IRELE	(1UL << 34)
+
+/*
+ * mxfs (xfs_iget_recycle, P-RECYCLE-POISONED outcome=kept): this life came
+ * from a recycle that KEPT a poisoned shell's core and extent map without the
+ * platter re-read (recycle_poisoned_reread=0).  The reset clears the poison,
+ * so nothing else on the inode still says its map may be a dead life's; this
+ * mark is what lets mxfs_free_owner_check name a free queued from that map
+ * (why=0x10).  Telemetry only, read by nothing that decides.  Cleared at the
+ * start of every recycle, so it describes the current life only, and kept out
+ * of XFS_IRECLAIM_RESET_FLAGS so the recycle's own reset leaves it.  Bits
+ * 0..34 are taken.
+ */
+#define MXFS_IF_RECYCLE_KEPT	(1UL << 35)
+
+/*
+ * mxfs (r7_census, xfs/xfs_mxfs_dir_evict.c): telemetry only.  Set when the
+ * P119 or P17B flush skip in xfs_iflush retires a regular file's item without
+ * copying its core in; read and cleared by the regular-file early-out of the
+ * EX release (xfs_mxfs_bast.c), which counts the join.  Set only with
+ * r7_census on, and read by nothing that decides.  Bits 0..35 are taken.
+ */
+#define MXFS_IF_R7_RETIRED	(1UL << 36)
+
+/*
+ * mxfs (r7_census class 1, xfs/xfs_mxfs_dir_evict.c): telemetry only, set and
+ * read with r7_census on and by nothing that decides.  CINST: this regular
+ * file's in-core image was installed by an iget cache miss from a CACHED
+ * inode-cluster buffer (the P91-CLUSTER-PROTECT keep or the
+ * inode_cluster_owned_skip case), with no platter read, and its first data map
+ * has not happened yet.  CDIFF: at that install the cached slot differed from a
+ * platter side read in di_gen or di_changecount.  CRELOAD: a completed reload
+ * (one that did not reject the platter image) ran after the install.  The first
+ * xfs_read_iomap_begin of the file reads and clears all three.  Cleared at
+ * recycle, so a mark never outlives the life it describes.  Bits 0..36 are
+ * taken.
+ */
+#define MXFS_IF_R7_CINST	(1UL << 37)
+#define MXFS_IF_R7_CDIFF	(1UL << 38)
+#define MXFS_IF_R7_CRELOAD	(1UL << 39)
+
+/*
+ * mxfs (A1Q1 instrument, xfs/xfs_mxfs_bast.c): telemetry only.  Set when a
+ * release landing loop's core-home write of this inode failed; read and
+ * cleared at the release's unlock (counted relcore_fail_unlocked_n) and read by
+ * mxfs_inode_wedge (counted relcore_fail_wedged_n).  Nothing that decides
+ * reads it.  Cleared at recycle.  Bits 0..39 are taken.
+ */
+#define MXFS_IF_RELCORE_FAILED	(1UL << 40)
+
 /* dlm/v5_mount.h is not visible here (m_mxfs_dlm is a void pointer) and the
  * files that include this header declare the v5 predicate at block scope
  * with their own struct tag, so the backstop asks through a void-pointer
  * wrapper in xfs_mxfs_dlm.c. */
 bool mxfs_dlm_mount_is_single_node(const struct xfs_mount *mp);
+bool mxfs_dlm_mount_quar_gate_skips(const struct xfs_mount *mp);
+/* xfs/xfs_mxfs_ilock.c: the inode lacks the authority a denied acquire would
+ * have given (rblk_backstop_needs_write: no write authority; 0: no grant) */
+bool mxfs_quar_backstop_no_authority(struct xfs_inode *ip);
 
+/*
+ * (D-SOLE-SURVIVOR-ALONE-SKIPS-WITH-REJOIN-OR-HANG-REACH-UNSETTLED, site 6) The
+ * single-node exemption below rested on "the single-node bypass installs
+ * nothing", which the tree no longer has: since 0.87.16 a lone mount takes real
+ * grants, so a denial with no grant installed after it (mode NL, no EX holder)
+ * means the same alone as with peers.  The exemption is now the named site
+ * MXFS_SS_QUAR_GATE_ACQ_REFUSED: honoured on a mount that never had a peer by
+ * default (never_multi_sites), as on a sole survivor (sole_survivor_sites).
+ */
 static inline int
 mxfs_quar_gate_locked(struct xfs_inode *ip, const char *op)
 {
@@ -2020,9 +2295,8 @@ mxfs_quar_gate_locked(struct xfs_inode *ip, const char *op)
 
 	if (!error && ip && unlikely(xfs_iflags_test(ip, MXFS_IF_ACQ_REFUSED))) {
 		if (ip->i_mount->m_mxfs_dlm &&
-		    !mxfs_dlm_mount_is_single_node(ip->i_mount) &&
-		    READ_ONCE(ip->i_dlm_mode) == 0 /* MXFS_LOCK_NL */ &&
-		    READ_ONCE(ip->i_dlm_ex_holders) == 0) {
+		    !mxfs_dlm_mount_quar_gate_skips(ip->i_mount) &&
+		    mxfs_quar_backstop_no_authority(ip)) {
 			pr_warn_ratelimited("mxfs: P240-RBLK-NSOP-REFUSE op=%s ino=%llu dlm_mode=%u comm=%s -- the DLM denied this inode's acquire (grant held by a dead node in blocked or refused recovery); namespace op refused after the lock, before any transaction dirt\n",
 					    op, (unsigned long long)ip->i_ino,
 					    READ_ONCE(ip->i_dlm_mode), current->comm);
@@ -2213,7 +2487,9 @@ static inline void mxfs_inc_nlink(struct xfs_inode *ip)
 	 XFS_INACTIVATING | XFS_IQUOTAUNCHECKED | XFS_ISTALE_CAW | \
 	 MXFS_IF_LOCAL_UNLINK | MXFS_IF_ADOPTED_UNLINK | MXFS_IF_DIR_RELOAD | \
 	 MXFS_IF_INCARN_STALE | MXFS_IF_FREE_COMMITTED | MXFS_IF_ACQ_REFUSED | \
-	 MXFS_IF_PUBOB | MXFS_IF_PUBOB_FLUSHED | MXFS_IF_FOREIGN_ZOMBIE)
+	 MXFS_IF_PUBOB | MXFS_IF_PUBOB_FLUSHED | MXFS_IF_FOREIGN_ZOMBIE | \
+	 MXFS_IF_R7_CINST | MXFS_IF_R7_CDIFF | MXFS_IF_R7_CRELOAD | \
+	 MXFS_IF_RELCORE_FAILED)
 
 /*
  * Every stored inode flag owns its bit.  The flags share one word and each
@@ -2232,15 +2508,20 @@ static inline void mxfs_inc_nlink(struct xfs_inode *ip)
 	 MXFS_IF_DIR_LEAF_STALE | MXFS_IF_DIR_DATA_STALE | MXFS_IF_RMC_ACCT |	\
 	 MXFS_IF_INCARN_STALE | MXFS_IF_ACQ_REFUSED | MXFS_IF_PUB_SKIPPED |	\
 	 MXFS_IF_CLMERGE_HIT | MXFS_IF_FREE_COMMITTED | MXFS_IF_PUBOB |		\
-	 MXFS_IF_PUBOB_FLUSHED | MXFS_IF_FOREIGN_ZOMBIE | MXFS_IF_NOINO_RELEASED)
-#define MXFS_IF_ALL_FLAGS_SUM						\
+	 MXFS_IF_PUBOB_FLUSHED | MXFS_IF_FOREIGN_ZOMBIE | MXFS_IF_NOINO_RELEASED |	\
+	 MXFS_IF_BAST_LAST_IRELE | MXFS_IF_RECYCLE_KEPT | MXFS_IF_R7_RETIRED |	\
+	 MXFS_IF_R7_CINST | MXFS_IF_R7_CDIFF | MXFS_IF_R7_CRELOAD |		\
+	 MXFS_IF_RELCORE_FAILED)
+#define MXFS_IF_ALL_FLAGS_SUM				\
 	((unsigned long)MXFS_IF_FIRST_FLUSH + MXFS_IF_DLM_RELFLUSH +		\
 	 MXFS_IF_LOCAL_UNLINK + MXFS_IF_ADOPTED_UNLINK + MXFS_IF_QUAR_EIO +	\
 	 MXFS_IF_DIR_RELOAD + MXFS_IF_DIR_LEAF_STALE + MXFS_IF_DIR_DATA_STALE +	\
 	 MXFS_IF_RMC_ACCT + MXFS_IF_INCARN_STALE + MXFS_IF_ACQ_REFUSED +	\
 	 MXFS_IF_PUB_SKIPPED + MXFS_IF_CLMERGE_HIT + MXFS_IF_FREE_COMMITTED +	\
 	 MXFS_IF_PUBOB + MXFS_IF_PUBOB_FLUSHED + MXFS_IF_FOREIGN_ZOMBIE +	\
-	 MXFS_IF_NOINO_RELEASED)
+	 MXFS_IF_NOINO_RELEASED + MXFS_IF_BAST_LAST_IRELE + MXFS_IF_RECYCLE_KEPT + \
+	 MXFS_IF_R7_RETIRED + MXFS_IF_R7_CINST + MXFS_IF_R7_CDIFF +		\
+	 MXFS_IF_R7_CRELOAD + MXFS_IF_RELCORE_FAILED)
 #define XFS_UPSTREAM_IFLAGS						\
 	(XFS_IRECLAIM | XFS_ISTALE | XFS_IRECLAIMABLE | XFS_INEW |		\
 	 XFS_IPRESERVE_DM_FIELDS | XFS_ITRUNCATED | XFS_EOFBLOCKS_RELEASED |	\
@@ -2313,6 +2594,23 @@ int mxfs_iunlink_find_bucket(struct xfs_perag *pag, struct xfs_trans *tp,
  * xfs_iunlock, and only mxfs_ilock_fallible sets it, on its give-up path.
  */
 #define	XFS_ILOCK_MXFS_NOEND	(1u << 8)
+/*
+ * WRITE-INTENT EX for a read (D-2TCP-NOINO-SOAK-OPS-STALL-OVER-30S-WITH-LOCK-
+ * TIMEOUTS-ON-THE-SHARED-DIR).  A process that holds a cluster POSIX write
+ * lock on a file and reads it is about to write it (a counter, a record
+ * update): the read's shared IOLOCK maps to a cluster PR, and the write that
+ * follows converts to EX -- measured on the integ soak's counter file as two
+ * serial ledger commits on the master for every hand-off between nodes (the
+ * release granting the reader PR, then the reader's own PR->EX conversion),
+ * 35-40% of every commit the master made.  Tagged reads ask EX from the start,
+ * so the hand-off that grants the read also covers the write.  Valid only with
+ * XFS_IOLOCK_SHARED: it upgrades the CLUSTER mode, never the local i_rwsem.
+ * Rides outside XFS_LOCK_MASK like PRIREAD and CREATEINT; consumed by
+ * xfs_ilock, xfs_ilock_nowait and xfs_iunlock for the DLM mode choice, and set
+ * only by the read paths (pal/linux/xfs_file.c mxfs_read_iolock), which pass
+ * the same flags to their unlock.  Knob mxfs.cplock_wr_ex (default 0).
+ */
+#define	XFS_IOLOCK_MXFS_WRINT	(1u << 9)
 
 /* gate+registry consult for the armed create-intent window; used by
  * every lock-mode computation inside it (xfs_ilock_data_map_shared and
@@ -2456,6 +2754,8 @@ void		xfs_iunlock_nodlm(struct xfs_inode *, uint);
 /* ILOCK forensics (see field block above) */
 void		mxfs_ilk_note_lock(struct xfs_inode *ip, uint lock_flags,
 				   unsigned long ret_ip);
+/* does the current task hold ip's i_lock SHARED (i_mxfs_ilk_rd_self) */
+bool		mxfs_ilk_rd_held_by_current(struct xfs_inode *ip);
 void		mxfs_ilk_note_unlock(struct xfs_inode *ip, uint lock_flags,
 				     unsigned long ret_ip);
 void		xfs_ilock_demote(xfs_inode_t *, uint);

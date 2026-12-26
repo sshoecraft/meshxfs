@@ -11,6 +11,6 @@
 180 scripts/drbd_rig.sh down
 480 DRBD_RIG_NO_BASELINE=1 scripts/drbd_rig.sh up
 1180 scripts/drbd_rig.sh promoter-test become
-1570 PROMOTER_CONTROL=tests/evidence/drbd_rig/control_mxfs_drbd_fence_self_pre_promoter_fix.py scripts/drbd_rig.sh promoter-test become
+1570 PROMOTER_CONTROL=/mxfs/evidence/drbd_rig/control_mxfs_drbd_fence_self_pre_promoter_fix.py scripts/drbd_rig.sh promoter-test become
 1390 scripts/drbd_rig.sh promoter-test manual
-1570 PROMOTER_CONTROL=tests/evidence/drbd_rig/control_mxfs_drbd_fence_self_pre_promoter_fix.py scripts/drbd_rig.sh promoter-test manual
+1570 PROMOTER_CONTROL=/mxfs/evidence/drbd_rig/control_mxfs_drbd_fence_self_pre_promoter_fix.py scripts/drbd_rig.sh promoter-test manual

@@ -7,7 +7,7 @@
 # no operator action.  Before 0.75.80 the barrier called the empty cut clean
 # eight seconds in, admitted, and the root-inode read then failed EIO because
 # AG 0's ledger page named a dead incarnation as its authority
-# (tests/evidence/20260909T011714Z_ghost_s567).
+# (/mxfs/evidence/20260909T011714Z_ghost_s567).
 #
 # Shape, per lap: fresh prep (mkfs + mount both) -> cross-grant workload so both
 # slices are dirty and both nodes hold live grants -> ghost probe (destroys both
@@ -38,7 +38,7 @@ export MXFS_NODE_LIST=${MXFS_NODE_LIST:-test1,test2}
 . "$(dirname "$0")/lib/rig.sh"
 mxfs_dev_resolve "${MXFS_NODE_LIST%%,*}"; export MXFS_DEV=$MXFS_DEV_RESOLVED
 LAPS=${LAPS:-2}
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_chain_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_chain_$LABEL
 mkdir -p "$OUT"
 SV=$(modinfo mxfs.ko | sed -n 's/^srcversion: *//p')
 echo "=== sess570_chain_ghost label=$LABEL sv=$SV laps=$LAPS $(date -u +%FT%TZ) ==="

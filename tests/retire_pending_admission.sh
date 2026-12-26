@@ -128,7 +128,7 @@ for a in "$VICTIM:$JOINER" "$VICTIM:$PROBE" "$JOINER:$PROBE"; do
     [ "${a%%:*}" = "${a##*:}" ] && { echo "FAIL: victim/joiner/probe must be distinct ($a)"; exit 1; }
 done
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-OUT="$REPO/tests/evidence/${STAMP}_retire_adm_$ARM"
+OUT="/mxfs/evidence/${STAMP}_retire_adm_$ARM"
 mkdir -p "$OUT"
 FAILS=0
 say() { echo "[retire_adm/$ARM] $*"; }

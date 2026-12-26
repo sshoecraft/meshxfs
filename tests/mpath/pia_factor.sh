@@ -31,7 +31,7 @@ VIRSH="virsh -c qemu:///system"
 set -- $(tools/mxfs_lab.sh group "$GROUP")
 [ $# -ge 2 ] || { echo "group $GROUP has fewer than 2 nodes"; exit 2; }
 S=$1; eval "V=\${$#}"
-OUT=tests/evidence/pia_factor_$LABEL
+OUT=/mxfs/evidence/pia_factor_$LABEL
 mkdir -p "$OUT"
 rsx() { local t=$1 n=$2; shift 2; timeout "$t" $SSH "$n" "$*" 2>/dev/null | grep -av '^Warning\|^Unauthorized\|^If you'; }
 . tests/lib/runlock.sh

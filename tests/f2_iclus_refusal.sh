@@ -23,7 +23,7 @@ cd "$REPO"
 SSH=tools/mxfs_sshpass.sh
 P=/sys/module/mxfs/parameters
 MNT=${MXFS_MNT:-/mnt/shared}
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_f2iclus
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_f2iclus
 mkdir -p "$OUT"
 fails=0
 ck() { if [ "$2" = "$3" ]; then echo "  PASS $1 ($2)"; else echo "  FAIL $1 got=$2 want=$3"; fails=$((fails+1)); fi; }

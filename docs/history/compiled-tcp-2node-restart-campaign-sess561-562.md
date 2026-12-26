@@ -13,7 +13,7 @@ a lap after a failed prior lap is vacuous).
 
 ## D-0934 — empty admission cut treated as clean
 
-Root, from `tests/evidence/20260909T011714Z_ghost_s567`
+Root, from `/mxfs/evidence/20260909T011714Z_ghost_s567`
 (`docs/history/docs/history/docs/history/compiled-tcp-2node-restart-campaign-sess561-562.md`):
 `mxfs_dlm_mount_recovery_barrier` broke on `!todo && !error`. A crash-leftover
 heartbeat record is a plain ACTIVE record with no WITHDRAWN stamp, `pend`=0,

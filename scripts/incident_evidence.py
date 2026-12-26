@@ -8,7 +8,7 @@ report gives the ledger line that recorded the run; the line of the same run_id 
 configuration) appended just before it and just after it; and, by kind of incident:
 
   "run died while this test was executing"   every other non-PASS line of that run_id, and the
-                                             names under tests/evidence/ that contain the run_id
+                                             names under /mxfs/evidence/ that contain the run_id
   release:<step>                             the ledger line's evidence path, whether the file
                                              exists, and its last lines
   guard_census                               the ledger line's evidence path and, when the file
@@ -35,7 +35,7 @@ ROOT = Path(__file__).resolve().parent.parent
 PRIMARY = "data/criteria.runs.jsonl"
 LEDGER_PATHS = (
     PRIMARY,
-    "tests/evidence/drbd_rig/criteria.runs.jsonl",
+    "/mxfs/evidence/drbd_rig/criteria.runs.jsonl",
     "data/criteria.pvephys.runs.jsonl",
 )
 DIED = "run died while this test was executing"
@@ -267,7 +267,7 @@ def source_line(rel, needle):
 
 
 def evidence_names(run_ids):
-    """Every entry under tests/evidence/ whose own name contains one of the run ids."""
+    """Every entry under /mxfs/evidence/ whose own name contains one of the run ids."""
     hits = {rid: [] for rid in run_ids}
     unreadable = []
     walked = 0
@@ -369,12 +369,12 @@ def died_lines(rel, number, item, ledgers, names):
     for token, label in [(rid, "the run_id")] + ([(stamp, "the leading stamp of the run_id alone")]
                                                  if stamp != rid else []):
         paths = sorted(names[token])
-        out.append("names under tests/evidence/ containing %s (%s): %d" % (label, token, len(paths)))
+        out.append("names under /mxfs/evidence/ containing %s (%s): %d" % (label, token, len(paths)))
         out.extend("  " + clean(p) for p in paths[:MAX_PATHS])
         if len(paths) > MAX_PATHS:
             out.append("  (showing %d of %d)" % (MAX_PATHS, len(paths)))
         files += [p for p in paths[:MAX_PATHS] if (ROOT / p).is_file() and p not in files]
-    out.append("recheck: find %s/tests/evidence/ -name '*%s*' | wc -l" % (ROOT, rid))
+    out.append("recheck: find /mxfs/evidence/ -name '*%s*' | wc -l" % rid)
     for p in files[:2]:
         out.append("regular file whose name matched above (first %d of %d):" % (min(2, len(files)), len(files)))
         out.extend("  " + line for line in evidence_lines({"evidence": p}, None))
@@ -504,7 +504,7 @@ def main(argv):
              % (sum(1 for r in found if any("migrated" in item for _, item in r["chosen"])), len(found)),
              "  'run died while this test was executing' incidents: %d" % len(died),
              "  release:<step> incidents: %d; guard_census incidents: %d" % (len(release), len(guard)),
-             "  evidence-name walk: %d entries under tests/evidence/ visited for %d run_id(s); "
+             "  evidence-name walk: %d entries under /mxfs/evidence/ visited for %d run_id(s); "
              "unreadable directories: %d%s"
              % (walked, len(died_ids), len(unreadable), " %s" % unreadable[:5] if unreadable else ""),
              "  NOT FOUND: %s" % (", ".join("%s:%s:%s" % (r["entry"]["config"], r["entry"]["row"], r["entry"]["iso"])

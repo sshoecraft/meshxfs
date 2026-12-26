@@ -3,7 +3,7 @@
 # 112; its A/B and cold audit: tests/queues/route_v2_main_ab_tcpdirect.queue,
 # tests/queues/route_v2_cold_audit_tcpdirect.queue, 5.0-5.8x native against
 # 8.6-9.8x for version 1).  The last off-CPU profile (hp7a,
-# tests/evidence/tcp_rsync_offcpu/20261019T061523Z-hp7a) was taken on a
+# /mxfs/evidence/tcp_rsync_offcpu/20261019T061523Z-hp7a) was taken on a
 # version-1 volume, where nearly every create met a ledger page its incarnation
 # had never used; the design ruling's ranked steps
 # (docs/rulings/d0349-pregrant-pool-and-chunk-delegation.md: 1. batched

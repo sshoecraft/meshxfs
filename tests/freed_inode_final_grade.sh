@@ -4,7 +4,7 @@
 #
 #   tests/freed_inode_final_grade.sh <queue-label>... [> table]
 #
-# For every finished lap of each queue (tests/evidence/lapq_<label>.log and
+# For every finished lap of each queue (/mxfs/evidence/lapq_<label>.log and
 # its lapq_<label>_<n>.console) it prints the harness's own verdict line and,
 # for each node's whole kernel log (<node>_dmesg_stream.gz in the lap's
 # evidence directory), the count after the lap's mark of every line class
@@ -28,7 +28,7 @@
 # reads each stream once, with every class from the rules, so a class the
 # harness's PASS does not gate (left_live, owes_s1, pi0, verify) is counted
 # too.  Example lines of every nonzero CORRUPT/UNSTABLE class go to
-# tests/evidence/fyg_<label>.details.
+# /mxfs/evidence/fyg_<label>.details.
 #
 # A lap still running (no RESULT line yet) is listed as RUNNING and not read.
 # A stream that does not decompress whole is READ-FAILED, never a row of zeros.
@@ -37,11 +37,11 @@ cd "$(dirname "$0")/.." || exit 2
 [ $# -gt 0 ] || { echo "usage: $0 <queue-label>..." >&2; exit 2; }
 printf 'queue\tlap\tlabel\tverdict\taudit\thf11_chain\tzresult\tnode\tmarks\tundrained\tleft_live\towes_s0\towes_s1\tpi0\tverify\tfreelive\tfail\twait\tkeep\ttakeover\ttakenover\treset\tp220d\tp119\n'
 for q in "$@"; do
-    log=tests/evidence/lapq_$q.log
+    log=/mxfs/evidence/lapq_$q.log
     [ -r "$log" ] || { echo "no queue log $log" >&2; continue; }
-    det=tests/evidence/fyg_$q.details
+    det=/mxfs/evidence/fyg_$q.details
     : > "$det"
-    for con in $(ls tests/evidence/lapq_"$q"_*.console 2>/dev/null | sort -t_ -k3 -n); do
+    for con in $(ls /mxfs/evidence/lapq_"$q"_*.console 2>/dev/null | sort -t_ -k3 -n); do
         n=${con##*_}; n=${n%.console}
         hdr=$(head -1 "$con")
         out=$(printf '%s\n' "$hdr" | grep -o 'out=[^ ]*' | head -1 | cut -d= -f2)

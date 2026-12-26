@@ -933,6 +933,8 @@ xfs_mount_sysfs_del(
 	xfs_sysfs_del(&mp->m_error_meta_kobj);
 	xfs_sysfs_del(&mp->m_error_kobj);
 	xfs_sysfs_del(&mp->m_stats.xs_kobj);
+	/* the fenced-mount notice is sent on m_kobj: no notice after this */
+	mxfs_fenced_uevent_cancel(mp);
 	xfs_sysfs_del(&mp->m_kobj);
 }
 

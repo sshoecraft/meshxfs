@@ -60,13 +60,12 @@ LABEL=${1:?label}
 G=${2:-g8b}
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$HERE/..
-# a draft under tests/evidence/drafts/tree/tests runs against the tree it sits in
 while [ ! -f "$REPO/scripts/lab_power.sh" ] || [ ! -f "$REPO/VERSION" ]; do
     [ "$REPO" = / ] && { echo "LAP powerup_flood ABORT label=$LABEL: no tree root above $HERE"; exit 2; }
     REPO=$(cd "$REPO/.." && pwd)
 done
 REPO=$(cd "$REPO" && pwd)
-OUT="$REPO/tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_powerupflood_$LABEL"
+OUT="/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_powerupflood_$LABEL"
 mkdir -p "$OUT" || exit 2
 STEP_S=${STEP_S:-5}
 MODE=${MODE:-up}

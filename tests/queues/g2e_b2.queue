@@ -1,0 +1,12 @@
+# build 9CAF63701C3F50BBD7FB2CD on 2/net/mesh/direct4k g2e: chattr flags across nodes; instrumented churn
+# (ESTALE probes P-OPEN-ESTALE/P-DREVAL-REVAL/P-ADOPT-OVER-POISON, cold chk for the orphan leak); tree lap.
+sleep 225
+export GROUP=g2e
+export CONFIG=2/net/mesh/direct4k
+tests/chattr_flags_lap.sh cf1
+export MODE=churn
+export SECS=120
+tests/open_unlink_race_lap.sh chb1
+tests/open_unlink_race_lap.sh chb2
+tests/open_unlink_race_lap.sh chb3
+tests/tree_walk_stacks_lap.sh tw1

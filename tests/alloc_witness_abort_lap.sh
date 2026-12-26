@@ -19,7 +19,7 @@
 #   FAIL  a rank was recorded BUDGET_EXHAUSTED, or the row ran to its budget
 #   ABORT the row did not run or rank 2 never reached its fill (nothing measured)
 #
-# Exposure: rank 2's witness record (tests/evidence/alloc_witness/<run id>/rank2.txt) holds the
+# Exposure: rank 2's witness record (/mxfs/evidence/alloc_witness/<run id>/rank2.txt) holds the
 # injected ABORT line, written before any wait: `EXPOSED: rank2 aborted after its fill`.
 #
 # Bound, derived: the row's budget in tests/tooling/manifest (120 s), which run.sh enforces, plus
@@ -59,7 +59,7 @@ if not runs:
 run = runs[-1]
 measured, reason = str(run.get("measured", "")), str(run.get("reason", ""))
 elapsed, budget = int(run.get("elapsed_s") or 0), int(run.get("budget_s") or 0)
-rank2 = Path("tests/evidence/alloc_witness") / str(run.get("run_id", "")) / "rank2.txt"
+rank2 = Path("/mxfs/evidence/alloc_witness") / str(run.get("run_id", "")) / "rank2.txt"
 text = rank2.read_text(errors="replace") if rank2.is_file() else ""
 print(f"LAP aw_abort run={run.get('run_id')} outcome={run.get('outcome')} elapsed={elapsed}s "
       f"budget={budget}s measured=[{measured[:200]}] reason=[{reason[:300]}]")

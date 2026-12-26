@@ -82,7 +82,7 @@ A=${NODES[0]}
 . tests/lib/runlock.sh
 vmhold_take "chk_unlinked_dir_residue $LABEL" "${NODES[@]}" \
     || { echo "RESULT: ABORT label=$LABEL -- could not hold ${NODES[*]}"; exit 2; }
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_chk_unlinked_dir_residue_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_chk_unlinked_dir_residue_$LABEL
 mkdir -p "$OUT"
 rs() { timeout "$1" "$SSH" "$2" "$3" < /dev/null 2>/dev/null | grep -av '^Warning\|^Unauthorized\|^If you'; }
 echo "=== chk_unlinked_dir_residue label=$LABEL $CONFIG $GROUP [${NODES[*]}] A=$A old=$OLDCHK new=$NEWCHK build=$(modinfo -F srcversion mxfs.ko) out=$OUT $(date -u +%FT%TZ) ==="

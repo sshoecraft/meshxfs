@@ -1,0 +1,390 @@
+# lab/scst-mxfs-retire.patch -- SCST for the MeshXFS lab: a PREEMPT AND ABORT or LUN RESET that cannot wait for every
+# command it aborted fails (PR OUT BUSY, TMF FAILED) instead of reporting them retired, and INQUIRY VPD page 0xC9
+# states it (MXFS-RETIRE-V1).  Closes review_scst_retire_bits_1204.txt H1 (lost wait stub) and H2 (tgt_devs still
+# draining after a LUN delete/replace), the PR abort never posted, and the PR abort whose LUN no longer resolves (which
+# also waited forever).  Applies over scst-pr-registrant-handoff.patch and scst-pr-nexus-handoff-any-phase.patch.
+# Version suffix +caw-abort-reclaim.8.  Apply in /src/scst with: patch -p1 < this file
+--- a/scst/include/scst.h
++++ b/scst/include/scst.h
+@@ -1960,6 +1960,15 @@
+ 	 */
+ 	atomic_t pr_aborting_cnt;
+ 	struct completion pr_aborting_cmpl;
++
++	/*
++	 * MXFS retirement (lab patch scst-mxfs-retire.patch): set when any abort
++	 * of this PREEMPT AND ABORT may have left a command executing unwaited
++	 * (a lost wait stub, a nexus whose abort was never posted or whose LUN no
++	 * longer resolved, a tgt_dev still draining after a LUN delete or
++	 * replace).  The PR OUT then completes BUSY, never GOOD.
++	 */
++	int retire_failed;
+ };
+ 
+ /*
+@@ -2584,6 +2593,13 @@
+ 	unsigned int mcmd_dropped:1; /* set if mcmd was dropped */
+ 
+ 	/*
++	 * MXFS retirement (lab patch scst-mxfs-retire.patch): a command this
++	 * management function aborted may still be executing and is not waited
++	 * for, so its response must not say the commands are retired.
++	 */
++	unsigned int retire_lost:1;
++
++	/*
+ 	 * Number of commands to finish before sending response,
+ 	 * protected by scst_mcmd_lock
+ 	 */
+@@ -2731,6 +2747,16 @@
+ struct scst_device {
+ 	unsigned int type;	/* SCSI type of the device */
+ 
++	/*
++	 * MXFS retirement (lab patch scst-mxfs-retire.patch): tgt_devs a LUN
++	 * delete or replace took off dev_tgt_dev_list that have not yet drained
++	 * and been freed.  Raised before the removal, lowered at the free: a
++	 * PREEMPT AND ABORT or LUN RESET that finds it non-zero after its walks
++	 * may have missed their commands, and fails instead of reporting them
++	 * retired.
++	 */
++	atomic_t retire_draining;
++
+ 	/*************************************************************
+ 	 ** Dev's flags. Updates serialized by dev_lock or suspended
+ 	 ** activity
+--- a/scst/include/scst_const.h
++++ b/scst/include/scst_const.h
+@@ -127,7 +127,7 @@
+  *      session's commands stay inside PREEMPT AND ABORT's reach through
+  *      scst_pr_abort_nexus_sessions().
+  */
+-#define SCST_VERSION_STRING_SUFFIX	"+caw-abort-reclaim.7"
++#define SCST_VERSION_STRING_SUFFIX	"+caw-abort-reclaim.8"
+ #define SCST_VERSION_STRING		SCST_VERSION_NAME SCST_VERSION_STRING_SUFFIX
+ 
+ #ifdef SCST_BUILD_DATE
+--- a/scst/src/scst_targ.c
++++ b/scst/src/scst_targ.c
+@@ -5251,6 +5251,17 @@
+ 		if (!mstb) {
+ 			PRINT_CRIT_ERROR("Allocation of management command stub failed (mcmd %p, cmd %p)",
+ 					 mcmd, cmd);
++			/*
++			 * MXFS retirement (lab patch): a command already being
++			 * executed is now marked ABORTED but not waited for.  The
++			 * management function fails, so neither its response nor
++			 * (for PREEMPT AND ABORT) the PR OUT's status can report
++			 * its commands retired while this one may still write.
++			 */
++			if (cmd->sent_for_exec && !cmd->done) {
++				mcmd->retire_lost = 1;
++				scst_mgmt_cmd_set_status(mcmd, SCST_MGMT_STATUS_FAILED);
++			}
+ 			goto unlock;
+ 		}
+ 		memset(mstb, 0, sizeof(*mstb));
+@@ -5852,6 +5863,21 @@
+ 			PRINT_ERROR("Corresponding device for LUN %lld not found",
+ 				    (unsigned long long)mcmd->lun);
+ 			scst_mgmt_cmd_set_status(mcmd, SCST_MGMT_STATUS_LUN_NOT_EXIST);
++			if (mcmd->fn == SCST_PR_ABORT_ALL) {
++				/*
++				 * MXFS retirement (lab patch): this abort never runs
++				 * scst_abort_task_set(), whose decrement was the only
++				 * one, so the PR OUT waited for it forever holding
++				 * dev_pr_mutex.  Its nexus's commands (a tgt_dev a LUN
++				 * delete took away) were not aborted: the PR OUT fails.
++				 */
++				struct scst_pr_abort_all_pending_mgmt_cmds_counter *pr_cnt =
++					mcmd->origin_pr_cmd->pr_abort_counter;
++
++				mcmd->retire_lost = 1;
++				if (atomic_dec_and_test(&pr_cnt->pr_aborting_cnt))
++					complete_all(&pr_cnt->pr_aborting_cmpl);
++			}
+ 			res = scst_set_mcmd_next_state(mcmd);
+ 		} else {
+ 			res = rc;
+@@ -6571,6 +6597,14 @@
+ 			       mcmd->fn, mcmd, mcmd->status);
+ 
+ 	if (mcmd->fn == SCST_PR_ABORT_ALL) {
++		/*
++		 * MXFS retirement (lab patch): an abort that could not wait for
++		 * every command it aborted fails its PR OUT (scst_pres.c
++		 * scst_cmd_done_pr_preempt), before the PR OUT's last count
++		 * goes.
++		 */
++		if (mcmd->retire_lost)
++			WRITE_ONCE(mcmd->origin_pr_cmd->pr_abort_counter->retire_failed, 1);
+ 		mcmd->origin_pr_cmd->scst_cmd_done(mcmd->origin_pr_cmd, SCST_CMD_STATE_DEFAULT,
+ 						   SCST_CONTEXT_THREAD);
+ 	} else if (sess->tgt->tgtt->task_mgmt_fn_done && (mcmd->fn != SCST_UNREG_SESS_TM)) {
+@@ -6944,6 +6978,12 @@
+ 		struct scst_pr_abort_all_pending_mgmt_cmds_counter *pr_cnt =
+ 			mcmd->origin_pr_cmd->pr_abort_counter;
+ 
++		/*
++		 * MXFS retirement (lab patch): the nexus this abort was for had
++		 * none of its commands aborted, so the PR OUT must not report
++		 * them retired.
++		 */
++		WRITE_ONCE(pr_cnt->retire_failed, 1);
+ 		WARN_ON_ONCE(atomic_dec_return(&pr_cnt->pr_aborting_cnt) <= 0);
+ 		WARN_ON_ONCE(atomic_dec_return(&pr_cnt->pr_abort_pending_cnt) <= 0);
+ 	}
+--- a/scst/src/scst_lib.c
++++ b/scst/src/scst_lib.c
+@@ -4654,6 +4654,20 @@
+ 			 extra_tgt_dev_list_entry) {
+ 		sess = tgt_dev->sess;
+ 
++		/*
++		 * MXFS retirement (lab patch): this tgt_dev was published and may
++		 * already carry commands, which are not drained before the free
++		 * below (draining here would hold scst_mutex across commands that
++		 * may need it).  Its count is raised and never lowered, so every
++		 * later PREEMPT AND ABORT and LUN RESET of the device fails instead
++		 * of reporting a command it cannot see retired, until the target is
++		 * reloaded.
++		 */
++		atomic_inc(&tgt_dev->dev->retire_draining);
++		smp_mb__after_atomic();
++		PRINT_WARNING("LUN add on %s failed after it was published: its PREEMPT AND ABORT and LUN RESET fail from now until SCST is reloaded",
++			      tgt_dev->dev->virt_name);
++
+ 		mutex_lock(&sess->tgt_dev_list_mutex);
+ 		scst_del_tgt_dev(tgt_dev);
+ 		mutex_unlock(&sess->tgt_dev_list_mutex);
+@@ -4697,6 +4711,14 @@
+ 		if (tgt_dev->acg_dev == acg_dev) {
+ 			sess = tgt_dev->sess;
+ 
++			/*
++			 * MXFS retirement (lab patch): counted as draining before
++			 * it leaves the lists the abort walks read, lowered when it
++			 * is freed (after its commands drained)
++			 */
++			atomic_inc(&tgt_dev->dev->retire_draining);
++			smp_mb__after_atomic();
++
+ 			mutex_lock(&sess->tgt_dev_list_mutex);
+ 			scst_del_tgt_dev(tgt_dev);
+ 			mutex_unlock(&sess->tgt_dev_list_mutex);
+@@ -4757,12 +4779,21 @@
+ 
+ 	mutex_unlock(&scst_mutex);
+ 
++	/*
++	 * MXFS retirement (lab patch): the grace period first.  scst_translate_lun()
++	 * takes its tgt_dev_cmd_count inside its RCU read section, so a command
++	 * bound just before the removal is counted only once every reader has
++	 * left; polling first could see zero and free under it.
++	 */
++	synchronize_rcu();
+ 	scst_wait_for_tgt_devs(&tgt_dev_list);
+ 	synchronize_rcu();
+ 
+ 	mutex_lock(&scst_mutex);
+-	list_for_each_entry_safe(tgt_dev, tt, &tgt_dev_list, extra_tgt_dev_list_entry)
++	list_for_each_entry_safe(tgt_dev, tt, &tgt_dev_list, extra_tgt_dev_list_entry) {
++		atomic_dec(&tgt_dev->dev->retire_draining);	/* MXFS retirement */
+ 		scst_free_tgt_dev(tgt_dev);
++	}
+ 
+ 	scst_free_acg_dev(acg_dev);
+ 
+@@ -4793,13 +4824,17 @@
+ {
+ 	struct scst_tgt_dev *tgt_dev, *tt;
+ 
++	/* the grace period first (MXFS retirement, lab patch: see scst_acg_del_lun) */
++	synchronize_rcu();
+ 	scst_wait_for_tgt_devs(tgt_dev_list);
+ 	synchronize_rcu();
+ 
+ 	mutex_lock(&scst_mutex);
+ 	list_for_each_entry_safe(tgt_dev, tt, tgt_dev_list,
+-				 extra_tgt_dev_list_entry)
++				 extra_tgt_dev_list_entry) {
++		atomic_dec(&tgt_dev->dev->retire_draining);	/* MXFS retirement */
+ 		scst_free_tgt_dev(tgt_dev);
++	}
+ 	mutex_unlock(&scst_mutex);
+ }
+ 
+@@ -4874,8 +4909,22 @@
+ 	if (!acg_dev)
+ 		flags |= SCST_ADD_LUN_GEN_UA;
+ 	res = scst_acg_add_lun(acg, parent, dev, lun, flags, NULL);
+-	if (res != 0)
++	if (res != 0) {
++		/*
++		 * MXFS retirement (lab patch): the tgt_devs taken off above still
++		 * drain and are freed, which lowers their retire_draining count;
++		 * upstream left them on tgt_dev_list, and the count raised for
++		 * them would have failed every later PREEMPT AND ABORT and LUN
++		 * RESET of the device.
++		 */
++		if (acg_dev) {
++			mutex_unlock(&scst_mutex);
++			scst_wait_and_free_tgt_devs(&tgt_dev_list);
++			mutex_lock(&scst_mutex);
++			scst_free_acg_dev(acg_dev);
++		}
+ 		goto out;
++	}
+ 
+ 	if (acg_dev && (flags & SCST_REPL_LUN_GEN_UA)) {
+ 		list_for_each_entry(tgt_dev, &dev->dev_tgt_dev_list,
+@@ -13266,6 +13315,22 @@
+ 	}
+ 
+ 	/*
++	 * MXFS retirement (lab patch): a tgt_dev a LUN delete or replace took off
++	 * dev_tgt_dev_list before this walk, and that still drains, held commands
++	 * the walk could not see.  The reset then fails instead of reporting them
++	 * retired.  One that has drained since has no command left.
++	 */
++	if (mcmd) {
++		smp_mb();
++		if (atomic_read(&dev->retire_draining) > 0) {
++			PRINT_WARNING("LUN RESET of %s: %d tgt_dev(s) still draining after a LUN delete/replace; failing the reset (its commands cannot be shown retired)",
++				      dev->virt_name, atomic_read(&dev->retire_draining));
++			mcmd->retire_lost = 1;
++			scst_mgmt_cmd_set_status(mcmd, SCST_MGMT_STATUS_FAILED);
++		}
++	}
++
++	/*
+ 	 * We need at first abort all affected commands and only then
+ 	 * release them as part of clearing ACA
+ 	 */
+--- a/scst/src/dev_handlers/scst_vdisk.c
++++ b/scst/src/dev_handlers/scst_vdisk.c
+@@ -3710,6 +3710,7 @@
+ 		*p++ = 0xB1; /* block device characteristics */
+ 		if (virt_dev->thin_provisioned)
+ 			*p++ = 0xB2; /* thin provisioning */
++		*p++ = 0xC9; /* MeshXFS retirement class (lab patch) */
+ 	}
+ 	buf[3] = p - page_list; /* page length */
+ 
+@@ -3963,6 +3964,52 @@
+ 	return buf[3] + 4;
+ }
+ 
++/*
++ * MeshXFS retirement class VPD page (C9h), vendor specific (lab patch
++ * scst-mxfs-retire.patch).  It states which of a fenced initiator's commands
++ * this build's PREEMPT AND ABORT and LOGICAL UNIT RESET retire before their
++ * status, as its source was read to show
++ * (/mxfs/evidence/review_scst_retire_bits_1204.txt and the two reviews of
++ * this patch): 0x01 PA_NEXUS, a PREEMPT AND ABORT aborts every command of
++ * every session of each preempted I_T nexus and its status follows their
++ * completion, or the PR OUT completes BUSY; 0x02 LUR_ALL, a LUN RESET's
++ * response follows the completion of every command of every session on the
++ * unit, or the reset fails.  PA_NEXUS stands on this patch's closing of the
++ * lost wait stub, the abort never posted or whose LUN no longer resolves, and
++ * the tgt_devs still draining after a LUN delete or replace.  LUR_ALL is not
++ * stated: a copy-manager EXTENDED COPY's sub-writes to this device take no
++ * tgt_dev count, so deleting the copy manager's LUN for it ends the drain
++ * while one may still be in the backend, and a later LUN RESET walks nothing
++ * for it.  Layout: bytes 4-19 "MXFS-RETIRE-V1" NUL-padded, byte 20 the bits,
++ * bytes 21-52 the build, ASCII NUL-padded (the reader: MeshXFS pal/pal.h
++ * MXFS_RETIRE_VPD_*).
++ */
++#define VDISK_MXFS_RETIRE_PA_NEXUS	0x01
++#define VDISK_MXFS_RETIRE_LUR_ALL	0x02
++static int vdisk_mxfs_retire_vpd(uint8_t *buf, struct scst_cmd *cmd,
++				 struct scst_vdisk_dev *virt_dev)
++{
++	static const char tok[] = "MXFS-RETIRE-V1";
++
++	buf[1] = 0xC9;
++	put_unaligned_be16(49, &buf[2]);
++	memset(&buf[4], 0, 49);
++	memcpy(&buf[4], tok, sizeof(tok) - 1);
++	/*
++	 * Nothing is stated in cluster mode: scst_dlm.c propagates no abort and
++	 * no preempt to the other target nodes.  Nor for a thin-provisioned or
++	 * DIF device: its FORMAT UNIT with IMMED reports done and then unmaps
++	 * the device or writes protection information
++	 * (vdisk_exec_format_unit), off every list and count a PREEMPT AND
++	 * ABORT walks.  thin_provisioned and dev_dif_type are fixed when the
++	 * device is created.
++	 */
++	buf[20] = (cmd->dev->cluster_mode || virt_dev->thin_provisioned ||
++		   cmd->dev->dev_dif_type != 0) ? 0 : VDISK_MXFS_RETIRE_PA_NEXUS;
++	snprintf((char *)&buf[21], 32, "%s", SCST_VERSION_STRING);
++	return 53;
++}
++
+ /* Standard INQUIRY response */
+ static int vdisk_inq(uint8_t *buf, struct scst_cmd *cmd,
+ 		     struct scst_vdisk_dev *virt_dev)
+@@ -4116,6 +4163,8 @@
+ 		} else if (cmd->cdb[2] == 0xB2 && dev->type == TYPE_DISK &&
+ 			   virt_dev->thin_provisioned) {
+ 			resp_len = vdisk_tp_vpd(buf, cmd, virt_dev);
++		} else if (cmd->cdb[2] == 0xC9 && dev->type == TYPE_DISK) {
++			resp_len = vdisk_mxfs_retire_vpd(buf, cmd, virt_dev);
+ 		} else {
+ 			TRACE_DBG("INQUIRY: Unsupported EVPD page %x", cmd->cdb[2]);
+ 			scst_set_invalid_field_in_cdb(cmd, 2, 0);
+--- a/scst/src/scst_pres.c
++++ b/scst/src/scst_pres.c
+@@ -2376,6 +2376,7 @@
+ {
+ 	void (*saved_cmd_done)(struct scst_cmd *cmd, int next_state,
+ 			       enum scst_exec_context pref_context);
++	int retire_failed;
+ 
+ 	TRACE_ENTRY();
+ 
+@@ -2383,9 +2384,24 @@
+ 		goto out;
+ 
+ 	saved_cmd_done = cmd->pr_abort_counter->saved_cmd_done;
++	retire_failed = READ_ONCE(cmd->pr_abort_counter->retire_failed);
+ 	kfree(cmd->pr_abort_counter);
+ 	cmd->pr_abort_counter = NULL;
+ 
++	/*
++	 * MXFS retirement (lab patch): the last count of this PREEMPT AND ABORT,
++	 * its own execution and every abort finished.  If any abort may have left
++	 * an aborted command executing unwaited, the PR OUT reports BUSY, never
++	 * GOOD: its status must not say the preempted nexuses' commands are
++	 * retired.  The registrations are already preempted; the initiator's
++	 * retry finds them gone.
++	 */
++	if (retire_failed) {
++		PRINT_WARNING("PREEMPT AND ABORT (cmd %p, initiator %s): an aborted command may still be executing; status BUSY",
++			      cmd, cmd->sess->initiator_name);
++		scst_set_busy(cmd);
++	}
++
+ 	saved_cmd_done(cmd, next_state, pref_context);
+ 
+ out:
+@@ -2423,6 +2439,19 @@
+ 	if (!atomic_dec_and_test(&cmd->pr_abort_counter->pr_aborting_cnt))
+ 		wait_for_completion(&cmd->pr_abort_counter->pr_aborting_cmpl);
+ 
++	/*
++	 * MXFS retirement (lab patch): every abort walk of this PREEMPT AND ABORT
++	 * has run.  A tgt_dev a LUN delete or replace took off the lists before a
++	 * walk reached it, and that still drains, held commands no walk saw; one
++	 * that has drained since has none left.
++	 */
++	smp_mb();
++	if (atomic_read(&cmd->dev->retire_draining) > 0) {
++		PRINT_WARNING("PREEMPT AND ABORT on %s: %d tgt_dev(s) still draining after a LUN delete/replace; the PR OUT will not report their commands retired",
++			      cmd->dev->virt_name, atomic_read(&cmd->dev->retire_draining));
++		WRITE_ONCE(cmd->pr_abort_counter->retire_failed, 1);
++	}
++
+ out:
+ 	TRACE_EXIT();
+ }

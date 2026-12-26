@@ -31,7 +31,7 @@ MNT=/mnt/shared
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 SSH=$REPO/tools/mxfs_sshpass.sh
 TS=$(date -u +%Y%m%dT%H%M%SZ)
-OUT=$REPO/tests/evidence/${TS}_d0535_xattr_reuse
+OUT=/mxfs/evidence/${TS}_d0535_xattr_reuse
 mkdir -p "$OUT"
 D=$MNT/.d0535_$TS
 say() { echo "[d0535] $*"; }

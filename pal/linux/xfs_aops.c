@@ -222,12 +222,14 @@ xfs_end_ioend(
 done:
 	/* P-IOEND-ERR: an errored ioend ends page writeback WITHOUT
 	 * setfilesize — sync(2) swallows it and the durable size stays short.
-	 * Make every such swallow loud. */
+	 * Make every such swallow loud: warning level, because as a debug probe
+	 * it printed nothing on 120 of 126 dir_reuse rows' kept rings (no
+	 * dynamic debug there), so a write lost this way could not be seen. */
 	if (unlikely(error)) {
 		static atomic_t p_ioerr_n = ATOMIC_INIT(0);
 
 		if (atomic_inc_return(&p_ioerr_n) <= 300)
-			mxfs_probe("mxfs: P-IOEND-ERR ino=%llu off=%llu sz=%zu unwritten=%d shared=%d err=%d vfs=%llu disk=%llu\n",
+			pr_warn("mxfs: P-IOEND-ERR ino=%llu off=%llu sz=%zu unwritten=%d shared=%d err=%d vfs=%llu disk=%llu\n",
 				(unsigned long long)ip->i_ino,
 				(unsigned long long)offset, size,
 				!!mxfs_ioend_unwritten(ioend),
@@ -537,6 +539,19 @@ module_param_named(create_intent_ex, mxfs_create_intent_ex, int, 0644);
 MODULE_PARM_DESC(create_intent_ex,
 	"create-intent dir lookups take the cluster lock at EX from the lookup on; 0=off (default; measured net pace loss at 32-node contention), 1=on");
 
+/*
+ * D-2TCP-NOINO-SOAK-OPS-STALL-OVER-30S-WITH-LOCK-TIMEOUTS-ON-THE-SHARED-DIR:
+ * a rename's target lookup (LOOKUP_RENAME_TARGET) is followed by the rename's
+ * EX on the same directory just as a create's lookup is, and under a saturated
+ * host disk each PR-then-EX pair costs two cross-node transitions of ~0.5 s.
+ * 1 = such a lookup carries create intent too (it takes effect only with
+ * create_intent_ex=1, whose gate it shares); 0 = as before (default).
+ */
+int mxfs_create_intent_rename = 0;
+module_param_named(create_intent_rename, mxfs_create_intent_rename, int, 0644);
+MODULE_PARM_DESC(create_intent_rename,
+	"a rename's target lookup carries create intent like a create's (needs create_intent_ex=1); 0=off (default, the A/B control), 1=on");
+
 int mxfs_evict_retain_pr = 1;
 module_param_named(evict_retain_pr, mxfs_evict_retain_pr, int, 0644);
 MODULE_PARM_DESC(evict_retain_pr,
@@ -719,6 +734,12 @@ void
 xfs_end_bio(
 	struct bio		*bio)
 {
+	/* a data write that may still have a copy in flight on a failed
+	 * multipath path is not complete until that copy can no longer execute
+	 * (mp_abandoned_fence, pal/linux/kern.c); PG_writeback stays set */
+	if (mxfs_pal_mp_gate_bio(bio, xfs_end_bio))
+		return;
+	{
 	/* once the bio is embedded iomap no longer sets bi_private to the
 	 * ioend, and reading it would still compile */
 #ifdef MXFS_HAVE_IOMAP_IOEND_BIO_EMBEDDED
@@ -735,6 +756,7 @@ xfs_end_bio(
 					 &ip->i_ioend_work));
 	list_add_tail(&ioend->io_list, &ip->i_ioend_list);
 	spin_unlock_irqrestore(&ip->i_ioend_lock, flags);
+	}
 }
 
 /*

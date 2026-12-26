@@ -585,7 +585,7 @@ cleared, `P237-FENCE-SUPERSEDED-RETIRED`) exactly as the completion path's
 `P237-COMPLETE-SUPERSEDED` arm does, instead of leaving it to re-derive the
 same supersession every 30 s.  `tests/incarnation_mismatch_probe.sh` was
 rewritten to match the post-sess426 arms and to keep every survivor's
-`mxfs:`/`disklock:` line under `tests/evidence/<UTC>_incmis_<arm>/`.
+`mxfs:`/`disklock:` line under `/mxfs/evidence/<UTC>_incmis_<arm>/`.
 
 ## 0.61.6 (sess460) — hb_caw(): one chokepoint for the record-table CAS
 

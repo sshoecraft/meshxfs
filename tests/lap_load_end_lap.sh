@@ -31,17 +31,19 @@
 #   ABORT    the lap ended before its loads started, or a node's count is unreadable
 # Afterwards whatever the lap left is stopped and removed, so the next lap starts clean.
 #
-# Bounds (derived from the laps' own headers): MODE=abort ends after the prep (120), the
-# follower and load starts (30 + 2 x 20 + 2 x 30), the warm-up (WARM_S, 10) and the exit's
-# lap_load_end (60) and follower stop (2 x 15): 340 for noino; fledger's keys read and two
-# 30 s follower starts make it 370.  MODE=full: the lane bounds of each lap at its defaults
-# (noino 591, the fenced reason arm 260) plus the exit's 60: 651 and 320.  MODE=unreach (noino):
-# the abort's prep, follower, setup, load starts and warm-up (120 + 30 + 2 x 20 + 2 x 30 + 10),
-# the block's start 15 + 2, the exit's lap_load_end against an S that does not answer (60) and
-# its wait for the load's deadline (372 + 5 from the load's start), the followers' stop 2 x 15:
-# 750.  INNER_BOUND overrides.  Then (unreach) the wait for S to answer again, 120; the settle
-# 10, the reads 20 a node, the cleanup 60 a node; a caller bounds the lap at INNER_BOUND + 10 +
-# 80 x nodes, + 120 for unreach.
+# Bounds (derived from the laps' own headers): MODE=abort ends after the prep (the noino lap
+# grades its prep by run.sh's own prep_cluster budget, 300, since its 120 s outer bound went:
+# D-NOINO-LAP-OUTER-PREP-BOUND-COUNTS-LOCK-WAITS-AND-CONTENTION), the follower and load starts
+# (30 + 2 x 20 + 2 x 30), the warm-up (WARM_S, 10) and the exit's lap_load_end (60) and
+# follower stop (2 x 15): 520 for noino; fledger (prep 120) with its keys read and two 30 s
+# follower starts makes 370.  MODE=full: the lane bounds of each lap at its defaults (noino
+# 591 less its old 120 s prep bound plus 300 = 771, the fenced reason arm 260) plus the exit's
+# 60: 831 and 320.  MODE=unreach (noino): the abort's prep, follower, setup, load starts and
+# warm-up (300 + 30 + 2 x 20 + 2 x 30 + 10), the block's start 15 + 2, the exit's lap_load_end
+# against an S that does not answer (60) and its wait for the load's deadline (372 + 5 from the
+# load's start), the followers' stop 2 x 15: 930.  INNER_BOUND overrides.  Then (unreach) the
+# wait for S to answer again, 120; the settle 10, the reads 20 a node, the cleanup 60 a node; a
+# caller bounds the lap at INNER_BOUND + 10 + 80 x nodes, + 120 for unreach.
 #
 # Usage: tests/lap_load_end_lap.sh <label>
 # Env:   MXFS_NODE_LIST, MXFS_CONFIG, MXFS_GROUP (passed to the lap), LAP (noino), MODE (abort),
@@ -58,16 +60,16 @@ LAP=${LAP:-noino}
 MODE=${MODE:-abort}
 SETTLE_S=${SETTLE_S:-10}
 case $LAP:$MODE in
-    noino:abort) SCRIPT=noino_fence_efd_hold_lap.sh; LD=/run/noinoefd_$LABEL; DEFB=340 ;;
-    noino:full) SCRIPT=noino_fence_efd_hold_lap.sh; LD=/run/noinoefd_$LABEL; DEFB=651 ;;
-    noino:unreach) SCRIPT=noino_fence_efd_hold_lap.sh; LD=/run/noinoefd_$LABEL; DEFB=750 ;;
+    noino:abort) SCRIPT=noino_fence_efd_hold_lap.sh; LD=/run/noinoefd_$LABEL; DEFB=520 ;;
+    noino:full) SCRIPT=noino_fence_efd_hold_lap.sh; LD=/run/noinoefd_$LABEL; DEFB=831 ;;
+    noino:unreach) SCRIPT=noino_fence_efd_hold_lap.sh; LD=/run/noinoefd_$LABEL; DEFB=930 ;;
     fledger:abort) SCRIPT=fenced_ledger_rig_lap.sh; LD=/run/fledger_$LABEL; DEFB=370 ;;
     fledger:full) SCRIPT=fenced_ledger_rig_lap.sh; LD=/run/fledger_$LABEL; DEFB=320 ;;
-    *) echo "LAP must be noino or fledger, MODE abort or full"; exit 2 ;;
+    *) echo "LAP must be noino or fledger, MODE abort or full (or unreach for noino)"; exit 2 ;;
 esac
 INNER_BOUND=${INNER_BOUND:-$DEFB}
 IFS=, read -r -a NODES <<< "${MXFS_NODE_LIST:?MXFS_NODE_LIST}"
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_lapload_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_lapload_$LABEL
 mkdir -p "$OUT"
 echo "LAP lap_load_end start $(date -u +%FT%TZ) label=$LABEL lap=$LAP mode=$MODE nodes=$MXFS_NODE_LIST ld=$LD inner_bound=${INNER_BOUND}s LAP_LOAD_STOP=${LAP_LOAD_STOP:-(unset)} LAP_LOAD_CLEAN=${LAP_LOAD_CLEAN:-(unset)} out=$OUT"
 

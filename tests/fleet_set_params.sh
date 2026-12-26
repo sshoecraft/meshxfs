@@ -14,7 +14,7 @@
 #
 # Example (the enforcement-armed board, sess404):
 #   tests/fleet_set_params.sh "target_cache_protected=1 foreign_replay_token_enforce=1" 32 \
-#       tests/evidence/<dir>/knobs.txt
+#       /mxfs/evidence/<dir>/knobs.txt
 #
 # Order matters: foreign_replay_token_enforce's setter fails closed (EINVAL)
 # unless its F2 prerequisite target_cache_protected=1 (or fua_disable=0) is

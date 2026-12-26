@@ -3,7 +3,7 @@
 # docs/log-levels.md gives the rule these decisions apply.
 #
 # Measured on 0.89.89 (527AE4F8): a whole 2-node TCP suite run, and a
-# 5-test workload with probes off (tests/evidence/quietlog3_0.89.89_*).
+# 5-test workload with probes off (/mxfs/evidence/quietlog3_0.89.89_*).
 
 # --- routine, per operation --------------------------------------------------
 # 5,768 lines in one suite run; every retarget onto a purged incarnation

@@ -1,0 +1,5 @@
+# build F6DB8C864811D09DAE5AF9C: the 2-node CAW suite ALONE, after lane D. In the parallel run its alloc_witness ran out of
+# its budget while the TCP suite's sustained_io saturated the shared pool disk, and the cascade (dirty departure, no remount)
+# took the rest of the board. Bound: serialD worst ~4000 s.
+scripts/lane_after.sh serialDb5 13 4000
+./run.sh 2/disk/caw/direct --group g2c

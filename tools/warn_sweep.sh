@@ -28,7 +28,7 @@
 #
 # Usage:
 #   tools/warn_sweep.sh [outfile]          all 129 objects, default
-#                                          tests/evidence/warnsweep_<utc>.log
+#                                          /mxfs/evidence/warnsweep_<utc>.log
 #   WARN_FLAGS="-Wtype-limits" tools/warn_sweep.sh   narrow the sweep
 #   WARN_JOBS=8 tools/warn_sweep.sh                  parallelism (default: nproc)
 #
@@ -39,7 +39,7 @@ set -u
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 KDIR=/lib/modules/$(uname -r)/build
-OUT=${1:-$ROOT/tests/evidence/warnsweep_$(date -u +%Y%m%dT%H%M%SZ).log}
+OUT=${1:-/mxfs/evidence/warnsweep_$(date -u +%Y%m%dT%H%M%SZ).log}
 FLAGS=${WARN_FLAGS:--Wtype-limits -Wunused-function -Wunused-variable -Wunused-but-set-variable}
 JOBS=${WARN_JOBS:-$(nproc)}
 
@@ -94,6 +94,11 @@ sweep_one() {
     # against /dev/null — objtool exits 129 on it, which would make every
     # object's replay look like a failure.  Keep the compile and drop the rest.
     line=${line%%;*}
+    # Only a compile is replayed.  mxfs.o's recorded command is the `ld -r`
+    # that links the module's objects: it compiles nothing, and ld refuses the
+    # warning flags ("unrecognized option '-Wall'"), so every full sweep
+    # counted one failed replay that was no compile error at all.
+    case " $line " in *" -c "*) ;; *) return 0 ;; esac
     # drop the -Wp,-MMD,<file> argument wherever it sits
     line=$(printf '%s\n' "$line" | sed 's#-Wp,-MMD,[^ ]* ##')
     # send the object to /dev/null

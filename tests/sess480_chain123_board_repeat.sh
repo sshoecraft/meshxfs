@@ -30,8 +30,8 @@
 set -u
 cd /src/mxfs || exit 1
 LABEL=${1:-s480g}
-GATE=${GATE:-tests/evidence/sess480_chain122_sequencer_s480f.log}
-LOG=tests/evidence/sess480_chain123_board_repeat_$LABEL.log
+GATE=${GATE:-/mxfs/evidence/sess480_chain122_sequencer_s480f.log}
+LOG=/mxfs/evidence/sess480_chain123_board_repeat_$LABEL.log
 PROD_KO=${PROD_KO:?PROD_KO required}
 PROD_SV=${PROD_SV:?PROD_SV required}
 BOARD_BUDGET=${BOARD_BUDGET:-1470}

@@ -70,7 +70,7 @@ A=${MXFS_NODE_LIST%%,*}
 MNT=/mnt/shared
 MB=${MB:-64}
 SMB=${SMB:-256}
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_iomapreval_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_iomapreval_$LABEL
 mkdir -p "$OUT"
 fails=0
 . "$(dirname "$0")/lib/rig.sh"

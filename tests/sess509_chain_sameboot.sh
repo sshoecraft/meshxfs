@@ -22,7 +22,7 @@ export MXFS_NODE_LIST=${MXFS_NODE_LIST:-test1,test2}
 # mxfs_dev_resolve (tests/lib/rig.sh) ABORTs on anything else, never defaults
 . "$(dirname "$0")/lib/rig.sh"
 mxfs_dev_resolve "${MXFS_NODE_LIST%%,*}"; export MXFS_DEV=$MXFS_DEV_RESOLVED
-LOG=tests/evidence/sess509_chain_sameboot_${LABEL}.log
+LOG=/mxfs/evidence/sess509_chain_sameboot_${LABEL}.log
 : > "$LOG"
 say() { echo "$*" | tee -a "$LOG"; }
 want() { case ",$STEPS," in *",$1,"*) return 0;; *) return 1;; esac; }

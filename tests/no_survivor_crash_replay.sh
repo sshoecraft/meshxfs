@@ -56,7 +56,7 @@ mxfs_dev_resolve "$RM"; DEV=$MXFS_DEV_RESOLVED
 IMG=$(tools/mxfs_host_image.sh) || { echo "$IMG"; exit 2; }
 P=/sys/module/mxfs/parameters
 RECOV_WAIT=420
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_nosurv
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_nosurv
 mkdir -p "$OUT"
 TREE_SV=$(modinfo mxfs.ko 2>/dev/null | awk '/srcversion/{print $2}')
 KO_MD5=$(md5sum mxfs.ko | awk '{print $1}')
@@ -119,7 +119,7 @@ TM=$(date +%s)
 # BOOTSTRAP inside its mount (scan 64 s + claim + seal + 32 fences + K own-log
 # replay + 31 foreign replays): measured 203 s on 0.53.0 (chain 43), 545 s on
 # 0.51.0.  The original 120 s ssh bound killed the session mid-mount (lap 1,
-# tests/evidence/20260829T115402Z_nosurv).  The mount now runs detached and is
+# /mxfs/evidence/20260829T115402Z_nosurv).  The mount now runs detached and is
 # polled to MOUNT_BOUND (derived: 203 s measured + 60 s slack = 270; bootstrap
 # harness bound 540 kept as the hard ceiling).
 MOUNT_BOUND=${MOUNT_BOUND:-540}

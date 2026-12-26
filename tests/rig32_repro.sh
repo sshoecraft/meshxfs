@@ -27,7 +27,7 @@
 # and /root/drc_failrounds.txt. A run that passes keeps nothing but its line.
 #
 # Usage: tests/rig32_repro.sh <label> <configuration> <row> <runs>
-# Output: tests/evidence/<stamp>_rig32_<label>/ with one line per run in runs.txt:
+# Output: /mxfs/evidence/<stamp>_rig32_<label>/ with one line per run in runs.txt:
 #   RUN <i> rc=<rc> secs=<s>
 # and a last line on stdout: RESULT: <k> of <n> runs did not pass.
 # Bounds: each run is bounded by run.sh; each node's collection by 60 s, all
@@ -38,12 +38,12 @@ CONFIG=${2:?configuration}
 ROW=${3:?row}
 RUNS=${4:?runs}
 cd "$(dirname "$0")" || exit 2
-# the tree root holds run.sh and tests/lib/rig.sh both: the drafts tree holds a run.sh of its own
+# the tree root is the directory above this lap that holds run.sh and tests/lib/rig.sh
 while { [ ! -f run.sh ] || [ ! -f tests/lib/rig.sh ]; } && [ "$(pwd)" != / ]; do cd ..; done
 [ -f run.sh ] || { echo "ABORT: no tree root above $0"; exit 2; }
 NODES=${CONFIG%%/*}
 case $NODES in ''|*[!0-9]*) echo "ABORT: no node count in $CONFIG"; exit 2 ;; esac
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_rig32_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_rig32_$LABEL
 mkdir -p "$OUT" || exit 2
 echo "=== rig32_repro label=$LABEL config=$CONFIG row=$ROW runs=$RUNS nodes=test1..test$NODES out=$OUT"
 

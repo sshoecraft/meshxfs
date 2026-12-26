@@ -30,7 +30,10 @@
 #                 tauth_group_commit; tauth_depart_budget_ms A/Bs how long
 #                 a departure hands pages before leaving the rest to the
 #                 survivor's takeover; drbd_span_waves A/Bs the DRBD swap's
-#                 waves)
+#                 waves); KNOB=none writes no parameter at all, so with
+#                 PARAMS empty a lap runs the module exactly as loaded, on its
+#                 compiled defaults (the configuration a release ships): ARMS
+#                 then only names and counts the laps (e.g. ARMS=defaults)
 #   ARMS          "<KNOB value>..." (default "0 1")
 #   LAPS          (default 2)
 #   UMOUNT_BUDGET seconds for the unmount (default 170: the boot program's own
@@ -52,7 +55,7 @@
 # when the departure left pages but the survivor logged no P-TAUTH-TAKEOVER,
 # and on any lock request the survivor gave up on (an error to a file
 # operation).
-# Evidence: tests/evidence/pve_depart_wall/<UTC stamp>/
+# Evidence: /mxfs/evidence/pve_depart_wall/<UTC stamp>/
 set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 SSHP="$REPO/tools/mxfs_sshpass.sh"
@@ -65,6 +68,11 @@ else
 fi
 KNOB=${KNOB:-tauth_group_commit}
 ARMS=${ARMS:-0 1}
+# PARAMS=name=value[,...]: integer module parameters held the same in every
+# arm, written on both hosts with each lap's KNOB and read back (a module
+# reload by an earlier step would otherwise leave them at their defaults)
+PARAMS=${PARAMS:-}
+case $PARAMS in *[!A-Za-z0-9_=,]*) echo "pve_depart_wall: PARAMS=[$PARAMS]: name=value[,name=value...] with integer values"; exit 2 ;; esac
 LAPS=${LAPS:-2}
 case "${DEPART:-0}" in
     0) DEPART_FIRST=$P0 ;;
@@ -77,7 +85,7 @@ MOUNT_BUDGET=${MOUNT_BUDGET:-300}
 SURVIVOR_WAIT=${SURVIVOR_WAIT:-120}
 MNT=/mnt/shared
 P=/sys/module/mxfs/parameters
-EVID="$REPO/tests/evidence/pve_depart_wall/$(date -u +%Y%m%dT%H%M%SZ)"
+EVID="/mxfs/evidence/pve_depart_wall/$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$EVID" || exit 2
 bad=0
 
@@ -90,7 +98,8 @@ whole() {  # <host>: mounted Primary/Primary Connected UpToDate/UpToDate
     on "$1" "grep -q ' $MNT mxfs ' /proc/mounts && [ \"\$(drbdadm role mxfs)\" = Primary/Primary ] && [ \"\$(drbdadm cstate mxfs)\" = Connected ] && [ \"\$(drbdadm dstate mxfs)\" = UpToDate/UpToDate ] && echo WHOLE" 20 | grep -q WHOLE
 }
 
-orig=$(on "$P0" "cat $P/$KNOB" 20)
+orig=
+[ "$KNOB" = none ] || orig=$(on "$P0" "cat $P/$KNOB" 20)
 say "first departing host $DEPART_FIRST (alternate=$ALTERNATE) of $P0 $P1; $KNOB before: $orig; arms [$ARMS] x $LAPS laps"
 for h in "$P0" "$P1"; do
     whole "$h" || { say "FAIL: $h is not mounted Primary/Primary, Connected, UpToDate; not starting"; exit 1; }
@@ -106,8 +115,13 @@ for lap in $(seq 1 "$LAPS"); do
     for arm in $arms_now; do
         tag="lap$lap-$KNOB$arm-$dep"
         for h in "$P0" "$P1"; do
-            on "$h" "echo $arm > $P/$KNOB" 20 >/dev/null
+            [ "$KNOB" = none ] || on "$h" "echo $arm > $P/$KNOB" 20 >/dev/null
+            for kv in ${PARAMS//,/ }; do
+                got=$(on "$h" "echo ${kv#*=} > $P/${kv%%=*} && cat $P/${kv%%=*}" 20)
+                [ "$got" = "${kv#*=}" ] || { say "$tag: PARAMS ${kv%%=*}=${kv#*=} on $h read back [$got]"; bad=1; }
+            done
         done
+        [ -n "$PARAMS" ] && say "$tag params=[${PARAMS//,/ }] $KNOB=$arm on both hosts"
         [ "$dep" = "$P0" ] && sur=$P1 || sur=$P0
         # the dlm probes print through one format; the DRBD swap's lock
         # statistics are a pr_debug of their own.  On both hosts: the
@@ -225,9 +239,11 @@ for lap in $(seq 1 "$LAPS"); do
         [ "$ALTERNATE" = 1 ] && { [ "$dep" = "$P0" ] && dep=$P1 || dep=$P0; }
     done
 done
-for h in "$P0" "$P1"; do
-    on "$h" "echo ${orig:-0} > $P/$KNOB" 20 >/dev/null
-done
-say "$KNOB restored to ${orig:-0}"
+if [ "$KNOB" != none ]; then
+    for h in "$P0" "$P1"; do
+        on "$h" "echo ${orig:-0} > $P/$KNOB" 20 >/dev/null
+    done
+    say "$KNOB restored to ${orig:-0}"
+fi
 [ "$bad" = 0 ] && say "RESULT: PASS" || say "RESULT: FAIL"
 exit "$bad"

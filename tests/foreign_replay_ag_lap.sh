@@ -58,6 +58,33 @@
 # ABORT: the instrument measured nothing.  FRAG_GRANT_TRACE=0 times nothing but
 # the truncates, as before.
 #
+# WHICH COMPARISON COMPARES.  In 23 exposed laps over both lock managers every
+# comparison grant was also held to the ladder entry, which shows the replayed
+# AG excluded but not by what: the victim's own frozen grant or slot bit holds
+# back exactly the AGs it held at death, and a hold of every grant would look
+# the same if each comparison AG was one the victim held too.  The survivor
+# that writes the fence-time manifest prints the AGs the victim held at death
+# (P-RMAN-AGS ag_mask=, ag_hi= for AG 64 and up), and each comparison grant is
+# printed with 'held by the victim at death: yes|no'.  A grant of an AG it did
+# not hold, held back to the entry, is a hold of more than the victim's grants;
+# one granted before the entry is the per-AG exclusion shown.
+#
+# AN AG THE VICTIM NEVER HELD (FRA_CMP=1, the default).  The six laps of
+# lapq_fra3 printed the manifest, and every comparison grant in them was in an
+# AG the victim held at death, so none decided anything: the comparisons were
+# the files' spill into the next AG, still the victim's.  So the comparison is
+# staged: survivors 2 and 3 (the creators) each allocate NC files of their own
+# in a directory of their own, so in AGs of their own by the per-node allocation
+# affinity, and each truncates the other's after its OWN declaration of the
+# death (its 'heartbeat expired after' line), so the grant it needs, a fresh
+# grant of a live peer's AG, is asked inside the window between the declaration
+# and the ladder entry, the window the per-holder gate (recovery_blocked_cb,
+# dlm/dlm.c, asked of the holder or master node, not cluster-wide) and a hold
+# of every grant would tell apart.  Granted before the ladder entry: the
+# per-AG exclusion shown; held back to it: a hold of more than the victim's
+# grants (on the TCP lock manager also an AG whose lock master was the victim;
+# CAW has no master, so its laps decide).  FRA_CMP=0 stages none, as before.
+#
 # Times across nodes: each node's kernel time is turned into its wall clock
 # from /proc/uptime and date read together, and every node's wall clock into
 # this host's with tests/lib/rig.sh clock_measure (ssh round trip, best of 3).
@@ -73,19 +100,23 @@
 # line when the truncates return before it (4b, at most 53 s from the kill) =
 # about 1343 s, plus the survivors' kernel-log followers (FRAG_KEEP_KMSG): each
 # started and its mark seen within 30 s, the three copied at once within 60 s and
-# stopped within 15 s each, 3 x 30 + 60 + 3 x 15 = 195 s, about 1538 s.  The
-# measured lap is 155 s, inside a batch's 420 s bound with or without them.
+# stopped within 15 s each, 3 x 30 + 60 + 3 x 15 = 195 s, about 1538 s, plus the
+# four nodes' power-up before the prep (step 0), bound 102 s, about 1640 s, plus
+# the comparison (FRA_CMP): the two creators' files at once, 30 s, and their
+# extents at once, 60 s, about 1730 s; the comparison truncates run inside the
+# truncates' 120 s (each waits at most CMP_DECL_S, 60 s, for its declaration).
+# The measured lap is 155 s, inside a batch's 420 s bound with or without them.
 #
 # Usage: tests/foreign_replay_ag_lap.sh <label>
 # Env:   MXFS_NODE_LIST (four nodes, the last the victim), MXFS_CONFIG
-#        (4/disk/caw/direct), MXFS_GROUP, NF (48), NF_MB (4), ERR_MS (50)
+#        (4/disk/caw/direct), MXFS_GROUP, NF (48), NF_MB (4), ERR_MS (50),
+#        FRA_CMP (1), NC (6 comparison files per creator), CMP_DECL_S (60)
 # Leaves V booted and unformed into the cluster, the survivors unmounted: the
 # next lap's prep forms the group again.
 # Exit 0 PASS, 1 FAIL, 2 ABORT, 3 VACUOUS.
 set -u
 LABEL=${1:?label}
-# the tree root holds run.sh and tools/mxfs_lab.sh both, found from the unresolved path: a draft
-# of this lap under tests/evidence, a symbolic link out of the tree, still finds its tree
+# the tree root is the directory above this lap that holds run.sh and tools/mxfs_lab.sh
 HERE="$(cd "$(dirname "$0")" && while { [ ! -f run.sh ] || [ ! -f tools/mxfs_lab.sh ]; } && [ "$(pwd)" != / ]; do cd ..; done; pwd)"
 [ -f "$HERE/tools/mxfs_lab.sh" ] || { echo "ABORT: no tree root above $0"; exit 2; }
 cd "$HERE" || exit 2
@@ -100,7 +131,7 @@ NF_MB=${NF_MB:-4}
 ERR_MS=${ERR_MS:-50}
 MNT=/mnt/shared
 D=$MNT/.fragag_$LABEL
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_fragag_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_fragag_$LABEL
 mkdir -p "$OUT"
 fails=0
 . "$HERE/tests/lib/rig.sh"
@@ -137,12 +168,49 @@ trace_off() {
 }
 abort() { follow_stop; trace_off; echo "ABORT: $2"; echo "RESULT: ABORT label=$LABEL stage=$1 evidence=$OUT"; exit 2; }
 
+# ---- 0. the four nodes are up before the bounded prep: the prep's 150 s is from
+# preps on nodes already up, and run.sh powers off nodes up inside it (14-77 s
+# measured on 2026-11-04; D-LAP-PREP-BOUNDS-OMIT-THEIR-NODES-POWER-UP), so the lap
+# powers them up first under a bound of its own, 102 s (twice the 51 s worst group
+# power-up of the 2026-10-24 lanes, as tests/live_holder_shard_lap.sh).
+# EXPOSED-OFF names the nodes that were off when the lap started.
+# FRA_POWER_FIRST=0 leaves the power-up to run.sh inside the prep's bound, as
+# before: the control.  The host power lock another lane's power-up holds is
+# waited out by lab_power.sh (at most its BOOT_S, 240 s) and recorded, and
+# lap_wait_bounded takes that wait out of the 102 s
+# (D-LAB-POWER-HOST-LOCK-WAIT-COUNTED-AGAINST-LAP-POWER-UP-BOUNDS).
+off=""
+for n in "${ALL[@]}"; do
+    st=$(timeout 15 virsh -c qemu:///system domstate "$n" 2>/dev/null | head -1)
+    [ "$st" = running ] || off="$off $n"
+done
+[ -n "$off" ] && echo "EXPOSED-OFF: members powered off at the lap's start:$off"
+if [ "${FRA_POWER_FIRST:-1}" != 0 ]; then
+    . tests/lib/lap_wait_bound.sh
+    lap_wait_bounded 102 $((102 + 240)) "$OUT/power_up.waits" scripts/lab_power.sh up "${ALL[@]}" < /dev/null > "$OUT/power_up.log" 2>&1
+    urc=$?
+    echo "STAGE power-up rc=$urc wall=$(el)s waited=$(lap_wait_total "$OUT/power_up.waits")s $(tail -1 "$OUT/power_up.log" | cut -c1-140)"
+    [ $urc = 0 ] || abort power-up "power-up of ${ALL[*]} rc=$urc ($OUT/power_up.log)"
+fi
+
 # ---- 1. the group, the device, each node's slot
 GROUPARG=()
 [ -n "${MXFS_GROUP:-}" ] && GROUPARG=(--group "$MXFS_GROUP")
-MXFS_FORCE_PREP=1 python3 tools/lap_bounded.py 150 -- ./run.sh "$MXFS_CONFIG" "${GROUPARG[@]}" prep_cluster > "$OUT/prep.log" 2>&1
+MXFS_FORCE_PREP=1 timeout -k 10 150 ./run.sh "$MXFS_CONFIG" "${GROUPARG[@]}" prep_cluster > "$OUT/prep.log" 2>&1
 prc=$?
 echo "STAGE prep rc=$prc wall=$(el)s  $(grep -am1 'prep OK\|FAIL' "$OUT/prep.log" | cut -c1-140)"
+# FRA_PREP_ONLY=1 grades that first prep alone and ends there, for the A/B of
+# D-LAP-PREP-BOUNDS-OMIT-THEIR-NODES-POWER-UP (FRA_POWER_FIRST=0 the control):
+# EXPOSED-OFF above is the exposure; 'LAP fra_prep PASS' when the prep returned 0
+# inside its 150 s, 'LAP fra_prep FAIL' when it did not (rc 124: it overran).
+if [ "${FRA_PREP_ONLY:-0}" = 1 ]; then
+    if [ "$prc" = 0 ]; then
+        echo "LAP fra_prep PASS: prep_cluster returned 0 inside its 150 s bound (lap wall $(el)s)"
+        exit 0
+    fi
+    echo "LAP fra_prep FAIL: prep_cluster rc=$prc inside its 150 s bound (124 = it overran; lap wall $(el)s)"
+    exit 1
+fi
 [ $prc = 0 ] || abort prep "prep_cluster rc=$prc"
 DEV=$(rs 15 "$V" "awk '\$2 == \"$MNT\" && \$3 == \"mxfs\" {print \$1}' /proc/mounts | head -1" 2>/dev/null | tr -d '\r\n')
 [ -n "$DEV" ] || abort device "$V has no mxfs mount at $MNT"
@@ -215,6 +283,45 @@ for j in 0 1 2; do
 done
 [ $fails = 0 ] || abort take "a survivor could not take its share"
 
+# ---- 2c. the comparison files (FRA_CMP, see the header): creator k (survivor k,
+# k = 1, 2) allocates NC files in $D/c<k>, in parallel; their AGs from FIEMAP as
+# V's; survivor 3-k truncates them after the kill
+NC=${NC:-6}
+CMP_DECL_S=${CMP_DECL_S:-60}
+declare -A CMPAG CMPAGS_OF
+if [ "${FRA_CMP:-1}" != 0 ]; then
+    for k in 1 2; do
+        n=${SURV[$k]}
+        ( measure "$n" 30 "$OUT/C${k}_files.txt" '^CFILES_END$' "$n's comparison files" \
+            "mkdir -p $D/c$k || exit 1; i=0; while [ \$i -lt $NC ]; do f=$D/c$k/c\$i; fallocate -l ${NF_MB}M \$f || break; echo CFILE \$i \$(stat -c %i \$f); i=\$((i+1)); done; sync -f $MNT; echo CFILES_END" ) > "$OUT/C${k}_files.out" 2>&1 &
+    done
+    wait
+    for k in 1 2; do
+        grep -aq '^ABORT' "$OUT/C${k}_files.out" && { cat "$OUT/C${k}_files.out"; abort cmpfiles "${SURV[$k]}'s comparison files were not captured"; }
+        [ "$(cnt "$OUT/C${k}_files.txt" '^CFILE ')" = "$NC" ] || abort cmpfiles "${SURV[$k]} made $(cnt "$OUT/C${k}_files.txt" '^CFILE ') of $NC comparison files"
+    done
+    for k in 1 2; do
+        n=${SURV[$k]}
+        ( measure "$n" 60 "$OUT/C${k}_extents.txt" '^CEXT_END$' "$n's comparison files' extents" \
+            "for i in \$(seq 0 $((NC - 1))); do filefrag -v $D/c$k/c\$i > /tmp/fragag_cext.txt 2>&1; echo CEXTRAW \$i \$(grep -c '^ *[0-9]*:' /tmp/fragag_cext.txt) \$(grep -m1 'blocks of' /tmp/fragag_cext.txt); echo CEXT \$i \$(awk -v off=$OFFB -v agb=$AGBLOCKS '\$1 ~ /^[0-9]+:\$/ {p=\$4; sub(/\\.\\.\$/, \"\", p); q=\$5; sub(/:\$/, \"\", q); print int((p - off) / agb); print int((q - off) / agb)}' /tmp/fragag_cext.txt | sort -un | tr '\n' ' '); done; echo CEXT_END" ) > "$OUT/C${k}_extents.out" 2>&1 &
+    done
+    wait
+    for k in 1 2; do
+        grep -aq '^ABORT' "$OUT/C${k}_extents.out" && { cat "$OUT/C${k}_extents.out"; abort cmpextents "${SURV[$k]}'s comparison extents were not captured"; }
+        grep -a '^CEXTRAW ' "$OUT/C${k}_extents.txt" | grep -av "blocks of $BSIZE bytes" | head -1 | grep -q . && \
+            abort cmpextents "filefrag reported comparison extents in other than $BSIZE-byte blocks ($OUT/C${k}_extents.txt)"
+        while read -r _ i ags; do CMPAG[$k:$i]=$ags; done < <(grep -a '^CEXT ' "$OUT/C${k}_extents.txt")
+        cnoext=0
+        for i in $(seq 0 $((NC - 1))); do
+            case "${CMPAG[$k:$i]:-}" in ''|*[!0-9\ ]*) cnoext=$((cnoext+1)) ;; esac
+        done
+        [ "$cnoext" = 0 ] || abort cmpextents "$cnoext of ${SURV[$k]}'s $NC comparison files have no AG read ($OUT/C${k}_extents.txt)"
+        # the AGs survivor 3-k takes fresh grants of when it truncates creator k's files
+        CMPAGS_OF[${SURV[$((3 - k))]}]=$(for i in $(seq 0 $((NC - 1))); do echo "${CMPAG[$k:$i]}"; done | tr ' ' '\n' | grep -v '^$' | sort -un | tr '\n' ' ')
+        echo "STAGE comparison files of ${SURV[$k]} ($NC, $D/c$k): data extents in AGs [${CMPAGS_OF[${SURV[$((3 - k))]}]}], truncated by ${SURV[$((3 - k))]} after its declaration"
+    done
+fi
+
 # ---- 3. V's unsynced load, and V's death
 if [ "${FRAG_KEEP_KMSG:-1}" != 0 ]; then
     for n in "${SURV[@]}"; do
@@ -245,8 +352,15 @@ echo "STAGE $V destroyed at host ms $T_KILL (+$(el)s)"
 for j in 0 1 2; do
     n=${SURV[$j]}
     list=$(for i in $(seq 0 $((NF - 1))); do [ $((i % 3)) = $j ] && printf '%s ' "$i"; done)
+    # creator 3-j's comparison files, once this node has declared the death itself
+    # (CMPDECL <host ms> <polls>; polls = CMP_DECL_S x 5 means it never saw it)
+    cmpcmd=""
+    if [ "${FRA_CMP:-1}" != 0 ] && [ "$j" != 0 ]; then
+        k=$(( 3 - j ))
+        cmpcmd="( cw=0; until dmesg | sed -n '/$MARK/,\$p' | grep -aq 'heartbeat expired after'; do cw=\$((cw+1)); [ \$cw -ge $((CMP_DECL_S * 5)) ] && break; sleep 0.2; done; echo CMPDECL \$(date +%s%3N) \$cw; for i in \$(seq 0 $((NC - 1))); do ( t0=\$(date +%s%3N); truncate -s 0 $D/c$k/c\$i; rc=\$?; t1=\$(date +%s%3N); echo CMP $k \$i \$t0 \$t1 \$rc ) & done; wait ) & "
+    fi
     ( measure "$n" 120 "$OUT/${n}_trunc.txt" '^TRUNC_END$' "$n's truncates" \
-        "for i in $list; do ( t0=\$(date +%s%3N); truncate -s 0 $D/v/f\$i; rc=\$?; t1=\$(date +%s%3N); echo OP \$i \$t0 \$t1 \$rc ) & done; wait; echo TRUNC_END" ) > "$OUT/${n}_trunc.out" 2>&1 &
+        "for i in $list; do ( t0=\$(date +%s%3N); truncate -s 0 $D/v/f\$i; rc=\$?; t1=\$(date +%s%3N); echo OP \$i \$t0 \$t1 \$rc ) & done; ${cmpcmd}wait; echo TRUNC_END" ) > "$OUT/${n}_trunc.out" 2>&1 &
 done
 wait
 for n in "${SURV[@]}"; do
@@ -285,7 +399,7 @@ fi
 # ---- 5. each survivor's kernel log since the mark, on its own clock
 for n in "${SURV[@]}"; do
     measure "$n" 30 "$OUT/${n}_kmsg.txt" '^KMSG_END$' "$n's kernel log since the mark" \
-        "echo CLK \$(date +%s%3N) \$(cut -d' ' -f1 /proc/uptime); dmesg | sed -n '/$MARK/,\$p' | grep -a 'P163-RECOVERY-COMPLETE\|PROBE-A AG-META-WRITE-NOT-HELD\|PROBE-A-REPLAY\|P-AG-FRESH-GRANT\|heartbeat expired after\|no longer responding\|Filesystem has been shut down\|Corruption\|BUG:\|Oops' | cut -c1-500; echo KMSG_END"
+        "echo CLK \$(date +%s%3N) \$(cut -d' ' -f1 /proc/uptime); dmesg | sed -n '/$MARK/,\$p' | grep -a 'P163-RECOVERY-COMPLETE\|PROBE-A AG-META-WRITE-NOT-HELD\|PROBE-A-REPLAY\|P-AG-FRESH-GRANT\|P-RMAN-AGS \|heartbeat expired after\|no longer responding\|Filesystem has been shut down\|Corruption\|BUG:\|Oops' | cut -c1-500; echo KMSG_END"
 done
 trace_off
 if [ "${#FOLLOWING[@]}" -gt 0 ]; then
@@ -326,11 +440,30 @@ if [ -n "$R" ]; then
     done | sort -un | tr '\n' ' ')
     echo "STAGE AGs the replay wrote (PROBE-A on $R): [${REPLAY_AGS}]; its PROBE-A lines recov=1 $(cnt "$OUT/${R}_kmsg.txt" 'PROBE-A AG-META-WRITE-NOT-HELD.* recov=1') recov=0 $(cnt "$OUT/${R}_kmsg.txt" 'PROBE-A AG-META-WRITE-NOT-HELD.* recov=0') replay $(cnt "$OUT/${R}_kmsg.txt" 'PROBE-A-REPLAY')"
 fi
+# the AGs the victim held at death, from the fence-time manifest (P-RMAN-AGS, printed
+# by the survivor that wrote it, the replayer first); the comparison grants are classed by it
+HELD_AGS=""; HELD_HI=""; HELD_ON=""
+for n in ${R:+"$R"} "${SURV[@]}"; do
+    l=$(grep -a 'P-RMAN-AGS ' "$OUT/${n}_kmsg.txt" 2>/dev/null | tail -1)
+    [ -n "$l" ] || continue
+    m=$(grep -aoE 'ag_mask=0x[0-9a-f]+' <<<"$l" | cut -d= -f2)
+    HELD_HI=$(grep -aoE 'ag_hi=[0-9]+' <<<"$l" | cut -d= -f2)
+    HELD_AGS=$(python3 -c "m = int('${m:-0x0}', 16); print(' '.join(str(i) for i in range(64) if m >> i & 1))")
+    HELD_ON=$n
+    break
+done
+if [ -n "$HELD_ON" ]; then
+    echo "STAGE AGs the victim held at death (P-RMAN-AGS on $HELD_ON): [${HELD_AGS}] ag_hi=${HELD_HI:-?}"
+else
+    echo "STAGE AGs the victim held at death: no survivor printed P-RMAN-AGS (a build before the probe), comparisons unclassed"
+fi
 
 # ---- 5b. the grants (FRAG_GRANT_TRACE): each non-replayer's first fresh grant
 # of each AG after the kill, on its own clock, against the ladder entry
-declare -A GFIRST
-early_grant=0
+declare -A GFIRST GWAIT
+early_grant=0; cmp_held=0; cmp_free=0; cmp_free_late=0
+# the staged comparison (FRA_CMP): grants of the creators' AGs, the victim not holding them
+cmpc_free=0; cmpc_win=0; cmpc_late=0; cmpc_pre=0
 if [ -n "$R" ] && [ "${FRAG_GRANT_TRACE:-1}" != 0 ]; then
     for n in "${SURV[@]}"; do
         [ "$n" = "$R" ] && continue
@@ -341,7 +474,10 @@ if [ -n "$R" ] && [ "${FRAG_GRANT_TRACE:-1}" != 0 ]; then
             k=$(sed -n 's/^\[ *\([0-9.]*\)\].*/\1/p' <<<"$line"); t=$(kms "$n" "$k")
             [ "$t" -ge "$T_KILL" ] || continue
             a=$(grep -aoE ' ag=[0-9]+' <<<"$line" | head -1 | cut -d= -f2)
-            [ -n "$a" ] && [ -z "${GFIRST[$n:$a]:-}" ] && GFIRST[$n:$a]=$t
+            if [ -n "$a" ] && [ -z "${GFIRST[$n:$a]:-}" ]; then
+                GFIRST[$n:$a]=$t
+                GWAIT[$n:$a]=$(grep -aoE 'wait_ms=[0-9]+' <<<"$line" | head -1 | cut -d= -f2)
+            fi
         done < <(grep -a 'P-AG-FRESH-GRANT' "$OUT/${n}_kmsg.txt")
         for key in "${!GFIRST[@]}"; do
             [ "${key%%:*}" = "$n" ] || continue
@@ -351,10 +487,40 @@ if [ -n "$R" ] && [ "${FRAG_GRANT_TRACE:-1}" != 0 ]; then
                 echo "  GRANT $n AG$a (replayed): +$(( t - T_KILL )) ms after the kill, $(( t - T_ENTRY )) ms from the ladder entry"
                 [ "$t" -lt $(( T_ENTRY - ERR_MS )) ] && early_grant=$((early_grant+1)) ;;
             *)
-                echo "  GRANT $n AG$a (not replayed, comparison): +$(( t - T_KILL )) ms after the kill, $(( t - T_ENTRY )) ms from the ladder entry${decl:+, $(( t - decl )) ms after $n declared the death}" ;;
+                held=unknown
+                if [ -n "$HELD_ON" ]; then
+                    case " $HELD_AGS " in *" $a "*) held=yes ;; *) held=no ;; esac
+                    [ "$a" -ge 64 ] && held=unknown
+                fi
+                case $held in
+                yes) cmp_held=$((cmp_held+1)) ;;
+                no) cmp_free=$((cmp_free+1)); [ "$t" -ge $(( T_ENTRY - ERR_MS )) ] && cmp_free_late=$((cmp_free_late+1)) ;;
+                esac
+                staged=""
+                case " ${CMPAGS_OF[$n]:-} " in
+                *" $a "*)
+                    staged=", staged comparison"
+                    if [ "$held" = no ]; then
+                        cmpc_free=$((cmpc_free+1))
+                        if [ "$t" -ge $(( T_ENTRY - ERR_MS )) ]; then cmpc_late=$((cmpc_late+1))
+                        elif [ -n "$decl" ] && [ "$t" -ge "$decl" ]; then cmpc_win=$((cmpc_win+1))
+                        else cmpc_pre=$((cmpc_pre+1)); fi
+                    fi ;;
+                esac
+                echo "  GRANT $n AG$a (not replayed, comparison, held by the victim at death: $held$staged): +$(( t - T_KILL )) ms after the kill, $(( t - T_ENTRY )) ms from the ladder entry${decl:+, $(( t - decl )) ms after $n declared the death}, wait_ms=${GWAIT[$n:$a]:-?}" ;;
             esac
         done
     done
+    echo "STAGE comparison grants: in AGs the victim held at death $cmp_held; in AGs it did not hold $cmp_free, of them held back to the ladder entry $cmp_free_late"
+    if [ "${FRA_CMP:-1}" != 0 ]; then
+        # the item-(b) reading: a grant inside [own declaration, ladder entry) of an AG
+        # the victim did not hold is the per-AG exclusion; all of them at or after the
+        # entry is a hold of more than the victim's grants
+        if [ "$cmpc_win" -gt 0 ]; then dec="PER-AG: $cmpc_win grant(s) of a live peer's AG between the declaration and the ladder entry"
+        elif [ "$cmpc_late" -gt 0 ]; then dec="HELD: every staged comparison grant ($cmpc_late) waited to the ladder entry"
+        else dec="UNDECIDED: no staged comparison grant inside or after the window"; fi
+        echo "STAGE staged comparison: grants of the creators' AGs the victim did not hold $cmpc_free (before the declaration $cmpc_pre, between it and the ladder entry $cmpc_win, at or after the entry $cmpc_late): $dec"
+    fi
 fi
 
 # ---- 6. the verdict
@@ -388,6 +554,22 @@ for j in 0 1 2; do
 done
 echo "STAGE truncates: $tot of $NF, failed=$bad, in a replayed AG issued during the replay by a non-replayer: $exposed, completed before it ended: $early"
 echo "max_stall_ms=$maxms"
+ctot=0; cbad=0; cmaxms=0
+if [ "${FRA_CMP:-1}" != 0 ]; then
+    for j in 1 2; do
+        n=${SURV[$j]}
+        off=$(clock_off "$n")
+        read -r _ dms dpolls < <(grep -a '^CMPDECL ' "$OUT/${n}_trunc.txt" | head -1)
+        if [ -z "${dpolls:-}" ]; then echo "  CMP $n: no CMPDECL line"
+        elif [ "$dpolls" -ge $((CMP_DECL_S * 5)) ]; then echo "  CMP $n: never saw its own declaration in ${CMP_DECL_S} s; its comparison truncates ran after that wait"
+        else echo "  CMP $n: own declaration seen at host ms $(( dms - off )) (+$(( dms - off - T_KILL )) ms after the kill${T_ENTRY:+, $(( dms - off - T_ENTRY )) ms from the ladder entry}), $dpolls poll(s)"; fi
+        while read -r _ k i t0 t1 rc; do
+            ctot=$((ctot+1)); [ "$rc" = 0 ] || cbad=$((cbad+1))
+            [ $((t1 - t0)) -gt $cmaxms ] && cmaxms=$((t1 - t0))
+        done < <(grep -a '^CMP [0-9]' "$OUT/${n}_trunc.txt")
+    done
+    echo "STAGE comparison truncates: $ctot of $((2 * NC)), failed=$cbad, longest ${cmaxms} ms"
+fi
 [ "$nogrant" = 0 ] || abort grant-trace "$nogrant exposed truncate/AG pair(s) show no fresh grant of that AG after the kill on the truncating node: the grant trace measured nothing"
 if [ -n "$R" ] && [ "$exposed" = 0 ]; then
     echo "  no survivor other than the replayer changed an AG the replay was writing, so nothing here tests the exclusion"
@@ -399,6 +581,10 @@ else
 fi
 ck "every survivor truncate was captured" "$tot" "$NF"
 ck "every truncate returned 0" "$bad" 0
+if [ "${FRA_CMP:-1}" != 0 ]; then
+    ck "every comparison truncate was captured" "$ctot" "$((2 * NC))"
+    ck "every comparison truncate returned 0" "$cbad" 0
+fi
 ck "no live survivor changed a replayed AG before the replay ended" "$early" 0
 [ "${FRAG_GRANT_TRACE:-1}" != 0 ] && [ -n "$R" ] && \
     ck "no live survivor was granted a replayed AG before the replay ended (P-AG-FRESH-GRANT)" "$early_grant" 0

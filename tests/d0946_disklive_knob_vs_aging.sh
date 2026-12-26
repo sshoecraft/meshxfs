@@ -151,7 +151,7 @@ AGE_FILES=${MXFS_D0946_AGE_FILES:-600}
 # dead filesystem.
 AD=$MNT/d0946age_$LABEL.A
 BD=$MNT/d0946age_$LABEL.B
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0946disklive_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0946disklive_$LABEL
 mkdir -p "$OUT"
 filt() { grep -av '^Unauthorized\|^Warning:\|^If you\|^$'; }
 # rs: tests/lib/rig.sh (sourced above) provides the same helper; a local copy would shadow it

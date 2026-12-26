@@ -34,7 +34,7 @@
 #   MOUNT_BUDGET        seconds from the new boot to mounted (default 300: the
 #                       boot program's 180 s wait for the peer's recovery,
 #                       DRBD connect, mount)
-#   EVID                default tests/evidence/wedged_umount_reboot/<UTC stamp>-<DOM>
+#   EVID                default /mxfs/evidence/wedged_umount_reboot/<UTC stamp>-<DOM>
 set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 SSHP="$REPO/tools/mxfs_sshpass.sh"
@@ -44,7 +44,7 @@ DOM=${DOM:-pve9-1}
 STOP_BUDGET=${STOP_BUDGET:-180}
 BOOT_BUDGET=${BOOT_BUDGET:-600}
 MOUNT_BUDGET=${MOUNT_BUDGET:-300}
-EVID=${EVID:-$REPO/tests/evidence/wedged_umount_reboot/$(date -u +%Y%m%dT%H%M%SZ)-$DOM}
+EVID=${EVID:-/mxfs/evidence/wedged_umount_reboot/$(date -u +%Y%m%dT%H%M%SZ)-$DOM}
 mkdir -p "$EVID" || exit 1
 LOG=$EVID/poll.log
 T0=$(date +%s)

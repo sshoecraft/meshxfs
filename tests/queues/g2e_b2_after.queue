@@ -1,0 +1,19 @@
+# build 9CAF63701C3F50BBD7FB2CD on g2e, after lane g2eb2 (3 churn laps ~8.5 min each + the tree lap ~24 min,
+# bound 3 x 510 + 1420 = 2950 s): the chattr lap again (its EPERM check had read no stderr), then the
+# D-PR-SURRENDER integrity-half rows at 2/disk/caw/mpath (g2b could not assemble its multipath map).
+scripts/lane_after.sh g2eb2 7 2950
+export GROUP=g2e
+export CONFIG=2/net/mesh/direct4k
+tests/chattr_flags_lap.sh cf2
+export MXFS_TEST_ENV=PF_THAW_AFTER_RECOVERY=60
+./run.sh 2/disk/caw/mpath --group g2e prep_cluster
+./run.sh 2/disk/caw/mpath --group g2e path_fenced_return
+./run.sh 2/disk/caw/mpath --group g2e prep_cluster
+./run.sh 2/disk/caw/mpath --group g2e path_fenced_return
+./run.sh 2/disk/caw/mpath --group g2e prep_cluster
+./run.sh 2/disk/caw/mpath --group g2e path_fenced_return
+export MXFS_EXTRA_MODARGS=pr_surrender_resident=0
+./run.sh 2/disk/caw/mpath --group g2e prep_cluster
+./run.sh 2/disk/caw/mpath --group g2e path_fenced_return
+./run.sh 2/disk/caw/mpath --group g2e prep_cluster
+./run.sh 2/disk/caw/mpath --group g2e path_fenced_return

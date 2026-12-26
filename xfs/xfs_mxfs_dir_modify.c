@@ -290,7 +290,7 @@ mxfs_dlm_dir_modify_reload_prelock(struct xfs_inode *dp)
 	mp = dp->i_mount;
 	if (!mp || !mp->m_mxfs_dlm)
 		return;
-	if (mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm))
+	if (mxfs_v5_dlm_alone_skips(mp->m_mxfs_dlm, MXFS_SS_DIR_MODIFY_PRELOCK))
 		return;
 	if (!S_ISDIR(VFS_I(dp)->i_mode))
 		return;
@@ -1293,7 +1293,7 @@ mxfs_dlm_dir_modify_refresh(struct xfs_inode *dp)
 	mp = dp->i_mount;
 	if (!mp || !mp->m_mxfs_dlm)
 		return;
-	if (mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm))
+	if (mxfs_v5_dlm_alone_skips(mp->m_mxfs_dlm, MXFS_SS_DIR_MODIFY_REFRESH))
 		return;
 	if (!S_ISDIR(VFS_I(dp)->i_mode))
 		return;
@@ -1414,14 +1414,27 @@ mxfs_dlm_dir_modify_refresh(struct xfs_inode *dp)
 	 * overhead that perturbed the reuse race.  Computed BEFORE the evict
 	 * updates evicted_gen/incarn below.
 	 */
-	if (mxfs_dir_leaf_rebuild &&
-	    (new_incarn || dp->i_dlm_dir_gen != dp->i_dlm_dir_evicted_gen))
-		xfs_iflags_set(dp, MXFS_IF_DIR_LEAF_STALE);
+	/*
+	 * dir_force_evict_tenure: under the same settled EX grant as this
+	 * directory's last complete evict, no peer can have written it since,
+	 * so the evict (and the leaf-rebuild arm, which needs a moved gen or a
+	 * new incarnation and so could not fire here anyway) is skipped.  The
+	 * flush-epoch clock below still runs on every modify.
+	 */
+	if (mxfs_dir_evict_tenure_held(dp)) {
+		atomic_inc(&mxfs_dfet_skip_modify);
+	} else {
+		atomic_inc(&mxfs_dfet_evict_run);
+		if (mxfs_dir_leaf_rebuild &&
+		    (new_incarn || dp->i_dlm_dir_gen != dp->i_dlm_dir_evicted_gen))
+			xfs_iflags_set(dp, MXFS_IF_DIR_LEAF_STALE);
 
-	/* caller already holds ILOCK_EXCL — do NOT re-lock */
-	if (mxfs_dir_evict_data_blocks(dp, true)) {
-		dp->i_dlm_dir_evicted_gen = dp->i_dlm_dir_gen;
-		dp->i_dlm_dir_evicted_incarn = VFS_I(dp)->i_generation;
+		/* caller already holds ILOCK_EXCL — do NOT re-lock */
+		if (mxfs_dir_evict_data_blocks(dp, true)) {
+			dp->i_dlm_dir_evicted_gen = dp->i_dlm_dir_gen;
+			dp->i_dlm_dir_evicted_incarn = VFS_I(dp)->i_generation;
+			mxfs_dir_evict_tenure_record(dp);
+		}
 	}
 	/*
 	 * DIAGNOSTIC (dir_modify_target_flush): after evicting the cached
@@ -3898,9 +3911,165 @@ MODULE_PARM_DESC(dir_lookup_freshness_gate,
 module_param_named(epoch_stale_op_probe, mxfs_epoch_stale_op_probe, int, 0644);
 MODULE_PARM_DESC(epoch_stale_op_probe,
 	"log P194 when a dir op begins on an epoch-stale base; 1=on (measurement only)");
+
+/*
+ * A directory lookup or listing that runs while its directory carries i_dlm_stale under the
+ * lock reads a base this node itself knows may be older than a peer's last change: the reload
+ * the acquire owed it bailed (i_lock contended, or the caller already holds it shared), or
+ * never ran.  Such a lookup can resolve a name the peer has since removed, to whatever holds
+ * that inode number now (D-CMPBENCH-CAW-LIVE-READ-RETURNS-ANOTHER-FILES-BLOCKS-AFTER-PEER-
+ * UNLINK: a read through a removed name returned the peer's new file).  stale_dir_op_n
+ * counts every such operation; dbg_stale_dir_op_log=1 also names each one (P-STALE-DIR-OP).
+ * Measurement only: nothing here changes what the operation does.
+ */
+int mxfs_dbg_stale_dir_op_log;
+module_param_named(dbg_stale_dir_op_log, mxfs_dbg_stale_dir_op_log, int, 0644);
+MODULE_PARM_DESC(dbg_stale_dir_op_log,
+	"test only: log P-STALE-DIR-OP for every directory lookup and listing that runs on a directory this node knows is stale (i_dlm_stale under the lock); 2 = also FUA-read the directory's platter inode and compare its changecount and size with the in-core ones (plat=CURRENT|STALE|AHEAD|DIFFERS, first 4000); 0=off");
+static atomic_t mxfs_stale_dir_op_n = ATOMIC_INIT(0);
+module_param_named(stale_dir_op_n, mxfs_stale_dir_op_n.counter, int, 0444);
+MODULE_PARM_DESC(stale_dir_op_n,
+	"directory lookups and listings that ran on a directory this node knew was stale, since load");
+
+void mxfs_note_stale_dir_op(struct xfs_inode *dp, const char *op,
+			    const unsigned char *name, int namelen, int rval,
+			    xfs_ino_t ino, uint8_t mode_snap, uint8_t state_snap,
+			    uint8_t src_snap);
+void
+mxfs_note_stale_dir_op(
+	struct xfs_inode	*dp,
+	const char		*op,
+	const unsigned char	*name,
+	int			namelen,
+	int			rval,
+	xfs_ino_t		ino,
+	uint8_t			mode_snap,
+	uint8_t			state_snap,
+	uint8_t			src_snap)
+{
+	int	n = atomic_inc_return(&mxfs_stale_dir_op_n);
+	char	adm[192];
+	char	plat[112];
+
+	if (!READ_ONCE(mxfs_dbg_stale_dir_op_log) || n > 20000)
+		return;
+	/* which admission arm let this task in, and what the directory
+	 * carried then (xfs/xfs_mxfs_dlm.c mxfs_stale_admit_note) */
+	mxfs_stale_admit_fmt(dp, adm, sizeof(adm));
+	/*
+	 * With 2, whether the base this operation read was really out of date:
+	 * the platter's changecount against the in-core one.  The stale mark
+	 * says only that this node may be behind; while this task's hold is
+	 * counted no peer can write the directory, so the comparison is stable.
+	 * STALE (platter ahead) is a peer change this node has not loaded;
+	 * AHEAD is this node's own change not yet on the platter.
+	 */
+	plat[0] = '\0';
+	if (READ_ONCE(mxfs_dbg_stale_dir_op_log) >= 2 && n <= 4000) {
+		uint64_t	psize = 0, pchg = 0;
+		uint64_t	cchg = inode_peek_iversion(VFS_I(dp));
+
+		if (mxfs_inode_disk_core(dp, &psize, &pchg))
+			scnprintf(plat, sizeof(plat), " plat=UNREAD");
+		else
+			scnprintf(plat, sizeof(plat),
+				  " plat=%s plat_chg=%llu core_chg=%llu plat_size=%lld",
+				  pchg > cchg ? "STALE" : pchg < cchg ? "AHEAD" :
+				  (long long)psize != (long long)dp->i_disk_size ?
+					"DIFFERS" : "CURRENT",
+				  (unsigned long long)pchg, (unsigned long long)cchg,
+				  (long long)psize);
+	}
+	pr_warn("mxfs: P-STALE-DIR-OP op=%s dp=%llu gen=%u name=%.*s rval=%d ino=%llu dlm_mode=%u state=%u stale_src=%u fmt=%d nx=%llu size=%lld dir_gen=%u loaded_gen=%u stale_after=%d owed=0x%x %s%s pid=%d comm=%s n=%d realns=%llu -- a directory operation ran on a base this node knows is stale\n",
+		op, (unsigned long long)dp->i_ino, VFS_I(dp)->i_generation,
+		name ? namelen : 1, name ? (const char *)name : "-", rval,
+		(unsigned long long)ino, mode_snap, state_snap, src_snap,
+		dp->i_df.if_format, (unsigned long long)dp->i_df.if_nextents,
+		(long long)dp->i_disk_size, dp->i_dlm_dir_gen,
+		dp->i_dlm_dir_loaded_gen, READ_ONCE(dp->i_dlm_stale) ? 1 : 0,
+		READ_ONCE(dp->i_mxfs_reload_owed), adm, plat,
+		current->pid, current->comm, n,
+		(unsigned long long)ktime_get_real_ns());
+}
+
+/*
+ * On the degraded multipath row of D-2NETMESH-MPATH-PATH-FENCE-DEGRADED-READBACK-OF-ACKED-FILES-
+ * FAILED-73C1E8 the readers of a directory held its i_lock shared for long stretches (10-14
+ * holders at once) while the directory's owed reload, which takes i_lock exclusively by trylock,
+ * could not land for 10 s.  dbg_dir_lookup_hold_ino and dbg_dir_lookup_hold_us reproduce those
+ * holds on any LUN: each lookup of the named directory sleeps that long between its search and
+ * its unlock, so a stream of lookups keeps the lock held the way slow directory reads did there.
+ * TEST ONLY, off by default; dbg_dir_lookup_hold_n counts the holds so a lap can prove it fired.
+ */
+unsigned long long mxfs_dbg_dir_lookup_hold_ino;
+module_param_named(dbg_dir_lookup_hold_ino, mxfs_dbg_dir_lookup_hold_ino, ullong, 0644);
+MODULE_PARM_DESC(dbg_dir_lookup_hold_ino,
+	"test only: the directory whose lookups hold its i_lock shared for dbg_dir_lookup_hold_us after the search (0=off)");
+int mxfs_dbg_dir_lookup_hold_us;
+module_param_named(dbg_dir_lookup_hold_us, mxfs_dbg_dir_lookup_hold_us, int, 0644);
+MODULE_PARM_DESC(dbg_dir_lookup_hold_us,
+	"test only: microseconds each lookup of dbg_dir_lookup_hold_ino holds the directory's i_lock after its search (0=off, at most 100000)");
+static atomic_t mxfs_dbg_dir_lookup_hold_n = ATOMIC_INIT(0);
+module_param_named(dbg_dir_lookup_hold_n, mxfs_dbg_dir_lookup_hold_n.counter, int, 0444);
+MODULE_PARM_DESC(dbg_dir_lookup_hold_n,
+	"lookups that held their directory's i_lock for dbg_dir_lookup_hold_us, since load");
+
+void mxfs_dbg_dir_lookup_hold(struct xfs_inode *dp);
+void
+mxfs_dbg_dir_lookup_hold(
+	struct xfs_inode	*dp)
+{
+	unsigned long long	ino = READ_ONCE(mxfs_dbg_dir_lookup_hold_ino);
+	int			us = READ_ONCE(mxfs_dbg_dir_lookup_hold_us);
+
+	if (likely(!ino) || dp->i_ino != ino || us <= 0)
+		return;
+	us = min(us, 100000);
+	atomic_inc(&mxfs_dbg_dir_lookup_hold_n);
+	usleep_range(us, us + us / 8 + 1);
+}
+
+/*
+ * With dbg_stale_dir_op_log=1, a successful remove names the entry it took out (P-DIR-REMOVE),
+ * on the wall clock: a peer's later lookup that resolves the same name (P-STALE-DIR-OP, or the
+ * reader's own report of what it read) can then be ordered against the removal across nodes,
+ * whose monotonic clocks differ.  Measurement only.
+ */
+void mxfs_note_dir_remove(struct xfs_inode *dp, const struct xfs_name *name,
+			  struct xfs_inode *ip);
+void
+mxfs_note_dir_remove(
+	struct xfs_inode	*dp,
+	const struct xfs_name	*name,
+	struct xfs_inode	*ip)
+{
+	static atomic_t	rn = ATOMIC_INIT(0);
+
+	if (!READ_ONCE(mxfs_dbg_stale_dir_op_log) ||
+	    atomic_inc_return(&rn) > 20000)
+		return;
+	pr_warn("mxfs: P-DIR-REMOVE dp=%llu name=%.*s ino=%llu gen=%u nlink_after=%u comm=%s realns=%llu\n",
+		(unsigned long long)dp->i_ino, name->len,
+		(const char *)name->name, (unsigned long long)ip->i_ino,
+		VFS_I(ip)->i_generation, VFS_I(ip)->i_nlink, current->comm,
+		(unsigned long long)ktime_get_real_ns());
+}
 module_param_named(ilock_map_recheck, mxfs_ilock_map_recheck_enabled, int, 0644);
 MODULE_PARM_DESC(ilock_map_recheck,
 	"re-test xfs_need_iread_extents after xfs_ilock and upgrade SHARED->EXCL if the DLM acquire hook reloaded the fork; 1=on");
+
+int mxfs_ilock_recheck_pr = 1;
+module_param_named(ilock_recheck_pr, mxfs_ilock_recheck_pr, int, 0644);
+MODULE_PARM_DESC(ilock_recheck_pr,
+	"that upgrade asks the cluster for a shared grant, which is all reading the map needs; 0 = an exclusive one (control)");
+atomic_t mxfs_ilock_recheck_n = ATOMIC_INIT(0);
+module_param_named(ilock_recheck_n, mxfs_ilock_recheck_n.counter, int, 0444);
+MODULE_PARM_DESC(ilock_recheck_n,
+	"SHARED->EXCL upgrades made because the acquire's own reload had unloaded the extent map");
+atomic_t mxfs_ilock_recheck_ex_n = ATOMIC_INIT(0);
+module_param_named(ilock_recheck_ex_n, mxfs_ilock_recheck_ex_n.counter, int, 0444);
+MODULE_PARM_DESC(ilock_recheck_ex_n,
+	"of those, the ones that asked the cluster for an exclusive grant");
 
 int mxfs_iread_pr = 1;
 module_param_named(iread_pr, mxfs_iread_pr, int, 0644);
@@ -3936,6 +4105,81 @@ int mxfs_dir_datascan_heal = 1;
 module_param_named(dir_datascan_heal, mxfs_dir_datascan_heal, int, 0644);
 MODULE_PARM_DESC(dir_datascan_heal,
 	"heal a leaf-hash hole by scanning the directory's data blocks on ENOENT (and expunge data-side on remove); 0=trust the index");
+
+/*
+ * (D-32CAWMPATH-CRASH-CONSISTENCY-FRESH-DIR-CREATES-OVERRAN-90S-BUDGET):
+ * skip the datascan heal while this node has held the directory's EX grant
+ * continuously since a scan found the hash index whole.
+ *
+ * Measured on 32/disk/caw/mpath (lapq_drc32g lap 3, kept kernlogs): every
+ * create in the fresh shared directory ran the scan from its existence lookup,
+ * re-reading all of the directory's data blocks from the LUN (14 blocks,
+ * ~3.5 ms at 1300 entries, growing with the directory), because the gen-gate
+ * key above holds i_dlm_dir_gen and i_dlm_dir_loaded_gen, and this node's OWN
+ * previous create in the same EX tenure moves both.  So the key never matched
+ * inside a create tenure and the heal ran on every create.
+ *
+ * A hole needs a peer's write.  While this node holds EX, no peer can modify
+ * the directory, and each modification this node makes puts the name into the
+ * data block and the hash index in the same transaction.  So once a scan under
+ * this EX tenure has found the index whole, a later hash miss in the SAME
+ * tenure (same i_dlm_epoch, not stale, same incarnation, EX still held) is a
+ * genuine miss.  i_dlm_epoch moves whenever this node loses the grant or it is
+ * marked stale, and a reload that adopts a different image resets the record,
+ * so each new tenure, and each adopted image, still gets one scan.  This is
+ * the argument dir_adopt_skip_held_ex already rests on for the adopt check's
+ * inode read.  PR lookups keep the gen-gate exactly as before.
+ *
+ * 0 = the gen-gate alone (the behaviour before this switch, the control arm),
+ * and the default: this changes cached-directory revalidation, so it stays off
+ * until a lap that sets it explicitly (lapq_fdc32a, with the coherency rows)
+ * has verified it.  Every build in between then runs the verified behaviour.
+ */
+int mxfs_dir_dscan_skip_held_ex = 0;
+EXPORT_SYMBOL(mxfs_dir_dscan_skip_held_ex);
+module_param_named(dir_dscan_skip_held_ex, mxfs_dir_dscan_skip_held_ex, int, 0644);
+MODULE_PARM_DESC(dir_dscan_skip_held_ex,
+		 "Skip the directory datascan heal on a hash-index miss while this "
+		 "node has held the directory's EX grant continuously since a scan "
+		 "found the index whole.  1=skip, 0=gen-gate only (default).");
+atomic64_t mxfs_dscan_skip_held_ex_n = ATOMIC64_INIT(0);
+atomic64_t mxfs_dscan_run_held_ex_n = ATOMIC64_INIT(0);
+EXPORT_SYMBOL(mxfs_dscan_skip_held_ex_n);
+EXPORT_SYMBOL(mxfs_dscan_run_held_ex_n);
+
+/* true when the scan may be skipped (see mxfs_dir_dscan_skip_held_ex) */
+bool
+mxfs_dir_dscan_held_ex_whole(struct xfs_inode *dp)
+{
+	bool held = dp->i_dlm_mode == MXFS_LOCK_EX && !dp->i_dlm_stale;
+
+	if (READ_ONCE(mxfs_dir_dscan_skip_held_ex) && held &&
+	    dp->i_dlm_dscan_ok_epoch != 0 &&
+	    dp->i_dlm_dscan_ok_epoch == dp->i_dlm_epoch &&
+	    dp->i_dlm_dscan_ok_incarn == VFS_I(dp)->i_generation) {
+		atomic64_inc(&mxfs_dscan_skip_held_ex_n);
+		mxfs_probe_ratelimited("mxfs: P-DSCAN-HELD-EX-SKIP ino=%llu epoch=%lu incarn=%u dir_gen=%u skips=%lld scans=%lld comm=%s -- dir EX held since a scan found the hash index whole; this miss is genuine, datascan skipped\n",
+			(unsigned long long)dp->i_ino, dp->i_dlm_epoch,
+			VFS_I(dp)->i_generation, dp->i_dlm_dir_gen,
+			(long long)atomic64_read(&mxfs_dscan_skip_held_ex_n),
+			(long long)atomic64_read(&mxfs_dscan_run_held_ex_n),
+			current->comm);
+		return true;
+	}
+	if (held)
+		atomic64_inc(&mxfs_dscan_run_held_ex_n);
+	return false;
+}
+
+/* a datascan found nothing the index missed: record the tenure it ran in */
+void
+mxfs_dir_dscan_note_whole(struct xfs_inode *dp)
+{
+	if (dp->i_dlm_mode == MXFS_LOCK_EX && !dp->i_dlm_stale) {
+		dp->i_dlm_dscan_ok_epoch = dp->i_dlm_epoch;
+		dp->i_dlm_dscan_ok_incarn = VFS_I(dp)->i_generation;
+	}
+}
 
 /*  (dlm_scaling 32/caw ROOT FIX): extend the private-EX
  * FUA-skip to a SHARED dir this node holds at >= PR (protected-read) whose
@@ -4070,6 +4314,27 @@ EXPORT_SYMBOL(mxfs_dialloc_validate_sole);
 int mxfs_dialloc_pubpend_refuse = 1;
 module_param_named(dialloc_pubpend_refuse, mxfs_dialloc_pubpend_refuse, int, 0644);
 EXPORT_SYMBOL(mxfs_dialloc_pubpend_refuse);
+/*
+ * What a restart storm of the two-phase allocator (more than 64 rejected
+ * candidates in one allocation, xfs_ialloc.c mxfs_dialloc_two_phase) means.
+ *   1 = only a fresh live-image verdict of this allocation makes the storm a
+ *       corruption verdict (-EUCLEAN).  Every other storm hands the AG back
+ *       as swept (-EAGAIN) and the sweep backs off and re-sweeps (default).
+ *       A storm needs no live image: phase 2 loses its validated inode to
+ *       this node's own concurrent creates in the AG (the AG grant keeps
+ *       peers out, not local tasks), and 16 creators on one node in one AG of
+ *       a 2-node mount lost one allocation's candidate 65 times in a row,
+ *       with no live image anywhere, and failed that create EUCLEAN on a
+ *       freshly formatted filesystem.
+ *   0 = the behaviour before: a storm that is not this node's unpublished
+ *       frees is reported as a live-image storm and fails the create
+ *       -EUCLEAN.  The A/B control arm only.
+ */
+int mxfs_dialloc_storm_live_only = 1;
+module_param_named(dialloc_storm_live_only, mxfs_dialloc_storm_live_only, int, 0644);
+MODULE_PARM_DESC(dialloc_storm_live_only,
+		 "allocation restart storms: 1=only a live-image verdict fails the create EUCLEAN, others back off (default); 0=every storm but unpublished frees fails EUCLEAN (A/B control)");
+EXPORT_SYMBOL(mxfs_dialloc_storm_live_only);
 MODULE_PARM_DESC(dbg_ialloc_dblcheck,
 	"diag: detect same-chunk inode double-alloc at the allocation site");
 

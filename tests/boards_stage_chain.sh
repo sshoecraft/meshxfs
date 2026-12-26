@@ -8,13 +8,14 @@
 # Usage: tests/boards_stage_chain.sh LABEL STAGE [STAGE ...]
 #   STAGE  a comma-separated list of <configuration>[:<row>,...]@<group>, e.g.
 #          "2/net/mesh/direct@g2,4/disk/caw/direct@g4b"; rows inside one board
-#          are separated with '+' here ("2/net/mesh/mpath:path_flap+chk_clean@g2")
+#          are separated with '+' here ("2/net/mesh/mpath:path_flap+chk_clean@g2");
+#          @pool takes the board's nodes from the VM pool (tests/board_4node_chain.sh)
 #
 # Before each stage every group it names is powered up (scripts/lab_power.sh);
 # then tests/board_4node_chain.sh <LABEL>s<i> runs the stage.  run.sh enforces
 # each row's own budget, so nothing here wraps a stage in a timeout.
 #
-# Output: tests/evidence/boards_stage_<LABEL>.out — each stage ends with
+# Output: /mxfs/evidence/boards_stage_<LABEL>.out — each stage ends with
 # "STAGE_RC <i> <rc>", then every board's non-PASS rows, and the last line is
 # BOARDS_STAGES_DONE.
 #
@@ -28,7 +29,7 @@ shift
 [ $# -ge 1 ] || { echo "no stage given" >&2; exit 2; }
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$HERE" || exit 1
-O="tests/evidence/boards_stage_$LABEL.out"
+O="/mxfs/evidence/boards_stage_$LABEL.out"
 cfgs=()
 i=0
 for stage in "$@"; do
@@ -37,7 +38,8 @@ for stage in "$@"; do
     for b in ${stage//,/ }; do
         b=${b//+/,}
         g=${b##*@}
-        boards+=("$b"); sets+=("group:$g")
+        # an @pool board's VMs are powered by the pool's own take (tests/lib/vmpool.sh)
+        boards+=("$b"); [ "$g" = pool ] || sets+=("group:$g")
         c=${b%%@*}; cfgs+=("${c%%:*}")
     done
     # WAIT_STAGE=<i> WAIT_LOGS="<board log> ...": before stage <i>, wait until
@@ -61,8 +63,10 @@ for stage in "$@"; do
     fi
     {
         echo "=== $(date -u +%FT%TZ) stage $i: ${boards[*]} ==="
-        scripts/lab_power.sh up "${sets[@]}"
-        echo "POWER_RC $i $?"
+        if [ "${#sets[@]}" -gt 0 ]; then
+            scripts/lab_power.sh up "${sets[@]}"
+            echo "POWER_RC $i $?"
+        fi
         tests/board_4node_chain.sh "${LABEL}s$i" "${boards[@]}"
         echo "STAGE_RC $i $?"
     } >> "$O" 2>&1

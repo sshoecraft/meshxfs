@@ -164,7 +164,7 @@ at each checkpoint.
 
 - **Lesson, filed after two prior sessions (18068c22, b9a80fb7) died on the server-side
   classifier reading raw kernel logs directly**: never load raw dmesg/hits files from
-  `tests/evidence/` into the main context — dispatch a log-sweeper subagent and ask for
+  `/mxfs/evidence/` into the main context — dispatch a log-sweeper subagent and ask for
   specific fields only. `docs/history/docs/history/docs/history/compiled-tcp-2node-departure-campaign-sess522-527.md`
 
 - **D-0919** filed and CLOSED F&V: two-phase dialloc AGI-release local-racer causes a

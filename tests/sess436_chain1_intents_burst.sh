@@ -9,7 +9,7 @@
 # NEVER `make modules` before this prints DONE.
 cd /src/mxfs || exit 1
 LABEL=${1:-s436a}
-LOG=tests/evidence/sess436_chain1_intents_burst_$LABEL.log
+LOG=/mxfs/evidence/sess436_chain1_intents_burst_$LABEL.log
 {
   echo "=== sess436 chain1 start $(date -u +%FT%TZ) sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') ==="
   timeout 180 tests/d_intents_undischarged_verify.sh "$LABEL" burst; echo "STAGE intents burst rc=$?"

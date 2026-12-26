@@ -659,10 +659,12 @@ xfs_reflink_cancel_cow_blocks(
 			xfs_refcount_free_cow_extent(*tpp, isrt,
 					del.br_startblock, del.br_blockcount);
 
-			error = xfs_free_extent_later(*tpp, del.br_startblock,
+			error = xfs_free_extent_later_from(*tpp,
+					del.br_startblock,
 					del.br_blockcount, NULL,
 					XFS_AG_RESV_NONE,
-					isrt ? XFS_FREE_EXTENT_REALTIME : 0);
+					isrt ? XFS_FREE_EXTENT_REALTIME : 0,
+					ip, XFS_COW_FORK);
 			if (error)
 				break;
 

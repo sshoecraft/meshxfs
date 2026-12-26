@@ -198,15 +198,30 @@ def check_pattern(text: str) -> str:
         raise ConfigurationError("%r: a pattern is at most class/method/attach" % text)
     fields += ["*"] * (3 - len(fields))
     cls, method, attach = fields
-    if cls != "*" and cls not in CLASSES:
-        raise ConfigurationError("%r: class %r; expected one of %s" % (text, cls, list(CLASSES)))
+    #: The class field may name several classes, `net|disk`: every MXFS configuration and NOT the
+    #: native-XFS baseline, which `*`/`any` also covers -- the rows that need the module (its tools,
+    #: its comparison against native XFS) apply there and nowhere else.
+    if cls != "*":
+        for name in cls.split("|"):
+            if name not in CLASSES:
+                raise ConfigurationError("%r: class %r; expected one of %s, or several joined by |"
+                                         % (text, name, list(CLASSES)))
+        fields[0] = cls = "|".join(sorted(set(cls.split("|"))))
     if method != "*":
-        if cls == "*":
-            raise ConfigurationError("%r: a method needs its class, e.g. disk/%s" % (text, method))
+        if cls == "*" or "|" in cls:
+            raise ConfigurationError("%r: a method needs its one class, e.g. disk/%s" % (text, method))
         if "%s/%s" % (cls, method) not in METHODS:
             raise ConfigurationError("%r: %s has no method %r" % (text, cls, method))
-    if attach != "*" and attach not in ATTACHES:
-        raise ConfigurationError("%r: attach %r; expected one of %s" % (text, attach, list(ATTACHES)))
+    #: The attach field may name several attachments, `direct|mpath`: a record whose mechanism
+    #: lives in the SCSI path and fence reaches both and not a DRBD pair, which no single value
+    #: or `*` can say.
+    if attach != "*":
+        names = attach.split("|")
+        for name in names:
+            if name not in ATTACHES:
+                raise ConfigurationError("%r: attach %r; expected one of %s, or several joined by |"
+                                         % (text, name, list(ATTACHES)))
+        fields[2] = "|".join(sorted(set(names)))
     return "/".join(fields)
 
 
@@ -228,7 +243,7 @@ def matches(pattern: str, config: Configuration | str) -> bool:
         return True
     if fields[0] == BASELINE or config.baseline:
         return fields[0] == BASELINE and config.baseline
-    return all(want in ("*", have)
+    return all(want == "*" or have in want.split("|")
                for want, have in zip(fields, (config.cls, config.method, config.attach)))
 
 
@@ -245,7 +260,7 @@ def overlaps(pattern: str, selector: tuple) -> bool:
     if fields[0] == BASELINE:
         #: Only a view that left the class open (`defects.py 1`) takes in the baseline.
         return selector[0] is None
-    return all(want == "*" or have is None or want == have
+    return all(want == "*" or have is None or have in want.split("|")
                for want, have in zip(fields, selector))
 
 

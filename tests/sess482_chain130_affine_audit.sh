@@ -75,9 +75,9 @@
 set -u
 cd /src/mxfs || exit 1
 LABEL=${1:-s482b}
-GATE=${GATE:-tests/evidence/sess482_chain129_ladderF_s482a.log}
-LOG=tests/evidence/sess482_chain130_affine_audit_$LABEL.log
-EV=tests/evidence/sess482_affine_audit_$LABEL
+GATE=${GATE:-/mxfs/evidence/sess482_chain129_ladderF_s482a.log}
+LOG=/mxfs/evidence/sess482_chain130_affine_audit_$LABEL.log
+EV=/mxfs/evidence/sess482_affine_audit_$LABEL
 PCT=${PCT:-5}
 mkdir -p "$EV"
 

@@ -40,7 +40,7 @@
 #              many writes (default write / 0 = none).  randwrite + a sync
 #              every few writes is a VM install's shape: its guests wrote
 #              ~125 KiB per write with a flush every 2-3 writes (2026-10-07,
-#              tests/evidence/pve_pair_builds/20261007T162925Z)
+#              /mxfs/evidence/pve_pair_builds/20261007T162925Z)
 #   BUF_JOBS   buffered writers per host, each on its own file (default 1)
 #   SAMPLE_MS  every this many ms during the load, sample the DRBD device's
 #              writes in flight (/sys/block/<dev>/inflight) and DRBD's own
@@ -70,7 +70,7 @@
 # end, and the slowest swap
 # stays under 8 s (the heartbeat's own stall threshold, MXFS_HB_STALL_MS).
 #
-# Evidence: tests/evidence/pve_pair_write_bound/<UTC stamp>/ — per host the
+# Evidence: /mxfs/evidence/pve_pair_write_bound/<UTC stamp>/ — per host the
 # fio json, the raw trace, the kernel log since the start, the module's bound
 # settings; summary.txt holds the verdict and the latency distribution.
 set -u
@@ -102,7 +102,7 @@ dio_job() {
     echo "--name=dio --directory=$1 --ioengine=libaio --direct=1 --iodepth=$DIO_QD --numjobs=$DIO_JOBS --size=${FILE_MB}M ${2:-}"
 }
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-EVID="$REPO/tests/evidence/pve_pair_write_bound/$STAMP"
+EVID="/mxfs/evidence/pve_pair_write_bound/$STAMP"
 mkdir -p "$EVID" || exit 1
 SUM="$EVID/summary.txt"
 TI=/sys/kernel/tracing/instances/mxfs_wbound

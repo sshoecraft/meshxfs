@@ -10,13 +10,13 @@
 # 300.  Gated on chain 65 DONE.  Same LOG name as chain 66 so chain 67's
 # gate is unchanged.
 cd /src/mxfs || exit 1
-while ! grep -q "^DONE" tests/evidence/sess449_chain65_relgate_inode_s449a.log 2>/dev/null; do sleep 30; done
+while ! grep -q "^DONE" /mxfs/evidence/sess449_chain65_relgate_inode_s449a.log 2>/dev/null; do sleep 30; done
 LABEL=${1:-s449b}
-LOG=tests/evidence/sess449_chain66_samenode_$LABEL.log
+LOG=/mxfs/evidence/sess449_chain66_samenode_$LABEL.log
 {
   echo "=== sess449 chain66b start $(date -u +%FT%TZ) sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') VERSION=$(cat VERSION) p276=$(strings -a mxfs.ko | grep -c 'P276-INJECT') ==="
   if [ "$(strings -a mxfs.ko | grep -c 'P276-INJECT')" = 0 ]; then
-    T0=$(date +%s); timeout 300 make modules -j8 > tests/evidence/sess449_chain66_build_$LABEL.log 2>&1; echo "STAGE build rc=$? wall=$(( $(date +%s) - T0 ))s sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') p276=$(strings -a mxfs.ko | grep -c 'P276-INJECT')"
+    T0=$(date +%s); timeout 300 make modules -j8 > /mxfs/evidence/sess449_chain66_build_$LABEL.log 2>&1; echo "STAGE build rc=$? wall=$(( $(date +%s) - T0 ))s sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') p276=$(strings -a mxfs.ko | grep -c 'P276-INJECT')"
     timeout 300 ./run.sh 32/disk/caw/mpath prep_cluster; echo "STAGE prep rc=$?"
   fi
   for lap in 1 2 3; do

@@ -137,12 +137,12 @@ change.
 
 ## Handoff state at session end
 
-The 32/caw board (s430, `tests/evidence/sess426_s430.log`) was still running
+The 32/caw board (s430, `/mxfs/evidence/sess426_s430.log`) was still running
 at the relay boundary — the next session must confirm DONE before building
 or running `make tools` in `/src/mxfs` (the source-tree rule freeze). All of this
 session's work product lives only in scratch copy
 `/tmp/.../scratchpad/w038` plus a safety-net diff,
-`tests/evidence/sess427_w038_0.38.1.patch` (37 files) — neither is applied
+`/mxfs/evidence/sess427_w038_0.38.1.patch` (37 files) — neither is applied
 to the tree. The patch also carries several rig-state files that are STALE
 relative to the tree and must not be reverted from it:
 `.cluster_marker.json`, `.last_run.json`, `bench.json`, `criteria.json`,

@@ -2,7 +2,7 @@
 #
 # space_report.sh — where the space on clyde's root filesystem goes.
 #
-# The rig's LUN pool, the guest images, tests/evidence and everything else on
+# The rig's LUN pool, the guest images, /mxfs/evidence and everything else on
 # this host share one filesystem (/dev/nvme0n1p2 on /), and the host preflight
 # refuses every fleet run below 10 GB free.  This measures it without a scan
 # from / (banned on this host: it hammers the large mounts): each top-level

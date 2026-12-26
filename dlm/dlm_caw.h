@@ -50,8 +50,22 @@
  * (slots[] + mem_locks[]).
  */
 #define MXFS_CAW_MAX_HELD           32768   /* default; max_held param overrides */
+/*
+ * Each node's share of the one table every node shares (bast_poll_fn,
+ * caw_held_share): MXFS_CAW_SHARE_PCT of MXFS_CAW_MAX_SLOTS divided by the
+ * active members.  The rest is headroom for the slots no share counts (open
+ * files' bits, tombstones awaiting reuse, a member that has not yet seen a
+ * join).  A node over its share gives back cached INODE locks until it holds
+ * MXFS_CAW_SHARE_LOW_PCT of it, so one release does not re-arm the next.
+ */
+#define MXFS_CAW_SHARE_PCT          75
+#define MXFS_CAW_SHARE_LOW_PCT      87
+#define MXFS_CAW_SHARE_TRIM_MS      100     /* poll wake while over the share */
+#define MXFS_CAW_SHARE_TRIM_BATCH   256     /* most locks one wake gives back */
 #define MXFS_CAW_MAX_RETRIES        100     /* max CAW retry attempts.  v0.3.79 attempted 500; made things worse (avg 3.7 vs 7.8) — likely longer retries widen window for OTHER races. */
 #define MXFS_CAW_UNLOCK_DEADLINE_MS 5000    /* when caw_unlock_backoff=1, an INODE unlock CAS miscompare is always transient (concurrent slot mutation), so retry until this wall-clock deadline instead of -EIO at 100 tight retries.  Giving up leaves the lock STUCK -> BAST re-fires -> mxfs-ino-bast kworker storm (dir_reuse@16: load 870).  Unlike acquire, retrying longer is SAFE (we still hold the lock, just release later; no double-grant window). */
+#define MXFS_CAW_CLAIM_LEFT_MAX     64      /* unconfirmed claims waiting to be taken back; past it the peers clear them once this node departs */
+#define MXFS_CAW_PEND_WAIT_MS       120000  /* how long a lookup waits for another node's unconfirmed claim (claim_pending): it settles in milliseconds, or, when that node died, once its death is recovered (~20 s; 120 s is well past any recovery) */
 #define MXFS_CAW_IO_MAX_RETRIES     5       /* max retries for transient I/O errors */
 #define MXFS_CAW_IO_BACKOFF_MS      10      /* initial backoff for I/O retry (ms) */
 #define MXFS_CAW_IO_BACKOFF_MAX_MS  200     /* max backoff for I/O retry (ms) */
@@ -327,8 +341,48 @@ struct mxfs_caw_lock_slot {
 	 * the frozen victim manifest PRESERVE it with the resource identity.
 	 */
 	uint64_t                resource_lineage;
-	uint8_t                 reserved[336];  /* pad to 512 */
+	/*
+	 * The probe bound of the chain this record is the HOME (hash slot) of:
+	 * the largest displacement, in slots from here, at which any entry
+	 * whose resource hashes here has ever been placed.  Meaningful only on
+	 * a volume formatted with MXFS_FORMAT_F_PROBEBOUND; elsewhere these
+	 * bytes are the zeros every older build wrote, and walks run to a
+	 * never-used slot as they always did.
+	 *
+	 * Why it exists: a released slot becomes a tombstone and nothing ever
+	 * makes it never-used again, so once a volume has locked ~65,536
+	 * distinct inodes the table is tombstones end to end, and an absence
+	 * proof (every first lock of an inode) walked on average 1,519 slots
+	 * to reach a never-used one (an 8-node tree copy left 49 of 65,536).
+	 * With the bound, a walk that has passed its home's bound and has seen
+	 * an insertion point has seen every slot the resource can occupy.
+	 *
+	 * Raised (never lowered) on the home record, by COMPARE AND WRITE,
+	 * BEFORE the claim that places an entry past it lands
+	 * (caw_probe_bound_raise).  Every image built from scratch carries it
+	 * (caw_bound_carry).  MXFS_CAW_BOUND_NONE ("unknown") makes walks
+	 * from this home run to a never-used slot: it is what an image whose
+	 * bound cannot be trusted (repaired, garbage, another volume's) gets.
+	 */
+	uint32_t                probe_bound;
+	/*
+	 * A claim not confirmed yet (caw_claim_confirm): the claiming node's
+	 * slot + 1, 0 on every confirmed record.  Two nodes that find a resource
+	 * in no slot can pick different free slots, because one between them is
+	 * released between their walks, and both claims land.  So a claim lands
+	 * with this set, the claimer then reads the whole chain, and only when no
+	 * other live record names the resource does it clear the byte and hold
+	 * the lock.  Until then the record grants nothing: every lookup passes
+	 * over it, no node adds a bit to it, and the claimer takes it back when
+	 * it finds another.  Without a bit of the named node on the record (that
+	 * node died and its bits were purged) the claim is void, and the next
+	 * claimer makes it a tombstone.
+	 */
+	uint8_t                 claim_pending;
+	uint8_t                 reserved[331];  /* pad to 512 */
 };
+
+#define MXFS_CAW_BOUND_NONE     0xFFFFFFFFu
 
 #define MXFS_CAW_EX_SLOT_NONE   0xFF
 
@@ -526,6 +580,18 @@ enum mxfs_caw_lifecycle {
 	MXFS_CAW_LC_STOPPED,     /* teardown finished; the verdict is final     */
 };
 
+/*
+ * The nodes lately seen on one contended lock slot (caw_turn_users, dlm_caw.c):
+ * `nodes` since since_ms, `before` in the window that ended then.
+ */
+#define MXFS_CAW_TURN_SLOTS	16
+struct mxfs_caw_turn_seen {
+	uint32_t                slot;
+	uint64_t                since_ms;
+	uint64_t                nodes;
+	uint64_t                before;
+};
+
 struct mxfs_dlm_caw_ctx {
 	mxfs_bdev_t             *dev;
 	uint64_t                base_offset;        /* disklock region base */
@@ -544,10 +610,20 @@ struct mxfs_dlm_caw_ctx {
 	 */
 	struct {
 		uint32_t            *slots;     /* size = ctx->max_held */
+		/* the resource each slot was tracked for, beside it: the share
+		 * bound (bast_poll_fn) names what it gives back without reading
+		 * the slot off the disk */
+		struct mxfs_resource_id *res;   /* size = ctx->max_held */
 		int                 count;
 		mxfs_mutex_t        *lock;
 	} held;
 	int                     max_held;   /* size of held.slots[] and mem_locks[] */
+	/* the volume keeps probe bounds (MXFS_FORMAT_F_PROBEBOUND): walks stop
+	 * at their home's bound, and a claim past it raises it first.  Set once
+	 * by mxfs_dlm_caw_set_probe_bound before the first lock, never after. */
+	bool                    probe_bound_on;
+	uint64_t                probe_bound_raises; /* home bounds this node raised */
+	uint64_t                probe_bound_stale;  /* claims re-probed: the home bound grew past the walk's */
 
 	/*
 	 * step-6 F1 (ruling item 5): WEDGED-release pins.  A
@@ -582,6 +658,11 @@ struct mxfs_dlm_caw_ctx {
 	uint64_t                answer_lost_landed;
 	uint64_t                answer_lost_unresolved;
 	uint64_t                wait_reg_lost;     /* waits that found their registration gone and registered again */
+
+	/* Turns on a shared slot (caw_turns, dlm_caw.c).  Both are updated with
+	 * no lock: a lost update costs one sample or one image. */
+	uint32_t                turn_us;           /* running mean of this node's read plus swap of a slot */
+	struct mxfs_caw_turn_seen turn_seen[MXFS_CAW_TURN_SLOTS];
 
 	/* BAST poll thread */
 	mxfs_thread_t           *bast_poll_thread;
@@ -670,6 +751,22 @@ struct mxfs_dlm_caw_ctx {
 						    uint8_t blocking_slot,
 						    const struct mxfs_resource_id *res);
 	void                    *closure_scrub_data;
+	/* (D-4CAWMPATH-FENCED-RETURN-SURVIVORS-STALL-66S-AND-VICTIM-REMOUNT-
+	 * TIMES-OUT) — PURGE-AUTHORIZED WAITER STRIP ORACLE.  For ONE blocking
+	 * node slot: has that node's recovery reached IMAGES_REPLAYED with its
+	 * CAW purge authorized on the platter, so a waiter may strip it from the
+	 * one slot it waits on instead of waiting for the replayer's whole-table
+	 * scan to arrive?  probe=true is the cheap pre-filter asked before the
+	 * slot is re-read (it may answer from a recent negative); probe=false is
+	 * the gate, asked on the authoritative image immediately before the CAS,
+	 * always from a fresh sector read.  1 = strip, 0 = no / cannot prove,
+	 * <0 = hard error.  Registered by v5_mount only when
+	 * caw_waiter_purge_strip is set at mount; NULL = wait for the purge. */
+	int                     (*purge_strip_fn)(void *data,
+						  uint8_t blocking_slot,
+						  const struct mxfs_resource_id *res,
+						  bool probe);
+	void                    *purge_strip_data;
 	/* (ruling part 1, second half) — WAIT CANCELLATION.
 	 * "The DLM rejects NEW waits immediately with a distinct terminal-
 	 * quarantine error AND CANCELS EXISTING waits the same way."  The new
@@ -754,6 +851,47 @@ struct mxfs_dlm_caw_ctx {
 	 * incarnation's authority, it does not mint new authority.
 	 */
 	bool                    mount_adopt_window;
+	/*
+	 * caw_grant_amb_resolve (dlm_caw.c caw_grant_hard_exit): a grant or
+	 * waiter-registration swap on this mount ended in a hard error after it
+	 * may have landed, so a bit of this node's index may lie outside the held
+	 * list and the owed registry the departure census reads.  The teardown
+	 * (dlm/v5_mount.c) then purges this node's own index of untracked bits
+	 * before the stop; if that purge fails the departure is unclean.
+	 */
+	bool                    amb_sweep;
+	/*
+	 * Unconfirmed claims (claim_pending) of this node that an operation left
+	 * behind because the device did not answer when it took them back.  The
+	 * poll thread retires them (dlm_caw.c caw_claim_leave).  Under lreq_lock.
+	 */
+	struct mxfs_caw_claim_left {
+		uint32_t                idx;
+		struct mxfs_resource_id resource;
+	}                       claim_left[MXFS_CAW_CLAIM_LEFT_MAX];
+	int                     claim_left_n;
+	/* set by the teardown (mxfs_dlm_caw_amb_sweep_begin) when it decides on
+	 * that purge, before the purge runs: an exit after it (or after the stop
+	 * began) checks its own slot instead */
+	bool                    amb_swept;
+	/* such a late exit found an untracked holder bit of ours on its slot, or
+	 * could not read it: the stop's census refuses a clean departure */
+	bool                    amb_late;
+	/* absolute ms deadline for a purge flagged MXFS_CAW_PURGE_DEADLINE (0 =
+	 * none; only the teardown's own-index sweep sets it, and every purge
+	 * without the flag ignores it): past it each slot not yet examined counts
+	 * as unread, with no I/O, so the purge reports -EIO instead of walking
+	 * the rest of a failing table on per-slot retry ladders */
+	uint64_t                purge_deadline_ms;
+	/*
+	 * caw_settle_defer (dlm/v5_mount.c): the window is held open only so a
+	 * pass-2 claim's untracked bits are adopted by a guarded CAS until the
+	 * deferred settle scan completes.  A fresh claim has no previous
+	 * incarnation's authority manifest to inherit, so the re-affirm paths'
+	 * no-restamp exemption (which exists for that inheritance) does not apply
+	 * while this is set: they mint a fresh epoch as outside the window.
+	 */
+	bool                    adopt_window_deferred;
 	int                     mount_retained;     /* EX/PW slots kept at step 4 */
 
 	/*
@@ -1467,6 +1605,7 @@ void mxfs_dlm_caw_set_release_on_stop(struct mxfs_dlm_caw_ctx *ctx, bool on);
 void mxfs_dlm_caw_set_static_peers(struct mxfs_dlm_caw_ctx *ctx,
 				   const struct mxfs_static_peers *peers);
 bool mxfs_dlm_caw_departed_clean(struct mxfs_dlm_caw_ctx *ctx);
+bool mxfs_dlm_caw_amb_sweep_begin(struct mxfs_dlm_caw_ctx *ctx);
 bool mxfs_dlm_caw_unsafe_to_free(struct mxfs_dlm_caw_ctx *ctx);
 
 /*
@@ -1537,6 +1676,15 @@ int mxfs_dlm_caw_lock_attested(struct mxfs_dlm_caw_ctx *ctx,
 		       uint64_t local_epoch,
 		       uint8_t *granted_mode,
 		       struct mxfs_grant_result *gres);
+/* the attested acquire as a queued wait bounded by an ABSOLUTE deadline
+ * (0 = unbounded); expiry cancels the waiter and returns -ETIMEDOUT */
+int mxfs_dlm_caw_lock_attested_deadline(struct mxfs_dlm_caw_ctx *ctx,
+		       const struct mxfs_resource_id *resource,
+		       uint8_t mode, uint32_t flags,
+		       uint64_t local_epoch,
+		       uint8_t *granted_mode,
+		       struct mxfs_grant_result *gres,
+		       uint64_t deadline_ms);
 
 /* (design review audit C1): open_op piggybacks this node's open-holder bit on
  * the release CAS itself — publication inseparable from release.  +1 sets
@@ -1795,10 +1943,35 @@ int mxfs_dlm_caw_purge_dead_nodes(struct mxfs_dlm_caw_ctx *ctx,
  *   only the retained bits nothing re-adopted and never strips a live
  *   hold out from under the running filesystem.
  *
+ * MXFS_CAW_PURGE_LIVE_FAILS (with SKIP_TRACKED over our own bit)
+ *   A candidate left in place because a local attempt or tenure is live on
+ *   it (P226-SETTLE-LIVE-SKIP) makes the purge fail (-EBUSY) instead of
+ *   being skipped silently.  For the unmount's purge of its own index
+ *   (caw_settle_nopurge_retry / caw_settle_degraded_unclean): there a
+ *   candidate is a bit the held list does not name, and a tenure on it is an
+ *   inherited bit taken untracked through a closed adopt window (tenure is
+ *   never decremented), not a live hold, so "left in place" must not read as
+ *   "index clean" (switch_review_1113b B1).
+ *
+ * MXFS_CAW_PURGE_KEEP_OWN_OPEN (with SKIP_TRACKED over our own bit)
+ *   This node's own open-holder bit is neither a reason to touch a slot nor
+ *   stripped from one.  For caw_settle_defer's scan, which runs after the
+ *   mount admitted users: a release of a file still open here publishes the
+ *   open bit on an untracked slot with no attempt or tenure (the normal
+ *   open-unlink shape), and stripping it lets a peer's B6 guard free a file
+ *   this node holds open (switch_review_1113k A-2).  A fresh claim's leftover
+ *   open bit kept this way only delays a peer's reap (P226-SETTLE-KEEP-OWN-OPEN
+ *   names it).
+ *
  * flags == 0 is byte-for-byte the legacy behaviour.
  */
 #define MXFS_CAW_PURGE_KEEP_EX          0x1u
 #define MXFS_CAW_PURGE_SKIP_TRACKED     0x2u
+#define MXFS_CAW_PURGE_LIVE_FAILS       0x4u
+#define MXFS_CAW_PURGE_KEEP_OWN_OPEN    0x8u
+/* MXFS_CAW_PURGE_DEADLINE: honour ctx->purge_deadline_ms (the unmount's
+ * own-index sweep after a hard grant error); every other purge ignores it */
+#define MXFS_CAW_PURGE_DEADLINE         0x10u
 
 int mxfs_dlm_caw_purge_dead_nodes_ex(struct mxfs_dlm_caw_ctx *ctx,
 				     uint64_t dead_mask, uint32_t flags);
@@ -1832,6 +2005,12 @@ void mxfs_dlm_caw_set_protected_mask(struct mxfs_dlm_caw_ctx *ctx,
  * Returns the caw_slot rc, -ENOENT if no such slot, -EINVAL on bad args. */
 int mxfs_dlm_caw_test_mutate_protected(struct mxfs_dlm_caw_ctx *ctx,
 				       uint64_t mask, int mode);
+/* TEST ONLY: one untracked EX holder bit of this node on inode `ino`'s slot */
+int mxfs_dlm_caw_test_state(struct mxfs_dlm_caw_ctx *ctx,
+			    const struct mxfs_resource_id *res,
+			    uint32_t *tenure_mask, int *held, uint32_t *slot_out);
+int mxfs_dlm_caw_test_inject_orphan_ex(struct mxfs_dlm_caw_ctx *ctx,
+				       mxfs_volume_id_t volume, uint64_t ino);
 /* the current-safety reader — same as mxfs_dlm_caw_victim_manifest_read
  * plus the victim's exact mode bits (MXFS_RMAN_MODE_*) and the slot index, so
  * a manifest entry can be compared field for field against the live slot. */
@@ -1862,6 +2041,9 @@ int mxfs_dlm_caw_footprint_scan(struct mxfs_dlm_caw_ctx *ctx,
 /* open/close the mount adopt window (see ctx->mount_adopt_window).
  * Returns the number of EX/PW slots retained by the last KEEP_EX purge. */
 void mxfs_dlm_caw_set_adopt_window(struct mxfs_dlm_caw_ctx *ctx, bool on);
+/* the same, for caw_settle_defer: open = adopt by CAS, but no re-affirm
+ * restamp exemption (ctx->adopt_window_deferred); closing clears both */
+void mxfs_dlm_caw_set_adopt_window_deferred(struct mxfs_dlm_caw_ctx *ctx, bool on);
 int  mxfs_dlm_caw_retained_count(struct mxfs_dlm_caw_ctx *ctx);
 
 /* ─── Single-node bypass ─── */
@@ -1878,6 +2060,10 @@ void mxfs_dlm_caw_set_single_node(struct mxfs_dlm_caw_ctx *ctx, bool single);
  * single→multi-node transition, but exposed for testing.
  */
 int mxfs_dlm_caw_flush_held_to_disk(struct mxfs_dlm_caw_ctx *ctx);
+
+/* The volume keeps probe bounds (MXFS_FORMAT_F_PROBEBOUND).  Called by the
+ * mount right after mxfs_dlm_caw_create, before the first lock. */
+void mxfs_dlm_caw_set_probe_bound(struct mxfs_dlm_caw_ctx *ctx, bool on);
 
 /* ─── Callbacks ─── */
 
@@ -1940,6 +2126,14 @@ void mxfs_dlm_caw_set_closure_scrub_fn(struct mxfs_dlm_caw_ctx *ctx,
 						 uint8_t blocking_slot,
 						 const struct mxfs_resource_id *res),
 									   void *data);
+/* Registers the purge-authorized waiter strip oracle (see purge_strip_fn in
+ * the ctx); NULL unregisters, before the ctx it closes over goes away. */
+void mxfs_dlm_caw_set_purge_strip_fn(struct mxfs_dlm_caw_ctx *ctx,
+				     int (*fn)(void *data,
+					       uint8_t blocking_slot,
+					       const struct mxfs_resource_id *res,
+					       bool probe),
+				     void *data);
 /* Publishes the skip-only candidate hint (see closure_cand_mask).  Called by
  * v5 whenever the set of imported terminal AG_MASK verdicts changes. */
 void mxfs_dlm_caw_set_closure_cand_mask(struct mxfs_dlm_caw_ctx *ctx,

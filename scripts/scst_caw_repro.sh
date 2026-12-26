@@ -18,6 +18,12 @@
 #   scst_caw_repro.sh --setup       # create 8 ifaces + login 8 sessions
 #   scst_caw_repro.sh [ROUNDS]      # run repro loop (default 80)
 #   scst_caw_repro.sh --teardown    # logout + remove repro sessions/ifaces
+# host_load_lock: self
+# The host-wide load lock (tests/lib/host_load_lock.sh): EXCLUSIVE for the whole run (its fio drives SCST LUNs from
+# clyde itself), so it never runs beside another lane's lap.  HOSTLOAD_LOCK=0: the control.
+if [ "${HOSTLOAD_LOCK_SELF:-}" != "$0" ]; then
+    exec "$(dirname "$0")/../tests/lib/host_load_lock.sh" with exclusive "$(basename "$0") $*" "$0" "$@"
+fi
 set -u
 # Target/device are overridable via env so the same harness drives the fast
 # fileio scratch (disk2) or the high-latency dm-delay scratch (delaydisk).

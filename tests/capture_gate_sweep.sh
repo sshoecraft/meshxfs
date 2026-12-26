@@ -22,9 +22,9 @@
 #                                                          ONCE if either node is not
 #                                                          mounted-and-writable
 #
-# Evidence: tests/evidence/gate_<label>/<harness>.log (the gate's own output;
+# Evidence: /mxfs/evidence/gate_<label>/<harness>.log (the gate's own output;
 # the lap's evidence directory is named in its RESULT line),
-# tests/evidence/gate_<label>/ensure_<tag>.log for a restore.
+# /mxfs/evidence/gate_<label>/ensure_<tag>.log for a restore.
 # Exit: lap -> the gate's status (0 OK, 1 BROKEN, 124 the bound); ensure ->
 # 0 restored or nothing to do, 1 prep failed or a node never answered.
 set -u
@@ -32,7 +32,7 @@ MODE=${1:?lap|fleet|ensure}; LABEL=${2:?label}; ARG=${3:?harness or tag}
 cd "$(dirname "$0")/.." || exit 2
 MANIFEST=${MANIFEST:-tests/capture_gate.manifest}
 NODES=${NODES:-"test1 test2"}
-OUT=tests/evidence/gate_$LABEL; mkdir -p "$OUT"
+OUT=/mxfs/evidence/gate_$LABEL; mkdir -p "$OUT"
 
 # each node's mount and a real write through it: a filesystem that has shut
 # down is still listed in /proc/mounts, and the next lap would ABORT on it

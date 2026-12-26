@@ -1,0 +1,4 @@
+# GitHub issue #4 (D-CAW-FAST-REJOIN-IN-SURVIVOR-RECOVERY-WINDOW-ADMITTED-ON-RETIRED-ID-ALL-IO-EIO) reproduction, current build
+export GROUP=g2c
+export CONFIG=2/disk/caw/direct
+tests/caw_fast_rejoin_lap.sh r1 3

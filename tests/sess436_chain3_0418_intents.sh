@@ -4,9 +4,9 @@
 #   build ~3 min; prep ~130 s (bound 300); burst arm ~115 s (bound 180).
 cd /src/mxfs || exit 1
 LABEL=${1:-s436c}
-LOG=tests/evidence/sess436_chain3_0418_intents_$LABEL.log
-EV=tests/evidence/sess436_chain3_0418_intents_$LABEL
-GATE=tests/evidence/sess436_chain2_0417_intents_mht_s436b.log
+LOG=/mxfs/evidence/sess436_chain3_0418_intents_$LABEL.log
+EV=/mxfs/evidence/sess436_chain3_0418_intents_$LABEL
+GATE=/mxfs/evidence/sess436_chain2_0417_intents_mht_s436b.log
 mkdir -p "$EV"
 {
   echo "=== sess436 chain3 start $(date -u +%FT%TZ) ==="

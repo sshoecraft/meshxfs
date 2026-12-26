@@ -7,10 +7,10 @@
 # budget: build 3-4 min (bound 500) + tools (120); prep 79-120 s (bound 300);
 # handoff_anatomy 32x4 + harvest ~90 s (bound 240); d0512 arms 300 each; 3 preps.
 cd /src/mxfs || exit 1
-while ! grep -q "^DONE" tests/evidence/sess445_chain38_0512_sf_to_block_void_s445a.log 2>/dev/null; do sleep 30; done
+while ! grep -q "^DONE" /mxfs/evidence/sess445_chain38_0512_sf_to_block_void_s445a.log 2>/dev/null; do sleep 30; done
 LABEL=${1:-s445b}
-LOG=tests/evidence/sess445_chain39_0512_Aprime_$LABEL.log
-EV=tests/evidence/sess445_chain39_0512_Aprime_$LABEL
+LOG=/mxfs/evidence/sess445_chain39_0512_Aprime_$LABEL.log
+EV=/mxfs/evidence/sess445_chain39_0512_Aprime_$LABEL
 mkdir -p "$EV"
 SSH=tools/mxfs_sshpass.sh
 PASS=$(tools/mxfs_secrets.sh passfile 2>/dev/null)

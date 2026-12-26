@@ -23,7 +23,7 @@ set -u
 cd "$(dirname "$0")/.."
 
 MKFS=${1:-tools/mkfs_mxfs}
-OUT=tests/evidence/magic_isolation/$(date +%Y%m%dT%H%M%S)
+OUT=/mxfs/evidence/magic_isolation/$(date +%Y%m%dT%H%M%S)
 IMG=${TMPDIR:-/tmp}/mxfs_magic_isolation.img
 MNT=${TMPDIR:-/tmp}/mxfs_magic_isolation.mnt
 mkdir -p "$OUT" "$MNT"

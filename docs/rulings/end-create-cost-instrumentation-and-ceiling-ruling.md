@@ -89,10 +89,10 @@ gate queue.
 **`tests/sess481_chain128_create_cost.sh s481a`** (launched 01:07:42Z) is gated
 on chain 127's DONE (bounded to 6 h), then `rig_wait_free`, then it BUILDS
 0.65.0, verifies `dlk_ms=` is actually in the linked `.ko` (srcversion cannot
-prove that), freezes it to `tests/evidence/sess481_frozen_0650`, and runs
+prove that), freezes it to `/mxfs/evidence/sess481_frozen_0650`, and runs
 crash_consistency in **both** the shared and private arms with the probe armed
 and the arm read back on all 32 nodes. Log:
-`tests/evidence/sess481_chain128_create_cost_s481a.log`.
+`/mxfs/evidence/sess481_chain128_create_cost_s481a.log`.
 
 **Reading it:** `dlk_ms` should collapse between the shared and private arms.
 Whatever is LEFT in the private arm's `total_ms` is the ceiling term.

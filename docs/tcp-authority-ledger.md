@@ -9,7 +9,7 @@ closure dependency of D-TCP-WEDGE-PIN-NOOP-REPORTS-SUCCESS-0286.
 ## The problem, measured
 
 0.29.0, 32 nodes, TCP DLM over the multipath LUN
-(`tests/evidence/20260828T043116Z_d0286tcp`): three injected dirty deaths, three
+(`/mxfs/evidence/20260828T043116Z_d0286tcp`): three injected dirty deaths, three
 slices refused (`P227-FR-ATOMIC-SKIP` on every transaction → `P227-FR-TORN-
 UNPUBLISHED` → -117 → `P240-QUAR-IMPORT`), every peer read of a victim-domain
 inode failed EIO after the 60-retry acquire budget (185 s).  The identical
@@ -451,8 +451,17 @@ filesystem can let go of it.
    inside step 3, each piece compiled and unit-tested before the next:
    - 3a **page-aligned mastership** — `mxfs_dlm_resource_master`: slot =
      `resource_hash_raw % 65536`, page = slot / 31, master =
-     `active_nodes[page % N]`; every routing/validation/redirect site uses
-     it.  Page ownership carries a *generation* (membership epoch + master
+     the member `dlm_pick_master` chooses over the active view; every
+     routing/validation/redirect site uses it.  The choice is rendezvous
+     hashing (`dl_page_master_hrw=1`, the default): the member with the
+     greatest hash of (page, node).  A member leaving moves only the pages it
+     mastered, and a member joining takes about 1/n of them.  It was
+     `active_nodes[page % N]` (still the control, `=0`), which re-homes most
+     pages between the members that stay at every view change; in a 16-node
+     whole-cluster unmount the last members then hand thousands of pages back
+     and forth while the departing ones wait for releases on those pages.
+     The view signature includes the choice, so members that differ never
+     settle.  Page ownership carries a *generation* (membership epoch + master
      node + master incarnation); every pending ledger operation records it
      and rechecks it before I/O and again before delivery.
    - 3b **wire** — `LOCK_REQ` carries the sender's 64-bit mount incarnation,
@@ -548,7 +557,8 @@ filesystem can let go of it.
      resource across the change), then 32/tcp board rows.
    **LANDED sess422 (0.34.0, unbuilt as a module at write time — the
    queued `tests/sess422_chain.sh` builds it):**
-   - 3a `mxfs_dlm_resource_master` = `active_nodes[page % N]`, page =
+   - 3a `mxfs_dlm_resource_master` = `active_nodes[page % N]` (rendezvous
+     since 0.90.138, `dl_page_master_hrw`), page =
      (hash % 65536) / 31 (`dlm_page_master_locked`); the dg_grant_ex
      stale-master probe uses the same map.
    - 3b wire: `LOCK_REQ` +{owner_inc, owner_slot, req_id}; `LOCK_RESP`

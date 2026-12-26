@@ -1,0 +1,25 @@
+# build FAE0805B5BAFABA0C1591DD, run after lane rarecb3 so no pool reconfiguration overlaps a power-cut lap
+# (a target-wide SCST suspend waiting on a dead initiator's command stalled every LUN at 06:24:30Z).
+# Bound: rarecb3's 12 laps x 1025 s derived worst case.
+scripts/lane_after.sh rarecb3 4 12300
+export MXFS_CONFIG_LOCK_WAIT_S=600
+export GROUP=g2b
+export CONFIG=2/net/mesh/direct4k
+export MODE=powercut
+export EXTRA_MODARGS=unl_bucket_resolve=0
+tests/resv_ahead_recovery_lap.sh pcctlunl 4
+export EXTRA_MODARGS=
+export GROUP=g2e
+tests/chattr_flags_lap.sh cf3
+export MXFS_TEST_ENV=PF_THAW_AFTER_RECOVERY=60
+./run.sh 2/disk/caw/mpath --group g2e prep_cluster
+./run.sh 2/disk/caw/mpath --group g2e path_fenced_return
+./run.sh 2/disk/caw/mpath --group g2e prep_cluster
+./run.sh 2/disk/caw/mpath --group g2e path_fenced_return
+./run.sh 2/disk/caw/mpath --group g2e prep_cluster
+./run.sh 2/disk/caw/mpath --group g2e path_fenced_return
+export MXFS_EXTRA_MODARGS=pr_surrender_resident=0
+./run.sh 2/disk/caw/mpath --group g2e prep_cluster
+./run.sh 2/disk/caw/mpath --group g2e path_fenced_return
+./run.sh 2/disk/caw/mpath --group g2e prep_cluster
+./run.sh 2/disk/caw/mpath --group g2e path_fenced_return

@@ -19,8 +19,8 @@
 set -u
 cd /src/mxfs || exit 1
 LABEL=${1:-s474c}
-GATE=${GATE:-tests/evidence/sess469_chain108_inactcert_s474b.log}
-LOG=tests/evidence/sess474_chain116_d0133_$LABEL.log
+GATE=${GATE:-/mxfs/evidence/sess469_chain108_inactcert_s474b.log}
+LOG=/mxfs/evidence/sess474_chain116_d0133_$LABEL.log
 PROD_KO=${PROD_KO:?PROD_KO required}
 PROD_SV=${PROD_SV:?PROD_SV required}
 LAPS=${LAPS:-3}
@@ -32,7 +32,7 @@ SSH=tools/mxfs_sshpass.sh
 MNT=/mnt/shared
 IMG=$(tools/mxfs_host_image.sh) || { echo "$IMG"; exit 2; }
 XFS_DATA_OFFSET=${XFS_DATA_OFFSET:-793497600}   # chk_mxfs -v xfs_data_offset= for this mkfs geometry
-DM=tests/evidence/sess474_chain116_dmesg_$LABEL
+DM=/mxfs/evidence/sess474_chain116_dmesg_$LABEL
 mkdir -p "$DM"
 while ! grep -q "^DONE" "$GATE" 2>/dev/null; do sleep 30; done
 lap() { # <budget_s> <label> <cmd...>

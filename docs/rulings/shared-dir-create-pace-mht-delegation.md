@@ -1,7 +1,7 @@
 <!-- sess436 RULE: CONSULT ANOTHER MODEL WHEN STUCK ruling D-401/D-32NODE-SHARED-DIR-CREATE-PACE: MHT=300ms is the immediate cause but not sufficient; rank: dir delegation+op combining >… -->
 # sess436 ruling (gpt-5.6-sol) — shared-dir create pace (D-401 / D-32NODE-SHARED-DIR-CREATE-PACE)
 
-## Measured anatomy fed in (0.41.6, tests/evidence/sess436_tenure_modesplit/report.txt, tests/cc_tenure_modesplit.py)
+## Measured anatomy fed in (0.41.6, /mxfs/evidence/sess436_tenure_modesplit/report.txt, tests/cc_tenure_modesplit.py)
 - 62 s/node of ~70 s create wall inside INODE-class DLM acquire of the shared dir. EX (mode=5) 257 grants, elapsed p50 7.0 s; one EX grant fleet-wide every ~310 ms = strict 32-node rotation (~9 s/rev). PR (mode=3) 515 grants p50 787 ms, batched right after each EX grant.
 - 310 ms = `inode_mht_ms=300` (Minimum Hold Time, xfs/xfs_mxfs_dlm.c:13189, mxfs_dlm_mht_defer_bast ~:33402). Holder does ~13 serial O_SYNC creates per tenure (~23 ms each = node-local sync latency; dir ILOCK held <1 ms/create) → ~95% of tenure the EX is held idle.
 - Release P138-BAST p50 9.2 ms (sb log force 2.1 p50/17.6 p90; b2 drain 1.9/17.4; su unlock CAS 3.6/11.6; sx 1.1/11.6). Handoff dead time p50 9.75 ms, p90 303 ms. 496/499 handoffs to a different node.

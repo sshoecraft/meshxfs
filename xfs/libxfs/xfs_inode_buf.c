@@ -289,6 +289,7 @@ xfs_inode_buf_write_verify(
 	struct xfs_buf	*bp)
 {
 	mxfs_inode_buf_write_dirlog(bp);
+	mxfs_kept_slot_stale_write_check(bp);
 	xfs_inode_buf_verify(bp, false);
 }
 
@@ -387,6 +388,7 @@ xfs_inode_from_disk(
 	if (!xfs_has_v3inodes(ip->i_mount))
 		ip->i_flushiter = be16_to_cpu(from->di_flushiter);
 	inode->i_generation = be32_to_cpu(from->di_gen);
+	mxfs_gen_note(ip, MXFS_GEN_SRC_FROM_DISK);
 	inode->i_mode = be16_to_cpu(from->di_mode);
 	if (!inode->i_mode)
 		return 0;

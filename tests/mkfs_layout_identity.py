@@ -95,7 +95,7 @@ def cmd_image(mkfs, image, size_mib, sector, extra, epoch=EPOCH):
 def regions(handle):
     """(name, start, end) of every region the envelope names, then the XFS data area."""
     head = handle.read(4096)
-    if len(head) < 4096 or struct.unpack_from("<I", head, 0)[0] != MAGIC:
+    if len(head) < 4096 or struct.unpack_from("<I", head, 0)[0] not in (MAGIC,):
         return None
     out = [("envelope", 0, 4096)]
     for name, off_at, size_at in ENVELOPE:

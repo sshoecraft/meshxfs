@@ -74,6 +74,10 @@ mxfs_dlm_grant_local_new(
 	ip->i_dlm_ex_acquire_ns = ktime_get_ns();
 	ip->i_dlm_tenure_ops = 0;
 	ip->i_dlm_tenure_firstop_ns = 0;
+	/* a local grant cost nothing to obtain: no contended_tenure_x floor
+	 * (inode memory is reused, so a stale previous value must not stay) */
+	ip->i_dlm_tenure_acq_ns = 0;
+	ip->i_dlm_tenure_floored = false;
 	/*
 	 *  — BASELINE THE STALENESS TRACKERS AT CREATE.
 	 *
@@ -202,6 +206,8 @@ mxfs_dlm_rearm_unpublished(
 	ip->i_dlm_ex_acquire_ns = ktime_get_ns();
 	ip->i_dlm_tenure_ops = 0;
 	ip->i_dlm_tenure_firstop_ns = 0;
+	ip->i_dlm_tenure_acq_ns = 0;		/* local re-arm: no contended_tenure_x floor */
+	ip->i_dlm_tenure_floored = false;
 	/* Don't clobber a pending BAST downconvert on a real prior slot. */
 	if (ip->i_dlm_state == MXFS_DLM_ISTATE_NONE)
 		{ u8 dtr_om = ip->i_dlm_mode, dtr_os = ip->i_dlm_state;
@@ -604,14 +610,20 @@ mxfs_dlm_unpub_child_settle(
 			xfs_log_force(mp, XFS_LOG_SYNC);
 			xfs_ail_push_all(mp->m_ail);
 			for (fi_i = 0; fi_i < 125; fi_i++) {
-				fi_bip = fi_bp->b_log_item;
-				if (!(fi_bp->b_flags &
+				unsigned long fi_lif;
+				/* unlocked (only incore's hold): the log
+				 * item is freed by the very write completion
+				 * this waits for, so read it lock-free under
+				 * RCU (mxfs_buf_bli_peek) -- a released item
+				 * shows its final flags, IN_AIL clear */
+				bool fi_has = mxfs_buf_bli_peek(fi_bp, &fi_lif, NULL);
+
+				if (!(READ_ONCE(fi_bp->b_flags) &
 				      (_XBF_DELWRI_Q |
 				       XBF_WRITE)) &&
 				    !xfs_buf_ispinned(fi_bp) &&
-				    (!fi_bip ||
-				     !test_bit(XFS_LI_IN_AIL,
-				       &fi_bip->bli_item.li_flags)))
+				    (!fi_has ||
+				     !test_bit(XFS_LI_IN_AIL, &fi_lif)))
 					break;
 				if (fi_i % 25 == 24)
 					xfs_ail_push_all(mp->m_ail);
@@ -824,6 +836,50 @@ mxfs_pub_drain_step(
  */
 int mxfs_pub_claim_retry = 1;
 static atomic_t mxfs_pub_claim_retry_n = ATOMIC_INIT(0);
+/*
+ * pub_dir_inew_n: directory claims of the drain whose INCORE lookup found the
+ * popped inode still XFS_INEW (its create not finished), so the claim took no
+ * grant result and nothing was installed.  P-PUB-DIR-NOTDURABLE names each
+ * (lc=inew); this counts them past its print cap.
+ */
+static atomic_t mxfs_pub_dir_inew_n = ATOMIC_INIT(0);
+module_param_named(pub_dir_inew_n, mxfs_pub_dir_inew_n.counter, int, 0444);
+MODULE_PARM_DESC(pub_dir_inew_n,
+	"publish-drain directory claims whose popped inode was still XFS_INEW (no grant result taken, nothing installed) since load");
+/*
+ * THE CREATE FINISHES BEFORE THE CLAIM (pub_dir_inew_wait_ms).  A directory the
+ * drain pops while its create is between xfs_create and xfs_finish_inode_setup
+ * (XFS_INEW) is refused by the INCORE lookup, so the claim took no grant result
+ * and installed nothing: the directory came out of the publish off the list and
+ * still UNPUBLISHED_EX, every later image of its own blocks was captured
+ * classless, and a survivor replaying the node's slice refused the transaction
+ * and quarantined the node's AGs (D-SURVIVOR-REFUSES-A-VICTIM-TXN-WITH-CLASSLESS-
+ * DIR-IMAGES-AND-QUARANTINES-AGS; lapq_hd3a: 40 of 40 staged pops left so).
+ * Skipping the claim is not an answer: the claim is what keeps a peer from
+ * granting itself the child cleanly and reading a dinode not yet on the platter.
+ * So the drain waits, at most this long, for the create to clear XFS_INEW, then
+ * looks the inode up and takes its provenance snapshot before the claim as for
+ * any other.  The create's tail holds no inode lock (xfs_create released the
+ * parent's and the child's), so the wait cannot be what it waits on.  A wait
+ * that runs out claims as before and says so (P-PUB-DIR-INEW-TIMEOUT).  The
+ * bound: the create's tail is a security label, ACLs and d_instantiate, a
+ * transaction or two at the 6-18 ms a create measures on 2-node TCP, so 1000 ms
+ * is over 25 times it, and 5 times the 200 ms the TEST ONLY
+ * dbg_mkdir_setup_delay_ms stages.  0 claims at once, as before (the same-build
+ * control).
+ */
+static unsigned int mxfs_pub_dir_inew_wait_ms = 1000;
+module_param_named(pub_dir_inew_wait_ms, mxfs_pub_dir_inew_wait_ms, uint, 0644);
+MODULE_PARM_DESC(pub_dir_inew_wait_ms,
+	"the publish drain waits at most this long (ms) for a popped directory's create to finish (XFS_INEW clear) before claiming it, so the claim installs its authority (1000, default); 0 claims at once, as before (same-build control)");
+static atomic_t mxfs_pub_dir_inew_waited_n = ATOMIC_INIT(0);
+module_param_named(pub_dir_inew_waited_n, mxfs_pub_dir_inew_waited_n.counter, int, 0444);
+MODULE_PARM_DESC(pub_dir_inew_waited_n,
+	"popped directories the drain waited out of XFS_INEW and then claimed with the inode in hand, since load");
+static atomic_t mxfs_pub_dir_inew_timeout_n = ATOMIC_INIT(0);
+module_param_named(pub_dir_inew_timeout_n, mxfs_pub_dir_inew_timeout_n.counter, int, 0444);
+MODULE_PARM_DESC(pub_dir_inew_timeout_n,
+	"popped directories still XFS_INEW when pub_dir_inew_wait_ms ran out (claimed with nothing installed, as before), since load");
 static unsigned long long mxfs_dbg_pub_claim_fail_ino;
 module_param_named(pub_claim_retry, mxfs_pub_claim_retry, int, 0644);
 MODULE_PARM_DESC(pub_claim_retry,
@@ -1012,8 +1068,14 @@ mxfs_dlm_publish_drain_loop(
 					mxfs_dirdrain_exit(&dde);
 					MXFS_CLEAR_DEMOTER(dip);
 				}
+				/* NL is stored before the release's last flush:
+				 * another task's run may still be in it.  Well
+				 * inside the caller's 5 s for the batch, so
+				 * that the claim below still comes in time. */
+				bool rel_over = mxfs_rel_open_settle(dip, 1000);
+
 				spin_lock(&dip->i_dlm_lock);
-				if (dip->i_dlm_mode != MXFS_LOCK_NL) {
+				if (dip->i_dlm_mode != MXFS_LOCK_NL || !rel_over) {
 					static atomic_t ppedm_n =
 						ATOMIC_INIT(0);
 					int crc;
@@ -1065,11 +1127,17 @@ mxfs_dlm_publish_drain_loop(
 							MXFS_LOCK_EX,
 							&pub_gres) : -EAGAIN;
 					if (crc == 0) {
+						/* at NL (a release still in
+						 * its last flush) the claim
+						 * keeps the peer out; there is
+						 * no tenure to certify */
 						spin_lock(&dip->i_dlm_lock);
-						mxfs_dlm_authority_install(dip,
-							&pub_gres,
-							pub_gen_snap, true,
-							MXFS_SITE);
+						if (dip->i_dlm_mode !=
+						    MXFS_LOCK_NL)
+							mxfs_dlm_authority_install(dip,
+								&pub_gres,
+								pub_gen_snap, true,
+								MXFS_SITE);
 						spin_unlock(&dip->i_dlm_lock);
 					}
 					if (crc) {
@@ -1160,10 +1228,76 @@ mxfs_dlm_publish_drain_loop(
 			struct xfs_inode *bip = NULL;
 			struct mxfs_grant_result dir_gres;
 			uint64_t dir_gen_snap = MXFS_AUTH_GEN_NONE;
+			int dir_iget_rc;
+			enum xfs_ino_lifecycle dir_lc = XFS_ILC_ABSENT;
+			unsigned long dir_lc_iflags = 0;
 
-			if (xfs_iget(mp, NULL, ino, XFS_IGET_INCORE, 0,
-				     &bip) != 0)
+			memset(&dir_gres, 0, sizeof(dir_gres));
+
+			dir_iget_rc = xfs_iget(mp, NULL, ino, XFS_IGET_INCORE, 0,
+					       &bip);
+			if (dir_iget_rc != 0)
 				bip = NULL;
+			/*
+			 * H-DIR3 (D-SURVIVOR-REFUSES-A-VICTIM-TXN-WITH-CLASSLESS-
+			 * DIR-IMAGES-AND-QUARANTINES-AGS): why an inode just popped
+			 * is not in core.  xfs_iget(XFS_IGET_INCORE) refuses, without
+			 * retrying, an inode whose create has not yet reached
+			 * xfs_finish_inode_setup (XFS_INEW) exactly as it refuses a
+			 * reclaimed one, and the claim below then takes no grant
+			 * result and installs nothing.  The cache's own view of the
+			 * number, read without a reference, tells the two apart.
+			 */
+			if (!bip) {
+				dir_lc = xfs_icache_ino_lifecycle(mp, ino,
+						&dir_lc_iflags, NULL, NULL);
+				if (dir_lc == XFS_ILC_INEW)
+					atomic_inc(&mxfs_pub_dir_inew_n);
+			}
+			/* THE CREATE FINISHES BEFORE THE CLAIM: see
+			 * pub_dir_inew_wait_ms */
+			if (!bip && dir_lc == XFS_ILC_INEW &&
+			    READ_ONCE(mxfs_pub_dir_inew_wait_ms)) {
+				static atomic_t pdiw_n = ATOMIC_INIT(0);
+				unsigned long t0 = jiffies;
+				unsigned long dl = t0 + msecs_to_jiffies(
+					READ_ONCE(mxfs_pub_dir_inew_wait_ms));
+				unsigned int waited;
+
+				while (dir_lc == XFS_ILC_INEW &&
+				       time_before(jiffies, dl) &&
+				       !xfs_is_shutdown(mp)) {
+					usleep_range(500, 1000);
+					dir_iget_rc = xfs_iget(mp, NULL, ino,
+							       XFS_IGET_INCORE, 0,
+							       &bip);
+					if (dir_iget_rc == 0 && bip)
+						break;
+					bip = NULL;
+					dir_lc = xfs_icache_ino_lifecycle(mp, ino,
+							&dir_lc_iflags, NULL, NULL);
+				}
+				waited = jiffies_to_msecs(jiffies - t0);
+				if (bip) {
+					atomic_inc(&mxfs_pub_dir_inew_waited_n);
+					if (atomic_inc_return(&pdiw_n) <= 400)
+						mxfs_probe("mxfs: P-PUB-DIR-INEW-WAITED ino=%llu waited_ms=%u -- the drain waited out a popped directory's create, and claims it with the inode in hand\n",
+							(unsigned long long)ino, waited);
+				} else if (dir_lc == XFS_ILC_INEW) {
+					atomic_inc(&mxfs_pub_dir_inew_timeout_n);
+					pr_warn("mxfs: P-PUB-DIR-INEW-TIMEOUT ino=%llu waited_ms=%u -- a popped directory's create did not finish inside pub_dir_inew_wait_ms; it is claimed with nothing installed, as before\n",
+						(unsigned long long)ino, waited);
+				} else {
+					/* out of XFS_INEW and not in core: a create
+					 * that failed and is being torn down, as an
+					 * inode reclaimed after its pop is */
+					if (atomic_inc_return(&pdiw_n) <= 400)
+						mxfs_probe("mxfs: P-PUB-DIR-INEW-GONE ino=%llu waited_ms=%u lc=%s iget_rc=%d -- a popped directory left XFS_INEW without becoming visible to the lookup\n",
+							(unsigned long long)ino, waited,
+							xfs_ino_lifecycle_name(dir_lc),
+							dir_iget_rc);
+				}
+			}
 			if (bip) {
 				spin_lock(&bip->i_dlm_lock);
 				dir_gen_snap = bip->i_mxfs_auth_gen;
@@ -1227,6 +1361,46 @@ mxfs_dlm_publish_drain_loop(
 				/* CREATOR BASELINE STAMP site 3 — the
 				 * live path for a DIRECTORY. */
 				mxfs_dlm_creator_baseline_query(bip, 3);
+			}
+			/*
+			 * D-SURVIVOR-REFUSES-A-VICTIM-TXN-WITH-CLASSLESS-DIR-IMAGES-
+			 * AND-QUARANTINES-AGS: the pop above took this inode off the
+			 * unpublished list, so from here on its images prove only if
+			 * the claim installed DURABLE_EX.  A popped inode left in any
+			 * other authority state captures every later image of its own
+			 * blocks classless (st=11), and a survivor refuses the slice
+			 * over them.  Name each such claim with what the lock layer
+			 * answered and what the install did with it.
+			 */
+			{
+				static atomic64_t	pdi_ok, pdi_short;
+				static atomic_t		pdi_n = ATOMIC_INIT(0);
+				uint8_t			ast = bip ?
+					READ_ONCE(bip->i_mxfs_auth_state) : 0;
+
+				if (!rc && bip && ast == MXFS_AUTH_DURABLE_EX) {
+					atomic64_inc(&pdi_ok);
+				} else {
+					long long	nshort =
+						atomic64_inc_return(&pdi_short);
+
+					if (atomic_inc_return(&pdi_n) <= 400)
+						mxfs_probe("mxfs: P-PUB-DIR-NOTDURABLE ino=%llu rc=%d incore=%d iget_rc=%d lc=%s lc_iflags=0x%lx auth=%u try=%u gst=%u gepoch=%llu gmode=%u gkind=%u gen_snap=%llu gen=%llu short=%lld ok=%lld comm=%s -- a directory the publish drain popped is left without a durable authority; its own blocks capture classless\n",
+							(unsigned long long)ino, rc,
+							bip ? 1 : 0, dir_iget_rc,
+							bip ? "incore" : xfs_ino_lifecycle_name(dir_lc),
+							dir_lc_iflags, (unsigned)ast,
+							bip ? (unsigned)READ_ONCE(bip->i_mxfs_auth_try) : 0,
+							(unsigned)dir_gres.status,
+							(unsigned long long)dir_gres.grant_epoch,
+							(unsigned)dir_gres.mode,
+							(unsigned)dir_gres.kind,
+							(unsigned long long)dir_gen_snap,
+							bip ? (unsigned long long)READ_ONCE(bip->i_mxfs_auth_gen) : 0ULL,
+							nshort,
+							(long long)atomic64_read(&pdi_ok),
+							current->comm);
+				}
 			}
 			if (bip)
 				xfs_irele(bip);
@@ -1985,10 +2159,10 @@ mxfs_dlm_publish_inode(
 	if (!was_unpub)
 		return;	/* racing publisher won; nothing to do. */
 
-	rc = mxfs_dlm_inode_lock_routed(ip, MXFS_LOCK_EX, pub_gen_snap);
+	rc = mxfs_dlm_inode_lock_routed(ip, MXFS_LOCK_EX, pub_gen_snap, NULL);
 	/* a release of this node that moved the generation under this
 	 * request leaves the published EX uncertified: ask again */
-	rc = mxfs_ilock_redrive_stalegen(ip, MXFS_LOCK_EX, pub_gen_snap, rc);
+	rc = mxfs_ilock_redrive_stalegen(ip, MXFS_LOCK_EX, pub_gen_snap, rc, NULL);
 	mxfs_pubclaim_end(mp, claim_seq);	/* H-F10 */
 	if (rc) {
 		mxfs_probe_ratelimited(

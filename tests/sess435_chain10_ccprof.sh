@@ -12,9 +12,9 @@
 # NEVER `make modules` before this prints DONE.
 cd /src/mxfs || exit 1
 LABEL=${1:-s435c}
-LOG=tests/evidence/sess435_chain10_ccprof_$LABEL.log
-EV=tests/evidence/sess435_ccprof_$LABEL
-GATE=tests/evidence/sess435_chain9_rman_vergate_s435b.log
+LOG=/mxfs/evidence/sess435_chain10_ccprof_$LABEL.log
+EV=/mxfs/evidence/sess435_ccprof_$LABEL
+GATE=/mxfs/evidence/sess435_chain9_rman_vergate_s435b.log
 mkdir -p "$EV"
 {
   echo "=== sess435 chain10 start $(date -u +%FT%TZ) ==="

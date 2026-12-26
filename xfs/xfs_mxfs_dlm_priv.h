@@ -38,6 +38,17 @@ enum {
 #include <linux/sched/debug.h>	/* sched_show_task (stuck AG-holder dump) */
 #include <linux/debugfs.h>	/* RECOVERY_BLOCKED_FENCE surface */
 #include <linux/seq_file.h>
+#include <linux/sched/task_stack.h>	/* task_pt_regs */
+#include <asm/syscall.h>		/* syscall_get_nr */
+
+/* the syscall the current task is inside, for forensic lines; -1 for a kernel
+ * thread (whose registers name no syscall) */
+static inline int mxfs_cur_syscall_nr(void)
+{
+	if (current->flags & PF_KTHREAD)
+		return -1;
+	return syscall_get_nr(current, task_pt_regs(current));
+}
 
 #include "xfs_platform.h"
 #include "../pal/pal.h"	/* mxfs_pal_io_budget_* */
@@ -139,6 +150,14 @@ extern atomic64_t mxfs_resv_stat_try, mxfs_resv_stat_ok, mxfs_resv_stat_contende
 extern int mxfs_demoter_legacy_clobber;
 extern int mxfs_bast_irele_unclaim_inject;
 extern int mxfs_bast_qfalse_inject;	/* P226 branch-coverage injector */
+extern int mxfs_bast_stale_recheck;	/* stale-ident BAST work's last ref */
+extern int mxfs_dbg_p142_window_ms;	/* TEST ONLY: widen that race */
+extern int mxfs_dbg_p142_spin_us;	/* TEST ONLY: spin until that race is met */
+extern atomic_t mxfs_p142_spin_met_n;
+extern atomic_t mxfs_p142_spin_timeout_n;
+extern atomic_t mxfs_p142_spin_timeout_cur_n;
+extern atomic_t mxfs_p142_spin_entry1_n;
+extern atomic_t mxfs_p142_spin_yield_n;
 extern int mxfs_teardown_arm_gate;	/* D-DWORK-TEARDOWN-LASTREF fix gate */
 extern int mxfs_rel_stale_inject;	/* teardown-strand injector (A/B) */
 extern int mxfs_p6_midtenure_skip;
@@ -522,6 +541,15 @@ struct mxfs_pend_ent {
  * ILOCK acquire (see mxfs_ilock_map_recheck in xfs_inode.c).  0 = pre-fix
  * behaviour for A/B. */
 extern int mxfs_ilock_map_recheck_enabled;
+extern int mxfs_rel_late_run;	/* release runs that come late, xfs_mxfs_bast.c */
+#define MXFS_RLR_ENTRY_MODE	1
+#define MXFS_RLR_UPGRADE	2
+#define MXFS_RLR_RETRY		4
+#define MXFS_RLR_OVERLAP	8
+#define MXFS_RLR_DECISION	16
+#define MXFS_RLR_CERT		32
+#define MXFS_RLR_BRACKET	64
+#define MXFS_RLR_OWN		128
 
 /*
  *  — FENCE-V1 dir-drain task registry (design-consult
@@ -631,6 +659,31 @@ struct mxfs_acqfallible {
 	 * re-taken member's owed end.
 	 */
 	u16			unowed[2];
+	/*
+	 * H-JMB2: ktime_get_ns() past which every wait of this acquire ends as
+	 * a refusal, 0 for none.  Only the mount's root lookup sets one
+	 * (mount_root_deadline_ms from fill_super's entry); the AG registration
+	 * inside its untrusted iget inherits it.  Waits end; a first attempt is
+	 * always made.
+	 */
+	u64			deadline_ns;
+	/*
+	 * dir_lookup_one_lock: what xfs_dir_lookup does for the name lookup that
+	 * registered it (mxfs_dir_lookup_fallible, the only setter of lookup),
+	 * once it holds the directory's lock and grant and before it reads the
+	 * entry.  Any other caller of xfs_dir_lookup runs with no registration or
+	 * with one of another kind and gets neither.
+	 */
+	bool			lookup;
+	bool			evict_owed;	/* the refresh left its block drop
+						 * to the read's lock */
+	bool			grant_lost;	/* its acquire ended on a grant this
+						 * node had released
+						 * (mxfs_acqfall_grant_lost) */
+	bool			dropped;	/* that drop was made, and left no
+						 * block behind */
+	bool			epoch_set;
+	unsigned long		epoch;		/* i_dlm_epoch under that lock */
 };
 
 struct mxfs_f4_record {
@@ -1306,10 +1359,12 @@ extern void mxfs_dlm_lkt_dump(uint64_t want_ino);
  * mxfs_xlog_slice_snapshot() in xfs_log_recover.c.
  */
 extern int mxfs_fr_stab_interval_ms;
+extern int mxfs_fr_skip_clear_stale;
 extern int mxfs_fr_stab_passes;
 extern int mxfs_fr_stab_prefetch;
 extern int mxfs_fr_stab_early;
 extern int mxfs_fr_stab_at_claim;
+extern int mxfs_fr_stab_trust_pa;
 extern int mxfs_fr_stab_deadline_ms;
 
 /* Ceiling on AG numbers the roll-migration bitmap can track.  An agno at or
@@ -1743,6 +1798,13 @@ extern atomic_t mxfs_iflush_bmbt_capped;
 extern atomic_t mxfs_iflush_bmbt_notdone_needs;
 extern atomic_t mxfs_reg_bmbt_rel_flushed;
 extern atomic_t mxfs_reg_bmbt_rel_wedge;
+/* D-A-REGULAR-FILE-S-EX-RELEASE-CAN-FINISH-WITH (xfs_mxfs_dlm.c) */
+extern int mxfs_reg_release_land;
+extern atomic_t mxfs_reg_rel_undurable;
+extern atomic_t mxfs_reg_rel_land_retried;
+extern atomic_t mxfs_reg_rel_land_wedge;
+extern atomic_t mxfs_reg_merge_own_seen;
+extern atomic_t mxfs_reg_blind_discharge;
 extern atomic_t mxfs_bmbt_rel_evicted;
 extern atomic_t mxfs_bmbt_rel_busy;
 extern atomic_t mxfs_bmbt_rel_localwork;
@@ -1761,6 +1823,20 @@ extern atomic_t mxfs_bmbt_lookup_bad;
 extern int mxfs_dir_relverify;
 extern int mxfs_dir_zombie_retire;
 extern int mxfs_dir_force_evict;
+extern int mxfs_dir_force_evict_tenure;
+extern atomic_t mxfs_dfet_skip_lookup;
+extern atomic_t mxfs_dfet_skip_modify;
+extern atomic_t mxfs_dfet_evict_run;
+extern atomic_t mxfs_dfet_recorded;
+extern int mxfs_dir_selfpub_keep;
+extern atomic_t mxfs_dsig_flush;
+extern atomic_t mxfs_dsig_gen0;
+extern atomic_t mxfs_dir_gen_slowraise;
+extern atomic_t mxfs_dir_gen_pubraise;
+extern atomic_t mxfs_dir_selfpub_kept;
+extern atomic_t mxfs_dir_selfpub_refused;
+extern atomic_t mxfs_dir_gen_engage;
+extern atomic_t mxfs_dir_gen_fastraise;
 extern int mxfs_file_yield_on_demote;
 extern int mxfs_dir_tenure_evict;
 extern int mxfs_dir_release_invalidate;
@@ -1771,6 +1847,11 @@ extern atomic64_t mxfs_dirEX_phantom_total;
 extern atomic64_t mxfs_dirEX_phantom_pinned;
 extern atomic64_t mxfs_dirEX_phantom_selfcr;
 extern atomic64_t mxfs_dirEX_phantom_unpub;
+/* what the held-checks found, since load (xfs_mxfs_ilock.c; counting only) */
+extern atomic_t mxfs_p106_stale_n;
+extern atomic_t mxfs_p106_bail_n;
+extern atomic_t mxfs_direx_reacq_n;
+extern atomic_t mxfs_p108_reacq_n;
 extern atomic64_t mxfs_dirEX_fastret_total;
 extern atomic64_t mxfs_dirEX_fastret_stale;
 extern atomic64_t mxfs_dirEX_demoter_bypass;
@@ -1803,6 +1884,7 @@ extern atomic_t mxfs_noino_gen0_live;
 extern atomic_t mxfs_noino_gen0_refused;
 extern int mxfs_noino_gen0_guard;
 extern atomic_t mxfs_recycle_grant_cached;
+extern atomic_t mxfs_recycle_grant_unsampled;
 extern atomic_t mxfs_recycle_grant_phantom;
 extern atomic_t mxfs_demote_survivor;
 extern atomic_t mxfs_end_unpaired_single;
@@ -1856,6 +1938,34 @@ unsigned int mxfs_relab_backoff_ms( struct xfs_inode *ip, uint32_t now_gen);
 void mxfs_demev_rec(struct xfs_inode *ip, uint8_t op, uint32_t line);
 bool mxfs_is_demoter(const struct xfs_inode *ip);
 bool mxfs_foreign_demoter(const struct xfs_inode *ip);
+
+/*
+ * A release of this node is committed on the inode and has not finished, and
+ * the calling task is not the one running it: what the task may not do then
+ * is written at mxfs_rel_late_run (bit 64).  Read under i_dlm_lock to decide;
+ * a wait condition may read it without.  Or another task has just been granted
+ * the inode and is still reading it again (mxfs_acq_reload_gate).
+ */
+bool mxfs_acq_reload_blocks(const struct xfs_inode *ip);
+static inline bool mxfs_rel_open_blocks(const struct xfs_inode *ip)
+{
+	if (unlikely(READ_ONCE(ip->i_dlm_reload_task)) && mxfs_acq_reload_blocks(ip))
+		return true;
+	return unlikely(READ_ONCE(ip->i_dlm_rel_open)) &&
+	       (READ_ONCE(mxfs_rel_late_run) & MXFS_RLR_BRACKET) &&
+	       READ_ONCE(ip->i_dlm_rel_task) != current &&
+	       !mxfs_is_demoter(ip);
+}
+
+/* A release of this node commits now: under i_dlm_lock, with its NL store.
+ * Ended by mxfs_rel_open_end_locked. */
+static inline void mxfs_rel_open_begin_locked(struct xfs_inode *ip)
+{
+	ip->i_dlm_rel_open++;
+	WRITE_ONCE(ip->i_dlm_rel_seq, ip->i_dlm_rel_seq + 1);
+	WRITE_ONCE(ip->i_dlm_rel_task, current);
+}
+bool mxfs_rel_open_settle(struct xfs_inode *ip, unsigned int max_ms);
 bool mxfs_demoter_slot_take(struct xfs_inode *ip, int slot, u32 line);
 bool mxfs_demoter_slot_nest(struct xfs_inode *ip, int slot, u32 line);
 int mxfs_demoter_slot_release(struct xfs_inode *ip, int slot);
@@ -1871,9 +1981,30 @@ extern atomic64_t mxfs_dem_punt_gen_reject;
 extern atomic64_t mxfs_dem_drain_deferred;
 void mxfs_demoter_test_window(void);
 void mxfs_demoter_punt_reclaim_check(struct xfs_inode *ip, int site);
+/* what mxfs_ilock_owner_stamp read, in its order: the shared-holder record
+ * first, then the rwsem's owner field and count (see that function) */
+struct mxfs_ilock_seen {
+	s64		rec;		/* i_mxfs_ilk_rd_self: (holds << 32) | pid */
+	unsigned long	stamp;		/* i_lock.owner as read */
+	long		count;		/* i_lock.count as read */
+};
+struct task_struct *mxfs_ilock_owner_stamp(struct xfs_inode *ip, bool *reader,
+					   struct mxfs_ilock_seen *seen);
+bool mxfs_ilock_seen_released_reader(const struct mxfs_ilock_seen *seen,
+				     struct task_struct *t);
+extern int mxfs_ilock_owner_writer_only;
+extern int mxfs_ilock_owner_holder_record;
+extern atomic_t mxfs_ilock_owner_punt_overlap_n;
+extern atomic_t mxfs_ilock_owner_reclaim_overlap_n;
+extern int mxfs_trans_ctx_dirty_punt;
+extern atomic_t mxfs_trans_ctx_dirty_punt_n;
+extern atomic_t mxfs_trans_ctx_dirty_inline_n;
+extern atomic_t mxfs_ilock_owner_punt_reader_n;
+extern atomic_t mxfs_ilock_owner_reclaim_reader_n;
 void mxfs_demoter_punt_ctx_end(struct xfs_inode *ip);
 void mxfs_inode_authority_revoke_locked(struct xfs_inode *ip, u32 line);
 void mxfs_inode_authority_begin_release_locked(struct xfs_inode *ip, u32 line);
+void mxfs_inode_authority_end_release_locked(struct xfs_inode *ip, u32 line);
 void mxfs_inode_authority_check_published(struct xfs_inode *ip, u32 line);
 void mxfs_inode_authority_phantom_loss_locked(struct xfs_inode *ip, u32 line);
 int mxfs_inode_relmark_before_unlock( struct xfs_inode *ip, uint64_t rel_res, uint64_t rel_epoch, uint64_t rel_lineage, bool *marked, const char *who);
@@ -1882,15 +2013,28 @@ void mxfs_relmark_site_counters( uint64_t *ino_marked, uint64_t *ino_failed, uin
 void mxfs_relmark_iclus_counters( uint64_t *marked, uint64_t *failed, uint64_t *reinstall_refused);
 void mxfs_inode_authority_note_unpublished_locked(struct xfs_inode *ip, u32 line);
 void mxfs_dlm_authority_install(struct xfs_inode *ip, const struct mxfs_grant_result *gres, uint64_t gen_snap, bool routed_iclus, u32 line);
-void mxfs_inact_cert_evict_check_locked(struct xfs_inode *ip, u32 line);
+void mxfs_inact_cert_evict_check_locked(struct xfs_inode *ip, bool noino, bool honor, u32 line);
 void mxfs_dlmtr_rec(struct xfs_inode *ip, u8 om, u8 os, u32 line);
 void mxfs_dlmtr_dump(void);
+/* P-STALE-DIR-OP's admission arm: this task's last holder event on ip */
+void mxfs_stale_admit_fmt(struct xfs_inode *ip, char *buf, size_t len);
+extern int mxfs_dbg_stale_dir_op_log;
 void mxfs_free_release_probe(struct xfs_inode *ip, const char *site);
 void mxfs_caw_orphan_forensic(struct xfs_inode *ip, int site);
 bool mxfs_drain_ilock_read(struct xfs_inode *ip);
 int mxfs_blkdev_flush_epoch(struct xfs_mount *mp);
 int mxfs_blkdev_flush_durable(struct xfs_mount *mp);
 bool mxfs_dir_bmbt_scan(struct xfs_inode *ip, bool flush);
+bool mxfs_attr_dabtree_scan(struct xfs_inode *ip, bool flush, int *needn);
+extern int mxfs_attr_release_drain;
+extern atomic_t mxfs_attr_rel_undrained;
+bool mxfs_symlink_target_scan(struct xfs_inode *ip, bool flush, int *needn);
+extern int mxfs_symlink_release_drain;
+extern int mxfs_symlink_release_count;
+extern atomic_t mxfs_symlink_rel_seen;
+extern atomic_t mxfs_symlink_rel_admitted;
+extern atomic_t mxfs_symlink_rel_undrained;
+extern atomic_t mxfs_symlink_rel_written;
 void mxfs_fmt_trans_held_ags(char *buf, size_t sz);
 bool mxfs_trans_retains_ag(struct xfs_perag *pag);
 void mxfs_sf_fmt_names(struct xfs_mount *mp, struct xfs_dir2_sf_hdr *sfp, char *buf, size_t sz);
@@ -1905,10 +2049,20 @@ int mxfs_dbg_coherent_read(struct xfs_mount *mp, uint64_t lba_512, void *buf, ui
 uint64_t mxfs_sb_summary_key(struct xfs_mount *mp);
 bool mxfs_sb_summary_key_is(struct xfs_mount *mp, uint64_t ino);
 bool mxfs_dbg_p106_inject_take(uint64_t ino);
+bool mxfs_dbg_recycle_force_poison_take(void);
+unsigned int mxfs_dbg_ail_reg_hold_ms_get(void);
+void mxfs_dbg_ail_reg_hold_count(void);
+unsigned int mxfs_dbg_reg_land_pause_ms_get(void);
+/* A1Q1 instrument (xfs/xfs_mxfs_bast.c): failed release core-home writes */
+extern atomic_t mxfs_relcore_fail_wedged_n;
+void mxfs_relcore_unlock_note(struct xfs_inode *ip, int rc);
+void mxfs_dbg_reg_land_pause_count(void);
 bool mxfs_dbg_ino_take(unsigned long long *knob, uint64_t ino);
 void mxfs_dbg_sliced_sleep(int ms);
 void mxfs_dbg_bast_pause(struct xfs_inode *ip);
 void mxfs_dbg_bast_defer(struct xfs_inode *ip, const char *who);
+void mxfs_dbg_grant_hold(struct xfs_inode *ip, uint8_t mode);
+void mxfs_dbg_rel_entry_hold(struct xfs_inode *ip, uint8_t held_mode);
 bool mxfs_dbg_relog_force_armed(struct xfs_inode *ip);
 bool mxfs_dbg_relog_force_take(struct xfs_inode *ip);
 void mxfs_dir_evict_bmbt_by_root(struct xfs_inode *ip);
@@ -1935,6 +2089,19 @@ bool mxfs_file_yield_gate(const struct xfs_inode *ip, int mode);
 /* rmw_base: the caller is a create/rename/remove about to read-modify-write
  * the blocks this evict leaves cached (it holds ILOCK_EXCL) */
 bool mxfs_dir_evict_data_blocks(struct xfs_inode *ip, bool rmw_base);
+/* dir_force_evict_tenure: true when a refresh's whole-directory evict is
+ * redundant (same settled EX grant id, i_dlm_epoch, incarnation and dir gen as
+ * the last complete evict); the record is taken after each complete evict.
+ * Both are called with the directory's ILOCK held. */
+bool mxfs_dir_evict_tenure_held(struct xfs_inode *dp);
+void mxfs_dir_evict_tenure_record(struct xfs_inode *dp);
+/* dir_lookup_one_lock (xfs/xfs_mxfs_dir_evict.c): the block drop a lookup's
+ * refresh left to the lock the entry is read under. */
+#define MXFS_DIR_LOOKUP_ONE_EVICT	0x01
+#define MXFS_DIR_LOOKUP_ONE_EPOCH	0x02
+extern int mxfs_dir_lookup_one_lock;
+extern atomic_t mxfs_dir_lookup_epoch_moved_n;
+bool mxfs_dir_lookup_evict_owed(struct xfs_inode *dp);
 void mxfs_dir_release_invalidate_data_blocks(struct xfs_inode *ip);
 int mxfs_dir_stale_data_blocks(struct xfs_inode *ip);
 int mxfs_dir_drain_evict_data_blocks(struct xfs_inode *ip);
@@ -1980,12 +2147,15 @@ bool mxfs_inode_defer_arm(struct xfs_inode *ip, unsigned int causes);
 void mxfs_inode_wedge(struct xfs_inode *ip, struct mxfs_release_cert *cert, bool teardown);
 bool mxfs_dlm_relog_authorized( struct xfs_inode *ip, const char *site, uint32_t disk_gen);
 void mxfs_dbg_rel_pause( struct xfs_inode *ip, unsigned int stage);
+void mxfs_dbg_rel_kthread_hold(struct xfs_inode *ip);
 bool mxfs_dbg_rel_fail( struct xfs_inode *ip, unsigned int kind);
 void mxfs_drain_watch_arm( struct mxfs_drain_watch *w, struct xfs_inode *ip, int site);
 void mxfs_drain_watch_disarm( struct mxfs_drain_watch *w);
 void mxfs_dlm_bast_process( struct xfs_inode *ip);
 void mxfs_dlm_bast_work_fn( struct work_struct *work);
 void mxfs_dlm_bast_dwork_fn( struct work_struct *work);
+extern int mxfs_acq_recall_check;
+extern atomic_t mxfs_acq_recall_shared_n;
 unsigned long mxfs_dlm_dir_tenure_keep_delay( struct xfs_inode *ip);
 void mxfs_dlm_sf_tenure_arm( struct xfs_inode *ip, unsigned long delay_j);
 bool mxfs_noino_inflight_try_add(struct xfs_mount *mp, uint64_t ino, bool *tracked);
@@ -2020,6 +2190,10 @@ extern atomic_t mxfs_kept_next_stale;
 extern int mxfs_reload_next_refresh;
 extern atomic_t mxfs_reload_next_stale;
 extern atomic_t mxfs_reload_next_refreshed;
+extern int mxfs_reload_next_keep_owed;
+extern atomic_t mxfs_reload_next_kept_owed;
+bool mxfs_iunl_store_ahead_of(struct xfs_mount *mp, struct xfs_inode *ip,
+			      uint32_t disk_next, uint32_t *committedp);
 /* the open-holder deferral's release drain (xfs_inode.c xfs_inactive, H-U5) */
 extern int mxfs_b6_release_drain;
 extern atomic_t mxfs_b6_release_dirty;
@@ -2040,7 +2214,7 @@ void mxfs_dlm_bast_notify( void *data, uint64_t ino, uint8_t requested_mode);
 void __mxfs_dlm_bast_notify( struct xfs_mount *mp, uint64_t ino, uint8_t requested_mode, bool allow_requeue);
 void mxfs_ex_epoch_churn_check(struct xfs_inode *ip, int line);
 void mxfs_dlm_reload_inode( struct xfs_inode *ip, uint8_t expect_ftype, bool post_release);
-void mxfs_dlm_reload_inode_under( struct xfs_inode *ip, uint8_t expect_ftype, bool post_release, bool under_grant);
+bool mxfs_dlm_reload_inode_under( struct xfs_inode *ip, uint8_t expect_ftype, bool post_release, bool under_grant);
 struct xfs_dir2_sf_entry * mxfs_sf_find(struct xfs_mount *mp, struct xfs_dir2_sf_hdr *h, const uint8_t *name, int namelen);
 void mxfs_dir_sf_capture_base(struct xfs_inode *ip, const void *img, uint32_t bytes);
 void *mxfs_dir_sf_base_dup(struct xfs_inode *ip, uint32_t *bytes);
@@ -2050,9 +2224,10 @@ void mxfs_dir_sf_premerge_for_release(struct xfs_inode *ip);
 void mxfs_dir_sf_refresh_if_disk_differs(struct xfs_inode *ip);
 bool mxfs_iclus_routed(struct xfs_inode *ip);
 bool mxfs_dlm_iclus_covered(struct xfs_inode *ip);
-int mxfs_dlm_inode_lock_routed(struct xfs_inode *ip, uint8_t mode, uint64_t gen_snap);
+int mxfs_dlm_inode_lock_routed(struct xfs_inode *ip, uint8_t mode, uint64_t gen_snap,
+			       uint32_t *rel_seq);
 int mxfs_ilock_redrive_stalegen(struct xfs_inode *ip, uint8_t mode,
-				uint64_t gen_snap, int rc);
+				uint64_t gen_snap, int rc, uint32_t *rel_seq);
 void mxfs_dlm_ilock_begin( struct xfs_inode *ip, uint8_t mode);
 void mxfs_dlm_ilock_end( struct xfs_inode *ip, uint8_t mode);
 bool mxfs_dlm_unpublish_drop( struct xfs_inode *ip);
@@ -2079,13 +2254,27 @@ bool mxfs_buf_has_uncheckpointed_mods(struct xfs_buf *bp);
 bool mxfs_dir_buf_is_undestaged(struct xfs_buf *bp);
 bool mxfs_buf_read_pin_then_ail(struct xfs_buf *bp, bool *in_ail);
 void mxfs_ag_meta_coldread_discard(struct xfs_perag *pag, bool fresh_peer);
+bool mxfs_coldread_pta_forced(void);
 int mxfs_ag_buf_disk_differs(struct xfs_buf *bp);
 void mxfs_acq_fresh_durability_probe(struct xfs_perag *pag);
 uint64_t mxfs_inode_disk_di_size(struct xfs_inode *ip, uint16_t *modep, uint32_t *genp);
+int mxfs_inode_disk_core(struct xfs_inode *ip, uint64_t *sizep, uint64_t *chgp);
 void mxfs_dlm_evict_inode_cb(void *data, uint64_t ino, uint32_t gen, uint32_t type);
-int __mxfs_ag_dlm_lock( struct xfs_mount *mp, struct xfs_perag *pag, bool nonblock, bool demand, bool resfree, uint32_t *mute_master);
+/*
+ * The resfree argument of __mxfs_ag_dlm_lock: 0 = an ordinary acquire;
+ * MXFS_AG_RESFREE (1) = the RESOURCE_FREE class (no ILOCK, no transaction:
+ * the pre-acquire hand-off and the post-roll seam); MXFS_AG_RESFREE_HOLDSNONE
+ * = that class AND no cluster lock this wait could be holding up: the
+ * pre-acquire hand-off only (its inode grants are cached and released on
+ * demand), never the seam (an inactivation there keeps its inode's EX).  Only
+ * the last sends MXFS_LKF_HOLDSNONE to the TCP master.
+ */
+#define MXFS_AG_RESFREE			1u
+#define MXFS_AG_RESFREE_HOLDSNONE	2u
+int __mxfs_ag_dlm_lock( struct xfs_mount *mp, struct xfs_perag *pag, bool nonblock, bool demand, unsigned int resfree, uint32_t *mute_master);
 int mxfs_ag_dlm_lock( struct xfs_mount *mp, struct xfs_perag *pag);
 int mxfs_ag_dlm_lock_resfree( struct xfs_mount *mp, struct xfs_perag *pag);
+int mxfs_ag_dlm_lock_resfree_handoff( struct xfs_mount *mp, struct xfs_perag *pag);
 int mxfs_ag_dlm_trylock( struct xfs_mount *mp, struct xfs_perag *pag);
 int mxfs_ag_dlm_trylock_alloc( struct xfs_mount *mp, struct xfs_perag *pag, uint32_t *mute_master);
 void mxfs_dlm_ag_drain_alloc_buflist( struct xfs_mount *mp, struct xfs_perag *pag);
@@ -2099,8 +2288,8 @@ void mxfs_dlm_ag_drain_inode_buffers( struct xfs_perag *pag);
 const char * mxfs_agmeta_name(struct xfs_buf *bp);
 void mxfs_dlm_ag_drain_meta_buffers( struct xfs_perag *pag);
 void mxfs_dlm_pr_sweep_trigger(struct xfs_mount *mp);
-void mxfs_oblf_note( struct xfs_mount *mp, int slot, int state, uint32_t victim_node, uint64_t victim_epoch, uint32_t pub_seq, uint64_t ag_mask, bool fswide);
-void mxfs_dlm_obl_cb( void *data, int slot, int state, uint32_t victim_node, uint64_t victim_epoch, uint32_t pub_seq, uint64_t ag_mask, bool fswide);
+bool mxfs_oblf_note( struct xfs_mount *mp, int slot, int state, uint32_t victim_node, uint64_t victim_epoch, uint32_t pub_seq, uint64_t ag_mask, bool fswide, uint64_t obs_ms);
+bool mxfs_dlm_obl_cb( void *data, int slot, int state, uint32_t victim_node, uint64_t victim_epoch, uint32_t pub_seq, uint64_t ag_mask, bool fswide, uint64_t obs_ms);
 void mxfs_release_cert_emit(const struct mxfs_release_cert *rc);
 bool mxfs_ag_strand_inject_hit(xfs_agnumber_t agno, const char *src);
 void mxfs_ag_dlm_unlock( struct xfs_mount *mp, struct xfs_perag *pag);
@@ -2111,6 +2300,8 @@ void mxfs_pubob_unlock_census( struct xfs_perag *pag, const char *path);
 void mxfs_ag_release_publish_gate( struct xfs_perag *pag, const char *path);
 void mxfs_dlm_ag_bast_work_fn( struct work_struct *work);
 unsigned int mxfs_dlm_invalidate_ag_meta( struct xfs_perag *pag, unsigned int *ag_preserved);
+bool mxfs_ag_buf_this_tenure(struct xfs_perag *pag, struct xfs_buf *bp);
+void mxfs_ag_walk_kept_note(void);
 bool mxfs_buf_is_ag_metadata( struct xfs_buf *bp);
 uint64_t mxfs_dir_buf_owner(struct xfs_buf *bp);
 int mxfs_dlm_invalidate_cached_views( struct xfs_mount *mp);
@@ -2141,19 +2332,23 @@ int mxfs_unclaimed_bucket_scan( struct xfs_mount *mp);
 void mxfs_dlm_fence_notify( void *data, int reason);
 int mxfs_dlm_quarantine_cb( void *data, int victim_slot, const struct mxfs_recov_outcome *oc);
 int mxfs_freplay_classify_terminal( struct xfs_mount *mp, unsigned int slot);
+int mxfs_freplay_classify_terminal_from( struct xfs_mount *mp, unsigned int slot, int orc, const struct mxfs_recov_outcome *ocp);
 int mxfs_dlm_quar_covers_cb( void *data, const struct mxfs_resource_id *res);
 int mxfs_dlm_closure_classify_cb( void *data, const struct mxfs_resource_id *res, uint64_t ag_mask);
 void mxfs_barrier_note_open_cases( struct xfs_mount *mp, uint64_t open, uint64_t *published);
+void mxfs_barrier_settle_open_cases( struct xfs_mount *mp, uint64_t open, uint64_t unreplayed);
 int mxfs_freplay_park_census( struct xfs_mount *mp, unsigned int slot, struct mxfs_freplay_verdict *fv);
 int mxfs_freplay_publish_refusal( struct xfs_mount *mp, unsigned int slot, struct mxfs_freplay_verdict *fv, int rrc);
 void mxfs_dlm_foreign_replay_work_fn( struct work_struct *work);
 void mxfs_dlm_dead_node_notify( void *data, uint32_t dead_slot);
+void mxfs_dlm_excl_proven_notify(void *data, uint32_t dead_slot, uint64_t victim_epoch);
 void mxfs_dlm_clean_depart_notify( void *data, uint32_t slot);
 void mxfs_dlm_stuck_work_fn( struct work_struct *work);
 void mxfs_dlm_stuck_notify( void *data);
 int mxfs_recovery_blocked_show( struct seq_file *m, void *data);
 int mxfs_inode_authority_show( struct seq_file *m, void *data);
 ssize_t mxfs_caw_pw_selftest_write( struct file *file, const char __user *ubuf, size_t count, loff_t *ppos);
+ssize_t mxfs_caw_upgrade_probe_write(struct file *file, const char __user *ubuf, size_t count, loff_t *ppos);
 ssize_t mxfs_caw_samenode_selftest_write( struct file *file, const char __user *ubuf, size_t count, loff_t *ppos);
 ssize_t mxfs_inject_unheld_agmeta_dirty_write( struct file *file, const char __user *ubuf, size_t count, loff_t *ppos);
 ssize_t mxfs_dbg_ail_push_write( struct file *file, const char __user *ubuf, size_t count, loff_t *ppos);

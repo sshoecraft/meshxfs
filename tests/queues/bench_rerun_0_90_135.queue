@@ -1,0 +1,7 @@
+# The comparison benchmark's MeshXFS re-run (bench/cmpbench/queues/v-nvme-mxfs-rerun-0.90.135.q), after the rig
+# verification chain: the benchmark binds its own LUNs and power-cuts nodes, which must not overlap the chain's
+# power-cut laps (a target-wide SCST suspend). Bound: the chain (serialA 15375 s + the TCP suite 1800 s + serialD
+# chattr 830 s + 10 surrender steps at ~300 s each = ~21000 s).
+scripts/lane_after.sh serialDb4 13 21000
+export CMPBENCH_RESULTS=bench/cmpbench/results-0.90.135
+bench/cmpbench/queue.sh bench/cmpbench/queues/v-nvme-mxfs-rerun-0.90.135.q

@@ -18,7 +18,7 @@
 set -u
 cd /src/mxfs || exit 2
 LABEL=${1:-s431}
-E=tests/evidence
+E=/mxfs/evidence
 D="$E/sess427_${LABEL}_dmesg"
 mkdir -p "$E" "$D"
 MXFS_DEV=${MXFS_DEV:?this chain ran net/mesh/mpath, TCP over the multipath LUN: name that LUN with MXFS_DEV (never assumed from a rig path)}
@@ -60,8 +60,8 @@ sweep() {
   sweep board
   prep_tcp token; sweep prep_token
   env $TCPENV timeout 400 tests/tcp_token_plumbing_verify.sh "$LABEL"; echo "STAGE token rc=$?"; sweep token
-  echo "STAGE token-wl: $(for n in 1 2 3 4; do f=$(ls -t tests/evidence/*_tcptok/test$n.wl 2>/dev/null | head -1); printf 'test%s[%s] ' "$n" "$(grep -a 'PHASE\|^rc=\|WL_OK' "$f" | tr '\n' ' ')"; done)"
-  echo "STAGE token-errs: $(cat $(ls -td tests/evidence/*_tcptok | head -1)/test*.wl | grep -a '^ERR' | sed 's/f[0-9]*: //' | sort | uniq -c | sort -rn | head -5 | tr '\n' ' ')"
+  echo "STAGE token-wl: $(for n in 1 2 3 4; do f=$(ls -t /mxfs/evidence/*_tcptok/test$n.wl 2>/dev/null | head -1); printf 'test%s[%s] ' "$n" "$(grep -a 'PHASE\|^rc=\|WL_OK' "$f" | tr '\n' ' ')"; done)"
+  echo "STAGE token-errs: $(cat $(ls -td /mxfs/evidence/*_tcptok | head -1)/test*.wl | grep -a '^ERR' | sed 's/f[0-9]*: //' | sort | uniq -c | sort -rn | head -5 | tr '\n' ' ')"
   prep_tcp d0287; sweep prep_d0287
   env $TCPENV timeout 600 tests/d0287_remaster_measure.sh "$LABEL"; echo "STAGE d0287 rc=$?"; sweep d0287
   echo "DONE $(date -u +%FT%TZ)"

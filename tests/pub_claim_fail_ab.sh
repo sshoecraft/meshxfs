@@ -63,7 +63,7 @@ case "$MODE" in
   *) echo "RESULT ABORT pcf: MODE=$MODE"; exit 2;;
 esac
 SSH=tools/mxfs_sshpass.sh
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_pcf_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_pcf_$LABEL
 mkdir -p "$OUT"
 SB=15
 SBY=$SB; [ "$MODE" = park ] && SBY=25

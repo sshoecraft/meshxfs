@@ -33,7 +33,7 @@ SSH=tools/mxfs_sshpass.sh
 . "$(dirname "$0")/lib/rig.sh"
 mxfs_dev_resolve "$A"; LUN=$MXFS_DEV_RESOLVED
 P=/sys/module/mxfs/parameters
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_lone_crash_replay_${LABEL}_$ARM
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_lone_crash_replay_${LABEL}_$ARM
 mkdir -p "$OUT"
 MARK="LCR-$LABEL-$$"
 echo "=== lone_crash_replay label=$LABEL A=$A B=$B arm=$ARM out=$OUT $(date -u +%FT%TZ) ==="

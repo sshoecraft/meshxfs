@@ -42,7 +42,7 @@
 #
 # Usage: MXFS_DEV=<by-id path> tests/own_bit_acquire_2n.sh LABEL
 #   Env: DUR (20), OPMS_CEIL (3000).  Evidence under
-#   tests/evidence/own_bit_acquire/<stamp>_<LABEL>/.  Exit 0 PASS, 1 FAIL,
+#   /mxfs/evidence/own_bit_acquire/<stamp>_<LABEL>/.  Exit 0 PASS, 1 FAIL,
 #   2 INFRA, 3 NOT-EXERCISED.
 #
 set -u
@@ -55,7 +55,7 @@ cd "$HERE" || exit 2
 SSH="$HERE/tools/mxfs_sshpass.sh"
 MNT=/mnt/shared
 A=test1; B=test2
-EV="$HERE/tests/evidence/own_bit_acquire/$(date +%Y%m%dT%H%M%S)_$LABEL"
+EV="/mxfs/evidence/own_bit_acquire/$(date +%Y%m%dT%H%M%S)_$LABEL"
 mkdir -p "$EV"
 exec > >(tee -a "$EV/run.log") 2>&1
 t0=$(date +%s)

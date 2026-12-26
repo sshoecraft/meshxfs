@@ -1031,6 +1031,12 @@ xfs_attr_add_fork(
 	if (error)
 		return error;
 
+	/* a dead incarnation's shell gets no attr fork (incarn_refuse_map) */
+	if (mxfs_incarn_map_refused(ip, "attr_addfork")) {
+		error = -ESTALE;
+		goto trans_cancel;
+	}
+
 	if (xfs_inode_has_attr_fork(ip))
 		goto trans_cancel;
 
@@ -1232,6 +1238,14 @@ xfs_attr_set(
 				&args->trans);
 	if (error)
 		return error;
+
+	/* the acquire under this transaction's ILOCK may just have poisoned the
+	 * shell: setting or removing through it would change a dead
+	 * incarnation's attr fork (incarn_refuse_map) */
+	if (mxfs_incarn_map_refused(dp, "attr_set")) {
+		error = -ESTALE;
+		goto out_trans_cancel;
+	}
 
 	if (op != XFS_ATTRUPDATE_REMOVE || xfs_inode_hasattr(dp)) {
 		error = xfs_iext_count_extend(args->trans, dp, XFS_ATTR_FORK,

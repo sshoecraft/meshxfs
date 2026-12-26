@@ -70,7 +70,7 @@ REQ_KB=${REQ_KB:-256}
 BIN=/tmp/ddtr_$LABEL
 SRC=/src/mxfs/tests/delalloc_dirty_tail_race.c
 F=$MNT/ddtr_$LABEL.dat
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_ddtr_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_ddtr_$LABEL
 mkdir -p "$OUT"
 fails=0
 . "$(dirname "$0")/lib/rig.sh"

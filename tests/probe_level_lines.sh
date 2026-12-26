@@ -72,7 +72,7 @@ vmhold_take "probe_level_lines $LABEL" "$A" "$B" \
     || { echo "RESULT: ABORT label=$LABEL stage=vmhold (could not hold $A $B)"; exit 2; }
 MNT=${MXFS_MNT:-/mnt/shared}
 SSH=tools/mxfs_sshpass.sh
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_probelevel_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_probelevel_$LABEL
 mkdir -p "$OUT"
 KF=/run/mxfs_probelevel.$LABEL
 filt() { grep -av '^Unauthorized\|^Warning:\|^If you\|^$'; }
@@ -137,7 +137,7 @@ rs 20 "$A" "mkdir -p $D" >/dev/null
 # Opened sooner, every handle reads nlink 1 and no reload runs (plv7: 400
 # opens, both probes UNREACHED), so A waits HANDLE_WAIT_S while B still holds
 # the files open.
-HF=/src/mxfs/$OUT/handles.txt
+HF=$OUT/handles.txt
 HANDLE_WAIT_S=${HANDLE_WAIT_S:-45}
 rs 20 "$B" "nohup python3 /src/mxfs/tests/handle_reopen.py make $D 400 $HF /run/probelevel_hold.pid $((HANDLE_WAIT_S + 40)) > /run/probelevel_hold.out 2>&1 &" >/dev/null
 i=0
@@ -183,7 +183,7 @@ echo "STAGE lap3 a_done=$(grep -c A3-DONE "$OUT/lap3_A.txt") wall=$(( $(date +%s
 
 for n in $A $B; do
     rs 15 "$n" "kill \$(cat $KF.pid) 2>/dev/null; rm -f $KF.pid" >/dev/null
-    rs 90 "$n" "gzip -c $KF > /src/mxfs/$OUT/kmsg_$n.gz" >/dev/null
+    rs 90 "$n" "gzip -c $KF > $OUT/kmsg_$n.gz" >/dev/null
     rs 15 "$n" "rm -f $KF" >/dev/null
 done
 

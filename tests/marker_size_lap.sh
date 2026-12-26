@@ -41,7 +41,7 @@ HERE="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 cd "$HERE" || exit 2
 LIMIT=131072
 MARKER=${MXFS_MARKER:-$HERE/.cluster_marker.$GROUP.json}
-OUT=$HERE/tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_markersize_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_markersize_$LABEL
 mkdir -p "$OUT"
 exec > >(tee -a "$OUT/lap.log") 2>&1
 abort() { echo "LAP marker_size ABORT label=$LABEL: $*"; exit 2; }

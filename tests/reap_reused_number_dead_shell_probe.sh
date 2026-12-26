@@ -41,15 +41,15 @@
 set -u
 LABEL=${1:?label}; A=${2:-test29}; B=${3:-test30}; GROUP=${4:-g2c}; CONF=${5:-2/net/mesh/direct}
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd); cd "$REPO"
-MXFS_FORCE_PREP=1 ./run.sh "$CONF" --group "$GROUP" prep_cluster > "tests/evidence/prep_rrnd_${LABEL}.log" 2>&1 ||
-    { echo "ABORT: prep of $CONF on $GROUP failed (tests/evidence/prep_rrnd_${LABEL}.log)"; echo "RESULT: ABORT label=$LABEL stage=prep"; exit 2; }
+MXFS_FORCE_PREP=1 ./run.sh "$CONF" --group "$GROUP" prep_cluster > "/mxfs/evidence/prep_rrnd_${LABEL}.log" 2>&1 ||
+    { echo "ABORT: prep of $CONF on $GROUP failed (/mxfs/evidence/prep_rrnd_${LABEL}.log)"; echo "RESULT: ABORT label=$LABEL stage=prep"; exit 2; }
 SSH=tools/mxfs_sshpass.sh
 . "$(dirname "$0")/lib/rig.sh"
 export MXFS_NODE_LIST=${MXFS_NODE_LIST:-"$A $B"}
 mxfs_dev_resolve "$B"; DEV=$MXFS_DEV_RESOLVED
 MNT=${MXFS_MNT:-/mnt/shared}
 HOST_IMG=$(tools/mxfs_host_image.sh "$B") || { echo "$HOST_IMG"; echo "RESULT: ABORT label=$LABEL stage=device"; exit 2; }
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_rrnd_${LABEL}
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_rrnd_${LABEL}
 mkdir -p "$OUT"
 fails=0
 t0=$(date +%s)

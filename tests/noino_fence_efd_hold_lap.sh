@@ -20,7 +20,7 @@
 #
 # History of the lap (lanes g2c_w12, g2c_w12b, 2026-10-24): stats of S's evicted
 # files on R drew PR BASTs that S served in ~10 ms each without a fence, VACUOUS
-# 4 of 4 (tests/evidence/20261024T082305Z_noinoefd_nfe30a and later): those were
+# 4 of 4 (/mxfs/evidence/20261024T082305Z_noinoefd_nfe30a and later): those were
 # not no-inode releases.  With pathload's churn on both nodes (lane g2c_w12c) one
 # 30 s lap in two met a no-inode release inside the hold, and that one shut S down
 # (the minimum was the removed file's inode item, whose ILOCK the held chain keeps).
@@ -47,12 +47,20 @@
 #            'Shutting down'), both loads ended with err=0 and double_grant=0,
 #            both nodes still mounted and writing, no BUG or Oops.
 #
-# Bounds (derived): prep on a pair measured 53-104 s, bound 120; F's write 30;
+# Bounds (derived): prep graded by run.sh's own prep_cluster budget (lock and
+# boot waits included; an idle pair's prep measured 53-104 s); F's write 30;
 # the load start 30 a node; WARM_S 10; the hold start 15; the run
 # HOLD_MS/1000 + 30; the load's stop 45 (tests/mpath/lib.sh's bound on its
 # report); reads 6 x 30; the forced reuse 2 x 40, inside the run.  An exit that cannot see a node's load end waits out the
 # load's deadline (372 s from its start at the defaults, tests/lib/lap_load.sh).
-# Caller bound 2 x the precheck's wall.
+# Caller bound: at least the latest a load can start plus its deadline and the
+# exit after it -- prep 300 + F 30 + the load starts 2 x 30 (the deadline counts
+# from each load's own start), then the deadline 372 + its kill grace 5, then the
+# followers' stop 2 x 15: 797, so 800 s at the defaults (more with a longer
+# HOLD_MS, which lengthens the load's planned life and so its deadline) -- and
+# never less than 2 x the precheck's wall.  A caller that kills the lap sooner can cut its exit's
+# wait while a load on a node it could not reach still runs on toward its
+# deadline, into whatever that caller starts next on those nodes.
 #
 # Usage: noino_fence_efd_hold_lap.sh <label>
 # Env:   MXFS_NODE_LIST (test29,test30), MXFS_CONFIG (2/disk/caw/direct), MXFS_GROUP,
@@ -62,21 +70,18 @@
 #        (2 x the load's planned life, 372 at the defaults), LAP_ABORT_AFTER_LOAD (0; 1 ABORTs
 #        after the warm-up), LAP_UNREACH_S (0; test only: S drops its ssh port that long first),
 #        NOINO_FORCE_REUSE (1; 0 leaves exposure to the loads' churn), REUSE_N (64),
-#        NOINO_CONVOY_CHAIN (unset; 0 or 1 is written to S's noino_convoy_chain at run time)
+#        NOINO_CONVOY_CHAIN (unset; 0 or 1 is written to S's noino_convoy_chain at run time),
+#        NOINO_LAP_KILL_LOAD (0; test only: 1 ends S's load before its report, see step 4),
+#        NOINO_LAP_JUDGE_MISSING (0; 1 judges a missing report's empty field: the control)
 # Exit 0 PASS, 1 FAIL, 2 ABORT, 3 VACUOUS.
 set -u
 LABEL=${1:?label}
 cd "$(dirname "$0")" || exit 2
 HERE=$(pwd)
-# the tree root holds run.sh and tests/lib/rig.sh both: a draft of run.sh alone beside the lap
-# is not a root
+# the tree root is the directory above this lap that holds run.sh and tests/lib/rig.sh
 while { [ ! -f run.sh ] || [ ! -f tests/lib/rig.sh ]; } && [ "$(pwd)" != / ]; do cd ..; done
 [ -f run.sh ] || { echo "ABORT: no tree root above $0"; exit 2; }
-# the lap_bounded.py and lap_load.sh beside this lap's tests/ (a draft's own), else the tree's
-LB=$HERE/../tools/lap_bounded.py
-[ -f "$LB" ] || LB=tools/lap_bounded.py
-LL=$HERE/lib/lap_load.sh
-[ -f "$LL" ] || LL=tests/lib/lap_load.sh
+LL=tests/lib/lap_load.sh
 NREPO=/src/$(basename "$(pwd)")
 export MXFS_NODE_LIST=${MXFS_NODE_LIST:-test29,test30}
 export MXFS_CONFIG=${MXFS_CONFIG:-2/disk/caw/direct}
@@ -86,7 +91,7 @@ MNT=/mnt/shared
 PARM=/sys/module/mxfs/parameters
 HOLD_MS=${HOLD_MS:-26000}
 WARM_S=${WARM_S:-10}
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_noinoefd_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_noinoefd_$LABEL
 mkdir -p "$OUT"
 fails=0
 . tests/lib/rig.sh
@@ -101,10 +106,19 @@ field(){ grep -aoE "(^| )$2=[^ ]*" "$1" | head -1 | cut -d= -f2; }
 
 GROUPARG=()
 [ -n "${MXFS_GROUP:-}" ] && GROUPARG=(--group "$MXFS_GROUP")
-MXFS_FORCE_PREP=1 python3 "$LB" 120 -- ./run.sh "$MXFS_CONFIG" "${GROUPARG[@]}" prep_cluster > "$OUT/prep.log" 2>&1
+# run.sh grades prep_cluster against its own budget (tests/suite/manifest), which
+# includes the configuration-lock, pool-lock and VM boot waits ahead of the prep.
+# An outer 120 s bound, derived from an idle pair's prep, also counted those waits
+# and a pool disk slowed by other lanes, and ABORTed laps that measured nothing
+# (D-NOINO-LAP-OUTER-PREP-BOUND-COUNTS-LOCK-WAITS-AND-CONTENTION: nr2's nrkc2b and
+# nrkf2b).  NOINO_PREP_OUTER_S=<s> puts such a bound back: the control.
+PREPWRAP=()
+[ -n "${NOINO_PREP_OUTER_S:-}" ] && PREPWRAP=(timeout -k 10 "$NOINO_PREP_OUTER_S")
+MXFS_FORCE_PREP=1 "${PREPWRAP[@]}" ./run.sh "$MXFS_CONFIG" "${GROUPARG[@]}" prep_cluster > "$OUT/prep.log" 2>&1
 prc=$?
-echo "STAGE prep rc=$prc wall=$(el)s"
-[ $prc = 0 ] || { echo "RESULT: ABORT label=$LABEL stage=prep wall=$(el)s evidence=$OUT"; exit 2; }
+echo "STAGE prep rc=$prc wall=$(el)s outer=${NOINO_PREP_OUTER_S:-none}"
+[ $prc = 0 ] && grep -aq 'prep_cluster OK' "$OUT/prep.log" \
+    || { echo "RESULT: ABORT label=$LABEL stage=prep wall=$(el)s evidence=$OUT"; exit 2; }
 
 # ---- 0. each node's kernel log followed from before the marks
 # The verdict reads S's no-inode fence lines from the kernel log.  Read from the ring after
@@ -240,6 +254,17 @@ fi
 
 # ---- 4. the run, then both loads stopped
 sleep $(( HOLD_MS / 1000 + 30 ))
+# TEST ONLY: NOINO_LAP_KILL_LOAD=1 ends S's load with SIGKILL here, after the run and before its
+# report is asked for, so S's load prints no report, as S's did in control b20261024-bd6103 lap 13
+# when S shut down.  The shutdown alone left the report missing about one lap in four (in njc1 and
+# njf1 S shut down and its load still reported), so the missing-report grading
+# (D-NOINO-LAP-ABORTS-ON-AN-EMPTY-FIELD-WHEN-S-SHUTS-DOWN) is reached on every exposed lap with it.
+# The load is found as lap_load_end finds it: its argv ends '<ld> <ld>.stop'.
+if [ "${NOINO_LAP_KILL_LOAD:-0}" = 1 ]; then
+    measure "$S" 20 "$OUT/S_kill_load.txt" '^KILL_LEFT=[0-9]+$' "S's load ended without a report" \
+        "p=\$(ps -o pid=,args= -C python3 | grep -F 'pathload.py run' | grep -F ' $LD $LD.stop' | awk '{print \$1}'); [ -n \"\$p\" ] && kill -KILL \$p; sleep 1; echo KILLED=\$(echo \$p | wc -w); echo KILL_LEFT=\$(ps -o args= -C python3 | grep -F 'pathload.py run' | grep -cF ' $LD $LD.stop')"
+    echo "STAGE S's load killed=$(field "$OUT/S_kill_load.txt" KILLED) left=$(field "$OUT/S_kill_load.txt" KILL_LEFT) (NOINO_LAP_KILL_LOAD=1)"
+fi
 for n in "$S" "$R"; do
     measure "$n" 60 "$OUT/${n}_load.txt" '^LOADREC_END$' "$n's load record" \
         "touch $LD.stop; for t in \$(seq 1 45); do grep -q '^PATHLOAD ' $LD.out 2>/dev/null && break; sleep 1; done; grep '^PATHLOAD ' $LD.out; awk '{ d=\$2-\$1; if (d>m) m=d } END { print \"MAXOP_MS=\" m+0 }' $LD/ops.log; grep -c ' ERR ' $LD/ops.log | sed 's/^/ERRS=/'; echo LOADREC_END"

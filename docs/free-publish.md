@@ -203,7 +203,7 @@ FOREIGN / DISK-LIVE, followed by dre ×2 and the 32/caw board with zero
 
 s435 (0.39.1, `tests/sess430_chain.sh`): reproducer PASS (chain depth 199,
 `P55C-FREE-CHAIN` written, zero DISK-LIVE), dre ×2 clean, board 0 FAIL — but
-the full journald sweep of the board window (`tests/evidence/
+the full journald sweep of the board window (`/mxfs/evidence/
 sess430_s435_boardfull/`) still held 32 `P55C-FREE-FOREIGN` (clusters of
 2-5 on one number), 6 worker `P-FREEOB-FOREIGN`, 2 `P-FREEOB-CHAIN-BROKEN`
 (`ob_epoch=31 epoch=33`: the AG EX tenure changed between a free and the
@@ -383,7 +383,7 @@ mount; repair is `chk_mxfs`'s job.
 
 The s437 board on 0.39.3 was clean by every verdict except the containment's
 own count: 123 `P-DIALLOC-DISKLIVE` quarantines, 39 downstream FOREIGN.  The
-per-inode timelines (`tests/evidence/sess430_s437_inos/`,
+per-inode timelines (`/mxfs/evidence/sess430_s437_inos/`,
 `scripts/analyze_p_diskslive_p55c.py`) named the producer for 56 of the 123:
 
     P55C-FREE-FLUSH ino=134217887 gen=…488 disk_gen=…487 disk_mode=040755 via=tenure
@@ -434,7 +434,7 @@ Landed:
   `PUB_SKIPPED` re-arm, `xfs_iflush_abort`, obligation discharge and
   `mxfs_pubob_recycle`; initialised in `mxfs_dlm_inode_init`.
 
-Measured on s439 (0.39.5, `tests/evidence/sess430_s439.log`, board 0 FAIL /
+Measured on s439 (0.39.5, `/mxfs/evidence/sess430_s439.log`, board 0 FAIL /
 0 shutdowns): fleet-wide `fp_claim=2088 fp_keep=2157 fp_write=2082
 fp_durable=1997 freepub_stale=0`; `P-CLMERGE restored bmode=00` after a P55C
 line: 0 of 72 remaining quarantines (was 56 of 123).  `P-DIALLOC-DISKLIVE`
@@ -539,7 +539,7 @@ platter dinode X reading mode 0 (`tests/dinode_inject.py show`).
 ## Verification
 
 Measured series (32/caw board + `sess430_containment_chain.sh` sweeps, raw
-board journals under `tests/evidence/sess431_s4NN_inos`):
+board journals under `/mxfs/evidence/sess431_s4NN_inos`):
 
 | lap | build | P-DIALLOC-DISKLIVE | P55C-FREE-FOREIGN | claim ends | notes |
 |---|---|---|---|---|---|
@@ -575,7 +575,7 @@ per-node shutdown signatures) reproduced the defect on its first run on
 **The defect** (D-FREEOB-COMMIT-VS-FLUSHED-DISCHARGE-RACE-PENDING-STUCK-
 FAILCLOSED-SHUTDOWN-0524, chain 88's 8/caw board, test1 fenced in
 `dir_reuse_coherency` round 4).  Established to the line order of test1's
-kernel log (`tests/evidence/sess464_8caw_dirreuse_fence_20260902T074512Z`):
+kernel log (`/mxfs/evidence/sess464_8caw_dirreuse_fence_20260902T074512Z`):
 xfsaild copied inode 327155847's UNLINK image into its cluster buffer
 (`P240-COPYIN-ID`, `i_mxfs_freeob==0` so the copy-in set `PUBOB_FLUSHED`)
 and submitted the write; the write's completion walked the buffer's inodes

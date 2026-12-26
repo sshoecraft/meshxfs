@@ -32,7 +32,7 @@
 #   A and B default to test1 test2 and must be mounted by
 #   MXFS_FORCE_PREP=1 ./run.sh 2/net/mesh/direct prep_cluster (module loaded, LUN
 #   formatted, MXFS_DEV / MXFS_MOUNT as run.sh).
-#   Evidence: tests/evidence/alloclist_tail_pin/<stamp>/.  Exit 0 only on PASS.
+#   Evidence: /mxfs/evidence/alloclist_tail_pin/<stamp>/.  Exit 0 only on PASS.
 #
 set -u
 
@@ -44,7 +44,7 @@ IDLE_S="${IDLE_S:-120}"
 DEV="${MXFS_DEV:-/dev/disk/by-path/ip-192.168.120.1:3260-iscsi-iqn.2026-05.local.mxfs:shared-lun-0}"
 MNT="${MXFS_MOUNT:-/mnt/shared}"
 SSH="$HERE/tools/mxfs_sshpass.sh"
-EV="$HERE/tests/evidence/alloclist_tail_pin/$(date -u +%Y%m%dT%H%M%SZ)"
+EV="/mxfs/evidence/alloclist_tail_pin/$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$EV"
 exec > >(tee -a "$EV/run.log") 2>&1
 say() { echo "[$(date -u +%T)] $*"; }

@@ -71,7 +71,7 @@
 #   KERNEL (pve only): pin that installed kernel with proxmox-boot-tool, reboot
 #   into it, and run the round there, its reboot step included; unpinned when
 #   the round ends.  A release claims kernels, so each claimed kernel is a round.
-#   Evidence: tests/evidence/packaged_round/<platform>_<version>_<class-method-attach>_<stamp>/.
+#   Evidence: /mxfs/evidence/packaged_round/<platform>_<version>_<class-method-attach>_<stamp>/.
 #   Exit 0 only if every step passed.  The nodes are left unmounted.
 #
 set -u
@@ -88,9 +88,8 @@ case "$TRANSPORT" in
     tcp) FT=1; TNAME=TCP ;;
     caw) FT=0; TNAME=CAW ;;
 esac
-# A release candidate's packages are in dist/<version>/<n>/ (tools/release_run.py
-# passes MXFS_DIST): the version number alone names every rebuild of it.
-DIST="$HERE/${MXFS_DIST:-dist/$V}"
+# The release's packages are in dist/<version>/ (scripts/release.sh).
+DIST="$HERE/dist/$V"
 SSH="$HERE/tools/mxfs_sshpass.sh"
 MNT=/mnt/mxfs
 . "$HERE/tools/mxfs_lab.sh"
@@ -117,7 +116,7 @@ case "$PLAT" in
     *) echo "no package family for platform '$PLAT'" >&2; exit 2 ;;
 esac
 
-EV="$HERE/tests/evidence/packaged_round/${PLAT}_${V}_${CFG_SHAPE}_$(date +%Y%m%dT%H%M%S)"
+EV="/mxfs/evidence/packaged_round/${PLAT}_${V}_${CFG_SHAPE}_$(date +%Y%m%dT%H%M%S)"
 mkdir -p "$EV"
 exec > >(tee -a "$EV/run.log") 2>&1
 say() { echo "[$(date +%T)] $*"; }

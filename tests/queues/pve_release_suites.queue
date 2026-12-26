@@ -1,0 +1,15 @@
+# pve_release_suites.queue — the Proxmox VE 9 SAN suite on the tree's build, once per claimed kernel: the release
+# table's rows "Proxmox VE 9 hosts on a multipath SAN, kernel 6.17" and "... kernel 7.0".
+#
+# Source VM 9000 must be on pve9-5's own storage first: PVE_HOST=192.168.120.213 OSI_LOCATION=pve9-5
+# scripts/pve_guest_src.sh.  A source disk on the SAN volume is gone after any FORMAT=1 (both suites of 2026-12-05
+# failed live_migrate, storage_ops and ha_failover on that alone).
+#
+# 7.0 goes first: it is the kernel the hosts are left on, so only line 2 installs and boots one.  Each line formats the
+# volume, so neither starts on what the other's fault rows left.
+# Bounds, each the sum of the bounds the scripts already enforce: start 240 + kernel install 600 + reboot 240 + tree
+# install 960 + format and join 400 = 2440; the suite's path rows 3640; the VM rows at twice their measured walls on
+# 0.90.134 (live_migrate 586, storage_ops 703, ha_failover 595 s) 3768; the reused-inode pairs 800.
+#@pool 3 pvesan
+10648 FORMAT=1 SHUTDOWN=0 scripts/pve_suite_on_kernel.sh 7.0.14-24-pve v138r70 < /dev/null
+10648 FORMAT=1 scripts/pve_suite_on_kernel.sh 6.17.2-1-pve v138r617 < /dev/null

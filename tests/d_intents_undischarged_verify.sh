@@ -40,7 +40,7 @@ REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd); cd "$REPO"
 SSH=tools/mxfs_sshpass.sh
 VIRSH="sudo virsh -c qemu:///system"
 MNT=${MXFS_MNT:-/mnt/shared}
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_intents_$ARM
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_intents_$ARM
 mkdir -p "$OUT"
 fails=0
 ck() { if [ "$2" = "$3" ]; then echo "  PASS $1 ($2)"; else echo "  FAIL $1 got=$2 want=$3"; fails=$((fails+1)); fi; }
@@ -148,7 +148,7 @@ EOF" | grep -q ok || { echo "ABORT: V fragmented-file build failed"; exit 2; }
     [ "$t" != timeout ] || { echo "ABORT: no P-EFD-HOLD on $V — nothing to destroy into"; rs 10 "$V" "echo 0 > /sys/module/mxfs/parameters/dbg_efd_hold_ms"; exit 2; }
     # sess470: the PRODUCER-side proof lives on V and dies with it.  Chain
     # 103's fix-B census read 'agclass=0' because it swept test1/test2 while
-    # the victim was test8 (tests/evidence/20260902T144543Z_intents_burst
+    # the victim was test8 (/mxfs/evidence/20260902T144543Z_intents_burst
     # held only dmesg_test1.txt).  Snapshot V's rm-side lines NOW, inside the
     # 60 s hold (bounded 15 s; the destroy below still lands in the hold):
     # dmesg_<V>_prekill.txt joins the dmesg_*.txt census of every chain.

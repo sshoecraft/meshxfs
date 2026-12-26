@@ -386,8 +386,16 @@ restart:
 	spin_unlock(&ip->i_dlm_lock);
 	if (ok && mxfs_dlm_iclus_covered(ip))
 		ok = mxfs_iclus_open_admit(mp, ip->i_ino);
-	if (ok)
+	if (ok) {
+		/* arm 1 (no source line is 1): admitted on the cached grant,
+		 * no ride and so no reload; P-OPEN-ESTALE prints the arm of the
+		 * last open, so an ESTALE on a descriptor shows how it was
+		 * admitted */
+		spin_lock(&ip->i_dlm_lock);
+		ip->i_mxfs_openprot_arm = 1;
+		spin_unlock(&ip->i_dlm_lock);
 		goto out;
+	}
 	/* build-1 forensics: stamp this task as the opener BEFORE the
 	 * ilock ride, so mxfs_dlmtr_rec records which ilock-path admit arm
 	 * granted us (every admit arm ends in a MXFS_DLMTR_H record; the last
@@ -455,7 +463,7 @@ restart:
 		local = cur != MXFS_LOCK_NL && !ip->i_dlm_routed_iclus;
 		spin_unlock(&ip->i_dlm_lock);
 		if (local && mxfs_dlm_inode_lock_routed(ip, cur,
-						MXFS_AUTH_GEN_NONE) == 0)
+						MXFS_AUTH_GEN_NONE, NULL) == 0)
 			mxfs_probe_ratelimited(
 			    "mxfs: P95-OPEN-CLUSTER-CONVERT ino=%llu mode=%u -- local create-era grant converted to cluster coverage at open\n",
 				(unsigned long long)ip->i_ino, cur);
@@ -745,6 +753,20 @@ mxfs_dlm_open_clear_ride(
 	}
 }
 
+/*
+ * TEST ONLY: the last close of an inode whose open mark this node published
+ * does not clear the mark and does not drive a release to carry the clear.
+ * That is the state the ordinary close leaves when its ride cannot be queued
+ * or cannot take a grant (mxfs_dlm_open_clear_ride, mxfs_open_clear_ride_fn:
+ * "the next release of this inode publishes it"), produced on demand so the
+ * next release, the eviction's, can be measured carrying the clear or not
+ * (tests/open_mark_lone_close.sh, arms evictctl and evictfix).  0 (default) = off.
+ */
+static int mxfs_dbg_last_close_no_clear;
+module_param_named(dbg_last_close_no_clear, mxfs_dbg_last_close_no_clear, int, 0644);
+MODULE_PARM_DESC(dbg_last_close_no_clear,
+	"TEST: a last close leaves the published open mark for the inode's next release (0 = off)");
+
 void mxfs_dlm_open_last_close(struct xfs_inode *ip)
 {
 	struct xfs_mount	*mp = ip->i_mount;
@@ -772,6 +794,12 @@ void mxfs_dlm_open_last_close(struct xfs_inode *ip)
 		return;
 	if (xfs_iflags_test(ip, MXFS_IF_FREE_COMMITTED))
 		return;
+	if (unlikely(READ_ONCE(mxfs_dbg_last_close_no_clear))) {
+		mxfs_probe_ratelimited(
+		    "mxfs: P977-LAST-CLOSE-NO-CLEAR ino=%llu -- TEST ONLY: last close left the published open mark for the next release of this inode\n",
+			(unsigned long long)ip->i_ino);
+		return;
+	}
 	if (ip->i_mxfs_open_pub &&
 	    mxfs_v5_dlm_open_clear_rides_release(mp->m_mxfs_dlm)) {
 		/*

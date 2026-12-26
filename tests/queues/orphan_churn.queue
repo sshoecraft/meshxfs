@@ -1,0 +1,7 @@
+# D-CHURN-DEFERRED-FREE-ZOMBIE-LEFT-ON-NO-UNLINKED-BUCKET-ORPHAN-LEAK discriminator: churn with no crash, cold chk_mxfs after
+export GROUP=g2
+export CONFIG=2/net/mesh/direct
+export MODE=churn
+export SECS=120
+tests/open_unlink_race_lap.sh orph1
+tests/open_unlink_race_lap.sh orph2

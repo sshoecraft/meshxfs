@@ -33,6 +33,7 @@ Usage:
                          [--lsn HEX] [--all] [--records]
   mxfs_logslice.py IMAGE --cluster DADDR [--len BB]      # dump dinode magics
   mxfs_logslice.py IMAGE --geom                          # geometry only
+  mxfs_logslice.py IMAGE --ag AGNO [--block AGBNO]       # one AG's AGF, AGFL, by-block btree
 
   --slice N     decode slice N (== the victim's heartbeat slot)
   --records     list every log record (blk, cycle, lsn, tail_lsn, len, ops)
@@ -405,10 +406,124 @@ def txn_matches(g, t, args):
     return False
 
 
+MXFS_AGF_MAGIC = 0x4D414746   # "MAGF"
+MXFS_AGFL_MAGIC = 0x4D41464C  # "MAFL"
+MXFS_ABTB_MAGIC = 0x4D413342  # "MA3B", the by-block free-space btree
+MXFS_ABTC_MAGIC = 0x4D413343  # "MA3C", the by-count free-space btree
+NULLAGBLOCK = 0xFFFFFFFF
+SBLOCK_HDR = 56               # v5 short-form btree block header
+
+
+def tree_blocks(g, path, agno, root, magic):
+    """Every block of one free-space btree, walked from its root through every
+    node's pointers (O_DIRECT), and what stopped the walk anywhere: the blocks
+    the tree itself is built from, which the leaf-to-leaf record walk never
+    names."""
+    bs = g.blocksize
+    node_max = (bs - SBLOCK_HDR) // 12      # 8-byte keys, 4-byte pointers
+    seen, todo, bad = set(), [root], []
+    while todo:
+        cur = todo.pop()
+        if cur in seen:
+            bad.append("block %d reached twice" % cur)
+            continue
+        seen.add(cur)
+        if cur >= g.agblocks:
+            bad.append("pointer %d outside the AG" % cur)
+            continue
+        blk = direct_read(path, g.xfs_data_offset + agb_to_daddr(g, agno, cur) * BBSIZE, bs)
+        bmagic, level, numrecs = struct.unpack_from(">IHH", blk, 0)
+        if bmagic != magic:
+            bad.append("block %d magic 0x%08x" % (cur, bmagic))
+            continue
+        if level > 0:
+            for i in range(min(numrecs, node_max)):
+                todo.append(struct.unpack_from(">I", blk, SBLOCK_HDR + node_max * 8 + i * 4)[0])
+    return seen, bad
+
+
+def ag_dump(g, path, agno, block):
+    """The free-space view of one AG straight off the platter (O_DIRECT): the
+    AGF's free-list and free-space fields, the AGFL in order from flfirst, the
+    by-block btree's records walked leaf to leaf, and -- for BLOCK -- whether
+    it is listed on the AGFL and whether a free record covers it.  This is the
+    question chk_mxfs answers only as a verdict ('on the AGFL AND free'); here
+    each half is printed from what the platter holds."""
+    if agno >= g.agcount:
+        raise SystemExit("AG %d is outside agcount=%d" % (agno, g.agcount))
+    sect = g.sectsize
+    ag_off = g.xfs_data_offset + agb_to_daddr(g, agno, 0) * BBSIZE
+    agf = direct_read(path, ag_off + 1 * sect, sect)
+    agfl = direct_read(path, ag_off + 3 * sect, sect)
+    magic, version, seqno, length, bno_root, cnt_root = struct.unpack_from(">IIIIII", agf, 0)
+    bno_level, cnt_level = struct.unpack_from(">II", agf, 0x1C)
+    flfirst, fllast, flcount, freeblks, longest, btreeblks = struct.unpack_from(">IIIIII", agf, 0x28)
+    print("AG %d AGF: magic=0x%08x%s seqno=%d length=%d bno_root=%d bno_level=%d cnt_root=%d cnt_level=%d "
+          "flfirst=%d fllast=%d flcount=%d freeblks=%d longest=%d btreeblks=%d lsn=0x%x" % (
+              agno, magic, "" if magic == MXFS_AGF_MAGIC else " (NOT MAGF)", seqno, length, bno_root,
+              bno_level, cnt_root, cnt_level, flfirst, fllast, flcount, freeblks, longest, btreeblks,
+              struct.unpack_from(">Q", agf, 0xD0)[0]))
+    amagic = struct.unpack_from(">I", agfl, 0)[0]
+    nslots = (sect - 0x24) // 4
+    order = []
+    for i in range(min(flcount, nslots)):
+        slot = (flfirst + i) % nslots
+        order.append((slot, struct.unpack_from(">I", agfl, 0x24 + slot * 4)[0]))
+    print("AG %d AGFL: magic=0x%08x%s slots=%d listed=%d: %s" % (
+        agno, amagic, "" if amagic == MXFS_AGFL_MAGIC else " (NOT MAFL)", nslots, len(order),
+        " ".join("%d@%d" % (b, s) for s, b in order)))
+    # the by-block btree: down the leftmost spine, then leaf to leaf
+    bs = g.blocksize
+    node_max = (bs - SBLOCK_HDR) // 12
+    cur, recs, total, leaves, bad = bno_root, [], 0, 0, ""
+    while True:
+        blk = direct_read(path, g.xfs_data_offset + agb_to_daddr(g, agno, cur) * BBSIZE, bs)
+        bmagic, level, numrecs = struct.unpack_from(">IHH", blk, 0)
+        if bmagic != MXFS_ABTB_MAGIC:
+            bad = "block %d magic 0x%08x is not MA3B" % (cur, bmagic)
+            break
+        if level == 0:
+            break
+        cur = struct.unpack_from(">I", blk, SBLOCK_HDR + node_max * 8)[0]
+    while not bad and cur != NULLAGBLOCK:
+        blk = direct_read(path, g.xfs_data_offset + agb_to_daddr(g, agno, cur) * BBSIZE, bs)
+        bmagic, level, numrecs, left, right = struct.unpack_from(">IHHII", blk, 0)
+        if bmagic != MXFS_ABTB_MAGIC or level != 0:
+            bad = "leaf %d magic 0x%08x level %d" % (cur, bmagic, level)
+            break
+        leaves += 1
+        for r in range(numrecs):
+            st, ln = struct.unpack_from(">II", blk, SBLOCK_HDR + r * 8)
+            recs.append((st, ln))
+            total += ln
+        cur = right
+    print("AG %d BNO: leaves=%d records=%d free_total=%d agf_freeblks=%d %s%s" % (
+        agno, leaves, len(recs), total, freeblks,
+        "AGREE" if total == freeblks else "DISAGREE", (" WALK-ERROR " + bad) if bad else ""))
+    # the blocks the two trees are built from, every node and leaf
+    bno_blocks, bno_bad = tree_blocks(g, path, agno, bno_root, MXFS_ABTB_MAGIC)
+    cnt_blocks, cnt_bad = tree_blocks(g, path, agno, cnt_root, MXFS_ABTC_MAGIC)
+    print("AG %d TREES: bno_blocks=%d cnt_blocks=%d%s%s" % (
+        agno, len(bno_blocks), len(cnt_blocks),
+        (" BNO-WALK-ERROR " + "; ".join(bno_bad[:4])) if bno_bad else "",
+        (" CNT-WALK-ERROR " + "; ".join(cnt_bad[:4])) if cnt_bad else ""))
+    if block is not None:
+        on_agfl = [s for s, b in order if b == block]
+        cover = [(st, ln) for st, ln in recs if st <= block < st + ln]
+        print("BLOCK ag=%d agbno=%d on_agfl=%s free_in_bno=%s%s in_bno_tree=%s in_cnt_tree=%s" % (
+            agno, block, ("yes slot=%s" % ",".join(str(s) for s in on_agfl)) if on_agfl else "no",
+            "yes" if cover else "no",
+            (" record=%d+%d" % cover[0]) if cover else "",
+            "yes" if block in bno_blocks else "no",
+            "yes" if block in cnt_blocks else "no"))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("image")
     ap.add_argument("--geom", action="store_true")
+    ap.add_argument("--ag", type=int, help="dump this AG's AGF, AGFL and by-block btree (O_DIRECT)")
+    ap.add_argument("--block", type=int, help="with --ag: report where this agbno stands on the AGFL and in the btree")
     ap.add_argument("--slice", type=int)
     ap.add_argument("--records", action="store_true")
     ap.add_argument("--all", action="store_true")
@@ -426,6 +541,9 @@ def main():
         args.agbno = (int(a), int(b))
 
     g = read_geom(args.image)
+    if args.ag is not None:
+        ag_dump(g, args.image, args.ag, args.block)
+        return
     if args.geom or (args.slice is None and args.cluster is None):
         print_geom(g)
         if args.slice is None and args.cluster is None:

@@ -11,19 +11,19 @@
 #   prep 32/disk/caw/mpath
 cd /src/mxfs || exit 1
 LABEL=${1:-s434e}
-LOG=tests/evidence/sess434_chain3_0410_$LABEL.log
-GATE=tests/evidence/sess434_chain2c_0401_s434f.log
+LOG=/mxfs/evidence/sess434_chain3_0410_$LABEL.log
+GATE=/mxfs/evidence/sess434_chain2c_0401_s434f.log
 {
   echo "=== sess434 chain3 start $(date -u +%FT%TZ) ==="
   for t in $(seq 1 240); do grep -q '^DONE' "$GATE" 2>/dev/null && break; sleep 10; done
   grep -q '^DONE' "$GATE" || { echo "ABORT: chain2c not DONE after 2400 s"; echo "DONE $(date -u +%FT%TZ)"; exit 1; }
   echo "gate passed at $(date -u +%FT%TZ) (iter $t)"
   OLD=$(modinfo mxfs.ko | awk '/srcversion/{print $2}')
-  timeout 500 make modules > tests/evidence/sess434_build3_$LABEL.txt 2>&1; brc=$?
-  timeout 120 make tools >> tests/evidence/sess434_build3_$LABEL.txt 2>&1; trc=$?
+  timeout 500 make modules > /mxfs/evidence/sess434_build3_$LABEL.txt 2>&1; brc=$?
+  timeout 120 make tools >> /mxfs/evidence/sess434_build3_$LABEL.txt 2>&1; trc=$?
   NEW=$(modinfo mxfs.ko | awk '/srcversion/{print $2}')
   echo "BUILD_RC=$brc TOOLS_RC=$trc VERSION=$(cat VERSION) sv_old=$OLD sv_new=$NEW"
-  grep -c 'error:' tests/evidence/sess434_build3_$LABEL.txt | sed 's/^/build errors=/'
+  grep -c 'error:' /mxfs/evidence/sess434_build3_$LABEL.txt | sed 's/^/build errors=/'
   if [ "$brc" -ne 0 ] || [ "$NEW" = "$OLD" ]; then echo "ABORT: build failed or srcversion unchanged"; echo "DONE $(date -u +%FT%TZ)"; exit 1; fi
   timeout 300 ./run.sh 32/disk/caw/mpath prep_cluster; echo "STAGE prep rc=$?"
   timeout 60  tests/lone_mount_create.sh ${LABEL}_fixed test1 32 fixed;             echo "STAGE fixed rc=$?"

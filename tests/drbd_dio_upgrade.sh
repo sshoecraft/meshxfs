@@ -32,7 +32,7 @@ SSH="$REPO/tools/mxfs_sshpass.sh"
 W=${1:?writer node}; P=${2:?peer node}; ROUNDS=${3:-10}
 MNT=${MNT:-/mnt/shared}
 BUDGET=${WRITE_BUDGET_MS:-1000}
-EVID=${EVID:-$REPO/tests/evidence/drbd_dio_upgrade/$(date -u +%Y%m%dT%H%M%SZ)}
+EVID=${EVID:-/mxfs/evidence/drbd_dio_upgrade/$(date -u +%Y%m%dT%H%M%SZ)}
 mkdir -p "$EVID" || exit 1
 SUM="$EVID/summary.txt"
 say() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$SUM"; }

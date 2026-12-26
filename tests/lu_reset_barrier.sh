@@ -60,7 +60,7 @@ A=${MXFS_NODE_LIST%%,*}          # the node whose barrier is asked
 B=${MXFS_NODE_LIST##*,}          # the other registrant, unmounted throughout
 SSH=tools/mxfs_sshpass.sh
 MNT=/mnt/shared
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_lrb_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_lrb_$LABEL
 mkdir -p "$OUT"
 fails=0
 . "$(dirname "$0")/lib/rig.sh"

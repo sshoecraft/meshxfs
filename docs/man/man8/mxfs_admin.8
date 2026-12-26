@@ -15,6 +15,12 @@ mxfs_admin \- show and change MeshXFS filesystem parameters
 .RB [ \-O
 .BR dirshard ]
 .I device
+.br
+.B mxfs_admin offline
+.I device
+.br
+.B mxfs_admin online
+.I device
 .SH DESCRIPTION
 .B mxfs_admin
 is the MeshXFS counterpart of
@@ -37,6 +43,43 @@ cannot be proven exclusive, and the change is refused.
 .PP
 Unmount the filesystem on every node, then run the change once from any
 node that sees the device.
+.SS Maintenance of one node
+.B offline
+and
+.B online
+take a volume out of service on one node and bring it back, while the
+other nodes keep it mounted and serving.  That is how a node is upgraded
+or worked on without stopping the cluster: the module can be reloaded on a
+node only when no MeshXFS volume is mounted there.
+.PP
+.B offline
+first records the volume as offline on this node (in
+.IR /var/lib/mxfs/offline/ ),
+so nothing mounts it here again until
+.BR online :
+neither the Proxmox VE storage plugin, which otherwise mounts its storage
+again within seconds, nor the DRBD boot service.  It then unmounts the
+volume, a clean departure the other nodes see as one; on a DRBD device it
+also steps this node down to Secondary and takes the resource down on this
+node only, while the peer stays Primary.  It ends by saying whether the
+module can be reloaded on this node now, or what is still in the way: a
+MeshXFS volume still mounted, or any DRBD link still up (loading the module
+holds a CPU for about a second, longer than DRBD's 0.5 s ping, so the peer
+drops the link and fences this node).
+Guests running from the volume must be moved to another node first; the
+unmount is refused while anything uses it.
+.PP
+.B online
+loads the module if it is not loaded, before any DRBD link comes up; on a
+DRBD device brings the resource up, waits for the peer and the resync, and
+promotes it if it was Primary; mounts the volume where and as it was
+mounted; and then removes the offline record.  Whether this node's module
+may join the others is the mount's decision: a node whose protocol is not
+compatible with the running cluster withdraws instead of joining.  If the
+loaded module
+differs from the installed one,
+.B online
+says so.
 .SH OPTIONS
 .TP
 .B \-l
@@ -91,6 +134,19 @@ Move a filesystem to the cluster named
 umount /mnt/shared          # on every node
 mxfs_admin \-c prod /dev/sdb
 mount \-t mxfs \-o cluster=prod /dev/sdb /mnt/shared   # on every node
+.fi
+.RE
+.PP
+Upgrade the nodes one at a time, the others serving throughout.  On each
+node in turn, after moving its guests away:
+.PP
+.RS
+.nf
+apt install ./mxfs_<version>_amd64.deb   # builds the new module, does not load it
+mxfs_admin offline /dev/sdb              # every MeshXFS volume of this node
+rmmod mxfs && modprobe mxfs
+cat /sys/module/mxfs/version             # the new release
+mxfs_admin online /dev/sdb
 .fi
 .RE
 .SH SEE ALSO

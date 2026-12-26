@@ -30,7 +30,7 @@ Single-file C program (`chk_mxfs.c`), no libmxfs linkage. Uses POSIX `pread()` a
 ### Validation Stages
 
 1. **MeshXFS On-Disk Super** (first 4KB at offset 0)
-   - Magic (0x5346584D), version (1), CRC32C
+   - Magic (0x5346584D "MXFS"), version, CRC32C
    - Region offset/size bounds within device_size
    - Region non-overlapping (super, journal, disklock, xfs_data)
 
@@ -188,8 +188,11 @@ cc -Wall -Wextra -O2 -I../include -o chk_mxfs chk_mxfs.c
 ## Usage
 
 ```
-chk_mxfs [-v] [-a|-p|-y|-n] /dev/sdX
+chk_mxfs [-v] [-a|-p|-y|-n] [-r [-D host]] /dev/sdX
 ```
+
+- `-r`: take over the mark of a stopped chk_mxfs / mxfs_admin run and finish it (its owner shown gone)
+- `-D host`: with `-r`, that run's host is down for good
 
 - `-v`: Verbose output (detailed info for each check: btree records, inode fields, per-AG geometry)
 - `-n`: Check only, no modifications (default for chk_mxfs)
@@ -225,6 +228,40 @@ the superblock's lazy counters (icount, ifree, fdblocks) lag. Then:
 
 To check such a filesystem, mount it once (the mounting node replays every
 unreplayed slice), unmount it cleanly on every node, and check again.
+
+### The offline contract (repairs and -U)
+
+Every mode that can write takes the offline writers' claim (`tools/mxfs_offline.h`; resize_mxfs and mxfs_admin
+take the same one). Right after its open it snaps the envelope, the primary superblock sector and the heartbeat
+table. At its first write it marks the primary superblock in progress (COMPARE AND WRITE on SCSI) and looks again:
+the heartbeat table and the envelope as snapped, and no SCSI-PR registrant. Every later write of that sector keeps
+the mark, and the end of the run clears it.
+
+- **A run with nothing to repair takes no mark.**
+- **Boot (-a on many nodes at once): one node repairs.** Every other one finds that node's mark, or loses the
+  COMPARE AND WRITE. It prints `another offline writer holds, or a node has mounted, <dev>; nothing repaired here`
+  and exits 0, writing nothing.
+  - A run that wrote nothing and found damage, while the volume changed under it (another node's writer or a mount
+    began), reports its findings as not a verdict and exits 0.
+  - Damage that no run will repair exits 4, never 0. That covers a device class no offline write can be claimed on,
+    and a volume not in the run-exclusion format.
+  - `-y` exits 8 on any refusal.
+- **A run killed holding its mark** leaves the volume marked, with an owner record naming its tool, host, boot
+  and process. Every mount refuses it, `chk_mxfs -n` names `chk_mxfs -y -r`, resize_mxfs refuses naming it, and
+  `chk_mxfs -y` without `-r` refuses. `chk_mxfs -y -r` takes the mark over and finishes the run, but only when the
+  owner is shown gone:
+  - on the owner's own host and boot, once its process is gone;
+  - or anywhere, with `-D <host>` stating that host is down for good.
+
+  A live run is never taken over. A resize_mxfs mark points at `resize_mxfs -r`.
+- **A run whose writes did not all land keeps the volume marked.** That covers a failed write after it had written,
+  and a write-back error at a flush. It exits 4 and names `chk_mxfs -y -r`. A part-repaired volume never becomes
+  mountable.
+- **A node holding the LUN's reservation** (mounting or mounted) refuses the claim as contention.
+- **Controls:**
+  - `CHK_MXFS_RUN_EXCLUSION=0`: writes unclaimed. The run-exclusion format gate still applies.
+  - `MXFS_OFF_TAKEOVER_PROOF=0`: `-r` takes a mark over without the owner proof.
+  - `CHK_MXFS_TEST_HOLD=prewrite|claimed:<s>`: test holds.
 
 The journal region checked under "Journal" below is a different structure:
 the kernel module never opens, dirties or replays it (`dlm/mount.c`, its only

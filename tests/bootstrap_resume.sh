@@ -39,7 +39,7 @@ IMG=$(tools/mxfs_host_image.sh) || { echo "$IMG"; exit 2; }
 ATTEMPT1_BOUND=300
 ATTEMPT2_BOUND=420
 PEER_BOUND=300
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_bootresume${POINT}
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_bootresume${POINT}
 mkdir -p "$OUT"
 TREE_SV=$(modinfo mxfs.ko 2>/dev/null | awk '/srcversion/{print $2}')
 KO_MD5=$(md5sum mxfs.ko | awk '{print $1}')

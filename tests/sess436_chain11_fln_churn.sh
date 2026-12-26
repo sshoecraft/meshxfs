@@ -5,8 +5,8 @@
 # withdraw + 95 s survivors + sweeps => bound 420 s; then prep.
 cd /src/mxfs || exit 1
 LABEL=${1:-s436k}
-LOG=tests/evidence/sess436_chain11_fln_churn_$LABEL.log
-GATE=tests/evidence/sess436_chain10_estale_dlmscaling_s436j.log
+LOG=/mxfs/evidence/sess436_chain11_fln_churn_$LABEL.log
+GATE=/mxfs/evidence/sess436_chain10_estale_dlmscaling_s436j.log
 {
   echo "=== sess436 chain11 start $(date -u +%FT%TZ) sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') ==="
   for t in $(seq 1 900); do grep -q '^DONE' "$GATE" 2>/dev/null && break; sleep 10; done

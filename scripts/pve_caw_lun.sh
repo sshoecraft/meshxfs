@@ -27,7 +27,7 @@
 #   logout    log each host out of TGT and delete its node record
 #   teardown  logout, then remove the SCST target and device (image kept)
 # Env: IMG (/home/steve/disks/pve/pvecaw01.img)  SIZE (120G: seven 16 GiB thick LVs for the shared-LVM leg)  DEV (pvecaw01)
-#      TGT (iqn.2026-05.local.mxfs:pve-caw-01)  PORTAL (192.168.1.166)
+#      TGT (iqn.2026-05.local.mxfs:pve-caw-01)  PORTAL (192.168.0.26)
 #      PVE_PAIR ("192.168.1.80 192.168.1.81")
 #      PORTALS  several portals, one per storage network (scripts/san_net.sh),
 #               e.g. "192.168.121.1 192.168.123.1": each host logs in on every
@@ -42,7 +42,7 @@ IMG=${IMG:-/home/steve/disks/pve/pvecaw01.img}
 SIZE=${SIZE:-120G}
 DEV=${DEV:-pvecaw01}
 TGT=${TGT:-iqn.2026-05.local.mxfs:pve-caw-01}
-PORTAL=${PORTAL:-192.168.1.166}
+PORTAL=${PORTAL:-192.168.0.26}
 PORTALS=${PORTALS:-$PORTAL}
 read -r -a PLIST <<<"$PORTALS"
 PORTAL=${PLIST[0]}

@@ -234,7 +234,7 @@ suite_measured() {
     if [ -n "${SUITE_MEASURED_EXTRA:-}" ]; then
         m="$m ${SUITE_MEASURED_EXTRA//|/_}"
     fi
-    [ "${SUITE_MAX_OP_MS:-0}" -gt 0 ] && m="$m max_stall_ms=$SUITE_MAX_OP_MS"
+    [ "${SUITE_MAX_OP_MS:-0}" -gt 0 ] && m="$m max_stall_ms=$SUITE_MAX_OP_MS max_stall_op=${SUITE_MAX_OP_LABEL:-unknown}"
     printf '%s' "$m"
 }
 
@@ -344,6 +344,7 @@ finish_aborted() {
 #: The longest a bounded op took on this node, in ms; suite_measured reports it as
 #: max_stall_ms so tools/criteria.py can hold it to the release policy's stall limit.
 SUITE_MAX_OP_MS=0
+SUITE_MAX_OP_LABEL=""
 run_bounded() {
     local label="$1" threshold="$2"; shift 2
     local started; started=$(date +%s%3N)
@@ -359,7 +360,14 @@ run_bounded() {
         sleep 0.1; i=$((i + 1))
     done
     local took=$(( $(date +%s%3N) - started ))
-    [ "$took" -gt "$SUITE_MAX_OP_MS" ] && SUITE_MAX_OP_MS=$took
+    if [ "$took" -gt "$SUITE_MAX_OP_MS" ]; then SUITE_MAX_OP_MS=$took; SUITE_MAX_OP_LABEL=$label; fi
+    # every bounded operation over 5 s, named: max_stall_ms alone could not say which operation of a round took
+    # the time (D-8CAWMPATH-DRC-RANK1-ROUND-OP-19-31S-NATURAL-ROUNDS-3-12-IN-THE-200S-BOX), and a file operation
+    # past 30 s is a stability failure while other work is not.  Counting only: no verdict reads it.
+    if [ "$took" -gt 5000 ]; then
+        echo "mxfs-SLOWOP label=$label ms=$took done=$ok pid=$pid" > /dev/kmsg 2>/dev/null
+        echo "SLOWOP label=$label ms=$took done=$ok" >&2
+    fi
     if [ "$ok" != 1 ]; then
         echo "mxfs-HANG label=$label pid=$pid threshold=${threshold}s wchan=[$(cat /proc/$pid/wchan 2>/dev/null)] comm=[$(cat /proc/$pid/comm 2>/dev/null)]" > /dev/kmsg 2>/dev/null
         while IFS= read -r stackln; do

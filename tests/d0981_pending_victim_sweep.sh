@@ -56,7 +56,7 @@ MODARGS=${MXFS_MODARGS:-$(mxfs_rig_modargs)}
 KO=/root/mxfs.ko.prep
 JOIN_BOUND=${JOIN_BOUND:-300}
 VM_RESTART=${VM_RESTART:-1}
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0981_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0981_$LABEL
 mkdir -p "$OUT"
 fails=0
 field() { grep -ao "^$2=[^ ]*" "$1" | head -1 | cut -d= -f2; }

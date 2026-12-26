@@ -114,6 +114,7 @@ xfs_fs_map_blocks(
 	bool			write,
 	u32			*device_generation)
 {
+	xfs_agnumber_t		ag_asked;
 	struct xfs_inode	*ip = XFS_I(inode);
 	struct xfs_mount	*mp = ip->i_mount;
 	struct xfs_bmbt_irec	imap;
@@ -172,6 +173,7 @@ xfs_fs_map_blocks(
 	end_fsb = XFS_B_TO_FSB(mp, (xfs_ufsize_t)offset + length);
 	offset_fsb = XFS_B_TO_FSBT(mp, offset);
 
+	ag_asked = NULLAGNUMBER;
 	lock_flags = xfs_ilock_data_map_shared(ip);
 	error = xfs_bmapi_read(ip, offset_fsb, end_fsb - offset_fsb,
 				&imap, &nimaps, bmapi_flags);
@@ -196,7 +198,7 @@ xfs_fs_map_blocks(
 		 * function re-derives everything it needs from its args.
 		 */
 		do {
-			error = xfs_iomap_write_direct(ip, offset_fsb,
+			error = xfs_iomap_write_direct(ip, &ag_asked, offset_fsb,
 					end_fsb - offset_fsb, 0, &imap, &seq);
 		} while (error == -MXFS_ERESTART_AG);
 		if (error)

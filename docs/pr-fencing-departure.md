@@ -255,7 +255,7 @@ Verification: `tests/retire_pending_admission.sh` arms `unknown`,
 
 ## Chain 71 on 0.59.2 — every mechanism held; the captures lied (sess452/453)
 
-Chain 71 (`tests/evidence/sess452_chain71_retire_pending_s452a.log`,
+Chain 71 (`/mxfs/evidence/sess452_chain71_retire_pending_s452a.log`,
 sv 11A31CA5) printed FAIL on all twelve laps.  None of the failures was the
 mechanism:
 

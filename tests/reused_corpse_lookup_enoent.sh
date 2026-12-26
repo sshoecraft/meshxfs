@@ -41,7 +41,7 @@ LAPS=${5:-10}; LABEL=${6:-rcl}
 N=${RCL_N:-32}
 ARMS=${ARMS:-"lookup_dir_incarn_verify=0 lookup_dir_incarn_verify=1"}
 SSH=tools/mxfs_sshpass.sh
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_rcl_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_rcl_$LABEL
 mkdir -p "$OUT"
 echo "=== reused_corpse_lookup_enoent cfg=$CFG group=$G X=$X Y=$Y laps=$LAPS n=$N arms=[$ARMS] tree=$(pwd) sv=$(modinfo -F srcversion mxfs.ko) out=$OUT $(date -u +%FT%TZ) ==="
 MXFS_FORCE_PREP=1 timeout 300 ./run.sh "$CFG" --group "$G" prep_cluster > "$OUT/prep.log" 2>&1

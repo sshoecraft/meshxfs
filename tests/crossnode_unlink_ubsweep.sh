@@ -44,7 +44,7 @@ SSH=tools/mxfs_sshpass.sh
 . "$(dirname "$0")/lib/rig.sh"
 mxfs_dev_resolve "$U"; DEV=$MXFS_DEV_RESOLVED
 MNT=${MXFS_MNT:-/mnt/shared}
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_ubsweep
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_ubsweep
 mkdir -p "$OUT"
 fails=0
 # ck: tests/lib/rig.sh (sourced above) provides it, and its version ABORTs on an EMPTY value instead of printing a FAIL about MXFS

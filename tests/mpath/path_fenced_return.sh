@@ -43,6 +43,7 @@ PF_STOPS=$V
 OTHERS=$(for n in $NODES; do [ "$n" = "$V" ] || printf '%s ' "$n"; done)
 pf_start_gate
 pf_load_start
+pf_rejoin_hold "$V"
 trap 'timeout 30 $VIRSH resume "$V" >/dev/null 2>&1; stop_loads "$NODES"; links_all_up; kmsg_keep; kmsg_stop' EXIT
 
 # 2. one path down
@@ -78,6 +79,21 @@ fi
 # still while it is frozen): ~5 s before the freeze and ~15 s after the thaw,
 # well before the rejoin, so whatever it still holds at the rejoin the layer
 # below held.
+# PF_FREEZE_WRITER_FSYNC=1: the writer is <depth> jobs of buffered 64 KiB
+# writes, each followed by an fsync, one preallocated file per job, instead.
+# A direct write that bounces with RESERVATION CONFLICT reaches only its
+# caller; a page writeback that bounces is counted by the DLM
+# (xfs_end_ioend), and three counted bounces launch the PR IN inspection that
+# closes the node PR_CONFLICT_FENCED, the one closure the surrender
+# (v5_pr_surrender_tick) runs after.  Measured without a pause (2026-11-03,
+# 5 rows at 2/disk/caw/mpath): 2 rows closed PR_CONFLICT_FENCED and 3 counted
+# one bounce and closed AUTHORITY_LEASE_EXPIRED.  The writes each path had in
+# flight just before the freeze (freeze_writer_inflight.txt: 2 and 4 in the
+# two that closed by conflict, 3, 3 and 0 in the three that did not) do not
+# separate the two groups, and in every row most of the 8 jobs were not inside
+# an fsync, so why only one bounce was counted is not known.  Each job now
+# sleeps 200 ms after every write and its fsync (--thinktime=200000); whether
+# that changes which closure wins is what rows run with it measure.
 if [ -n "${PF_FREEZE_WRITER:-}" ]; then
     # recorded for the evidence: TAS (Control mode page byte 5, 0x40) as this
     # node's paths read it, page bytes after an 8-byte header (DBD)
@@ -90,8 +106,15 @@ if [ -n "${PF_FREEZE_WRITER:-}" ]; then
     echo "  INFO the target's TAS as $V's paths read it before the freeze: $tasl"
     # the writer alone goes to the background: `a && b &` would background the
     # list in a subshell holding the ssh channel until fio exits
-    rs 30 "$V" "f=/mnt/shared/pf_freeze_writer_$V; fallocate -l 1G \$f && { nohup setsid fio --name=pfw --filename=\$f --rw=randwrite --bs=1M --iodepth=$PF_FREEZE_WRITER --ioengine=libaio --direct=1 --size=1G --time_based --runtime=20 --continue_on_error=all --output=/run/pf_freeze_writer.txt < /dev/null > /run/pf_freeze_writer.out 2>&1 & echo started; }" > "$OUT/freeze_writer.txt" 2>&1
-    ck "$V started the freeze writer (depth $PF_FREEZE_WRITER)" "$(grep -c '^started' "$OUT/freeze_writer.txt")" 1
+    if [ -n "${PF_FREEZE_WRITER_FSYNC:-}" ]; then
+        # fio names job k's file by $jobnum (0-based); each is preallocated
+        # first, so fio lays nothing out before the writes start
+        rs 30 "$V" "ok=1; for j in \$(seq 0 $((PF_FREEZE_WRITER - 1))); do fallocate -l 64M /mnt/shared/pf_freeze_writer_$V.\$j || ok=0; done; [ \$ok = 1 ] && { nohup setsid fio --name=pfb --directory=/mnt/shared --filename_format='pf_freeze_writer_$V.\$jobnum' --numjobs=$PF_FREEZE_WRITER --rw=randwrite --bs=64k --ioengine=psync --direct=0 --fsync=1 --thinktime=200000 --size=64M --time_based --runtime=20 --continue_on_error=all --group_reporting --output=/run/pf_freeze_writer.txt < /dev/null > /run/pf_freeze_writer.out 2>&1 & echo started; }" > "$OUT/freeze_writer.txt" 2>&1
+        ck "$V started the freeze writer ($PF_FREEZE_WRITER buffered jobs, fsync after each write)" "$(grep -c '^started' "$OUT/freeze_writer.txt")" 1
+    else
+        rs 30 "$V" "f=/mnt/shared/pf_freeze_writer_$V; fallocate -l 1G \$f && { nohup setsid fio --name=pfw --filename=\$f --rw=randwrite --bs=1M --iodepth=$PF_FREEZE_WRITER --ioengine=libaio --direct=1 --size=1G --time_based --runtime=20 --continue_on_error=all --output=/run/pf_freeze_writer.txt < /dev/null > /run/pf_freeze_writer.out 2>&1 & echo started; }" > "$OUT/freeze_writer.txt" 2>&1
+        ck "$V started the freeze writer (depth $PF_FREEZE_WRITER)" "$(grep -c '^started' "$OUT/freeze_writer.txt")" 1
+    fi
     sleep 2
     rs 15 "$V" "for p in \$(ls /sys/block/\$(basename \$(readlink -f /dev/mapper/mpatha))/slaves); do echo \$p \$(cat /sys/block/\$p/inflight); done; ps -o pid= -C fio | wc -l" > "$OUT/freeze_writer_inflight.txt" 2>&1
     echo "  INFO $V just before the freeze, per path 'reads writes' in flight, then fio processes: $(tr '\n' ';' < "$OUT/freeze_writer_inflight.txt")"
@@ -112,6 +135,25 @@ cklt "every other node's load completed operations again after the fence, second
 # with it, so "after the fence" on its own log is "after the last operation
 # it logged before it was frozen" (its log cannot have moved since).
 sleep 2
+# PF_THAW_AFTER_RECOVERY=<s>: the victim is thawed only once a survivor's
+# followed kernel log shows the recovery of its slot completed
+# (P163-RECOVERY-COMPLETE on the replayer, P163-RECOVERED on the others),
+# waiting at most <s> s.  By default the thaw races the recovery's end (1-2 s
+# apart at 2 nodes); with this the row always measures a node that returns
+# after its fence completed and its slot was zeroed, the order in which a
+# node put its fenced key back
+# (D-PR-SURRENDER-RE-REGISTERS-A-FENCED-KEY-AFTER-ITS-FENCE-CLEARED).
+if [ -n "${PF_THAW_AFTER_RECOVERY:-}" ]; then
+    s=$SECONDS; seen=0
+    while [ $((SECONDS - s)) -lt "$PF_THAW_AFTER_RECOVERY" ] && [ "$seen" = 0 ]; do
+        for n in $OTHERS; do
+            c=$(rs 10 "$n" "grep -c 'P163-RECOVERY-COMPLETE slot=\|P163-RECOVERED slot=' $KFILE" 2>/dev/null | tr -d '\r\n')
+            [ "${c:-0}" -gt 0 ] 2>/dev/null && { seen=1; echo "  INFO $n logged $V's recovery complete $((SECONDS - s)) s into the wait"; break; }
+        done
+        [ "$seen" = 1 ] || sleep 1
+    done
+    ck "a survivor logged $V's recovery complete before the thaw (PF_THAW_AFTER_RECOVERY, within $PF_THAW_AFTER_RECOVERY s)" "$seen" 1
+fi
 TV=$(( $(pf_last_op_ms "$V") + 1000 ))
 link "$V" a up
 timeout 30 $VIRSH resume "$V" >/dev/null 2>&1

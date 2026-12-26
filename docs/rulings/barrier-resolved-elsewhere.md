@@ -1,7 +1,7 @@
 <!-- sess424 RULE: CONSULT ANOTHER MODEL WHEN STUCK ruling: mount barrier must accept a survivor's completion — proof = enumerated terminal sector state + armed->resolved lineage; never… -->
 # sess424 — barrier "resolved elsewhere" ruling (D-MOUNT-WINDOW-PEER-DEATH-IMMEDIATE-PURGE window arm)
 
-## Measured (s423 rerun, tests/evidence/20260828T090326Z_mwindow_window, module 0.34.0)
+## Measured (s423 rerun, /mxfs/evidence/20260828T090326Z_mwindow_window, module 0.34.0)
 A mounting with the barrier hold; B dies; A records P233-MPHASE-DEATH slot=31; survivor test1 (lowest live
 slot) completes B's recovery on the live path; A's monitor logs P163-RECOVERED slot=31 (marker cleared, but
 clear_recovery_pending keeps pending_node); hold releases; barrier keeps bit 31 (nothing retires a bit

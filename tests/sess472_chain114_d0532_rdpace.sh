@@ -7,8 +7,8 @@
 set -u
 cd /src/mxfs || exit 1
 LABEL=${1:-s472w}
-GATE=${GATE:-tests/evidence/sess470_chain110_d0527_s472k.log}
-LOG=tests/evidence/sess472_chain114_d0532_rdpace_$LABEL.log
+GATE=${GATE:-/mxfs/evidence/sess470_chain110_d0527_s472k.log}
+LOG=/mxfs/evidence/sess472_chain114_d0532_rdpace_$LABEL.log
 WANT_SV=${WANT_SV:-}
 while ! grep -q "^DONE" "$GATE" 2>/dev/null; do sleep 30; done
 lap() { local b="$1" l="$2"; shift 2; local T0=$(date +%s); timeout "$b" "$@"; echo "STAGE $l rc=$? wall=$(( $(date +%s) - T0 ))s"; }

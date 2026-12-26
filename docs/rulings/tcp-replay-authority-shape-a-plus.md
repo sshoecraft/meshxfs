@@ -2,7 +2,7 @@
 # sess418 GPT ruling (gpt-5.6-sol) — D-TCP-FOREIGN-REPLAY-ALWAYS-REFUSED-NO-AUTHORITY-SOURCE-0288
 
 ## Finding that prompted it
-0.29.0 first TCP lap (tests/evidence/20260828T043116Z_d0286tcp): 3/3 dead-node slices refused
+0.29.0 first TCP lap (/mxfs/evidence/20260828T043116Z_d0286tcp): 3/3 dead-node slices refused
 (P227-FR-ATOMIC-SKIP every txn -> TORN-UNPUBLISHED -117 -> P240-QUAR-IMPORT), peers' reads EIO after
 185 s (P240-QUAR-EIO-ABORT). Cause: the image-authority gate's evidence (lineage v3 + FENCED cert +
 held MANIFEST grant + epoch) comes from the CAW slot table / fence-time manifest; TCP has neither ->

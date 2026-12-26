@@ -28,6 +28,27 @@
 /* D-0974: stale (freed) bmbt buffers the scan's flush half declined to write. */
 atomic_t mxfs_bmbt_scan_stale_skip = ATOMIC_INIT(0);
 
+/*
+ * D-32CAWMPATH-DIR-REUSE-ROUND7-RANK9-FAILED-WITH-READDIR-AND-LOOKUPS-WHOLE, the
+ * 0.87.5 revert control.  dbg_bmbt_scan_write_stale (TEST ONLY, default 0): 1
+ * puts back the scan's flush half as it was before 0.87.5 -- a held buffer found
+ * XBF_STALE under its lock is no longer declined outright but judged by the
+ * write predicate below like any other, so one still dirty, in the AIL, pinned
+ * or queued is written.  It is still counted in bmbt_scan_stale_skip only when
+ * declined, so a control arm's count of stale buffers that reached the
+ * predicate is bmbt_scan_stale_written.  Only mxfs_dir_bmbt_scan's site is
+ * reverted; the attr and symlink scans' skips are later work and unchanged.
+ * A revert control for a same-build A/B, never a setting to run with.
+ */
+static int mxfs_dbg_bmbt_scan_write_stale;
+module_param_named(dbg_bmbt_scan_write_stale, mxfs_dbg_bmbt_scan_write_stale, int, 0644);
+MODULE_PARM_DESC(dbg_bmbt_scan_write_stale,
+	"TEST ONLY: 1 = the bmbt scan's flush half judges a stale (freed) buffer by its write predicate instead of declining it (the pre-0.87.5 scan); control arm only (default 0)");
+static atomic_t mxfs_bmbt_scan_stale_written = ATOMIC_INIT(0);
+module_param_named(bmbt_scan_stale_written, mxfs_bmbt_scan_stale_written.counter, int, 0444);
+MODULE_PARM_DESC(bmbt_scan_stale_written,
+	"Stale (freed) bmbt buffers the scan's flush half wrote because dbg_bmbt_scan_write_stale=1, since load (read-only)");
+
 bool
 mxfs_dir_bmbt_scan(struct xfs_inode *ip, bool flush)
 {
@@ -62,7 +83,8 @@ mxfs_dir_bmbt_scan(struct xfs_inode *ip, bool flush)
 		rhashtable_walk_enter(&pag->pag_bcache.bc_hash, &iter);
 		rhashtable_walk_start(&iter);
 		while ((bp = rhashtable_walk_next(&iter))) {
-			struct xfs_buf_log_item	*bip;
+			unsigned long		li_flags;
+			bool			bip_present;
 			bool			needs;
 
 			if (IS_ERR(bp)) {
@@ -72,19 +94,33 @@ mxfs_dir_bmbt_scan(struct xfs_inode *ip, bool flush)
 			}
 			if (bp->b_ops != &xfs_bmbt_buf_ops || !bp->b_addr)
 				continue;
-			if (be64_to_cpu(((struct xfs_btree_block *)
-					bp->b_addr)->bb_u.l.bb_owner) !=
-			    ip->i_ino)
-				continue;
-			p61_seen++;
-			if (be16_to_cpu(((struct xfs_btree_block *)
-					bp->b_addr)->bb_level) == 0) {
-				p61_leaf++;
-				p61_leafrecs = be16_to_cpu(
-					((struct xfs_btree_block *)
-					 bp->b_addr)->bb_numrecs);
+			{
+				/* the walk holds no reference: read the payload
+				 * under b_lock (mxfs_buf_payload_enter) */
+				int		pl = mxfs_buf_payload_enter(bp);
+				uint64_t	owner;
+				uint16_t	level, numrecs;
+
+				if (pl == MXFS_PAYLOAD_SKIP)
+					continue;
+				owner = be64_to_cpu(((struct xfs_btree_block *)
+						bp->b_addr)->bb_u.l.bb_owner);
+				level = be16_to_cpu(((struct xfs_btree_block *)
+						bp->b_addr)->bb_level);
+				numrecs = be16_to_cpu(((struct xfs_btree_block *)
+						bp->b_addr)->bb_numrecs);
+				mxfs_buf_payload_exit(bp, pl);
+				if (owner != ip->i_ino)
+					continue;
+				p61_seen++;
+				if (level == 0) {
+					p61_leaf++;
+					p61_leafrecs = numrecs;
+				}
 			}
-			bip = bp->b_log_item;
+			/* the log item's flags, read lock-free under RCU
+			 * (mxfs_buf_bli_peek; the walk holds no buffer lock) */
+			bip_present = mxfs_buf_bli_peek(bp, &li_flags, NULL);
 			/* !XBF_DONE excluded — an invalidated clean
 			 * buffer has nothing of ours to land and reporting it
 			 * un-durable spins the release loop (see
@@ -118,10 +154,8 @@ mxfs_dir_bmbt_scan(struct xfs_inode *ip, bool flush)
 			 * clears the flag, not the memory), so writing it under
 			 * our still-held EX is safe and correct; only
 			 * XBF_STALE (binval'd = intentionally dead) excludes. */
-			needs = (bip && test_bit(XFS_LI_DIRTY,
-						 &bip->bli_item.li_flags)) ||
-				(bip && test_bit(XFS_LI_IN_AIL,
-						 &bip->bli_item.li_flags)) ||
+			needs = (bip_present && test_bit(XFS_LI_DIRTY, &li_flags)) ||
+				(bip_present && test_bit(XFS_LI_IN_AIL, &li_flags)) ||
 				xfs_buf_ispinned(bp) ||
 				(bp->b_flags & _XBF_DELWRI_Q) ||
 				(!(bp->b_flags & XBF_STALE) &&
@@ -159,7 +193,8 @@ mxfs_dir_bmbt_scan(struct xfs_inode *ip, bool flush)
 		 * locked by its log item until the unpin, so reaching here
 		 * with one is not expected — counted).
 		 */
-		if (bp->b_flags & XBF_STALE) {
+		if ((bp->b_flags & XBF_STALE) &&
+		    !READ_ONCE(mxfs_dbg_bmbt_scan_write_stale)) {
 			atomic_inc(&mxfs_bmbt_scan_stale_skip);
 			xfs_buf_relse(bp);
 			continue;
@@ -197,6 +232,15 @@ mxfs_dir_bmbt_scan(struct xfs_inode *ip, bool flush)
 			 * log-worker tick (async: we hold bp locked). */
 			if (xfs_buf_ispinned(bp))
 				xfs_log_force(ip->i_mount, 0);
+			if (bp->b_flags & XBF_STALE) {	/* only with dbg_bmbt_scan_write_stale=1 */
+				atomic_inc(&mxfs_bmbt_scan_stale_written);
+				mxfs_probe_ratelimited(
+					"mxfs: P-BMBT-SCAN-STALE-WRITTEN ino=%llu daddr=%lld pin=%d total=%d -- a freed bmbt block written by the pre-0.87.5 scan (dbg_bmbt_scan_write_stale)\n",
+					(unsigned long long)ip->i_ino,
+					(long long)bp->b_maps[0].bm_bn,
+					xfs_buf_ispinned(bp) ? 1 : 0,
+					atomic_read(&mxfs_bmbt_scan_stale_written));
+			}
 			werr = xfs_bwrite(bp);
 			p61_wrote++;
 			if (werr)
@@ -227,6 +271,359 @@ mxfs_dir_bmbt_scan(struct xfs_inode *ip, bool flush)
 			xfs_need_iread_extents(&ip->i_df) ? 1 : 0,
 			p61_seen, p61_leaf, p61_leafrecs, p61_cand,
 			p61_wrote, ip->i_dlm_mode);
+	return durable;
+}
+
+/*
+ * D-2CAW-PEER-XATTR-READS-FAIL-UNTIL-THE-WRITER-FLUSHES: an inode's attr tree lives in dabtree blocks -- attr
+ * leaf blocks (xfs_attr3_leaf_buf_ops), da3 node blocks (xfs_da3_node_buf_ops) and remote value blocks
+ * (xfs_attr3_rmt_buf_ops) -- that an xattr change logs and leaves in the AIL.  The EX release drained the inode
+ * item (nothing when the core is clean, as after an fsync) and, for a btree fork, only xfs_bmbt_buf_ops blocks
+ * (mxfs_dir_bmbt_scan above), so the peer was granted the inode while its attr blocks existed only in this
+ * node's memory and log.  Measured (lapq_ifb2 ifb2x, 2/disk/caw): the peer's getxattr failed EUCLEAN on every
+ * name, 'Metadata corruption detected at xfs_da3_node_read_verify', while this node's log tail stayed behind its
+ * head across the peer's reads, until a later dirty release pushed the AIL.
+ *
+ * The same walk as mxfs_dir_bmbt_scan: every AG's buffer cache, keyed on the block's on-disk owner (the
+ * xfs_da3_blkinfo owner of a leaf or node block, rm_owner of a remote value block; v5 only, as the owner field
+ * exists only there), the same needs predicate, and in flush mode the same hold, lock, recheck and xfs_bwrite,
+ * never a stale buffer.  A directory's own da3 node blocks carry the directory as owner too; landing them here is
+ * work its directory drain owes anyway.  *needn, when given, counts the blocks that needed writing.
+ */
+/* DEFAULT 1, verified by lapq_xcf1 (build 46761AB01788B770295A8B8, 2/disk/caw/direct, C F C F): with 0 the peer's
+ * first getxattr of every file failed EUCLEAN 80/80 and attr_release_undrained grew across each failing read; with 1
+ * all 24 reads were clean and attr_release_written grew with every release.  0 only counts (the control). */
+int mxfs_attr_release_drain = 1;
+module_param_named(attr_release_drain, mxfs_attr_release_drain, int, 0644);
+MODULE_PARM_DESC(attr_release_drain,
+	"an EX release lands every attr leaf/node/remote block the inode owns before the unlock (1, default); 0 = only count them (attr_release_undrained), the same-build control");
+atomic_t mxfs_attr_rel_undrained = ATOMIC_INIT(0);
+module_param_named(attr_release_undrained, mxfs_attr_rel_undrained.counter, int, 0444);
+MODULE_PARM_DESC(attr_release_undrained,
+	"EX releases that found attr blocks of the inode still unwritten (either setting of attr_release_drain)");
+atomic_t mxfs_attr_rel_written = ATOMIC_INIT(0);
+module_param_named(attr_release_written, mxfs_attr_rel_written.counter, int, 0444);
+MODULE_PARM_DESC(attr_release_written,
+	"attr leaf/node/remote blocks the EX release drain wrote before the unlock");
+
+/* whether bp is an attr leaf/node/remote block at all (b_ops only; see
+ * mxfs_dir_buf_is_dir3_ops) */
+static bool
+mxfs_attr_buf_is_attr_ops(struct xfs_buf *bp)
+{
+	const struct xfs_buf_ops *ops = READ_ONCE(bp->b_ops);
+
+	return ops == &xfs_attr3_leaf_buf_ops || ops == &xfs_da3_node_buf_ops ||
+	       ops == &xfs_attr3_rmt_buf_ops;
+}
+
+static bool
+mxfs_attr_buf_owned(struct xfs_buf *bp, xfs_ino_t ino)
+{
+	if (bp->b_ops == &xfs_attr3_leaf_buf_ops || bp->b_ops == &xfs_da3_node_buf_ops)
+		return be64_to_cpu(((struct xfs_da3_blkinfo *)bp->b_addr)->owner) == ino;
+	if (bp->b_ops == &xfs_attr3_rmt_buf_ops)
+		return be64_to_cpu(((struct xfs_attr3_rmt_hdr *)bp->b_addr)->rm_owner) == ino;
+	return false;
+}
+
+static bool
+mxfs_attr_buf_needs(struct xfs_buf *bp)
+{
+	unsigned long		li_flags;
+	/* called from RCU walks holding no buffer lock: read the log item
+	 * lock-free (mxfs_buf_bli_peek) */
+	bool			bip = mxfs_buf_bli_peek(bp, &li_flags, NULL);
+
+	return (bip && (test_bit(XFS_LI_DIRTY, &li_flags) ||
+			test_bit(XFS_LI_IN_AIL, &li_flags))) ||
+	       xfs_buf_ispinned(bp) ||
+	       (bp->b_flags & _XBF_DELWRI_Q) ||
+	       (!(bp->b_flags & XBF_STALE) && mxfs_dir_buf_is_undestaged(bp));
+}
+
+/* *needn, when given: in check mode the blocks that needed writing, in flush mode the blocks written */
+bool
+mxfs_attr_dabtree_scan(struct xfs_inode *ip, bool flush, int *needn)
+{
+	struct xfs_mount	*mp = ip->i_mount;
+	xfs_agnumber_t		agno;
+	bool			durable = true;
+	struct xfs_buf		*held[MXFS_BMBT_SCAN_MAX];
+	int			nheld = 0, i, need = 0, wrote = 0;
+
+	if (!xfs_has_crc(mp))
+		return true;
+	for (agno = 0; agno < mp->m_sb.sb_agcount; agno++) {
+		struct xfs_perag	*pag = xfs_perag_get(mp, agno);
+		struct rhashtable_iter	iter;
+		struct xfs_buf		*bp;
+
+		if (!pag)
+			continue;
+		rhashtable_walk_enter(&pag->pag_bcache.bc_hash, &iter);
+		rhashtable_walk_start(&iter);
+		while ((bp = rhashtable_walk_next(&iter))) {
+			if (IS_ERR(bp)) {
+				if (PTR_ERR(bp) == -EAGAIN)
+					continue;
+				break;
+			}
+			if (!mxfs_attr_buf_is_attr_ops(bp) ||
+			    !MXFS_WALK_PAYLOAD_TEST(bp,
+					mxfs_attr_buf_owned(bp, ip->i_ino)))
+				continue;
+			if (!mxfs_attr_buf_needs(bp))
+				continue;
+			durable = false;
+			need++;
+			if (!flush || nheld >= MXFS_BMBT_SCAN_MAX)
+				continue;
+			spin_lock(&bp->b_lock);
+			if (bp->b_hold > 0) {
+				bp->b_hold++;
+				held[nheld++] = bp;
+			}
+			spin_unlock(&bp->b_lock);
+		}
+		rhashtable_walk_stop(&iter);
+		rhashtable_walk_exit(&iter);
+		xfs_perag_put(pag);
+	}
+	for (i = 0; i < nheld; i++) {
+		struct xfs_buf		*bp = held[i];
+
+		xfs_buf_lock(bp);
+		if (bp->b_flags & XBF_STALE) {	/* a freed block: its free is retired by the log force */
+			atomic_inc(&mxfs_bmbt_scan_stale_skip);
+			xfs_buf_relse(bp);
+			continue;
+		}
+		if (mxfs_attr_buf_needs(bp)) {
+			int	werr;
+
+			bp->b_flags &= ~_XBF_DELWRI_Q;
+			if (xfs_buf_ispinned(bp))
+				xfs_log_force(mp, 0);
+			werr = xfs_bwrite(bp);
+			atomic_inc(&mxfs_attr_rel_written);
+			wrote++;
+			if (werr)
+				mxfs_probe_ratelimited("mxfs: P-ATTR-RELFLUSH-ERR ino=%llu daddr=%lld rc=%d\n",
+					(unsigned long long)ip->i_ino,
+					(long long)bp->b_maps[0].bm_bn, werr);
+		}
+		xfs_buf_relse(bp);
+	}
+	if (needn)
+		*needn = flush ? wrote : need;
+	return durable;
+}
+
+/*
+ * D-SYMLINK-REMOTE-TARGET-BLOCK-NOT-LANDED-BEFORE-THE-EX-RELEASE and
+ * D-SYMLINK-ATTR-FORK-BLOCKS-NOT-LANDED-BEFORE-THE-EX-RELEASE: a symlink whose target does not fit in the inode
+ * keeps it in remote blocks (xfs_symlink_buf_ops, MXFS_SYMLINK_MAGIC) that its create logs and leaves in the AIL,
+ * and a symlink can carry xattrs whose attr fork outgrows the inode.  The EX release block
+ * (mxfs_bast_flush_inode_core_for_release) admitted only regular files, directories and freed inodes, so a symlink's
+ * release forced the log and waited for its inode item only, and a peer granted the symlink could read a target or
+ * attr block the platter did not hold yet.  symlink_release_drain=1 admits a symlink that owes such blocks: its
+ * attr blocks go through the attr drain, an attr-fork bmbt through the bmbt drain, and its target blocks through
+ * mxfs_symlink_target_scan below, each landed before the unlock.  0 only counts (symlink_release_undrained), the
+ * same-build control.
+ */
+/* DEFAULT 1, verified by lapq_slk5 (build 42038420EB5E94ABB1BFADD, 2/disk/caw/direct, C F C F per part, the window
+ * held open by dbg_symlink_aildefer): with the drain off the peer's readlink failed EUCLEAN on every link and its
+ * lgetxattr on every live value, symlink_release_undrained growing across each failing read; with it on every read
+ * was clean and symlink_release_written grew with every release; on the normal path (no injector) all reads clean. */
+int mxfs_symlink_release_drain = 1;
+module_param_named(symlink_release_drain, mxfs_symlink_release_drain, int, 0644);
+MODULE_PARM_DESC(symlink_release_drain,
+	"an EX release of a symlink lands its remote target blocks, attr blocks and attr-fork bmbt before the unlock (1, default); 0 = off (with symlink_release_count=1, only count them: the same-build control)");
+/* 1 admits a symlink EX release to the release block only to count what it owes (symlink_release_undrained), the
+ * control arm.  With this and symlink_release_drain both 0 (the defaults) a symlink never enters the release block:
+ * the release path is unchanged from before either knob existed. */
+int mxfs_symlink_release_count;
+module_param_named(symlink_release_count, mxfs_symlink_release_count, int, 0644);
+MODULE_PARM_DESC(symlink_release_count,
+	"1 = an EX release of a symlink counts its unwritten target/attr/bmbt blocks (symlink_release_undrained) without landing them, the control; 0 (default) with symlink_release_drain 0 leaves the symlink release path unchanged");
+/* exposure, with either switch set: symlink releases that reached the release block at all (seen: S_ISLNK, any held
+ * mode) and those it admitted (an EX release that may owe target or attr blocks) */
+atomic_t mxfs_symlink_rel_seen = ATOMIC_INIT(0);
+module_param_named(symlink_release_seen, mxfs_symlink_rel_seen.counter, int, 0444);
+MODULE_PARM_DESC(symlink_release_seen,
+	"symlink releases that reached the release block, any held mode (counted only with symlink_release_count or symlink_release_drain set)");
+atomic_t mxfs_symlink_rel_admitted = ATOMIC_INIT(0);
+module_param_named(symlink_release_admitted, mxfs_symlink_rel_admitted.counter, int, 0444);
+MODULE_PARM_DESC(symlink_release_admitted,
+	"symlink EX releases the release block admitted to count or drain their target/attr blocks");
+atomic_t mxfs_symlink_rel_undrained = ATOMIC_INIT(0);
+module_param_named(symlink_release_undrained, mxfs_symlink_rel_undrained.counter, int, 0444);
+MODULE_PARM_DESC(symlink_release_undrained,
+	"EX releases of a symlink that found its target, attr or attr-fork bmbt blocks still unwritten (either setting of symlink_release_drain)");
+atomic_t mxfs_symlink_rel_written = ATOMIC_INIT(0);
+module_param_named(symlink_release_written, mxfs_symlink_rel_written.counter, int, 0444);
+MODULE_PARM_DESC(symlink_release_written,
+	"symlink target and attr blocks the EX release drain wrote before the unlock (symlink_release_drain=1)");
+
+/*
+ * TEST ONLY (D-SYMLINK-*-NOT-LANDED-BEFORE-THE-EX-RELEASE verification): while armed, xfsaild's push refuses
+ * (XFS_ITEM_LOCKED) symlink target buffers (bit 1) and attr leaf/node/remote buffers (bit 2), including the pushes
+ * xfs_ail_push_all asks for, each item for 5 s from its first refusal (xfs_buf_item_push; holding them without a
+ * bound piled them past xfsaild's stuck limit and wedged every inode drain behind them, lapq_slk3), so those
+ * blocks are still dirty in the AIL when a symlink's EX release runs: the window
+ * a write in flight or a trylock skip opens naturally, held open.  Only a direct xfs_bwrite (the symlink release
+ * drain) lands them meanwhile.  Writing a value arms it for 60 s from the write, so a lap that dies cannot pin the
+ * log; writing 0 disarms.  Reads back the bits while armed, 0 once lapsed.  Default 0.
+ */
+static unsigned int mxfs_symlink_aildefer_bits;
+static unsigned long mxfs_symlink_aildefer_until;
+atomic_t mxfs_symlink_aildefer_hits = ATOMIC_INIT(0);
+
+static unsigned int
+mxfs_symlink_aildefer_active(void)
+{
+	unsigned int	bits = READ_ONCE(mxfs_symlink_aildefer_bits);
+
+	if (!bits || time_after_eq(jiffies, READ_ONCE(mxfs_symlink_aildefer_until)))
+		return 0;
+	return bits;
+}
+
+static int
+mxfs_symlink_aildefer_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned int	v;
+	int		err = kstrtouint(val, 0, &v);
+
+	if (err)
+		return err;
+	if (v & ~3U)
+		return -EINVAL;
+	WRITE_ONCE(mxfs_symlink_aildefer_until, jiffies + 60 * HZ);
+	WRITE_ONCE(mxfs_symlink_aildefer_bits, v);
+	if (v)
+		pr_warn("mxfs: P-SYMLINK-AILDEFER armed bits=%u for 60 s (test only)\n", v);
+	return 0;
+}
+
+static int
+mxfs_symlink_aildefer_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%u\n", mxfs_symlink_aildefer_active());
+}
+
+static const struct kernel_param_ops mxfs_symlink_aildefer_ops = {
+	.set	= mxfs_symlink_aildefer_set,
+	.get	= mxfs_symlink_aildefer_get,
+};
+module_param_cb(dbg_symlink_aildefer, &mxfs_symlink_aildefer_ops, NULL, 0644);
+MODULE_PARM_DESC(dbg_symlink_aildefer,
+	"TEST ONLY: 1 = xfsaild refuses symlink target buffers, 2 = attr leaf/node/remote buffers, 3 = both, for 60 s from the write (0 = off, default)");
+module_param_named(dbg_symlink_aildefer_hits, mxfs_symlink_aildefer_hits.counter, int, 0444);
+MODULE_PARM_DESC(dbg_symlink_aildefer_hits,
+	"xfsaild pushes of symlink target / attr buffers dbg_symlink_aildefer matched (each item is refused for 5 s from its first refusal, then written)");
+
+/* called by xfs_buf_item_push before it locks the buffer */
+bool
+mxfs_symlink_aildefer(struct xfs_buf *bp)
+{
+	unsigned int	bits = mxfs_symlink_aildefer_active();
+
+	if (likely(!bits))
+		return false;
+	if (((bits & 1) && bp->b_ops == &xfs_symlink_buf_ops) ||
+	    ((bits & 2) && (bp->b_ops == &xfs_attr3_leaf_buf_ops ||
+			    bp->b_ops == &xfs_da3_node_buf_ops ||
+			    bp->b_ops == &xfs_attr3_rmt_buf_ops))) {
+		atomic_inc(&mxfs_symlink_aildefer_hits);
+		return true;
+	}
+	return false;
+}
+
+/*
+ * The walk of mxfs_attr_dabtree_scan for a symlink's remote target blocks, keyed on the block header's sl_owner
+ * (v5 only: the header exists only there), with the same needs predicate, hold, lock, recheck and xfs_bwrite, never
+ * a stale buffer.  *needn, when given: in check mode the blocks that needed writing, in flush mode the blocks
+ * written.  A symlink whose target is inline has a local data fork and nothing here.
+ */
+bool
+mxfs_symlink_target_scan(struct xfs_inode *ip, bool flush, int *needn)
+{
+	struct xfs_mount	*mp = ip->i_mount;
+	xfs_agnumber_t		agno;
+	bool			durable = true;
+	struct xfs_buf		*held[MXFS_BMBT_SCAN_MAX];
+	int			nheld = 0, i, need = 0, wrote = 0;
+
+	if (needn)
+		*needn = 0;
+	if (!xfs_has_crc(mp) || ip->i_df.if_format != XFS_DINODE_FMT_EXTENTS)
+		return true;
+	for (agno = 0; agno < mp->m_sb.sb_agcount; agno++) {
+		struct xfs_perag	*pag = xfs_perag_get(mp, agno);
+		struct rhashtable_iter	iter;
+		struct xfs_buf		*bp;
+
+		if (!pag)
+			continue;
+		rhashtable_walk_enter(&pag->pag_bcache.bc_hash, &iter);
+		rhashtable_walk_start(&iter);
+		while ((bp = rhashtable_walk_next(&iter))) {
+			if (IS_ERR(bp)) {
+				if (PTR_ERR(bp) == -EAGAIN)
+					continue;
+				break;
+			}
+			if (bp->b_ops != &xfs_symlink_buf_ops ||
+			    !MXFS_WALK_PAYLOAD_TEST(bp,
+				be64_to_cpu(((struct xfs_dsymlink_hdr *)
+					bp->b_addr)->sl_owner) == ip->i_ino))
+				continue;
+			if (!mxfs_attr_buf_needs(bp))
+				continue;
+			durable = false;
+			need++;
+			if (!flush || nheld >= MXFS_BMBT_SCAN_MAX)
+				continue;
+			spin_lock(&bp->b_lock);
+			if (bp->b_hold > 0) {
+				bp->b_hold++;
+				held[nheld++] = bp;
+			}
+			spin_unlock(&bp->b_lock);
+		}
+		rhashtable_walk_stop(&iter);
+		rhashtable_walk_exit(&iter);
+		xfs_perag_put(pag);
+	}
+	for (i = 0; i < nheld; i++) {
+		struct xfs_buf		*bp = held[i];
+
+		xfs_buf_lock(bp);
+		if (bp->b_flags & XBF_STALE) {	/* a freed block: its free is retired by the log force */
+			atomic_inc(&mxfs_bmbt_scan_stale_skip);
+			xfs_buf_relse(bp);
+			continue;
+		}
+		if (mxfs_attr_buf_needs(bp)) {
+			int	werr;
+
+			bp->b_flags &= ~_XBF_DELWRI_Q;
+			if (xfs_buf_ispinned(bp))
+				xfs_log_force(mp, 0);
+			werr = xfs_bwrite(bp);
+			wrote++;
+			if (werr)
+				mxfs_probe_ratelimited("mxfs: P-SYMLINK-RELFLUSH-ERR ino=%llu daddr=%lld rc=%d\n",
+					(unsigned long long)ip->i_ino,
+					(long long)bp->b_maps[0].bm_bn, werr);
+		}
+		xfs_buf_relse(bp);
+	}
+	if (needn)
+		*needn = flush ? wrote : need;
 	return durable;
 }
 
@@ -327,6 +724,57 @@ int mxfs_watch_light = 0;
 module_param_named(watch_light, mxfs_watch_light, int, 0644);
 MODULE_PARM_DESC(watch_light,
 	"1 = watched-ino probes skip the heavy per-placement platter reads (near-natural timing)");
+
+/*
+ * D-DIR-STALEBASE-PROBES-REPORT-A-REUSED-BLOCKS-RESIDUE-AS-DURABLE-DIRENTS: the
+ * two placement probes (P13-COLLIDE, P49-STALEBASE in xfs_dir2_data_log_entry)
+ * compare the in-core block with a plain read of the platter.  For a block
+ * this node initialised in core (xfs_dir3_data_init sets b_mxfs_dir_newborn)
+ * and has neither read from nor written to the LUN since, the platter holds
+ * whatever the block held before it was freed -- this directory's deleted
+ * entries, or a deleted directory's -- so a difference there says nothing
+ * about a durable dirent.  With 1 such a difference prints P-DIRPROBE-RESIDUE
+ * and counts dir_probe_residue_n instead of the clobber lines; 0 prints the
+ * clobber lines as before: the same-build control.
+ */
+int mxfs_dir_probe_newborn_residue = 1;
+module_param_named(dir_probe_newborn_residue, mxfs_dir_probe_newborn_residue, int, 0644);
+MODULE_PARM_DESC(dir_probe_newborn_residue,
+	"a dir placement probe's platter difference on a block this node initialised and has not written back prints P-DIRPROBE-RESIDUE (1, default); 0 = the P13-COLLIDE / P49-STALEBASE clobber lines, the control");
+atomic_t mxfs_dir_probe_newborn_seen = ATOMIC_INIT(0);
+module_param_named(dir_probe_newborn_seen, mxfs_dir_probe_newborn_seen.counter, int, 0444);
+MODULE_PARM_DESC(dir_probe_newborn_seen,
+	"placements the dir placement probes compared on a block this node initialised and has not written back");
+atomic_t mxfs_dir_probe_newborn_mismatch = ATOMIC_INIT(0);
+module_param_named(dir_probe_newborn_mismatch, mxfs_dir_probe_newborn_mismatch.counter, int, 0444);
+MODULE_PARM_DESC(dir_probe_newborn_mismatch,
+	"of those placements, the ones whose platter image differed from the in-core block (either probe)");
+atomic_t mxfs_dir_probe_residue_n = ATOMIC_INIT(0);
+module_param_named(dir_probe_residue_n, mxfs_dir_probe_residue_n.counter, int, 0444);
+MODULE_PARM_DESC(dir_probe_residue_n,
+	"probe lines printed as P-DIRPROBE-RESIDUE instead of P13-COLLIDE or P49-STALEBASE (dir_probe_newborn_residue)");
+
+/*
+ * D-P13-PROBE-READS-A-PLATTER-FREE-REGIONS-STALE-BYTES-AS-A-DURABLE-DIRENT:
+ * P13-COLLIDE parses the platter's bytes at the in-core placement offset, but
+ * the platter's own layout of the block can put that offset inside a free
+ * region (whose interior keeps old bytes) or, on a block-form image, in the
+ * leaf entries and tail; neither holds a dirent.  On a block this node did not
+ * initialise (a newborn block's differences are dir_probe_newborn_residue's),
+ * with 1 such a difference prints P-DIRPROBE-P13-NOTENTRY instead of
+ * P13-COLLIDE; 0 prints P13-COLLIDE as before: the same-build control.
+ * P13-COLLIDE carries platter=entry|inside|free|leaf|unparsed|other (where the
+ * offset falls on the platter) with either setting, and
+ * dir_probe_p13_notentry_n counts the free and leaf cases with either setting.
+ */
+int mxfs_dir_probe_p13_walk = 1;
+module_param_named(dir_probe_p13_walk, mxfs_dir_probe_p13_walk, int, 0644);
+MODULE_PARM_DESC(dir_probe_p13_walk,
+	"a P13 platter difference at an offset where the platter's own layout holds no entry (a free region's interior, a block-form leaf area) on a block this node did not initialise prints P-DIRPROBE-P13-NOTENTRY (1, default); 0 = P13-COLLIDE, the control");
+atomic_t mxfs_dir_probe_p13_notentry_n = ATOMIC_INIT(0);
+module_param_named(dir_probe_p13_notentry_n, mxfs_dir_probe_p13_notentry_n.counter, int, 0444);
+MODULE_PARM_DESC(dir_probe_p13_notentry_n,
+	"P13 platter differences, on a block this node did not initialise, at an offset where the platter holds no entry (either setting of dir_probe_p13_walk)");
 
 MODULE_PARM_DESC(dirop_durable_tcp,
 	"Run per-dirop durability barriers on the TCP DLM transport too (1=legacy always-on; default 0: TCP relies on the BAST-release drain)");
@@ -461,6 +909,25 @@ module_param_named(dir_owner_scan, mxfs_dir_owner_scan, int, 0644);
 MODULE_PARM_DESC(dir_owner_scan,
 	"owner-scan release flush+durability for dir blocks out of the in-core extent map (default 1)");
 
+/*
+ * Whether bp is a dir3/da3 block at all -- b_ops, a struct field, so a hash
+ * walk may read it without a hold.  The walks test it before reading the
+ * owner out of the payload under b_lock, so only candidate buffers pay for
+ * that lock and the walk_payload_n count.
+ */
+static bool
+mxfs_dir_buf_is_dir3_ops(struct xfs_buf *bp)
+{
+	const struct xfs_buf_ops *ops = READ_ONCE(bp->b_ops);
+
+	return ops == &xfs_dir3_data_buf_ops ||
+	       ops == &xfs_dir3_block_buf_ops ||
+	       ops == &xfs_dir3_free_buf_ops ||
+	       ops == &xfs_dir3_leaf1_buf_ops ||
+	       ops == &xfs_dir3_leafn_buf_ops ||
+	       ops == &xfs_da3_node_buf_ops;
+}
+
 static bool
 mxfs_dir_buf_is_owned_dir3(struct xfs_buf *bp, uint64_t ino)
 {
@@ -507,7 +974,8 @@ mxfs_dir_data_owner_scan(struct xfs_inode *ip, bool flush)
 		rhashtable_walk_enter(&pag->pag_bcache.bc_hash, &iter);
 		rhashtable_walk_start(&iter);
 		while ((bp = rhashtable_walk_next(&iter))) {
-			struct xfs_buf_log_item	*bip;
+			unsigned long		li_flags;
+			bool			bip;
 			bool			needs;
 
 			if (IS_ERR(bp)) {
@@ -517,11 +985,15 @@ mxfs_dir_data_owner_scan(struct xfs_inode *ip, bool flush)
 			}
 			/* the parent's own dir blocks, and its sharded-
 			 * directory manifest block (a holder data block) */
-			if (!mxfs_dir_buf_is_owned_dir3(bp, ip->i_ino) &&
-			    !mxfs_dirshard_buf_of_parent(bp, ip->i_ino))
+			if ((!mxfs_dir_buf_is_dir3_ops(bp) &&
+			     READ_ONCE(bp->b_ops) != &mxfs_dirshard_buf_ops) ||
+			    !MXFS_WALK_PAYLOAD_TEST(bp,
+				mxfs_dir_buf_is_owned_dir3(bp, ip->i_ino) ||
+				mxfs_dirshard_buf_of_parent(bp, ip->i_ino)))
 				continue;
 			seen++;
-			bip = bp->b_log_item;
+			/* lock-free under the walk's RCU section */
+			bip = mxfs_buf_bli_peek(bp, &li_flags, NULL);
 			/* genuine pending local work only (live BLI / pin /
 			 * delwri) — never an ABA reflush of a clean stale buf.
 			 * Require a valid, non-discarded in-core image: a !DONE
@@ -530,10 +1002,8 @@ mxfs_dir_data_owner_scan(struct xfs_inode *ip, bool flush)
 			 * block being reused (flushing it would clobber). */
 			needs = (bp->b_flags & XBF_DONE) &&
 				!(bp->b_flags & XBF_STALE) &&
-				((bip && test_bit(XFS_LI_DIRTY,
-						  &bip->bli_item.li_flags)) ||
-				 (bip && test_bit(XFS_LI_IN_AIL,
-						  &bip->bli_item.li_flags)) ||
+				((bip && test_bit(XFS_LI_DIRTY, &li_flags)) ||
+				 (bip && test_bit(XFS_LI_IN_AIL, &li_flags)) ||
 				 xfs_buf_ispinned(bp) ||
 				 (bp->b_flags & _XBF_DELWRI_Q));
 			if (!needs)
@@ -639,7 +1109,9 @@ mxfs_dir_noino_land_scan(struct xfs_mount *mp, uint64_t ino, bool land)
 					continue;
 				break;
 			}
-			if (!mxfs_dir_buf_is_owned_dir3(bp, ino))
+			if (!mxfs_dir_buf_is_dir3_ops(bp) ||
+			    !MXFS_WALK_PAYLOAD_TEST(bp,
+					mxfs_dir_buf_is_owned_dir3(bp, ino)))
 				continue;
 			if (!mxfs_dir_buf_is_undestaged(bp))
 				continue;
@@ -767,7 +1239,9 @@ mxfs_dir_evict_owned_data_blocks(struct xfs_inode *ip)
 					continue;
 				break;
 			}
-			if (!mxfs_dir_buf_is_owned_dir3(bp, ip->i_ino))
+			if (!mxfs_dir_buf_is_dir3_ops(bp) ||
+			    !MXFS_WALK_PAYLOAD_TEST(bp,
+					mxfs_dir_buf_is_owned_dir3(bp, ip->i_ino)))
 				continue;
 			seen++;
 			if (nheld >= MXFS_OWNER_SCAN_MAX)
@@ -923,12 +1397,15 @@ mxfs_iflush_force_bmbt_durable(struct xfs_inode *ip)
 	int			nheld = 0, i, wrote = 0, leafsum = 0;
 	int			ncapped = 0, nnotdone = 0, nnotdone_needs = 0;
 
-	if (!mp->m_mxfs_dlm || mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm)) {
+	/* the format test comes first so the per-site count below is of btree
+	 * forks only, the forks this step does anything for */
+	if (ip->i_df.if_format != XFS_DINODE_FMT_BTREE)
+		return;
+	if (!mp->m_mxfs_dlm ||
+	    mxfs_v5_dlm_alone_skips(mp->m_mxfs_dlm, MXFS_SS_IFLUSH_BMBT_DURABLE)) {
 		MXFS_SOLE_SKIP_NOTE(mp->m_mxfs_dlm, "iflush_force_bmbt_durable");
 		return;
 	}
-	if (ip->i_df.if_format != XFS_DINODE_FMT_BTREE)
-		return;
 
 	atomic_inc(&mxfs_iflush_bmbt_durable_calls);
 
@@ -963,24 +1440,23 @@ mxfs_iflush_force_bmbt_durable(struct xfs_inode *ip)
 					continue;
 				break;
 			}
-			if (bp->b_ops != &xfs_bmbt_buf_ops || !bp->b_addr)
-				continue;
-			if (be64_to_cpu(((struct xfs_btree_block *)
-					bp->b_addr)->bb_u.l.bb_owner) != ip->i_ino)
+			if (bp->b_ops != &xfs_bmbt_buf_ops ||
+			    !MXFS_WALK_PAYLOAD_TEST(bp,
+				be64_to_cpu(((struct xfs_btree_block *)
+					bp->b_addr)->bb_u.l.bb_owner) == ip->i_ino))
 				continue;
 			if (!(bp->b_flags & XBF_DONE)) {
 				/* D-0974 detector: a block never read or
 				 * written has no XBF_DONE yet may carry
 				 * committed content the LUN lacks (racy flag
 				 * reads under RCU: a count, not a decision). */
-				struct xfs_buf_log_item	*nbip = bp->b_log_item;
+				unsigned long	nli_flags;
+				bool		nbip = mxfs_buf_bli_peek(bp, &nli_flags, NULL);
 
 				nnotdone++;
 				if (xfs_buf_ispinned(bp) ||
-				    (nbip && (test_bit(XFS_LI_DIRTY,
-						       &nbip->bli_item.li_flags) ||
-					      test_bit(XFS_LI_IN_AIL,
-						       &nbip->bli_item.li_flags))) ||
+				    (nbip && (test_bit(XFS_LI_DIRTY, &nli_flags) ||
+					      test_bit(XFS_LI_IN_AIL, &nli_flags))) ||
 				    (!(bp->b_flags & XBF_STALE) &&
 				     mxfs_dir_buf_is_undestaged(bp)))
 					nnotdone_needs++;
@@ -1424,9 +1900,10 @@ mxfs_dir_evict_bmbt_blocks(struct xfs_inode *ip)
 			if (bp->b_ops != &xfs_bmbt_buf_ops || !bp->b_addr)
 				continue;
 			nseen_bmbt++;
-			if (be64_to_cpu(((struct xfs_btree_block *)
-					bp->b_addr)->bb_u.l.bb_owner) !=
-			    ip->i_ino)
+			if (!MXFS_WALK_PAYLOAD_TEST(bp,
+				be64_to_cpu(((struct xfs_btree_block *)
+					bp->b_addr)->bb_u.l.bb_owner) ==
+				ip->i_ino))
 				continue;
 			nthisino++;
 			if (nheld >= hcap) {
@@ -1508,13 +1985,13 @@ mxfs_dir_evict_bmbt_blocks(struct xfs_inode *ip)
 
 		for (i = 0; i < nheld; i++) {
 			struct xfs_buf		*bp = hold[i];
-			struct xfs_buf_log_item	*bip = bp->b_log_item;
+			unsigned long		li_flags;
+			/* held, not locked: read lock-free (mxfs_buf_bli_peek) */
+			bool			bip = mxfs_buf_bli_peek(bp, &li_flags, NULL);
 
 			if (xfs_buf_ispinned(bp) &&
-			    !(bip && test_bit(XFS_LI_DIRTY,
-					      &bip->bli_item.li_flags)) &&
-			    !(bip && test_bit(XFS_LI_IN_AIL,
-					      &bip->bli_item.li_flags)) &&
+			    !(bip && test_bit(XFS_LI_DIRTY, &li_flags)) &&
+			    !(bip && test_bit(XFS_LI_IN_AIL, &li_flags)) &&
 			    (bp->b_flags & XBF_DONE)) {
 				any_pin_only = true;
 				break;
@@ -1649,6 +2126,361 @@ atomic_t mxfs_bmbt_rel_evicted = ATOMIC_INIT(0);
 atomic_t mxfs_bmbt_rel_busy = ATOMIC_INIT(0);
 atomic_t mxfs_bmbt_rel_localwork = ATOMIC_INIT(0);
 
+/*
+ * D-PEER-CACHED-METADATA-BUFFER-SURVIVES-THE-HOLDERS-FREE-AND-REUSE-OF-ITS-BLOCK: the same argument holds for
+ * every other block class an inode owns at an address the allocator can hand to another inode -- attr leaf
+ * blocks, da3 node blocks (attr or directory fork), remote attr value blocks, and a symlink's remote target
+ * blocks.  Measured (lapq_slk4 arm slk4fa1, 2/disk/caw): after a peer freed such blocks and reused them for
+ * another inode's remote xattrs, this node's getxattr failed EUCLEAN on 29 of 40 values ('remote attribute
+ * header mismatch' naming the old owner) with no disk read of those addresses: it served the previous life's
+ * cached images.  With a reused inode number and the same layout, the stale bytes would pass every check.
+ * tenure_end_evict_attrlnk=1 widens the tenure-end eviction to those classes, by the owner each carries in its
+ * header (xfs_da3_blkinfo.owner, rm_owner, sl_owner).  Unlike the extent tree, such a block that still carries
+ * local work does NOT wedge the release: it is counted (tenure_attrlnk_localwork, P-TENURE-ATTRLNK-LOCALWORK)
+ * and left cached.  An EX release can legitimately reach here with one before every inode type's attr drain
+ * exists (a symlink's: D-SYMLINK-ATTR-FORK-BLOCKS-NOT-LANDED-BEFORE-THE-EX-RELEASE), and a stale read must not
+ * become a release stall.  0 = the extent tree only, as before (the same-build control).
+ * DEFAULT 1, verified by lapq_pcr2 (build 3C8439CA54BD287A9EBE1F9, 2/disk/caw/direct, C F C F): with 0 the peer's
+ * reads of the new inodes failed EUCLEAN 282 and 353 times, every failing address served from its cache (no disk
+ * read of it in the window); with 1 all 528 reads per arm returned the new bytes, 372 reused sectors re-read from
+ * disk, ~880 blocks dropped and none left with local work.
+ */
+int mxfs_tenure_end_evict_attrlnk = 1;
+module_param_named(tenure_end_evict_attrlnk, mxfs_tenure_end_evict_attrlnk, int, 0644);
+MODULE_PARM_DESC(tenure_end_evict_attrlnk,
+	"the end of a tenure on an inode also drops its clean cached attr leaf/node/remote-value and symlink target blocks (1, default); 0 = extent-tree blocks only (same-build control)");
+static atomic_t mxfs_tenure_attrlnk_evicted = ATOMIC_INIT(0);
+module_param_named(tenure_attrlnk_evicted, mxfs_tenure_attrlnk_evicted.counter, int, 0444);
+MODULE_PARM_DESC(tenure_attrlnk_evicted,
+	"attr/symlink blocks the tenure-end eviction dropped (tenure_end_evict_attrlnk=1; read-only)");
+static atomic_t mxfs_tenure_attrlnk_localwork = ATOMIC_INIT(0);
+module_param_named(tenure_attrlnk_localwork, mxfs_tenure_attrlnk_localwork.counter, int, 0444);
+MODULE_PARM_DESC(tenure_attrlnk_localwork,
+	"attr/symlink blocks the tenure-end eviction left cached because they still carried local work (read-only)");
+
+/*
+ * D-NOINO-RELFENCE-AND-EVICT-WEDGE-SHUT-DOWN-A-LIVE-NODE-DURING-PATH-FABRIC, H-P975a.  A freed extent-tree block's
+ * buffer is invalidated in the freeing transaction, and an invalidated buffer stays LOCKED after that transaction
+ * commits until the CIL checkpoint carrying it completes and unpins it (xfs_buf_item_release leaves a stale buffer
+ * locked; xfs_buf_item_unpin unlocks it).  The lock wait below only retried trylock, and forced the log only for a
+ * buffer it had already locked, so a stale buffer waited for whatever checkpoint came next: lapq_rrc8w2 lap 5 freed
+ * ino 6323340 at [1037.385] and the reclaim's tenure end gave up -EBUSY 30.1 s later, and the node shut down.
+ * tenure_end_stale_force=1: when the lock is not free and the buffer is stale or pinned, force the log once (sync),
+ * then keep waiting.  0 (default) = as before (the same-build control).  P975-BUSY-BUF names a buffer the wait gave
+ * up on in either setting.
+ */
+static int mxfs_tenure_end_stale_force;
+module_param_named(tenure_end_stale_force, mxfs_tenure_end_stale_force, int, 0644);
+MODULE_PARM_DESC(tenure_end_stale_force,
+	"the tenure-end eviction forces the log once when an extent-tree buffer it waits to lock is stale or pinned (1); 0 (default) = only retries the lock, as before (same-build control)");
+static atomic_t mxfs_tenure_end_stale_forces = ATOMIC_INIT(0);
+module_param_named(tenure_end_stale_forces, mxfs_tenure_end_stale_forces.counter, int, 0444);
+MODULE_PARM_DESC(tenure_end_stale_forces,
+	"log forces the tenure-end eviction issued for a stale or pinned buffer it could not lock (tenure_end_stale_force=1; read-only)");
+static atomic_t mxfs_tenure_end_lockwait_stale = ATOMIC_INIT(0);
+module_param_named(tenure_end_lockwait_stale, mxfs_tenure_end_lockwait_stale.counter, int, 0444);
+MODULE_PARM_DESC(tenure_end_lockwait_stale,
+	"lock waits of the tenure-end eviction that met a stale or pinned buffer, in either setting (read-only)");
+
+/*
+ * The holder of a buffer the tenure-end lock wait cannot take.  lapq_ewf1 falsified H-P975a: both wedges (laps 5 and
+ * 8, both arms) gave up on a buffer with stale=0 pin=0 flags=0x20 (DONE only), no longer carrying the bmbt owner, so
+ * something else held its lock for the whole 30 s.  The buffer already records its last locker (xfs_buf_lock /
+ * xfs_buf_trylock: b_lock_ip, b_mxfs_lock_pid, b_mxfs_lock_jif; b_lock_ip is cleared at unlock), so print it, what
+ * the buffer is now (ops, header magic, whether a log item is attached and its refs), its event ring, and the holder
+ * task's stack.  phase names when: "wait10s" once, 10 s into the wait (so a holder that changes during the wait shows),
+ * "deadline" when the wait gives up.
+ */
+static void
+mxfs_tenure_busy_holder_note(struct xfs_inode *ip, struct xfs_buf *bp, const char *why, const char *phase, u64 t0,
+			     bool forced)
+{
+	static atomic_t p_n = ATOMIC_INIT(0);
+	/*
+	 * Whether a log item is attached, and nothing more: the caller does not
+	 * hold the buffer lock, and the holder may free the item under it
+	 * (xfs_buf_item_relse, kmem_cache_free without RCU), so it is never
+	 * dereferenced here (D-P975-BUSY-BUF-NOTE-READS-A-FREEABLE-LOG-ITEM-
+	 * WITHOUT-THE-BUFFER-LOCK).  The buffer's own counters say what the
+	 * flags/bli fields used to: dirty_gen/clean_gen and the seq pair.
+	 */
+	bool			bip = READ_ONCE(bp->b_log_item) != NULL;
+	void			*lock_ip = READ_ONCE(bp->b_lock_ip);
+	pid_t			lock_pid = READ_ONCE(bp->b_mxfs_lock_pid);
+	unsigned long		lock_jif = READ_ONCE(bp->b_mxfs_lock_jif);
+	unsigned int		evi = READ_ONCE(bp->b_mxfs_evi);
+	/* one unlocked read: xfs_buf_find_lock sets b_ops = NULL under the lock
+	 * on a stale reset, so re-reading it between the test and ->name could
+	 * dereference NULL (switch_review_1113e UAF minor) */
+	const struct xfs_buf_ops *ops = READ_ONCE(bp->b_ops);
+	bool			deferred = !strcmp(phase, "deferred");
+	static atomic_t		p_def = ATOMIC_INIT(0);
+	unsigned int		magic = 0;
+	unsigned long long	owner = 0;
+
+	/* the deferred phase has its own cap, matching P975-TENURE-DEFER's 400,
+	 * so every deferral has its BUSY-BUF line and its holder stack; the
+	 * other phases share the 200 */
+	if (deferred) {
+		if (atomic_inc_return(&p_def) > 400)
+			return;
+	} else if (atomic_inc_return(&p_n) > 200) {
+		return;
+	}
+	if (bp->b_addr) {
+		magic = be32_to_cpu(*(__be32 *)bp->b_addr);
+		if (ops == &xfs_bmbt_buf_ops)
+			owner = be64_to_cpu(((struct xfs_btree_block *)bp->b_addr)->bb_u.l.bb_owner);
+	}
+	pr_err("mxfs: P975-BUSY-BUF ino=%llu daddr=%lld len=%d why=%s phase=%s flags=0x%x stale=%d pin=%d hold=%d ops=%s magic=0x%08x bip=%d logged_seq=%u written_seq=%u dirty_gen=%u clean_gen=%u owner=%llu lock_pid=%d lock_ip=%pS lock_held_ms=%u waited_ms=%llu forced=%d err=%d evi=%u ev=[%016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx] comm=%s -- the tenure-end eviction cannot lock this extent-tree buffer; lock_pid/lock_ip name its last locker\n",
+	       (unsigned long long)ip->i_ino, (long long)bp->b_maps[0].bm_bn, bp->b_length, why, phase,
+	       bp->b_flags, !!(bp->b_flags & XBF_STALE), atomic_read(&bp->b_pin_count), bp->b_hold,
+	       ops && ops->name ? ops->name : "none", magic,
+	       bip ? 1 : 0, READ_ONCE(bp->b_mxfs_logged_seq), READ_ONCE(bp->b_mxfs_written_seq),
+	       READ_ONCE(bp->b_mxfs_dirty_gen), READ_ONCE(bp->b_mxfs_clean_gen), owner,
+	       (int)lock_pid, lock_ip, jiffies_to_msecs(jiffies - lock_jif),
+	       (ktime_get_ns() - t0) / NSEC_PER_MSEC, forced ? 1 : 0, bp->b_error, evi,
+	       bp->b_mxfs_evring[(evi + 0) & 7], bp->b_mxfs_evring[(evi + 1) & 7],
+	       bp->b_mxfs_evring[(evi + 2) & 7], bp->b_mxfs_evring[(evi + 3) & 7],
+	       bp->b_mxfs_evring[(evi + 4) & 7], bp->b_mxfs_evring[(evi + 5) & 7],
+	       bp->b_mxfs_evring[(evi + 6) & 7], bp->b_mxfs_evring[(evi + 7) & 7],
+	       current->comm);
+	/* the holder's stack: what it is blocked on while it holds this lock
+	 * (as many as the line itself, so every deferral's holder is named) */
+	if (lock_pid > 0 && lock_pid != current->pid)
+		mxfs_pal_dump_task_stack(lock_pid);
+	else if (deferred)
+		/* a deferral whose holder cannot be shown is unexplained: say so,
+		 * so a reader never mistakes the missing stack for a lost line */
+		pr_err("mxfs: P975-BUSY-BUF-NOSTACK ino=%llu daddr=%lld lock_pid=%d -- the deferred buffer's last locker is %s, so no holder stack is dumped\n",
+		       (unsigned long long)ip->i_ino, (long long)bp->b_maps[0].bm_bn,
+		       (int)lock_pid, lock_pid > 0 ? "this task" : "unknown");
+}
+
+/* 0 = a class the tenure-end eviction does not cover; 1 = an extent-tree block; 2 = an attr leaf, da3 node,
+ * remote attr value or symlink target block (only when `wide`) */
+static int
+mxfs_tenure_buf_class(const struct xfs_buf *bp, bool wide)
+{
+	if (bp->b_ops == &xfs_bmbt_buf_ops)
+		return 1;
+	if (wide && (bp->b_ops == &xfs_attr3_leaf_buf_ops || bp->b_ops == &xfs_da3_node_buf_ops ||
+		     bp->b_ops == &xfs_attr3_rmt_buf_ops || bp->b_ops == &xfs_symlink_buf_ops))
+		return 2;
+	return 0;
+}
+
+/* the block's own header names `ino` as its owner (b_addr valid) */
+static bool
+mxfs_tenure_buf_owner_is(struct xfs_buf *bp, int cls, xfs_ino_t ino)
+{
+	if (cls == 1)
+		return be64_to_cpu(((struct xfs_btree_block *)bp->b_addr)->bb_u.l.bb_owner) == ino;
+	if (bp->b_ops == &xfs_symlink_buf_ops)
+		return be64_to_cpu(((struct xfs_dsymlink_hdr *)bp->b_addr)->sl_owner) == ino;
+	return mxfs_attr_buf_owned(bp, ino);
+}
+
+/*
+ * D-NOINO-RELFENCE-AND-EVICT-WEDGE-SHUT-DOWN-A-LIVE-NODE-DURING-PATH-FABRIC, H-P975b (lapq_ewf2: 3 of 6 laps; lapq_nrp1:
+ * 3 of 6 path_fabric rows on 3/disk/caw/mpath).  The lock the tenure-end eviction waits for is held by the create
+ * that is waiting for this very reclaim: a create handed the freed number N reads the parent directory inside its
+ * transaction (the FUA refresh and the existence lookup, before xfs_icreate), and one block it reads and keeps is
+ * N's old extent-tree block, which the parent's directory now occupies; the walk had selected it as N's while it
+ * was still N's cached image.  The create then sleeps in xfs_iget(N) because N's shell is in XFS_IRECLAIM, while
+ * N's reclaim waits for the buffer: in every exposed lap the holder named at 10 s and at 30 s was that create
+ * (lock_pid = its pid, held as long as the wait, its stack xfs_iget <- xfs_icreate <- xfs_create, its event ring
+ * two FUA reads by it), and the same transaction held the AGI that froze the AIL minimum, which is the NOINO arm's
+ * P-NOINO-DRAIN-STUCK (the frozen item's lock_pid the same create).  Nothing breaks the cycle but a deadline,
+ * and each deadline shuts a live node down.
+ *
+ * tenure_end_defer_busy=1, for the RECLAIM caller only: at the eviction's first failed trylock on a buffer it leaves
+ * N in b_mxfs_tenure_drop_ino, so every task that locks the buffer through a cache lookup from then on
+ * (xfs_buf_find_lock) applies the eviction's own test under the lock before it reads the cached image: still N's
+ * class and owner, XBF_DONE, and carrying no local work -> XBF_DONE cleared, so the read goes to disk, exactly what
+ * the eviction would have done.  A buffer that is no longer N's (the create's own read replaced the image) only
+ * loses the mark.  Once the eviction has waited tenure_end_defer_ms it stops waiting for such a buffer
+ * (b_mxfs_tenure_deferred), but only if the buffer carries no local work at that moment: not delwri-queued, not
+ * being written, no failed write awaiting retry, not pinned, no local modification unsubmitted.  A buffer with
+ * local work keeps the old wait and its fail-closed wedge, because a write in flight is the commonest long holder
+ * on a faulted path and the grant must not leave before N's block is durable (switch_review_1113b A1).  An apply
+ * that meets local work after a deferral prints a FAILURE line.  If the eviction locks the buffer in time it clears
+ * the mark and decides the buffer itself.  The holder itself is the only task that can use the image after a
+ * deferral, and a holder of N's extent tree needs N, which is in reclaim; that argument does not hold for a live
+ * inode's BAST release, which never defers (A2).  1 is the default since lapq_ewf5 (control 2 of 8 rows shut down,
+ * fix 0 of 7 with every falsifier at zero; the record holds the grade).  0 = wait up to 30 s and fail as before (the
+ * same-build control).
+ */
+static int mxfs_tenure_end_defer_busy = 1;
+module_param_named(tenure_end_defer_busy, mxfs_tenure_end_defer_busy, int, 0644);
+MODULE_PARM_DESC(tenure_end_defer_busy,
+	"the tenure-end eviction stops waiting for a buffer lock after tenure_end_defer_ms and leaves the eviction to the buffer's next locker (1, default); 0 = wait up to 30 s, then fail (same-build control)");
+static unsigned int mxfs_tenure_end_defer_ms = 1000;
+module_param_named(tenure_end_defer_ms, mxfs_tenure_end_defer_ms, uint, 0644);
+MODULE_PARM_DESC(tenure_end_defer_ms,
+	"how long the tenure-end eviction waits for buffer locks before deferring (tenure_end_defer_busy=1; default 1000)");
+static atomic_t mxfs_tenure_end_deferred = ATOMIC_INIT(0);
+module_param_named(tenure_end_deferred, mxfs_tenure_end_deferred.counter, int, 0444);
+MODULE_PARM_DESC(tenure_end_deferred,
+	"buffers whose tenure-end eviction was left to their next locker (read-only)");
+static atomic_t mxfs_tenure_deferred_dropped = ATOMIC_INIT(0);
+module_param_named(tenure_deferred_dropped, mxfs_tenure_deferred_dropped.counter, int, 0444);
+MODULE_PARM_DESC(tenure_deferred_dropped,
+	"deferred tenure-end evictions whose next locker found the image still the inode's and dropped it (read-only)");
+static atomic_t mxfs_tenure_deferred_reowned = ATOMIC_INIT(0);
+module_param_named(tenure_deferred_reowned, mxfs_tenure_deferred_reowned.counter, int, 0444);
+MODULE_PARM_DESC(tenure_deferred_reowned,
+	"deferred tenure-end evictions whose next locker found the block no longer the inode's (read-only)");
+static atomic_t mxfs_tenure_deferred_localwork = ATOMIC_INIT(0);
+module_param_named(tenure_deferred_localwork, mxfs_tenure_deferred_localwork.counter, int, 0444);
+MODULE_PARM_DESC(tenure_deferred_localwork,
+	"lookups that found a deferred tenure-end eviction's block still the inode's but carrying local work, mark kept (read-only)");
+
+/*
+ * D-2TCP-SOAK-RECLAIM-AND-CREATE-DEADLOCK-ON-A-DIRTY-DIR-BLOCK-SHUTS-NODES-DOWN.  The deferral above refuses a buffer
+ * that carries local work, and the cycle it breaks also forms on one: integ-soak on 2/net/mesh/direct shut both nodes
+ * down, each after 30 s on a block of the PARENT directory (a leafn at daddr 10680 and a da3 node at daddr 104, held
+ * by the create that slept in xfs_iget on the reclaimed number) whose earlier commits were not yet written home.  The
+ * walk had selected it only because it was being read: a directory leaf is read with xfs_da3_node_buf_ops and its
+ * verifier switches the ops to leafn, so for the length of the read it has a covered class, and XBF_READ makes the
+ * walk take it without looking at the owner.
+ *
+ * tenure_end_skip_notowned=1, for the RECLAIM caller only: the wait ends, whatever work the buffer carries, once every
+ * look for tenure_end_notowned_ms running has found a complete image (XBF_DONE, not being read, not stale, no recovery
+ * write pending, a verifier set) that is not this inode's: a class the eviction does not cover, or a header naming
+ * another owner.  The eviction does nothing to such a buffer once it has the lock, so nothing is skipped.  The work it
+ * carries belongs to that other owner, whose own release drains it.  Only a read under this inode's grant could turn
+ * it back into this inode's block, and the inode is in reclaim.  0 = wait as before (the same-build control).
+ */
+static int mxfs_tenure_end_skip_notowned = 1;
+module_param_named(tenure_end_skip_notowned, mxfs_tenure_end_skip_notowned, int, 0644);
+MODULE_PARM_DESC(tenure_end_skip_notowned,
+	"an inode reclaim's tenure-end eviction stops waiting for the lock of a buffer that is not the inode's (1, default); 0 = waits for it, up to 30 s when it carries unwritten work (same-build control)");
+static unsigned int mxfs_tenure_end_notowned_ms = 20;
+module_param_named(tenure_end_notowned_ms, mxfs_tenure_end_notowned_ms, uint, 0644);
+MODULE_PARM_DESC(tenure_end_notowned_ms,
+	"how long a buffer must be seen as not the inode's before the tenure-end eviction stops waiting for it (tenure_end_skip_notowned=1; default 20)");
+static atomic_t mxfs_tenure_end_notowned = ATOMIC_INIT(0);
+module_param_named(tenure_end_notowned, mxfs_tenure_end_notowned.counter, int, 0444);
+MODULE_PARM_DESC(tenure_end_notowned,
+	"buffers the tenure-end eviction stopped waiting for because they were not the inode's (read-only)");
+static atomic_t mxfs_tenure_end_notowned_work = ATOMIC_INIT(0);
+module_param_named(tenure_end_notowned_work, mxfs_tenure_end_notowned_work.counter, int, 0444);
+MODULE_PARM_DESC(tenure_end_notowned_work,
+	"those of tenure_end_notowned that carried unwritten work, which tenure_end_defer_busy alone refuses (read-only)");
+
+/*
+ * Test only, delay only: an inode reclaim's tenure-end walk is repeated for up to this many ms until it meets a covered
+ * buffer that is being read.  It widens the window in which a create reads its parent directory while the number it is
+ * about to use is in reclaim; it selects nothing the shipped walk would not.
+ */
+static unsigned int mxfs_dbg_tenure_evict_await_read_ms;
+module_param_named(dbg_tenure_evict_await_read_ms, mxfs_dbg_tenure_evict_await_read_ms, uint, 0644);
+MODULE_PARM_DESC(dbg_tenure_evict_await_read_ms,
+	"test: an inode reclaim repeats its tenure-end walk for up to N ms until a covered buffer is being read (0=off)");
+static atomic_t mxfs_dbg_tenure_evict_await_hits = ATOMIC_INIT(0);
+module_param_named(dbg_tenure_evict_await_hits, mxfs_dbg_tenure_evict_await_hits.counter, int, 0444);
+MODULE_PARM_DESC(dbg_tenure_evict_await_hits,
+	"test: walks dbg_tenure_evict_await_read_ms ended on a buffer being read (read-only)");
+
+/*
+ * One unlocked look at a buffer the caller holds a reference on: it carries a
+ * complete image and that image is not `ino`'s.  Any doubt reads as false.  The
+ * ops are sampled once, and must be the same after the header was read.
+ */
+static bool
+mxfs_tenure_buf_not_owned(struct xfs_buf *bp, bool wide, xfs_ino_t ino)
+{
+	const struct xfs_buf_ops	*ops = READ_ONCE(bp->b_ops);
+	unsigned int			f = READ_ONCE(bp->b_flags);
+	int				cls;
+
+	if (!ops || !bp->b_addr || !(f & XBF_DONE) ||
+	    (f & (XBF_READ | XBF_STALE | _XBF_LOGRECOVERY)))
+		return false;
+	cls = mxfs_tenure_buf_class(bp, wide);
+	if (cls && !MXFS_WALK_PAYLOAD_TEST(bp, !mxfs_tenure_buf_owner_is(bp, cls, ino)))
+		return false;
+	smp_rmb();
+	return READ_ONCE(bp->b_ops) == ops &&
+	       !(READ_ONCE(bp->b_flags) & (XBF_READ | XBF_STALE | _XBF_LOGRECOVERY));
+}
+
+void
+mxfs_tenure_deferred_drop(struct xfs_buf *bp)
+{
+	static atomic_t p_dd = ATOMIC_INIT(0);
+	xfs_ino_t		ino = READ_ONCE(bp->b_mxfs_tenure_drop_ino);
+	struct xfs_buf_log_item	*bip;
+	bool			dirty, in_ail, pinned;
+	int			cls;
+
+	if (!ino)
+		return;
+	cls = mxfs_tenure_buf_class(bp, READ_ONCE(mxfs_tenure_end_evict_attrlnk) != 0);
+	if (!cls || !bp->b_addr || !(bp->b_flags & XBF_DONE) ||
+	    !mxfs_tenure_buf_owner_is(bp, cls, ino)) {
+		WRITE_ONCE(bp->b_mxfs_tenure_deferred, false);
+		WRITE_ONCE(bp->b_mxfs_tenure_drop_ino, 0);
+		atomic_inc(&mxfs_tenure_deferred_reowned);
+		if (atomic_inc_return(&p_dd) <= 200)
+			pr_info("mxfs: P975-DEFER-APPLIED ino=%llu daddr=%lld ops=%s done=%d result=reowned comm=%s pid=%d -- the deferred tenure-end eviction's block is no longer the inode's; mark cleared\n",
+				(unsigned long long)ino, (long long)xfs_buf_daddr(bp),
+				bp->b_ops && bp->b_ops->name ? bp->b_ops->name : "none",
+				!!(bp->b_flags & XBF_DONE), current->comm, current->pid);
+		return;
+	}
+	bip = bp->b_log_item;
+	dirty = bip && test_bit(XFS_LI_DIRTY, &bip->bli_item.li_flags);
+	in_ail = bip && test_bit(XFS_LI_IN_AIL, &bip->bli_item.li_flags);
+	pinned = xfs_buf_ispinned(bp);
+	if (dirty || in_ail || pinned || (bp->b_flags & _XBF_DELWRI_Q) ||
+	    mxfs_dir_buf_is_undestaged(bp) ||
+	    READ_ONCE(bp->b_mxfs_dirty_gen) != READ_ONCE(bp->b_mxfs_clean_gen)) {
+		/*
+		 * Kept: the next lookup tries again.  While the eviction is still
+		 * waiting (not deferred) its grant is held and it re-checks under
+		 * the lock itself, so this is only a note.  After a deferral the
+		 * grant may have left with this block not durable: the deferral's
+		 * own test (no local work) was wrong, and that is a failure.  The
+		 * failure line is counted always (tenure_deferred_localwork) and
+		 * printed at most 100 times: the mark is kept, so every later
+		 * lookup of the block would print it again.
+		 */
+		static atomic_t p_dfail = ATOMIC_INIT(0);
+		bool	deferred = READ_ONCE(bp->b_mxfs_tenure_deferred);
+
+		atomic_inc(&mxfs_tenure_deferred_localwork);
+		if (deferred && atomic_inc_return(&p_dfail) <= 100)
+			pr_err("mxfs: P975-DEFER-APPLIED ino=%llu daddr=%lld ops=%s result=localwork deferred=1 dirty=%d in_ail=%d pin=%d delwri=%d dirty_gen=%u clean_gen=%u comm=%s pid=%d -- FAILURE: a deferred tenure-end eviction's block is still the inode's and carries local work, so the grant left with it not durable; mark kept\n",
+			       (unsigned long long)ino, (long long)xfs_buf_daddr(bp),
+			       bp->b_ops && bp->b_ops->name ? bp->b_ops->name : "none",
+			       dirty, in_ail, pinned, !!(bp->b_flags & _XBF_DELWRI_Q),
+			       READ_ONCE(bp->b_mxfs_dirty_gen),
+			       READ_ONCE(bp->b_mxfs_clean_gen),
+			       current->comm, current->pid);
+		else if (deferred)
+			;	/* counted above; the cap is reached */
+		else if (atomic_inc_return(&p_dd) <= 200)
+			pr_info("mxfs: P975-DEFER-APPLIED ino=%llu daddr=%lld ops=%s result=localwork deferred=0 dirty=%d in_ail=%d pin=%d delwri=%d comm=%s pid=%d -- the tenure-end eviction still waiting on this block's lock decides it; mark kept\n",
+				(unsigned long long)ino, (long long)xfs_buf_daddr(bp),
+				bp->b_ops && bp->b_ops->name ? bp->b_ops->name : "none",
+				dirty, in_ail, pinned, !!(bp->b_flags & _XBF_DELWRI_Q),
+				current->comm, current->pid);
+		return;
+	}
+	bp->b_flags &= ~(XBF_DONE | _XBF_FUA_FRESH);
+	bp->b_mxfs_dir_gen = 0;
+	WRITE_ONCE(bp->b_mxfs_tenure_deferred, false);
+	WRITE_ONCE(bp->b_mxfs_tenure_drop_ino, 0);
+	atomic_inc(&mxfs_tenure_deferred_dropped);
+	if (atomic_inc_return(&p_dd) <= 200)
+		pr_info("mxfs: P975-DEFER-APPLIED ino=%llu daddr=%lld ops=%s result=dropped comm=%s pid=%d -- the deferred tenure-end eviction dropped the inode's cached image before its next use\n",
+			(unsigned long long)ino, (long long)xfs_buf_daddr(bp),
+			bp->b_ops && bp->b_ops->name ? bp->b_ops->name : "none",
+			current->comm, current->pid);
+}
+
 int
 mxfs_bmbt_tenure_end_evict(struct xfs_inode *ip, const char *why)
 {
@@ -1657,10 +2489,16 @@ mxfs_bmbt_tenure_end_evict(struct xfs_inode *ip, const char *why)
 	struct xfs_buf		**hold = NULL;
 	int			hcap = 0, nheld = 0, nseen = 0, nsel = 0;
 	int			nevict = 0, nlocal = 0, nbusy = 0, nover = 0;
-	int			attempt, i;
+	int			nevict_al = 0, nlocal_al = 0;
+	int			ndefer = 0;
+	bool			may_defer = false, may_skip = false;
+	int			attempt, i, nreading = 0;
+	unsigned int		await_ms;
+	u64			await_end = 0;
 	bool			forced = false;
 	bool			join_window = false;
-	u64			deadline;
+	bool			wide = READ_ONCE(mxfs_tenure_end_evict_attrlnk) != 0;
+	u64			deadline, t_start;
 
 	if (!mxfs_tenure_end_evict || !mp->m_mxfs_dlm)
 		return 0;
@@ -1688,8 +2526,13 @@ mxfs_bmbt_tenure_end_evict(struct xfs_inode *ip, const char *why)
 	 * first pass only counts (hcap == 0); the array is then sized from
 	 * what that pass saw, and the walk repeats while more appear.
 	 */
+	await_ms = strcmp(why, "reclaim") ? 0 :
+			READ_ONCE(mxfs_dbg_tenure_evict_await_read_ms);
+	if (unlikely(await_ms))
+		await_end = ktime_get_ns() + (u64)await_ms * NSEC_PER_MSEC;
+walk_again:
 	for (attempt = 0; attempt < 4; attempt++) {
-		nheld = nseen = nsel = nover = 0;
+		nheld = nseen = nsel = nover = nreading = 0;
 		for (agno = 0; agno < mp->m_sb.sb_agcount; agno++) {
 			struct xfs_perag	*pag = xfs_perag_get(mp, agno);
 			struct rhashtable_iter	iter;
@@ -1705,14 +2548,17 @@ mxfs_bmbt_tenure_end_evict(struct xfs_inode *ip, const char *why)
 						continue;
 					break;
 				}
-				if (bp->b_ops != &xfs_bmbt_buf_ops || !bp->b_addr)
+				int	cls = mxfs_tenure_buf_class(bp, wide);
+
+				if (!cls || !bp->b_addr)
 					continue;
 				nseen++;
 				if (!(bp->b_flags & XBF_READ) &&
-				    be64_to_cpu(((struct xfs_btree_block *)
-						 bp->b_addr)->bb_u.l.bb_owner) !=
-				    ip->i_ino)
+				    !MXFS_WALK_PAYLOAD_TEST(bp,
+					mxfs_tenure_buf_owner_is(bp, cls, ip->i_ino)))
 					continue;
+				if (bp->b_flags & XBF_READ)
+					nreading++;
 				nsel++;
 				if (nheld >= hcap) {
 					nover++;
@@ -1744,29 +2590,225 @@ mxfs_bmbt_tenure_end_evict(struct xfs_inode *ip, const char *why)
 			goto out;
 		}
 	}
+	if (unlikely(await_end)) {
+		if (nreading) {
+			atomic_inc(&mxfs_dbg_tenure_evict_await_hits);
+		} else if (ktime_get_ns() < await_end && !xfs_is_shutdown(mp)) {
+			for (i = 0; i < nheld; i++)
+				xfs_buf_rele(hold[i]);
+			nheld = 0;
+			usleep_range(200, 400);
+			goto walk_again;
+		}
+	}
 	if (nover)
 		nbusy += nover;	/* still growing after 4 walks: not safe */
 
-	deadline = ktime_get_ns() + 30ULL * NSEC_PER_SEC;
+	t_start = ktime_get_ns();
+	deadline = t_start + 30ULL * NSEC_PER_SEC;
+	/* the deferral's argument (the holder cannot use N's tree: N is in
+	 * reclaim) holds only for the reclaim caller, never a live inode's BAST
+	 * release */
+	may_defer = READ_ONCE(mxfs_tenure_end_defer_busy) && !strcmp(why, "reclaim");
+	/* likewise: only for an inode in reclaim can nothing read the block back
+	 * as the inode's while its lock is held elsewhere */
+	may_skip = READ_ONCE(mxfs_tenure_end_skip_notowned) && !strcmp(why, "reclaim");
 	for (i = 0; i < nheld; i++) {
 		struct xfs_buf		*bp = hold[i];
-		struct xfs_btree_block	*blk;
 		struct xfs_buf_log_item	*bip;
 		bool			dirty, in_ail, pinned;
+		bool			stale_seen = false;
+		bool			holder_noted = false;
+		bool			marked = false, mark_tried = false;
+		bool			refusal_noted = false;
+		pid_t			first_pid = 0;
+		u64			t_mark = 0, t_notown = 0;
+		int			cls;
 
 again:
 		while (!xfs_buf_trylock(bp)) {
 			if (ktime_get_ns() > deadline ||
 			    xfs_is_shutdown(mp)) {
 				nbusy++;
+				mxfs_tenure_busy_holder_note(ip, bp, why, "deadline", t_start, forced);
+				if (marked)
+					cmpxchg(&bp->b_mxfs_tenure_drop_ino, ip->i_ino, (xfs_ino_t)0);
 				goto rele;
+			}
+			/*
+			 * H-P975b: the holder may be waiting for this tenure's end (a
+			 * create in xfs_iget on this number).  The mark goes on at the
+			 * FIRST failed trylock, so every locker from here on applies the
+			 * eviction's test under the lock (a drop while the grant is still
+			 * held is harmless); the first locker that blocked us is recorded.
+			 */
+			if (may_defer && !mark_tried) {
+				xfs_ino_t	prev = cmpxchg(&bp->b_mxfs_tenure_drop_ino,
+							       (xfs_ino_t)0, ip->i_ino);
+
+				mark_tried = true;
+				t_mark = ktime_get_ns();
+				first_pid = READ_ONCE(bp->b_mxfs_lock_pid);
+				/* another inode's eviction pending on it: wait as before */
+				marked = prev == 0 || prev == ip->i_ino;
+			}
+			/* not this inode's block: nothing here to evict, and the
+			 * holder may be waiting for this reclaim (see
+			 * tenure_end_skip_notowned) */
+			if (may_skip) {
+				if (!mxfs_tenure_buf_not_owned(bp, wide, ip->i_ino)) {
+					t_notown = 0;
+				} else if (!t_notown) {
+					t_notown = ktime_get_ns();
+				} else if (ktime_get_ns() - t_notown >
+					   (u64)READ_ONCE(mxfs_tenure_end_notowned_ms) * NSEC_PER_MSEC) {
+					static atomic_t p_no = ATOMIC_INIT(0);
+					const struct xfs_buf_ops *ops = READ_ONCE(bp->b_ops);
+					uint32_t	dg = READ_ONCE(bp->b_mxfs_dirty_gen);
+					uint32_t	cg = READ_ONCE(bp->b_mxfs_clean_gen);
+					int		pin = atomic_read(&bp->b_pin_count);
+					bool		undest = mxfs_dir_buf_is_undestaged(bp);
+					bool		work = pin || undest || dg != cg ||
+							(READ_ONCE(bp->b_flags) &
+							 (_XBF_DELWRI_Q | XBF_WRITE | XBF_WRITE_FAIL));
+
+					/* the mark, where a locker has not cleared it
+					 * yet, has nothing left to ask for */
+					if (marked)
+						cmpxchg(&bp->b_mxfs_tenure_drop_ino,
+							ip->i_ino, (xfs_ino_t)0);
+					atomic_inc(&mxfs_tenure_end_notowned);
+					if (work)
+						atomic_inc(&mxfs_tenure_end_notowned_work);
+					if (atomic_inc_return(&p_no) <= 400)
+						pr_info("mxfs: P975-TENURE-NOTOWNED ino=%llu daddr=%lld ops=%s lock_pid=%d flags=0x%x pin=%d undestaged=%d dirty_gen=%u clean_gen=%u work=%d waited_ms=%llu -- the tenure-end eviction stops waiting for a buffer that is not the inode's\n",
+							(unsigned long long)ip->i_ino,
+							(long long)bp->b_maps[0].bm_bn,
+							ops && ops->name ? ops->name : "none",
+							(int)READ_ONCE(bp->b_mxfs_lock_pid),
+							READ_ONCE(bp->b_flags), pin, undest, dg, cg,
+							work, (ktime_get_ns() - t_start) / NSEC_PER_MSEC);
+					goto rele;
+				}
+			}
+			/*
+			 * The defer window is per eviction (t_start), so N stuck
+			 * buffers cost ~1 s, not N; but every buffer is waited for at
+			 * least 20 ms after its own mark, so a momentary holder (a
+			 * reader in and out) is simply waited out.
+			 */
+			if (marked && ktime_get_ns() - t_start >
+			    (u64)READ_ONCE(mxfs_tenure_end_defer_ms) * NSEC_PER_MSEC &&
+			    ktime_get_ns() - t_mark > 20ULL * NSEC_PER_MSEC) {
+				/*
+				 * Stop waiting only for a buffer that carries no local
+				 * work NOW: not queued or being written, no failed write
+				 * awaiting retry, no recovery write pending, not pinned,
+				 * no content owed to the platter (b_mxfs_dirty_gen ==
+				 * b_mxfs_clean_gen: logged, ordered and unlogged writers
+				 * all bump it, and only a real write's completion or a
+				 * stale stamps it), and no logged change unsubmitted (the
+				 * seq pair).  None of it needs the log item, which only
+				 * the lock holder may free.  b_flags is read first: a
+				 * completion stamps clean_gen before it clears XBF_WRITE
+				 * (smp_wmb), so a cleared XBF_WRITE is never paired with
+				 * an old clean_gen.  Any other buffer keeps the wait and
+				 * its fail-closed wedge.
+				 */
+				unsigned int	f = READ_ONCE(bp->b_flags);
+				bool		pin, undest, owed;
+				uint32_t	dg, cg;
+
+				smp_rmb();
+				dg = READ_ONCE(bp->b_mxfs_dirty_gen);
+				cg = READ_ONCE(bp->b_mxfs_clean_gen);
+				pin = xfs_buf_ispinned(bp);
+				undest = mxfs_dir_buf_is_undestaged(bp);
+				owed = dg != cg;
+
+				/*
+				 * XBF_STALE refuses too: xfs_buf_stale stamps clean_gen
+				 * on failed writes as well (the foreign-recovery and sync
+				 * write failures that reach out_stale, xfs_buf_ioend_fail),
+				 * so a stale buffer's equal gens do not prove its content
+				 * landed.  The deferral's target is never stale here (the
+				 * create's lookup reset it), so this only fails closed
+				 * (switch_review_1113e C).
+				 */
+				if (!(f & (_XBF_DELWRI_Q | XBF_WRITE | XBF_WRITE_FAIL |
+					   _XBF_LOGRECOVERY | XBF_STALE)) &&
+				    !pin && !undest && !owed) {
+					static atomic_t p_td = ATOMIC_INIT(0);
+
+					WRITE_ONCE(bp->b_mxfs_tenure_deferred, true);
+					ndefer++;
+					atomic_inc(&mxfs_tenure_end_deferred);
+					if (atomic_inc_return(&p_td) <= 400)
+						pr_warn("mxfs: P975-TENURE-DEFER ino=%llu daddr=%lld why=%s first_lock_pid=%d lock_pid=%d flags=0x%x pin=%d undestaged=0 dirty_gen=%u clean_gen=%u waited_ms=%llu mark_ms=%llu -- the tenure-end eviction stops waiting for a clean buffer and leaves it to the next locker\n",
+						       (unsigned long long)ip->i_ino,
+						       (long long)bp->b_maps[0].bm_bn, why,
+						       (int)first_pid,
+						       (int)READ_ONCE(bp->b_mxfs_lock_pid), f,
+						       atomic_read(&bp->b_pin_count), dg, cg,
+						       (ktime_get_ns() - t_start) / NSEC_PER_MSEC,
+						       (ktime_get_ns() - t_mark) / NSEC_PER_MSEC);
+					mxfs_tenure_busy_holder_note(ip, bp, why, "deferred", t_start, forced);
+					goto rele;
+				}
+				if (!refusal_noted) {
+					static atomic_t p_tr = ATOMIC_INIT(0);
+
+					refusal_noted = true;
+					if (atomic_inc_return(&p_tr) <= 400)
+						pr_warn("mxfs: P975-DEFER-REFUSED ino=%llu daddr=%lld why=%s first_lock_pid=%d lock_pid=%d flags=0x%x pin=%d undestaged=%d dirty_gen=%u clean_gen=%u -- the buffer carries local work, so the tenure-end eviction keeps waiting for it\n",
+						       (unsigned long long)ip->i_ino,
+						       (long long)bp->b_maps[0].bm_bn, why,
+						       (int)first_pid,
+						       (int)READ_ONCE(bp->b_mxfs_lock_pid), f,
+						       atomic_read(&bp->b_pin_count), undest, dg, cg);
+				}
+			}
+			if (!holder_noted && ktime_get_ns() - t_start > 10ULL * NSEC_PER_SEC) {
+				holder_noted = true;
+				mxfs_tenure_busy_holder_note(ip, bp, why, "wait10s", t_start, forced);
+			}
+			/* H-P975a: a stale (freed) or pinned buffer is held by
+			 * the log until its checkpoint completes */
+			if (!stale_seen && ((READ_ONCE(bp->b_flags) & XBF_STALE) ||
+					    xfs_buf_ispinned(bp))) {
+				bool	do_force = READ_ONCE(mxfs_tenure_end_stale_force) && !forced;
+				static atomic_t p_ls = ATOMIC_INIT(0);
+
+				stale_seen = true;
+				atomic_inc(&mxfs_tenure_end_lockwait_stale);
+				/* the exposure, in both settings */
+				if (atomic_inc_return(&p_ls) <= 400)
+					pr_warn("mxfs: P975-LOCKWAIT-STALE ino=%llu daddr=%lld why=%s stale=%d pin=%d forced=%d -- the tenure-end eviction waits to lock a stale or pinned extent-tree buffer (tenure_end_stale_force=%d)\n",
+						(unsigned long long)ip->i_ino,
+						(long long)bp->b_maps[0].bm_bn, why,
+						!!(READ_ONCE(bp->b_flags) & XBF_STALE),
+						atomic_read(&bp->b_pin_count),
+						do_force ? 1 : 0,
+						READ_ONCE(mxfs_tenure_end_stale_force));
+				if (do_force) {
+					forced = true;
+					atomic_inc(&mxfs_tenure_end_stale_forces);
+					xfs_log_force(mp, XFS_LOG_SYNC);
+					continue;
+				}
 			}
 			msleep(1);
 		}
-		blk = bp->b_addr;
-		if (bp->b_ops != &xfs_bmbt_buf_ops || !blk ||
+		/* locked in time: this eviction decides the buffer itself */
+		if (marked) {
+			WRITE_ONCE(bp->b_mxfs_tenure_deferred, false);
+			cmpxchg(&bp->b_mxfs_tenure_drop_ino, ip->i_ino, (xfs_ino_t)0);
+			marked = false;
+		}
+		cls = mxfs_tenure_buf_class(bp, wide);
+		if (!cls || !bp->b_addr ||
 		    !(bp->b_flags & XBF_DONE) ||
-		    be64_to_cpu(blk->bb_u.l.bb_owner) != ip->i_ino) {
+		    !mxfs_tenure_buf_owner_is(bp, cls, ip->i_ino)) {
 			/* not this inode's, or nothing reusable here: already
 			 * evicted, or a read that did not complete */
 			xfs_buf_unlock(bp);
@@ -1786,10 +2828,29 @@ again:
 			}
 			if (ktime_get_ns() > deadline || xfs_is_shutdown(mp)) {
 				nbusy++;
+				mxfs_tenure_busy_holder_note(ip, bp, why, "deadline-pinonly", t_start, forced);
 				goto rele;
 			}
 			msleep(2);
 			goto again;
+		}
+		if (cls == 2 && (dirty || in_ail || pinned ||
+				 (bp->b_flags & _XBF_DELWRI_Q) ||
+				 mxfs_dir_buf_is_undestaged(bp))) {
+			/* see tenure_end_evict_attrlnk: counted, never a wedge */
+			static atomic_t p_tal = ATOMIC_INIT(0);
+
+			nlocal_al++;
+			if (atomic_inc_return(&p_tal) <= 200)
+				pr_warn("mxfs: P-TENURE-ATTRLNK-LOCALWORK ino=%llu daddr=%lld why=%s dirty=%d in_ail=%d pin=%d delwri=%d undestaged=%d mode=%u -- a cached attr/symlink block still carries local work at the end of the tenure; left cached\n",
+					(unsigned long long)ip->i_ino,
+					(long long)bp->b_maps[0].bm_bn, why,
+					dirty, in_ail, pinned,
+					!!(bp->b_flags & _XBF_DELWRI_Q),
+					mxfs_dir_buf_is_undestaged(bp),
+					ip->i_dlm_mode);
+			xfs_buf_unlock(bp);
+			goto rele;
 		}
 		if (dirty || in_ail || pinned ||
 		    (bp->b_flags & _XBF_DELWRI_Q) ||
@@ -1810,13 +2871,20 @@ again:
 		}
 		bp->b_flags &= ~(XBF_DONE | _XBF_FUA_FRESH);
 		bp->b_mxfs_dir_gen = 0;
-		nevict++;
+		if (cls == 2)
+			nevict_al++;
+		else
+			nevict++;
 		xfs_buf_unlock(bp);
 rele:
 		xfs_buf_rele(bp);
 	}
 out:
 	kfree(hold);
+	if (nevict_al)
+		atomic_add(nevict_al, &mxfs_tenure_attrlnk_evicted);
+	if (nlocal_al)
+		atomic_add(nlocal_al, &mxfs_tenure_attrlnk_localwork);
 	if (nevict)
 		atomic_add(nevict, &mxfs_bmbt_rel_evicted);
 	if (nbusy)
@@ -1826,10 +2894,10 @@ out:
 	{
 		static atomic_t p975e = ATOMIC_INIT(0);
 
-		if (nlocal || nbusy || atomic_inc_return(&p975e) <= 200)
-			mxfs_probe("mxfs: P975-TENURE-END-EVICT ino=%llu why=%s seen=%d selected=%d held=%d evicted=%d local=%d busy=%d mode=%u comm=%s\n",
+		if (nlocal || nbusy || ndefer || atomic_inc_return(&p975e) <= 200)
+			mxfs_probe("mxfs: P975-TENURE-END-EVICT ino=%llu why=%s seen=%d selected=%d held=%d evicted=%d local=%d busy=%d deferred=%d mode=%u comm=%s\n",
 				(unsigned long long)ip->i_ino, why, nseen, nsel,
-				nheld, nevict, nlocal, nbusy, ip->i_dlm_mode,
+				nheld, nevict, nlocal, nbusy, ndefer, ip->i_dlm_mode,
 				current->comm);
 	}
 	/* a tenure that ended alone inside a join's window: a few seconds per

@@ -524,6 +524,7 @@ typedef struct xfs_mount {
 	 * envelope says), and the journal's and disklock region's sizes in
 	 * 512-byte units (docs/4kn-support.md) */
 	uint32_t		m_mxfs_lbs;
+	bool			m_mxfs_probe_bound;	/* envelope MXFS_FORMAT_F_PROBEBOUND */
 	uint64_t		m_mxfs_journal_size;
 	uint64_t		m_mxfs_disklock_size;
 	uint32_t		m_mxfs_max_nodes;
@@ -557,6 +558,8 @@ typedef struct xfs_mount {
 	/* same-node reconcile exerciser trigger — same early-removal
 	 * lifecycle as the pw selftest dentry. */
 	struct dentry		*m_mxfs_samenode_dentry;
+	/* TEST ONLY caw_upgrade_probe: removed early in put_super, as above */
+	struct dentry		*m_mxfs_upgprobe_dentry;
 	/* True if m_mxfs_dlm was EVER set this mount.  put_super tears the
 	 * DLM down and NULLs m_mxfs_dlm BEFORE xfs_unmountfs, so unmount-time
 	 * code (the quiesce summary-counter recompute) that must know "was
@@ -611,6 +614,12 @@ typedef struct xfs_mount {
 	 */
 	bool			m_mxfs_join_frozen;
 	/*
+	 * True while mxfs_dlm_join_prepare is inside its freeze_super call (the
+	 * freeze's own log quiesce runs there, before m_mxfs_join_frozen is set):
+	 * the summary cover reads it for sb_join_unlock_async (xfs/xfs_log.c).
+	 */
+	bool			m_mxfs_join_freezing;
+	/*
 	 * (D-0133 fix placement, design-consult ruling ccmemory
 	 * d0133-lock-inert-put-super-
 	 * teardown-shape9-hardened): the SB summary critical section
@@ -631,11 +640,67 @@ typedef struct xfs_mount {
 	bool			m_mxfs_sb_sealed;	/* no producer may follow */
 	bool			m_mxfs_sb_late_dirty;	/* seal violated / lock failed: departure DIRTY */
 	bool			m_mxfs_sb_lock_held;	/* put_super holds the summary lock across xfs_log_quiesce */
+	/*
+	 * D-BLOCKED-SB-SUMMARY-MASTER-MAKES-UNMOUNTS-DIRTY (sb_final_nocover_blocked,
+	 * pal/linux/xfs_super.c): put_super's final sync could not take the summary
+	 * key because a dead node whose recovery is blocked stands in its way, so it
+	 * quiesced without the summary cover and wrote the unmount record at once,
+	 * every grant still held (mxfs_log_final_nocover).  The later guarded quiesce
+	 * then accepts "nothing logged since that record" in place of "covered".
+	 * Raised once, under m_mxfs_sb_summary_mutex.
+	 */
+	bool			m_mxfs_sb_nocover_blocked;
+	/*
+	 * D-2TCP-SURVIVOR-RX-THREAD-HELD-IN-GOODBYE-DRAIN-UNMOUNT-OVER-30S, fix
+	 * part C (sb_cover_carry_unmount): m_mxfs_sb_final_waiting is raised by
+	 * put_super's final sync just before it waits for the section mutex
+	 * (past every early return) and lowered once it has it;
+	 * m_mxfs_sb_carried says a runtime cover that ended while the final sync
+	 * was waiting handed it its EX summary grant instead of releasing it, so
+	 * the grant is carried only across the mutex hand-off, never across
+	 * put_super's earlier work.  While carried, a peer's BAST on the summary
+	 * key is refused exactly as for a live section (xfs_mxfs_bast.c), and the
+	 * final sync takes the carried grant instead of acquiring again.
+	 * m_mxfs_sb_carried is written under m_mxfs_sb_summary_mutex.
+	 */
+	bool			m_mxfs_sb_final_waiting;
+	bool			m_mxfs_sb_carried;
+	/*
+	 * D-TCP-UNMOUNT-PANIC-RECLAIM-COMMIT-USES-FREED-TAUTH-STORE
+	 * (umount_reclaim_stop_early): raised by put_super before it frees the
+	 * DLM context; xfs_reclaim_work_queue queues no background reclaim once
+	 * it is up, so the worker put_super then cancels cannot come back and
+	 * commit a release batch through a context that is gone.
+	 */
+	bool			m_mxfs_reclaim_stopped;
+	/*
+	 * umount_reclaim_stop_entry: raised with m_mxfs_reclaim_stopped at
+	 * put_super's entry; the background reclaim worker then leaves between
+	 * two inodes of its gang, not only at the gang's end.
+	 */
+	bool			m_mxfs_reclaim_leave_now;
+	/* raised at put_super's entry; arms the TEST dbg_umount_reclaim_hold_ms */
+	bool			m_mxfs_putsuper_begun;
+	/*
+	 * The same defect, fix part H (sb_final_unlock_async): put_super's final
+	 * sync hands the summary key's release to this work item and goes on to
+	 * the AG publish; the work lowers m_mxfs_sb_lock_held and releases the
+	 * key; put_super joins it (m_mxfs_sb_unlock_queued) once the AG publish
+	 * has returned, before the DLM context can go away.
+	 */
+	struct work_struct	m_mxfs_sb_unlock_work;
+	bool			m_mxfs_sb_unlock_queued;
+	u64			m_mxfs_sb_unlock_t0;	/* ktime_get_ns() at the queue */
 	bool			m_mxfs_sb_late_dirty_armed;	/* dbg_sb_late_dirty taken at put_super entry, root EX pre-warmed before the bast-arm gate closes */
 	uint64_t		m_mxfs_sb_grant_epoch;	/* CAW ex_grant_epoch of our summary-lock grant (fleet ordering witness) */
 	atomic_t		m_mxfs_seal_trans;	/* xfs_trans_alloc after the seal */
+	atomic_t		m_mxfs_seal_commit;	/* dirty commits after the seal, whenever allocated (P-SB-SEAL-COMMIT) */
 	atomic_t		m_mxfs_seal_syncsb;	/* xfs_log_sb after the seal */
 	atomic_t		m_mxfs_seal_sbwrite;	/* SB-sector write submissions after the seal */
+	atomic_t		m_mxfs_seal_logwrite;	/* iclog writes after the seal (P-SB-SEAL-LOGWRITE) */
+	bool			m_mxfs_sb_quiesced;	/* the final sync's quiesce returned; the seal not yet up */
+	atomic_t		m_mxfs_preseal_trans;	/* transactions between that quiesce and the seal (P-SB-PRESEAL-TRANS) */
+	atomic_t		m_mxfs_preseal_logwrite;	/* iclog writes between that quiesce and the seal (P-SB-PRESEAL-LOGWRITE) */
 	atomic_t		m_mxfs_sb_write_seq;	/* SB-sector write submissions, whole mount (P-SB-WRITE-SUBMIT) */
 	/*
 	 * 0.75.34 (D-SB-RUNTIME-COVER-WRITES-PRIVATE-COUNTERS-OUTSIDE-SUMMARY-
@@ -660,6 +725,7 @@ typedef struct xfs_mount {
 	u64			m_mxfs_cnt_sweep_ns;
 	u64			m_mxfs_cnt_statfs_ns;
 	struct work_struct	m_mxfs_cnt_statfs_work;	/* the medium read */
+	bool			m_mxfs_cnt_statfs_stop;	/* unmount: stop at the next AG */
 	/* ( a864) shutdown withdrawal: queued once by
 	 * xfs_do_force_shutdown (which must not sleep) to stop the disklock
 	 * heartbeat + mark the DLM ctx withdrawn, so a shut-down node LEAVES
@@ -667,6 +733,17 @@ typedef struct xfs_mount {
 	 * 32/caw collapse: 27 shut-down nodes' retry loops starved the
 	 * survivors and one acquired the hot dir EX post-shutdown). */
 	struct work_struct	m_mxfs_withdraw_work;
+	/* The deadline on a fenced-path reset a voluntary withdrawal deferred
+	 * until its WITHDRAWN stamp (fpr_after_withdraw_stamp): if the stamp has
+	 * not come back within one authority lease, the reset runs anyway. */
+	struct delayed_work	m_mxfs_fpr_deadline_work;
+	/* The fenced-mount notice: queued once by xfs_do_force_shutdown when the
+	 * cluster fenced this node (SHUTDOWN_CLUSTER_FENCED), it sends a change
+	 * uevent on /sys/fs/mxfs/<dev> (MXFS_EVENT=fenced) so userspace can bring
+	 * the filesystem back as a new incarnation (mxfs-rejoin@<dev>.service).
+	 * Initialized at allocation; xfs_mount_sysfs_del cancels it before the
+	 * kobject it is sent on goes away (pal/linux/xfs_super.c). */
+	struct work_struct	m_mxfs_fenced_uevent_work;
 	/* deferred reap: unlinked inodes whose destructive
 	 * inactivation is deferred while a PEER's open-holder bit is set
 	 * (D-CROSSNODE-OPEN-UNLINK).  Entries are durable-backed by the
@@ -726,6 +803,8 @@ typedef struct xfs_mount {
 #define MXFS_REAPF_FREPLAY	2
 	unsigned long		m_mxfs_reap_duties;
 	uint32_t		m_mxfs_node_slot;	/* disklock slot for AG affinity */
+	u64			m_mxfs_mount_t0_ns;	/* fill_super's entry: the mount_root_deadline_ms clock of the mount's root lookup */
+	u64			m_mxfs_barrier_admit_ns; /* the admission barrier's last admit (0 before): with mount_root_deadline_from_admit, the root lookup's deadline counts from here */
 	bool			m_mxfs_slice_adopted;	/* HB slot won by pass-2 fresh claim — inherited log slice may carry an already-recovered incarnation's records; mount recovery must not re-apply their images (D-FOREIGN-REPLAY-UNGATED-IMAGES) */
 	bool			m_mxfs_bootstrap_adopted; /* the slot is a certified victim's slice adopted by the whole-cluster bootstrap owner (XLOG_MXFS_BOOTSTRAP_ADOPTED: full, authority-evaluated replay) */
 	int			m_mxfs_max_dlm_lock_caw;	/* v5 per-mount cap */
@@ -928,8 +1007,45 @@ typedef struct xfs_mount {
 	bool			m_mxfs_oblf_slot_fswide[64];
 	uint64_t		m_mxfs_oblf_slot_epoch[64];
 	uint32_t		m_mxfs_oblf_slot_seq[64];
+	/*
+	 * A handed case settled before this mount's own log recovery
+	 * (mxfs_recov_obl_settle): its freeze is lifted on this node and an
+	 * OPEN report for the same (victim_epoch, pub_seq) does not re-install
+	 * it, until the foreign-replay worker takes the case up again
+	 * (mxfs_oblf_unsettle) and the ladder's OPEN branch freezes it for the
+	 * engine.  seq 0 = not settled.
+	 */
+	uint64_t		m_mxfs_oblf_settled_epoch[64];
+	uint32_t		m_mxfs_oblf_settled_seq[64];
+	/*
+	 * When this node last set the slot's state from what it had itself just
+	 * read or made durable (a report with obs_ms 0: the ladder, the engine),
+	 * in mxfs_pal_time_ms.  A monitor report whose sector was read at or
+	 * before this time is older than that state and is ignored, so a stale
+	 * report can neither lift a freeze installed after it was read nor
+	 * re-install one lifted after it.  0 = never.
+	 */
+	uint64_t		m_mxfs_oblf_sync_ms[64];
 	wait_queue_head_t	m_mxfs_oblf_wq;
 	struct task_struct	*m_mxfs_oblf_task;	/* the custodian, or NULL */
+	/*
+	 * Consecutive failed engine runs of each slot's OPEN case on this node:
+	 * the foreign-replay worker's retry after a failed run is obl_retry_ms
+	 * doubled per failure, capped at MXFS_REAP_RETRY_MS, because the case's
+	 * AGs stay frozen across the wait and every blocking acquire there waits
+	 * with it.  Zeroed when the case completes or goes terminal and when a
+	 * new death is reported for the slot.
+	 */
+	uint32_t		m_mxfs_obl_retry_n[64];
+	/*
+	 * Consecutive deferrals of each slot's OPEN case on this node because
+	 * another dead slot it depends on was not yet at IMAGES_REPLAYED
+	 * (P-OBL-DEFER), for the log: the case's AGs stay frozen while it
+	 * waits, so how often it was put off is part of what a parked
+	 * operation's wait is made of.  Zeroed when the case is no longer
+	 * blocked (P-OBL-UNDEFER) and when a new death is reported for the slot.
+	 */
+	uint32_t		m_mxfs_obl_defer_n[64];
 	/*
 	 * (D-RELEASEALL stuck-notify wiring): the DLM proved it can
 	 * no longer clear this node's bits out of the on-disk slot table —
@@ -940,6 +1056,29 @@ typedef struct xfs_mount {
 	 * channel-closed there), before the mount is torn down further.
 	 */
 	struct work_struct	m_mxfs_dlm_stuck_work;
+	/*
+	 * cplock_cache (pal/linux/xfs_file.c): per POSIX-lock record bucket of
+	 * THIS mount, whether its cluster mutex is kept between operations (EX,
+	 * cached) and whether a peer has asked for it (a BAST); the work item
+	 * hands a cached grant back when no operation of this node is inside
+	 * the bucket.  Exact per (mount, bucket): never the shared busy hash.
+	 */
+	unsigned long		*m_mxfs_cplock_cached;
+	unsigned long		*m_mxfs_cplock_bastp;
+	/* buckets whose kept grant was handed back on a peer's request: the next
+	 * operation does not keep, so the peer gets the gap it had before */
+	unsigned long		*m_mxfs_cplock_yielded;
+	/* this mount's own busy bits, one per bucket, replacing the global hash
+	 * (two mounts sharing a hashed slot could otherwise deadlock two nodes'
+	 * hand-backs on each other) */
+	unsigned long		*m_mxfs_cplock_busy;
+	/* cplock_fair_ms: per bucket, when a peer last asked for its mutex and
+	 * when this node last took and last let go of a POSIX lock in it; and a
+	 * running mean of this node's bucket-mutex acquisitions (us) */
+	struct mxfs_cplock_fair	*m_mxfs_cplock_fair;
+	u64			m_mxfs_cplock_get_mean_us;
+	bool			m_mxfs_cplock_stopping;
+	struct delayed_work	m_mxfs_cplock_rel_work;
 	/*
 	 * D-0487: xfsaild found a committed AG-metadata (or released-dir bmbt)
 	 * image whose grant this node no longer holds and it has not cleared
@@ -969,6 +1108,14 @@ typedef struct xfs_mount {
 	 * not measure the designed regime.  Cleared with the AG counters.
 	 */
 	atomic64_t		m_mxfs_wit_relaxed;
+	/*
+	 * The AG this node overflows into once its own is full, plus one; 0 =
+	 * none chosen yet (mxfs_ag_spill_start).  A hint: any value is safe.
+	 */
+	xfs_agnumber_t		m_mxfs_spill_ag1;
+	/* jiffies of the last block walk sent to an AG that looked full by
+	 * counts of a tenure this node no longer has (mxfs_alloc_spill_from) */
+	unsigned long		m_mxfs_spill_recheck;
 	/*
 	 * 0.89.10: the inode number the witness row last wrote to
 	 * alloc_witness_chunk; a read of that file prints the inobt record
@@ -1053,6 +1200,22 @@ typedef struct xfs_mount {
 	 */
 	spinlock_t		m_mxfs_arm_lock;
 	bool			m_mxfs_arms_off;
+	/*
+	 * D-PHYSICAL-PAIR-HOST-LOST-SECONDS-INTO-A-CLEAN-MXFS-UNMOUNT: a free's
+	 * predecessor reference that cannot go to the inode BAST workqueue
+	 * (the gate above closed, no memory, no queue) is released in the
+	 * freeing task, and when it is an unlinked predecessor's last one that
+	 * predecessor's inactivation runs nested and does the same to its own
+	 * predecessor, once per member of the bucket's chain.  With
+	 * unlprev_rele_iter the outermost such release in a task registers a
+	 * drain on this list (struct mxfs_unlprev_drain, xfs_inode.c), a
+	 * release nested inside it joins that task's drain instead of running,
+	 * and the outermost one releases its drain's entries one after another.
+	 * A task only ever releases its own entries: none runs another task's
+	 * inactivation under the locks its own frames hold.
+	 */
+	spinlock_t		m_mxfs_unlprev_lock;
+	struct list_head	m_mxfs_unlprev_drains;
 	/*
 	 * D-UMOUNT-ROOT-DENTRY-STILL-IN-USE-DEFERRED-DIR-DCACHE-SHRINK-RACE: a
 	 * directory's deferred dcache shrink holds a reference on the
@@ -1401,6 +1564,10 @@ __XFS_HAS_FEAT(nouuid, NOUUID)
 #define XFS_OPSTATE_ZONEGC_RUNNING	20
 /* MXFS: the writes the cluster's fence left unanswered have been released */
 #define XFS_OPSTATE_MXFS_FENCED_PATHS_RESET	24
+/* MXFS: userspace has been told (or will never be told) that the cluster fenced this mount */
+#define XFS_OPSTATE_MXFS_FENCED_UEVENT		25
+/* MXFS: a voluntary withdrawal still has its own WITHDRAWN stamp to write; the fenced-path reset waits for it */
+#define XFS_OPSTATE_MXFS_FENCED_PATHS_DEFER	26
 
 #define __XFS_IS_OPSTATE(name, NAME) \
 static inline bool xfs_is_ ## name (struct xfs_mount *mp) \
@@ -1494,6 +1661,22 @@ void xfs_do_force_shutdown(struct xfs_mount *mp, uint32_t flags, char *fname,
 	{ SHUTDOWN_CORRUPT_INCORE,	"corruption" }, \
 	{ SHUTDOWN_DEVICE_REMOVED,	"device_removed" }, \
 	{ SHUTDOWN_CLUSTER_FENCED,	"cluster_fenced" }
+
+/*
+ * MXFS: the fenced-mount notice (pal/linux/xfs_super.c).  A live node the
+ * cluster fenced keeps a shut-down mount that no operation can use again;
+ * userspace is told, so it can unmount it once nothing holds it and mount it
+ * again as a new incarnation (tools/mxfs_rejoin.sh, mxfs-rejoin@<dev>.service,
+ * started by packaging/61-mxfs-rejoin.rules).  mxfs_fenced_uevent_queue is
+ * callable from the non-sleeping xfs_do_force_shutdown and queues at most once
+ * per mount; mxfs_fenced_uevent_cancel (xfs_mount_sysfs_del) stops any later
+ * queueing and waits out a queued notice before the kobject it is sent on is
+ * deleted.
+ */
+struct work_struct;
+void mxfs_fenced_uevent_queue(struct xfs_mount *mp);
+void mxfs_fenced_uevent_cancel(struct xfs_mount *mp);
+void mxfs_fenced_uevent_work_fn(struct work_struct *work);
 
 /*
  * Flags for xfs_mountfs
@@ -1654,6 +1837,29 @@ int xfs_set_max_atomic_write_opt(struct xfs_mount *mp,
  */
 bool mxfs_mount_write_admitted(struct xfs_mount *mp, const char *site);
 void mxfs_mount_auth_gate(struct xfs_mount *mp, const char *site);
+/*
+ * Whether a read whose bytes have already arrived can return them: on a
+ * clustered mount, only while the mount is not shut down and its incarnation's
+ * reads are still current (mxfs_authority_read_trusted).  Never sleeps, never
+ * logs.  Defined in pal/linux/xfs_super.c.
+ */
+bool mxfs_mount_read_trusted(struct xfs_mount *mp);
+/* the same, but under dl_auth_deep_suspend a task that may sleep waits for an
+ * unclosed suspension to end and answers by how it ended */
+bool mxfs_mount_read_trusted_wait(struct xfs_mount *mp, const char *site);
+/* a read answered without waiting may be asked again: the suspension that
+ * made it untrusted can still end in a readmission */
+bool mxfs_mount_read_may_resume(struct xfs_mount *mp);
+/* dl_auth_suspend_readstop: loads through the mount's mappings must wait */
+bool mxfs_mount_mmap_held(struct xfs_mount *mp);
+/* the same without evaluating the deadline: callable under rcu_read_lock */
+bool mxfs_mount_mmap_held_now(struct xfs_mount *mp);
+/*
+ * dl_auth_deep_suspend: the mount's authority has CLOSED, so what it caches is
+ * refused as on a shut-down mount, before the withdrawal's shutdown lands.
+ * One atomic read; any context.
+ */
+bool mxfs_mount_auth_closed(struct xfs_mount *mp);
 
 /*
  * The teardown tail, counted.  Once put_super detaches the DLM the mount can

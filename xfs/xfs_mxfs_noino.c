@@ -652,13 +652,20 @@ mxfs_noino_dump_ail_min(
 			container_of(lip, struct xfs_buf_log_item, bli_item);
 		struct xfs_buf *bp = bip->bli_buf;
 
-		mxfs_probe("mxfs: P-AILMIN ino=%llu BUF lsn=0x%llx daddr=%lld len=%u bflags=0x%x liflags=0x%lx pin=%d ops=%s\n",
+		/* lock_pid/lock_age_ms: the frozen buffer's holder, named here at
+		 * stall 2 as well as at the near/wedge reports, so a freeze that
+		 * thaws before stall 4 is still attributed to its holder */
+		mxfs_probe("mxfs: P-AILMIN ino=%llu BUF lsn=0x%llx daddr=%lld len=%u bflags=0x%x liflags=0x%lx pin=%d ops=%s sema=%d lock_pid=%d lock_age_ms=%u\n",
 			(unsigned long long)ino,
 			(unsigned long long)lip->li_lsn,
 			(long long)bp->b_maps[0].bm_bn, bp->b_length,
 			bp->b_flags, lip->li_flags,
 			atomic_read(&bp->b_pin_count),
-			bp->b_ops ? bp->b_ops->name : "none");
+			bp->b_ops ? bp->b_ops->name : "none",
+			READ_ONCE(bp->b_sema.count),
+			READ_ONCE(bp->b_mxfs_lock_pid),
+			jiffies_to_msecs(jiffies -
+				READ_ONCE(bp->b_mxfs_lock_jif)));
 		mxfs_buf_diag_dump("P-AILMIN-BUF", ino, bp);
 	} else if (lip->li_type == XFS_LI_INODE) {
 		struct xfs_inode_log_item *iip =
@@ -934,6 +941,184 @@ mxfs_noino_drain_mxfs_buflists(
 		(unsigned long long)ino, drained_ags);
 }
 
+/*
+ * D-NOINO-RELEASE-WEDGE-SHUT-A-NODE-DOWN-UNDER-4-NODE-DEVTREE-CHURN-0-90-134:
+ * the fence names its frozen minimum at stall 2 through mxfs_probe, which is
+ * pr_debug and so silent on every mount that has not turned it on, under a
+ * budget of 24 dumps a boot.  The 4-node wedge of that record therefore named
+ * no item: each of its fences reported convoy=0 and empty drain lists, and
+ * nothing said what the minimum was or why xfsaild could not write it.  At the
+ * two wedge exits, where the node is about to shut down on that item, it is
+ * named at warning level with every reason its push is skipped: a pin, a lock
+ * held by another task (that task, the lock's site and its age), the AG
+ * metadata interlock refusing a buffer of an AG this node does not hold, an
+ * inode flush in progress; then the stack of the task that holds what the item
+ * needs.  A fence halfway to the wedge (exit=near, the stall count at half its
+ * budget, about 8 s of a frozen minimum) reports the same way, once per frozen
+ * LSN and under a budget of its own, so a run that freezes without shutting
+ * down still names what froze.  The fence's decision is unchanged.
+ */
+static void
+mxfs_noino_wedge_report(
+	struct xfs_mount	*mp,
+	uint64_t		ino,
+	int			try,
+	int			stall,
+	int			convoy_stalls,
+	xfs_lsn_t		min_lsn,
+	const char		*exit,
+	bool			wedge)
+{
+	static atomic_t		wedge_reports = ATOMIC_INIT(0);
+	static atomic_t		near_reports = ATOMIC_INIT(0);
+	static atomic64_t	near_lsn = ATOMIC64_INIT(0);
+	struct xfs_ail		*ailp = mp->m_ail;
+	struct xfs_log_item	*lip;
+	pid_t			holder = 0;
+	const char		*held_by = "none";
+	int			k;
+
+	if (!wedge &&
+	    atomic64_xchg(&near_lsn, (s64)min_lsn) == (s64)min_lsn)
+		return;
+	k = atomic_inc_return(wedge ? &wedge_reports : &near_reports);
+	if (k > (wedge ? 8 : 16))
+		return;
+	spin_lock(&ailp->ail_lock);
+	lip = xfs_ail_min(ailp);
+	if (!lip) {
+		spin_unlock(&ailp->ail_lock);
+		pr_warn("mxfs: P-NOINO-WEDGE-ITEM n=%d ino=%llu exit=%s try=%d stall=%d convoy=%d -- the AIL was empty at the wedge\n",
+			k, (unsigned long long)ino, exit, try, stall,
+			convoy_stalls);
+		return;
+	}
+	if (lip->li_type == XFS_LI_BUF) {
+		struct xfs_buf_log_item *bip =
+			container_of(lip, struct xfs_buf_log_item, bli_item);
+		struct xfs_buf	*bp = bip->bli_buf;
+		struct xfs_perag *pag = bp->b_pag;
+		int		sema = READ_ONCE(bp->b_sema.count);
+		pid_t		lpid = READ_ONCE(bp->b_mxfs_lock_pid);
+
+		if (sema <= 0) {
+			holder = lpid;
+			held_by = "buffer-lock";
+		}
+		pr_warn("mxfs: P-NOINO-WEDGE-ITEM n=%d ino=%llu exit=%s try=%d stall=%d convoy=%d BUF lsn=0x%llx daddr=%lld len=%u agno=%u ops=%s bflags=0x%x liflags=0x%lx bliflags=0x%x pin=%d sema=%d lock_pid=%d lock_ip=%pS lock_age_ms=%u agmeta_refused=%d ag_cached=%d ag_holders=%d -- the frozen AIL minimum at the wedge\n",
+			k, (unsigned long long)ino, exit, try, stall,
+			convoy_stalls, (unsigned long long)lip->li_lsn,
+			(long long)bp->b_maps[0].bm_bn, bp->b_length,
+			xfs_daddr_to_agno(mp, bp->b_maps[0].bm_bn),
+			bp->b_ops && bp->b_ops->name ? bp->b_ops->name : "none",
+			(unsigned int)bp->b_flags, lip->li_flags,
+			bip->bli_flags, atomic_read(&bp->b_pin_count), sema,
+			lpid, bp->b_lock_ip,
+			jiffies_to_msecs(jiffies - READ_ONCE(bp->b_mxfs_lock_jif)),
+			mxfs_buf_xfsaild_skip_agmeta_write(bp) ? 1 : 0,
+			pag ? (READ_ONCE(pag->pag_dlm_cached) ? 1 : 0) : -1,
+			pag ? READ_ONCE(pag->pag_dlm_holders) : -1);
+	} else if (lip->li_type == XFS_LI_INODE) {
+		struct xfs_inode_log_item *iip =
+			container_of(lip, struct xfs_inode_log_item, ili_item);
+		struct xfs_inode *tip = iip->ili_inode;
+		struct xfs_buf	*bp = lip->li_buf;
+		int		bsema = bp ? READ_ONCE(bp->b_sema.count) : 1;
+		pid_t		bpid = bp ? READ_ONCE(bp->b_mxfs_lock_pid) : 0;
+		int		ilocked = -1;
+		pid_t		ipid = 0;
+		unsigned long	iat = 0;
+		u64		it0 = 0;
+
+		if (tip) {
+			ilocked = rwsem_is_locked(&tip->i_lock) ? 1 : 0;
+			ipid = READ_ONCE(tip->i_mxfs_ilk_wr_pid);
+			iat = READ_ONCE(tip->i_mxfs_ilk_wr_ret);
+			it0 = READ_ONCE(tip->i_mxfs_ilk_wr_t0);
+		}
+		if (bp && bsema <= 0) {
+			holder = bpid;
+			held_by = "cluster-buffer-lock";
+		} else if (ilocked == 1 && ipid > 0) {
+			holder = ipid;
+			held_by = "ilock-excl-last-taker";
+		}
+		pr_warn("mxfs: P-NOINO-WEDGE-ITEM n=%d ino=%llu exit=%s try=%d stall=%d convoy=%d INODE lsn=0x%llx tgt_ino=%llu liflags=0x%lx fields=0x%x last=0x%x flush_lsn=0x%llx iflags=0x%lx ipin=%d ilocked=%d ilk_wr_pid=%d ilk_wr_at=%pS ilk_wr_age_ms=%llu bp_daddr=%lld bp_pin=%d bp_sema=%d bp_lock_pid=%d bp_lock_ip=%pS bp_lock_age_ms=%u -- the frozen AIL minimum at the wedge\n",
+			k, (unsigned long long)ino, exit, try, stall,
+			convoy_stalls, (unsigned long long)lip->li_lsn,
+			(unsigned long long)(tip ? tip->i_ino : 0),
+			lip->li_flags, iip->ili_fields, iip->ili_last_fields,
+			(unsigned long long)iip->ili_flush_lsn,
+			tip ? tip->i_flags : 0UL,
+			tip ? xfs_ipincount(tip) : -1, ilocked, ipid,
+			(void *)iat,
+			(unsigned long long)(it0 ?
+				(ktime_get_ns() - it0) / NSEC_PER_MSEC : 0),
+			bp ? (long long)bp->b_maps[0].bm_bn : -1LL,
+			bp ? atomic_read(&bp->b_pin_count) : -1, bsema, bpid,
+			bp ? bp->b_lock_ip : NULL,
+			bp ? jiffies_to_msecs(jiffies -
+				READ_ONCE(bp->b_mxfs_lock_jif)) : 0);
+	} else if (lip->li_type == XFS_LI_EFI) {
+		struct xfs_efi_log_item *efip =
+			container_of(lip, struct xfs_efi_log_item, efi_item);
+		unsigned int	nx = efip->efi_format.efi_nextents;
+
+		holder = efip->efi_mxfs_owner_pid;
+		held_by = "efi-owner";
+		pr_warn("mxfs: P-NOINO-WEDGE-ITEM n=%d ino=%llu exit=%s try=%d stall=%d convoy=%d EFI lsn=0x%llx nextents=%u ag0=%u liflags=0x%lx owner_pid=%d -- the frozen AIL minimum at the wedge\n",
+			k, (unsigned long long)ino, exit, try, stall,
+			convoy_stalls, (unsigned long long)lip->li_lsn, nx,
+			nx ? XFS_FSB_TO_AGNO(mp,
+				efip->efi_format.efi_extents[0].ext_start) :
+				NULLAGNUMBER,
+			lip->li_flags, holder);
+	} else {
+		pr_warn("mxfs: P-NOINO-WEDGE-ITEM n=%d ino=%llu exit=%s try=%d stall=%d convoy=%d type=0x%x intent=%d lsn=0x%llx liflags=0x%lx -- the frozen AIL minimum at the wedge\n",
+			k, (unsigned long long)ino, exit, try, stall,
+			convoy_stalls, lip->li_type,
+			xlog_item_is_intent(lip) ? 1 : 0,
+			(unsigned long long)lip->li_lsn, lip->li_flags);
+	}
+	spin_unlock(&ailp->ail_lock);
+	if (holder > 0 && holder != current->pid && k <= 4) {
+		pr_warn("mxfs: P-NOINO-WEDGE-HOLDER n=%d ino=%llu exit=%s pid=%d via=%s -- the stack of the task holding what the frozen item needs follows (none: it has exited)\n",
+			k, (unsigned long long)ino, exit, holder, held_by);
+		mxfs_pal_dump_task_stack(holder);
+	}
+}
+
+/*
+ * D-NOINO-RELFENCE-AND-EVICT-WEDGE-SHUT-DOWN-A-LIVE-NODE-DURING-PATH-FABRIC: a fence
+ * that froze long enough to say so (stall >= 3, the P-NOINO-LISTDRAIN 'fence stalled'
+ * line) and then got going again said nothing, so a run in which a frozen minimum was
+ * released in time (the case a fix for that freeze has to show) looked exactly like a
+ * run that never froze.  The thaw is now a line: the fence, how many pushes it stayed
+ * frozen, how long, the frozen and the new minimum, and how it ended (the minimum
+ * moved, or the bounded push reached its target).  Report only; the fence's decision
+ * is unchanged.
+ */
+static void
+mxfs_noino_fence_thaw_note(
+	uint64_t		ino,
+	int			try,
+	int			stall,
+	u64			t_freeze,
+	xfs_lsn_t		frozen,
+	xfs_lsn_t		now,
+	const char		*how)
+{
+	static atomic_t		thaw_notes = ATOMIC_INIT(0);
+
+	if (stall < 3 || atomic_inc_return(&thaw_notes) > 400)
+		return;
+	pr_warn("mxfs: P-NOINO-FENCE-THAW ino=%llu try=%d stall=%d frozen_ms=%llu frozen_min=0x%llx min=0x%llx how=%s -- a stalled no-inode release fence got going again\n",
+		(unsigned long long)ino, try, stall,
+		(unsigned long long)(t_freeze ?
+			(ktime_get_ns() - t_freeze) / NSEC_PER_MSEC : 0),
+		(unsigned long long)frozen, (unsigned long long)now, how);
+}
+
 bool
 mxfs_noino_drain_fence(
 	struct xfs_mount	*mp,
@@ -941,6 +1126,7 @@ mxfs_noino_drain_fence(
 	int			landed)
 {
 	xfs_lsn_t		last_min = 0;
+	u64			t_freeze = 0;
 	int			stall = 0;
 	int			convoy_stalls = 0;
 	xfs_agnumber_t		cv_ag = NULLAGNUMBER;
@@ -983,6 +1169,8 @@ mxfs_noino_drain_fence(
 				mxfs_release_coalesced_flush(mp);
 			if (armed_here)
 				mxfs_ailstuck_probe_fence_disarm();
+			mxfs_noino_fence_thaw_note(ino, try, stall, t_freeze,
+						   last_min, ail_max, "covered");
 			return true;
 		}
 		mxfs_noino_inflight_note(mp, ino, MXFS_NOINO_PH_FENCE, try,
@@ -1003,13 +1191,18 @@ mxfs_noino_drain_fence(
 				;
 			if (armed_here)
 				mxfs_ailstuck_probe_fence_disarm();
+			mxfs_noino_fence_thaw_note(ino, try, stall, t_freeze,
+						   last_min, target, "pushed");
 			return true;
 		}
 		if (xfs_is_shutdown(mp))
 			return false;	/* already down: stop retry spam */
 		min_now = xfs_ail_min_lsn(mp->m_ail);
 		if (min_now != last_min) {
+			mxfs_noino_fence_thaw_note(ino, try, stall, t_freeze,
+						   last_min, min_now, "moved");
 			stall = 0;
+			t_freeze = 0;
 			last_min = min_now;
 			/* freeze broke: disarm now so a later new freeze in
 			 * this same fence re-arms with a fresh odumps budget */
@@ -1041,7 +1234,8 @@ mxfs_noino_drain_fence(
 			if (convoy_stalls == 2)
 				mxfs_noino_dump_ail_min(mp, ino);
 		} else {
-			stall++;
+			if (!stall++)
+				t_freeze = ktime_get_ns();
 			/* Frozen min: name the item (proof), then land the
 			 * node's own alloc-buflist buffers (repair — the
 			 * FLUSHING dead-end class xfsaild cannot write).
@@ -1069,11 +1263,18 @@ mxfs_noino_drain_fence(
 			}
 			if (stall == 3)
 				mxfs_noino_drain_mxfs_buflists(mp, ino);
+			if (stall == MXFS_NOINO_STALL_TRIES / 2)
+				mxfs_noino_wedge_report(mp, ino, try, stall,
+							convoy_stalls, min_now,
+							"near", false);
 			if (stall >= MXFS_NOINO_STALL_TRIES) {
 				pr_warn("mxfs: P-NOINO-DRAIN-STUCK ino=%llu try=%d -- AIL min frozen at 0x%llx across %d bounded pushes (post-listdrain) convoy_stalls=%d\n",
 					(unsigned long long)ino, try,
 					(unsigned long long)min_now, stall,
 					convoy_stalls);
+				mxfs_noino_wedge_report(mp, ino, try, stall,
+							convoy_stalls, min_now,
+							"stall", true);
 				return false;
 			}
 		}
@@ -1085,6 +1286,8 @@ mxfs_noino_drain_fence(
 	pr_warn("mxfs: P-NOINO-DRAIN-STUCK ino=%llu -- hard cap %d tries exceeded (AIL advancing or convoy-frozen but never caught the snapshot target) convoy_stalls=%d last_ag=%u agwait_ms=%llu\n",
 		(unsigned long long)ino, MXFS_NOINO_MAX_TRIES, convoy_stalls,
 		cv_ag, (unsigned long long)cv_wait_ms);
+	mxfs_noino_wedge_report(mp, ino, MXFS_NOINO_MAX_TRIES, stall,
+				convoy_stalls, last_min, "hard-cap", true);
 	return false;
 }
 
@@ -1188,6 +1391,164 @@ mxfs_noino_gen0_census(
 		mxfs_v5_dlm_is_tcp(mp->m_mxfs_dlm) ? 1 : 0, guard ? 1 : 0,
 		guard ? "the guarded release refuses a generation-bearing grant" :
 			"the unconditional release takes it (guard off)");
+}
+
+/*
+ * D-2CAW-NOINO-RELEASE-UNLOCKS-WITH-COMMITTED-INODE-CHANGES-NOT-ON-THE-PLATTER.
+ * The drain fence makes durable what was committed before its own log force;
+ * nothing after it re-checks.  Two shapes reach the unlock with committed
+ * changes of the number still in core: an inactivation that commits after the
+ * fence (its ifree or truncate lands in the AIL past the fence's target), and
+ * an inactivation still running when the release unlocks -- after
+ * noino_lifecycle_max_ms the park stops waiting on it, and its raw EX is this
+ * node's same CAW holder bit, so the unlock gives the grant away under it.
+ * The peer granted next reads the platter, without those changes.
+ *
+ * noino_unlock_redrain (default 1 since lapq_nud1, 2026-11-10, module
+ * 700589221D9B57F21356101: with it at 0 the releaser's read of the platter
+ * after 13 and 18 undrained unlocks found 11 and 17 dinodes older than the
+ * committed image -- the freed inode still a live mode 0100644 file at the
+ * previous generation -- and with it at 1 both laps had 0 undrained unlocks,
+ * 0 stale, the switch acting 16 and 7 times, every integrity field clean;
+ * 0 = unlock after the one fence, the control):
+ *   1 = just before the unlock, while the in-core inode of the number is
+ *       still waiting for or running its inactivation, keep the grant and park
+ *       the BAST behind it (the park re-drives once the inactivation is done);
+ *       and while it still holds committed changes not on the platter, run the
+ *       drain fence again -- its fresh log force and push cover them -- up to
+ *       MXFS_NOINO_REDRAIN_TRIES times, then park rather than unlock.
+ * Its counters count only what the switch did; the platter-view counters
+ * below count in both settings.
+ */
+#define MXFS_NOINO_REDRAIN_TRIES	3
+int mxfs_noino_unlock_redrain = 1;
+module_param_named(noino_unlock_redrain, mxfs_noino_unlock_redrain, int, 0644);
+MODULE_PARM_DESC(noino_unlock_redrain,
+	"a no-inode release neither unlocks under a pending or running inactivation nor with committed changes of the number off the platter (1, default); 0 = unlock after the one fence, the control");
+static atomic_t mxfs_noino_redrain_parked = ATOMIC_INIT(0);
+module_param_named(noino_redrain_parked, mxfs_noino_redrain_parked.counter, int, 0444);
+MODULE_PARM_DESC(noino_redrain_parked,
+	"no-inode releases noino_unlock_redrain kept from unlocking and parked behind the inode's inactivation or its undrained changes, since load (read-only)");
+static atomic_t mxfs_noino_redrain_fenced = ATOMIC_INIT(0);
+module_param_named(noino_redrain_fenced, mxfs_noino_redrain_fenced.counter, int, 0444);
+MODULE_PARM_DESC(noino_redrain_fenced,
+	"drain fences noino_unlock_redrain ran again before an unlock because committed changes of the number were still in core, since load (read-only)");
+
+/*
+ * The peer's view, measured at the releaser (counted in every setting): right
+ * after an unlock that left committed changes of the number in core, read the
+ * dinode from the platter -- what the peer the unlock grants reads on its
+ * grant-time reload -- and compare it with the in-core image those changes
+ * belong to.  A platter whose mode, generation, link count or changecount
+ * differs from that image is the stale view the peer is granted.
+ */
+static atomic_t mxfs_noino_unlock_platter_checked = ATOMIC_INIT(0);
+module_param_named(noino_unlock_platter_checked, mxfs_noino_unlock_platter_checked.counter, int, 0444);
+MODULE_PARM_DESC(noino_unlock_platter_checked,
+	"undrained no-inode unlocks whose platter dinode was read back right after the unlock, since load (read-only)");
+static atomic_t mxfs_noino_unlock_platter_stale = ATOMIC_INIT(0);
+module_param_named(noino_unlock_platter_stale, mxfs_noino_unlock_platter_stale.counter, int, 0444);
+MODULE_PARM_DESC(noino_unlock_platter_stale,
+	"undrained no-inode unlocks after which the platter dinode differed from the in-core committed image (the peer's stale view), since load (read-only)");
+
+static void
+mxfs_noino_unlock_platter_view(
+	struct xfs_mount		*mp,
+	uint64_t			ino,
+	const struct xfs_ino_drain_state *ds)
+{
+	extern int mxfs_disk_dinode_read_coherent(struct xfs_mount *, xfs_ino_t,
+						  uint16_t *, uint32_t *, bool *,
+						  void *);
+	static atomic_t		p_npv_n = ATOMIC_INIT(0);
+	struct xfs_dinode	*dip;
+	uint16_t		dmode = 0;
+	uint32_t		dgen = 0, dnlink = 0;
+	uint64_t		dcc = 0;
+	bool			magic = false, stale;
+	int			rc, n;
+
+	dip = kmalloc(mp->m_sb.sb_inodesize, GFP_NOFS);
+	if (!dip)
+		return;
+	rc = mxfs_disk_dinode_read_coherent(mp, ino, &dmode, &dgen, &magic, dip);
+	if (rc == 0 && magic) {
+		dnlink = be32_to_cpu(dip->di_nlink);
+		dcc = be64_to_cpu(dip->di_changecount);
+	}
+	kfree(dip);
+	atomic_inc(&mxfs_noino_unlock_platter_checked);
+	stale = rc || !magic || dmode != ds->mode || dgen != ds->gen ||
+		dnlink != ds->nlink || dcc != ds->cc;
+	if (stale)
+		atomic_inc(&mxfs_noino_unlock_platter_stale);
+	n = atomic_inc_return(&p_npv_n);
+	if (n <= 2000)
+		pr_warn("mxfs: P-NOINO-UNLOCK-PLATTER ino=%llu stale=%d rc=%d magic=%d incore[mode=0%o gen=%u nlink=%u cc=%llu] platter[mode=0%o gen=%u nlink=%u cc=%llu] li_lsn=0x%llx redrain=%d -- the dinode the unlock's peer reads, against the in-core image whose committed changes were not on the platter\n",
+			(unsigned long long)ino, stale ? 1 : 0, rc, magic ? 1 : 0,
+			ds->mode, ds->gen, ds->nlink,
+			(unsigned long long)ds->cc, dmode, dgen, dnlink,
+			(unsigned long long)dcc,
+			(unsigned long long)ds->li_lsn,
+			READ_ONCE(mxfs_noino_unlock_redrain));
+}
+
+/*
+ * noino_unlock_redrain's decision, run after the release has published and
+ * just before it unlocks.  Returns true when the release must not unlock now:
+ * the caller parks the BAST instead.  May run the drain fence again; *ulcp and
+ * *uds are refreshed to what the unlock would hand over.
+ */
+static bool
+mxfs_noino_redrain_hold(
+	struct xfs_mount		*mp,
+	uint64_t			ino,
+	enum xfs_ino_lifecycle		*ulcp,
+	struct xfs_ino_drain_state	*uds)
+{
+	static atomic_t		p_nrh_n = ATOMIC_INIT(0);
+	int			try;
+
+	for (try = 0; ; try++) {
+		bool inact = *ulcp == XFS_ILC_NEED_INACTIVE ||
+			     *ulcp == XFS_ILC_INACTIVATING;
+		bool owed = *ulcp != XFS_ILC_ABSENT &&
+			    (uds->fields || uds->last_fields || uds->pin ||
+			     uds->in_ail);
+
+		if (!inact && !owed)
+			return false;
+		if (inact || try >= MXFS_NOINO_REDRAIN_TRIES ||
+		    xfs_is_shutdown(mp)) {
+			atomic_inc(&mxfs_noino_redrain_parked);
+			if (atomic_inc_return(&p_nrh_n) <= 2000)
+				pr_warn("mxfs: P-NOINO-REDRAIN-PARK ino=%llu lifecycle=%s fields=0x%x last=0x%x pin=%d in_ail=%d li_lsn=0x%llx drained_lsn=0x%llx tries=%d -- the release keeps the grant: %s\n",
+					(unsigned long long)ino,
+					xfs_ino_lifecycle_name(*ulcp),
+					uds->fields, uds->last_fields, uds->pin,
+					uds->in_ail ? 1 : 0,
+					(unsigned long long)uds->li_lsn,
+					(unsigned long long)atomic64_read(
+						&mp->m_mxfs_noino_drained_lsn),
+					try,
+					inact ? "the inode's inactivation is pending or running" :
+						"committed changes still off the platter after the re-fences");
+			return true;
+		}
+		atomic_inc(&mxfs_noino_redrain_fenced);
+		if (!mxfs_noino_drain_fence(mp, ino, 0)) {
+			/* the first fence's wedge policy: never unlock
+			 * undrained; a wedged AIL shuts the mount down */
+			atomic_inc(&mxfs_noino_redrain_parked);
+			if (!xfs_is_shutdown(mp)) {
+				pr_warn("mxfs: P-NOINO-RELFENCE-WEDGE ino=%llu redrain=1 -- shutdown (un-durable no-inode lock NOT released)\n",
+					(unsigned long long)ino);
+				xfs_force_shutdown(mp, SHUTDOWN_META_IO_ERROR);
+			}
+			return true;
+		}
+		*ulcp = xfs_icache_ino_drain_state(mp, ino, uds);
+	}
 }
 
 /*
@@ -1351,6 +1712,19 @@ mxfs_dlm_noino_bast_work_fn(
 	/* H-F7 instrument: what the in-core inode still owes the platter as
 	 * the unlock hands the inode over */
 	ulc = xfs_icache_ino_drain_state(mp, ino, &uds);
+	if (READ_ONCE(mxfs_noino_unlock_redrain) &&
+	    mxfs_noino_redrain_hold(mp, ino, &ulc, &uds)) {
+		/* keep the grant; the parked BAST re-drives this release once
+		 * the inactivation is done or the changes are home */
+		if (mxfs_noino_bast_dedup)
+			mxfs_noino_inflight_remove(mp, ino);
+		(void)mxfs_noino_lifecycle_park(mp, ino, w->req_mode,
+				ulc < XFS_ILC_NR ? ulc : XFS_ILC_IRECLAIM);
+		if (w->untracked)
+			atomic_dec(&mxfs_noino_untracked_inflight);
+		kfree(w);
+		return;
+	}
 	{
 		bool guard = READ_ONCE(mxfs_noino_gen0_guard) != 0;
 		int ug_rc;
@@ -1440,6 +1814,7 @@ mxfs_dlm_noino_bast_work_fn(
 							start_ns) / NSEC_PER_MSEC),
 						(unsigned long long)((now -
 							fence_ns) / NSEC_PER_MSEC));
+				mxfs_noino_unlock_platter_view(mp, ino, &uds);
 			}
 		}
 	}
@@ -1464,7 +1839,7 @@ mxfs_noino_lc_work_fn(
 		container_of(to_delayed_work(work), struct mxfs_noino_lc_work, dw);
 	struct xfs_mount	*mp = w->mp;
 	uint64_t		ino = w->ino;
-	uint8_t			mode = w->mode;
+	uint8_t			mode;
 	unsigned long		fl, st;
 	unsigned int		nl;
 	enum xfs_ino_lifecycle	lc;
@@ -1490,6 +1865,7 @@ mxfs_noino_lc_work_fn(
 	}
 	spin_lock_irqsave(&mxfs_noino_lc_lock, flags);
 	hash_del(&w->hnode);
+	mode = w->mode;		/* no later recall can join it now */
 	spin_unlock_irqrestore(&mxfs_noino_lc_lock, flags);
 	if (age_ms >= (u64)mxfs_noino_lifecycle_max_ms) {
 		atomic64_inc(&mxfs_noino_lifecycle_timeouts);
@@ -1537,9 +1913,14 @@ mxfs_noino_lifecycle_park(
 	spin_lock_irqsave(&mxfs_noino_lc_lock, flags);
 	hash_for_each_possible(mxfs_noino_lc_ht, e, hnode, ino) {
 		if (e->mp == mp && e->ino == ino) {
-			/* already parked: drop this duplicate BAST (the peer
+			/* already parked: this BAST joins it (the peer
 			 * re-BASTs while our bit stays set; the parked work
-			 * re-drives when the lifecycle op finishes). */
+			 * re-drives when the lifecycle op finishes).  The
+			 * re-drive asks for the strongest mode of all it stands
+			 * for: a shared one is ignored by an inode that is being
+			 * acquired shared (mxfs_recall_spares_acquire). */
+			if (requested_mode > e->mode)
+				e->mode = requested_mode;
 			spin_unlock_irqrestore(&mxfs_noino_lc_lock, flags);
 			kfree(w);
 			return true;

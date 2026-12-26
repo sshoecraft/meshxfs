@@ -26,7 +26,7 @@ A=$1; B=$2; C=$3; D=${4:-$2}
 . tests/lib/runlock.sh
 vmhold_take dirshard_release_land_ab $NODES || { echo "ABORT: could not hold $NODES"; exit 2; }
 export MXFS_NODE_LIST=$(echo $NODES | tr ' ' ',') MXFS_MKFS_OPTS=-D
-OUT=tests/evidence/dsland_$LABEL
+OUT=/mxfs/evidence/dsland_$LABEL
 mkdir -p "$OUT"
 MXFS_FORCE_PREP=1 timeout 300 ./run.sh "$CONFIG" --group "$GROUP" prep_cluster > "$OUT/prep.log" 2>&1
 echo "prep_rc=$?"

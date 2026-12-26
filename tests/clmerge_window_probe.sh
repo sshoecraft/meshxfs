@@ -75,7 +75,7 @@ read -r A B rest <<< "$(tools/mxfs_lab.sh group "$GROUP")"
 . tests/lib/runlock.sh
 vmhold_take "clmerge_window_probe $LABEL" "$A" "$B" \
     || { echo "RESULT: ABORT label=$LABEL -- could not hold $A $B"; exit 2; }
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_clmerge_window_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_clmerge_window_$LABEL
 mkdir -p "$OUT"
 MARK="CLMERGE-WINDOW-$LABEL-$$"
 P=/sys/module/mxfs/parameters

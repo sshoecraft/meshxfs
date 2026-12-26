@@ -50,6 +50,14 @@ def sandbox(tmp):
     ledger = tmp / "data" / "defects.json"
     shutil.copy2(REAL_TOOL, tool)
     shutil.copy2(REAL_LEDGER, ledger)
+    #: The tool imports tools/configuration.py, which reads data/configurations.json, and reads
+    #: the platform registry for -P. Without them every sandboxed run died on import and each
+    #: case read the crash as its own failure.
+    #: A removal retires the board runs a record names, through tools/criteria.py.
+    for name in ("configuration.py", "criteria.py"):
+        shutil.copy2(ROOT / "tools" / name, tmp / "tools" / name)
+    for name in ("configurations.json", "platforms.json"):
+        shutil.copy2(ROOT / "data" / name, tmp / "data" / name)
     assert tool.resolve() != REAL_TOOL.resolve(), "sandbox tool is the real tool"
     assert ledger.resolve() != REAL_LEDGER.resolve(), "sandbox ledger is the real ledger"
     return tool, ledger
@@ -89,10 +97,10 @@ def test_concurrent_removes_both_persist():
             shutil.copy2(REAL_LEDGER, ledger)
             first, second = before[0], before[1]
             procs = [
-                subprocess.Popen([sys.executable, str(tool), "remove", first,
+                subprocess.Popen([sys.executable, str(tool), "remove", first, "--disproved",
                                   "--why", "test"], stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL),
-                subprocess.Popen([sys.executable, str(tool), "remove", second,
+                subprocess.Popen([sys.executable, str(tool), "remove", second, "--disproved",
                                   "--why", "test"], stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL),
             ]
@@ -113,9 +121,10 @@ def test_lock_actually_excludes():
         tmp = Path(raw)
         tool, ledger = sandbox(tmp)
         victim = ids_of(ledger)[0]
-        held = (tmp / "data" / ".defects.lock").open("w")
+        held = (tmp / "data" / ".defects.json.lock").open("w")
         fcntl.flock(held.fileno(), fcntl.LOCK_EX)
-        proc = subprocess.Popen([sys.executable, str(tool), "remove", victim, "--why", "test"],
+        proc = subprocess.Popen([sys.executable, str(tool), "remove", victim, "--disproved",
+                                 "--why", "test"],
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         #: Generous next to a ~6 ms write: if the writer were unlocked it would have finished many
         #: times over, so still-running here means the lock is doing its job.
@@ -144,7 +153,7 @@ def test_save_is_atomic_no_torn_read():
         procs = []
         for victim in victims:
             procs.append(subprocess.Popen(
-                [sys.executable, str(tool), "remove", victim, "--why", "test"],
+                [sys.executable, str(tool), "remove", victim, "--disproved", "--why", "test"],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
         deadline = time.monotonic() + 6
         while any(p.poll() is None for p in procs) and time.monotonic() < deadline:
@@ -167,11 +176,19 @@ def test_impact_requires_a_reason():
     with tempfile.TemporaryDirectory() as raw:
         tmp = Path(raw)
         tool, ledger = sandbox(tmp)
-        victim = ids_of(ledger)[0]
+        #: The bar is checked against what the record will hold, so a record that already
+        #: carries a reason or a bar would accept a bare -I, or a bare --impact-why, correctly.
+        with ledger.open() as handle:
+            unbarred = [e["id"] for e in json.load(handle)["defects"]
+                        if not e.get("impact") and not e.get("impact_why")]
+        if len(unbarred) < 2:
+            report(False, "the ledger copy has fewer than 2 records with no bar and no reason")
+            return
+        victim = unbarred[0]
         bare = run(tool, "update", victim, "-I", "noblock")
         withwhy = run(tool, "update", victim, "-I", "noblock",
                       "--impact-why", "measured: no corruption, no node loss over 40 laps")
-        why_alone = run(tool, "update", ids_of(ledger)[1], "--impact-why", "no bar set yet")
+        why_alone = run(tool, "update", unbarred[1], "--impact-why", "no bar set yet")
         note("bare rc=%d withwhy rc=%d why_alone rc=%d"
              % (bare.returncode, withwhy.returncode, why_alone.returncode))
         report(bare.returncode != 0 and withwhy.returncode == 0 and why_alone.returncode != 0,
@@ -184,15 +201,15 @@ def test_impact_noblock_leaves_the_release_set():
     with tempfile.TemporaryDirectory() as raw:
         tmp = Path(raw)
         tool, ledger = sandbox(tmp)
-        first = json.loads(run(tool, "2", "tcp", "--release", "--json").stdout)["defects"]
+        first = json.loads(run(tool, "2/net/mesh/direct", "--release", "--json").stdout)["defects"]
         if not first:
             report(False, "the 2/net/mesh/direct release set is already empty in this copy")
             return
         victim = first[0]["id"]
         setbar = run(tool, "update", victim, "-I", "noblock",
                      "--impact-why", "measured: neither corrupts nor destabilises")
-        after = json.loads(run(tool, "2", "tcp", "--release", "--json").stdout)["defects"]
-        without = json.loads(run(tool, "2", "tcp", "--json").stdout)["defects"]
+        after = json.loads(run(tool, "2/net/mesh/direct", "--release", "--json").stdout)["defects"]
+        without = json.loads(run(tool, "2/net/mesh/direct", "--json").stdout)["defects"]
         left_release = victim not in [e["id"] for e in after]
         still_open = victim in [e["id"] for e in without]
         note("release %d -> %d, still in plain 2/net/mesh/direct: %s"
@@ -208,9 +225,9 @@ def test_gate_exit_code():
     with tempfile.TemporaryDirectory() as raw:
         tmp = Path(raw)
         tool, ledger = sandbox(tmp)
-        blocked = run(tool, "2", "tcp", "--release", "--gate")
-        blocked_json = run(tool, "2", "tcp", "--release", "--gate", "--json")
-        nogate = run(tool, "2", "tcp", "--release")
+        blocked = run(tool, "2/net/mesh/direct", "--release", "--gate")
+        blocked_json = run(tool, "2/net/mesh/direct", "--release", "--gate", "--json")
+        nogate = run(tool, "2/net/mesh/direct", "--release")
         #: An empty set MUST exit 0, or the flag says nothing -- and the empty case has to be
         #: proven, not assumed: an earlier version of this test filtered on `1/xfs`, got 5 records
         #: back, and asserted the blocked branch a second time while reporting that it had covered

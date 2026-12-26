@@ -1,0 +1,10 @@
+# build FAE0805B5BAFABA0C1591DD: full 2-node TCP suite, then the crash-free ESTALE route with open_arm
+sleep 30
+./run.sh 2/net/mesh/direct --group g2
+export GROUP=g2
+export CONFIG=2/net/mesh/direct
+export MODE=churn
+export SECS=120
+tests/open_unlink_race_lap.sh esb1
+tests/open_unlink_race_lap.sh esb2
+tests/open_unlink_race_lap.sh esb3

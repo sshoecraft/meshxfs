@@ -23,7 +23,7 @@ N1=${2:-test1}; N2=${3:-test2}
 MNT=/mnt/shared
 PY=/src/mxfs/tests/dirshard_ioctl.py
 PARAM=/sys/module/mxfs/parameters/dirshard_mkdir_enable
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_dirshard_off_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_dirshard_off_$LABEL
 mkdir -p "$OUT"
 export MXFS_NODE_LIST=$N1,$N2
 fails=0

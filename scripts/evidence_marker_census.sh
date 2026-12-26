@@ -10,7 +10,7 @@
 #   X <marker> <file> <line trimmed to 300 chars>     (up to 3 per marker/file)
 #   F <file>                                          (one per file scanned)
 set -u
-ROOT=/src/mxfs/tests/evidence
+ROOT=/mxfs/evidence
 SINCE=${1:?since}
 MARKERS=${2:?markers file}
 PAR=${3:-8}

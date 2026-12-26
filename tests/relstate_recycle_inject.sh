@@ -38,7 +38,7 @@ OP_S=15
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd); cd "$REPO"
 SSH=tools/mxfs_sshpass.sh
 MNT=${MXFS_MNT:-/mnt/shared}
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_rri_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_rri_$LABEL
 mkdir -p "$OUT"
 . "$(dirname "$0")/lib/rig.sh"
 fails=0

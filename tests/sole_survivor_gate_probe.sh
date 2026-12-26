@@ -83,7 +83,7 @@ KO=/root/mxfs.ko.prep
 PAUSE_MS=${PAUSE_MS:-100000}
 JOIN_BOUND=${JOIN_BOUND:-300}
 VM_RESTART=${VM_RESTART:-1}
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_ssgate_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_ssgate_$LABEL
 mkdir -p "$OUT"
 fails=0
 # ck: tests/lib/rig.sh (sourced above) provides it, and its version ABORTs on an EMPTY value instead of printing a FAIL about MXFS

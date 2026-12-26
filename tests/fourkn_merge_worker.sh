@@ -17,7 +17,7 @@
 # needs.  Walking the files one at a time instead put both nodes on the same
 # file at each step, one changing it while the other stats it, so the two
 # drains of a block came one after the other and none miscompared (0 in 478
-# merged writes, tests/evidence/20261022T133714Z_fourkn_merge_2-net-mesh-direct).
+# merged writes, /mxfs/evidence/20261022T133714Z_fourkn_merge_2-net-mesh-direct).
 #
 # A SIGTERM stops it after the step in hand (scripts/drbd_rig.sh fourkn-test
 # bounds it with `timeout --foreground`, which signals this shell and not the

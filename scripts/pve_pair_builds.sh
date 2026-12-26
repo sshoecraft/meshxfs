@@ -36,7 +36,7 @@
 #                 already on the hosts' `iso` storage instead of having Proxmox
 #                 download it, which fails at once when that storage is full;
 #                 mkosimage still checks iso_url first, so pass both)
-#   EVID          evidence directory (default tests/evidence/pve_pair_builds/<stamp>)
+#   EVID          evidence directory (default /mxfs/evidence/pve_pair_builds/<stamp>)
 #   PROFILE=1     run tests/pve_pair_profile.sh on both hosts for the whole of
 #                 the builds (evidence in $EVID/profile): which MXFS operations
 #                 the builds' time went to
@@ -78,7 +78,7 @@
 # cannot remove its disk ("Could not remove disk ... cfs-lock 'storage-shared'
 # error: got lock request timeout", 2026-10-06, four of eight failed builds),
 # and those images would fill the storage run after run.  Only VMs this script
-# created are touched (tests/evidence/pve_pair_builds/owned_vms, each found by
+# created are touched (/mxfs/evidence/pve_pair_builds/owned_vms, each found by
 # the kickstart ISO its build uploaded): the owner's own builds are named
 # packer-* too, and a failed one may be kept to be looked at.  Nothing else on
 # the hosts is touched.
@@ -97,7 +97,7 @@ read -r -a HOSTS <<<"${HOSTS:-192.168.1.80 192.168.1.81}"
 BUILD_BUDGET=${BUILD_BUDGET:-3000}
 CREATE_BUDGET=${CREATE_BUDGET:-60}
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-EVID=${EVID:-$REPO/tests/evidence/pve_pair_builds/$STAMP}
+EVID=${EVID:-/mxfs/evidence/pve_pair_builds/$STAMP}
 mkdir -p "$EVID" || exit 1
 SUM="$EVID/summary.txt"
 say() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$SUM"; }
@@ -137,7 +137,7 @@ done
 # kept to be looked at.  A build's VM is recognised by the kickstart ISO its
 # build uploaded (a name packer makes up per build), which its configuration
 # references.
-OWNED="$REPO/tests/evidence/pve_pair_builds/owned_vms"
+OWNED="/mxfs/evidence/pve_pair_builds/owned_vms"
 touch "$OWNED" || exit 1
 STORE=${STORAGE:-shared}
 

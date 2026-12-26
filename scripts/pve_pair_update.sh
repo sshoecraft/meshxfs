@@ -18,8 +18,13 @@
 #
 # Usage: scripts/pve_pair_update.sh
 # Env:
-#   PVE_PAIR       "<addr> <addr>" (default "192.168.1.80 192.168.1.81");
-#                  participant 0 is the lower address
+#   PVE_PAIR       "<addr> <addr>" or <addr>,<addr> (default "192.168.1.80
+#                  192.168.1.81", the physical pair); participant 0 is the
+#                  lower address.  A nested pair is lab VMs and comes from the
+#                  VM pool: run from a lap queue with '#@pool 2 <role>' (roles
+#                  pvedrbda, pvedrbdb) and the pair is the addresses of the VMs
+#                  it hands over in MXFS_POOL_NODES; a PVE_PAIR naming a pool VM
+#                  is refused (tests/lib/pvepair.sh)
 #   RES / MNT      DRBD resource and mount point (default mxfs, /mnt/shared):
 #                  the one CHECK and REFORMAT act on.  Every other resource
 #                  whose mxfs-drbd@ unit is active on either host is stopped
@@ -38,7 +43,12 @@
 #                  scripts/vm_package_build.sh) with apt over the ones
 #                  installed, the way a user upgrades a pair set up from the
 #                  .deb (DKMS builds the module), instead of a source build; a
-#                  pair installed from the package refuses `make install`
+#                  pair installed from the package refuses `make install`.
+#                  Installed with --reinstall: a test build packaged at the
+#                  version already installed (the tree's version moves only
+#                  with a release) was otherwise kept as installed, and the
+#                  pair stayed on the old module while the update reported
+#                  success (lapq_pgc1, 2026-11-09: A37AFC252EC5690A5FA42C7 again)
 #   SKIP_INSTALL=1 no pull and build: swap to the module already installed
 #                  (with CHECK=1, a filesystem check of a running pair)
 #   INSTALL_BUDGET seconds for the pull and build on a host (default 900: a
@@ -48,7 +58,7 @@
 #                  program's ordering, twice over)
 #   CHECK_BUDGET   seconds for chk_mxfs (default 600)
 #   CHECK_OUT      where the check's whole report is kept (default
-#                  tests/evidence/pve_pair_update/chk-<UTC stamp>-<participant 0>.txt);
+#                  /mxfs/evidence/pve_pair_update/chk-<UTC stamp>-<participant 0>.txt);
 #                  only its last lines are printed, and a finding needs all of it
 #
 # Refuses to start while anything holds the mount on either host, a running
@@ -59,7 +69,11 @@
 set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 SSHP="$REPO/tools/mxfs_sshpass.sh"
-read -r -a PAIR <<<"${PVE_PAIR:-192.168.1.80 192.168.1.81}"
+# a comma may stand for the space, so a lap-queue line can set it unquoted
+. "$REPO/tools/mxfs_lab.sh"
+. "$REPO/tests/lib/pvepair.sh"
+pvepair_resolve pve_pair_update || exit 2
+read -r -a PAIR <<<"${PVE_PAIR//,/ }"
 [ "${#PAIR[@]}" = 2 ] || { echo "pve_pair_update: PVE_PAIR must name two hosts"; exit 2; }
 RES=${RES:-mxfs}
 MNT=${MNT:-/mnt/shared}
@@ -87,6 +101,28 @@ state() {  # <host> [<resource>]
     m=${MNTS[${2:-$RES}]:-$MNT}
     on "$1" 'echo "unit=$(systemctl is-active mxfs-drbd@'"$r"') mnt=$(awk '\''$2 == "'"$m"'" && $3 == "mxfs" {print $2}'\'' /proc/mounts | head -1) role=$(drbdadm role '"$r"' 2>/dev/null) cs=$(drbdadm cstate '"$r"' 2>/dev/null) ds=$(drbdadm dstate '"$r"' 2>/dev/null) build=$(cat /sys/module/mxfs/srcversion 2>/dev/null) ver=$(cat /sys/module/mxfs/version 2>/dev/null) tree=$(cat '"$TREE"'/VERSION 2>/dev/null)"' 20 | grep '^unit='
 }
+
+# A host still bringing its units up (or down) lists such a unit as activating
+# (or deactivating), not active, so the resource list below would leave it out
+# and its mount would come up under the update, owned by no unit the update
+# stopped.  lapq_dhr1's install started 19 s after nested pair B booted, while
+# mxfs-drbd@mxfs2 was still activating: only mxfs was stopped, /mnt/shared2
+# came up beside it, the module swap was refused ('MXFS still mounted outside
+# the mxfs-drbd@ units') and the pair was left half down.  So the list is made
+# only once no MXFS unit on either host is between states, waiting up to
+# MOUNT_BUDGET for that.
+for h in "$P0" "$P1"; do
+    t1=$(date +%s)
+    while :; do
+        moving=$(on "$h" "systemctl list-units --plain --no-legend --state=activating,deactivating 'mxfs-drbd@*.service' | awk '{print \$1}' | tr '\n' ' '" 20)
+        [ -z "${moving// /}" ] && break
+        [ $(( $(date +%s) - t1 )) -lt "$MOUNT_BUDGET" ] \
+            || die "$h: MXFS units still starting or stopping after ${MOUNT_BUDGET}s ($moving); nothing was changed"
+        sleep 5
+    done
+    w=$(( $(date +%s) - t1 ))
+    [ "$w" -lt 5 ] || say "$h: waited ${w}s for its MXFS units to finish starting or stopping"
+done
 
 # Every resource whose unit runs on either host, RES first.  A host mounts any
 # number of MXFS filesystems, and the module unloads only with none mounted, so
@@ -149,7 +185,7 @@ for h in "$P0" "$P1"; do
             names="$names ./$(basename "$d")"
         done
         pre=""
-        build="cd /root/mxfs-debs && DEBIAN_FRONTEND=noninteractive apt-get install -y $names"
+        build="cd /root/mxfs-debs && DEBIAN_FRONTEND=noninteractive apt-get install --reinstall -y $names"
     elif [ "${FROM_TREE:-0}" = 1 ]; then
         timeout 120 "$SSHP" "$h" SCP "$PACK/mxfs-tree.tar.gz" /root/mxfs-tree.tar.gz </dev/null >/dev/null 2>&1 \
             || die "$h: could not copy the tree's pack"
@@ -229,7 +265,7 @@ if [ "${CHECK:-0}" = 1 ] || [ "${REFORMAT:-0}" = 1 ]; then
     crc=0
     if [ "${CHECK:-0}" = 1 ]; then
         out=$(on "$P0" "chk_mxfs -n $dev; echo CHK_RC=\$?" "$CHECK_BUDGET")
-        CHECK_OUT=${CHECK_OUT:-$REPO/tests/evidence/pve_pair_update/chk-$(date -u +%Y%m%dT%H%M%SZ)-$P0.txt}
+        CHECK_OUT=${CHECK_OUT:-/mxfs/evidence/pve_pair_update/chk-$(date -u +%Y%m%dT%H%M%SZ)-$P0.txt}
         mkdir -p "$(dirname -- "$CHECK_OUT")" && echo "$out" > "$CHECK_OUT"
         echo "$out" | tail -15 | sed "s/^/  chk_mxfs: /"
         say "the check's whole report: $CHECK_OUT"

@@ -35,7 +35,7 @@
 #   by-path rig LUN, /mnt/shared).  Both nodes must have the module loaded and
 #   the LUN formatted (MXFS_FORCE_PREP=1 ./run.sh 2/net/mesh/direct prep_cluster does
 #   both); the test unmounts them first.
-#   Evidence: tests/evidence/join_during_unmount/<stamp>/.  Exit 0 only on PASS.
+#   Evidence: /mxfs/evidence/join_during_unmount/<stamp>/.  Exit 0 only on PASS.
 #
 set -u
 
@@ -50,7 +50,7 @@ MNT="${MXFS_MOUNT:-/mnt/shared}"
 SSH="$HERE/tools/mxfs_sshpass.sh"
 UMOUNT_S=60
 MOUNT_S=100
-EV="$HERE/tests/evidence/join_during_unmount/$(date -u +%Y%m%dT%H%M%SZ)"
+EV="/mxfs/evidence/join_during_unmount/$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$EV"
 exec > >(tee -a "$EV/run.log") 2>&1
 say() { echo "[$(date -u +%T)] $*"; }

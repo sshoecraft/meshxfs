@@ -19,8 +19,8 @@
 set -u
 LABEL=${1:?label}
 cd "$(dirname "$0")/.." || exit 2
-LOG=tests/evidence/sess421_${LABEL}.log
-E=tests/evidence
+LOG=/mxfs/evidence/sess421_${LABEL}.log
+E=/mxfs/evidence
 prep_caw() { timeout 300 ./run.sh 32/disk/caw/mpath prep_cluster > "$E/sess421_${LABEL}_prep_$1.log" 2>&1; echo "STAGE prep caw $1 rc=$?"; }
 {
   echo "=== sess421 chain $LABEL start $(date -u +%FT%TZ) build=$(cat VERSION) ==="

@@ -16,8 +16,8 @@
 # 497), lone_mount arms 100 each, prep2 300.
 cd /src/mxfs || exit 1
 LABEL=${1:-s441a}
-LOG=tests/evidence/sess441_chain25_0453_item5a_regression_$LABEL.log
-EV=tests/evidence/sess441_chain25_0453_item5a_regression_$LABEL
+LOG=/mxfs/evidence/sess441_chain25_0453_item5a_regression_$LABEL.log
+EV=/mxfs/evidence/sess441_chain25_0453_item5a_regression_$LABEL
 mkdir -p "$EV"
 {
   echo "=== sess441 chain25 start $(date -u +%FT%TZ) ==="

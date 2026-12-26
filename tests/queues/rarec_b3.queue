@@ -1,0 +1,13 @@
+# build FAE0805B5BAFABA0C1591DD: power-cut laps with reload_next_keep_owed=1 and unl_bucket_resolve=1 (both default),
+# partition laps (reserve-ahead 32 default, reserves outstanding at the cut), then the reload_next_keep_owed=0 control.
+# On 9CAF637 (no keep_owed): 6 power-cut laps had 1 survivor shutdown from a reverting refresh, 3 ESTALE.
+export GROUP=g2d
+export CONFIG=2/net/mesh/mpath
+export MXFS_CONFIG_LOCK_WAIT_S=600
+export MODE=powercut
+tests/resv_ahead_recovery_lap.sh pcb3 6
+export MODE=partition
+tests/resv_ahead_recovery_lap.sh ptb3 3
+export MODE=powercut
+export EXTRA_MODARGS=reload_next_keep_owed=0
+tests/resv_ahead_recovery_lap.sh pcctlowed 3

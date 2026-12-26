@@ -136,7 +136,7 @@ Each attachment has its own way of breaking the requirements above:
     clustering uses.
   - Powering a VM off removes that VM's registration from the array: ESXi
     unregisters the key within 3 s and does not restore it when the VM
-    powers on again (`tests/evidence/vsphere/probe-rdm-poweroff-key.txt`).
+    powers on again (`/mxfs/evidence/vsphere/probe-rdm-poweroff-key.txt`).
     The survivor's lease declares the death about 60 s later, finds the key
     already gone, and has nothing for PREEMPT AND ABORT to name. An absent
     registration does not retire the victim's accepted commands
@@ -144,7 +144,7 @@ Each attachment has its own way of breaking the requirements above:
     behind pvscsi cannot witness an LU reset reaching the array: its reset
     is forwarded as a LUN RESET, but it also returns success, in 5 ms, while
     the ESXi host cannot reach the array at all
-    (`tests/evidence/vsphere/probe-rdm-reset-witness.txt`). So after a hypervisor
+    (`/mxfs/evidence/vsphere/probe-rdm-reset-witness.txt`). So after a hypervisor
     power-off the dead node's slice could only be refused, never replayed.
     A reservation fence that the most common vSphere failure defeats does
     not make a node fenceable, so MeshXFS refuses `fence=scsipr` on any disk
@@ -367,7 +367,7 @@ the hypervisor fence for test VMs), and MeshXFS, the suite, fio and the death,
 fence and split tests run on `/dev/drbd0`. Because it has no pool LUN to share
 and no SCSI fence, it is verified by that rig and not by the suite's ordinary
 board columns: its results go to a board of their own
-(`tests/evidence/drbd_rig/`), and a release that claims `2/net/mesh/drbd` runs
+(`/mxfs/evidence/drbd_rig/`), and a release that claims `2/net/mesh/drbd` runs
 `scripts/drbd_rig.sh` on the build being released. (In the tooling the
 attachment carries a flag named `own_rig`, which selects that rig and its
 board.)

@@ -493,6 +493,124 @@ int mxfs_iunl_store_stale(struct xfs_mount *mp, uint64_t ino,
 EXPORT_SYMBOL(mxfs_iunl_store_stale);
 
 /*
+ * The store applied on a mount that is single-node now
+ * (D-SOLE-SURVIVOR-REAP-FOLLOWS-A-STALE-UNLINKED-POINTER-IFREE-EINVAL-SHUTS-DOWN).
+ *
+ * The store records every di_next_unlinked this node commits whatever the
+ * membership (xfs_iunlink_update_dinode), and the buffer paths put those values
+ * back onto the cluster images they install or send: the cold fill, the
+ * coherent reread, the readahead's first verify and the outgoing write.  Those
+ * four sites skipped the overlay whenever the mount was single-node, and the
+ * sole survivor of a peer's death or departure is single-node while it still
+ * drops and re-reads cluster buffers for the invalidations the peer left
+ * behind.  It kept recording and stopped applying: a cold fill installed the
+ * platter's older pointer, an iget took it into the in-core inode, the outgoing
+ * write destaged it (P-IUNLSTORE-FOSSILWR), every later graft was refused as
+ * live skew, and the reaper followed the pointer to a free inode and shut the
+ * node down.
+ *
+ * A mount that has had a peer applies the store as a multi-node one does
+ * (iunl_overlay_sole, 1); 0 restores the skip and counts each image it left
+ * without values the store holds (P-IUNLSTORE-SOLE-SKIP).  A mount that never
+ * had a peer keeps its fast path either way.
+ */
+int mxfs_iunl_overlay_sole = 1;
+module_param_named(iunl_overlay_sole, mxfs_iunl_overlay_sole, int, 0644);
+MODULE_PARM_DESC(iunl_overlay_sole,
+	"apply the iunlink store's committed next pointers to cluster images on a sole survivor, as on a multi-node mount (1); 0 = control: skip them as a never-multi mount does, and count what was skipped");
+static atomic64_t mxfs_iunl_sole_overlaid = ATOMIC64_INIT(0);
+static atomic64_t mxfs_iunl_sole_skipped = ATOMIC64_INIT(0);
+
+/*
+ * The slots mxfs_iunl_store_overlay would graft onto base/len, by the same
+ * match (the record's cluster range and offset, a dinode magic, the same
+ * incarnation, a different value) short of its live-skew test.  Reads only;
+ * the first such slot is returned for the probe.
+ */
+static int mxfs_iunl_store_would_overlay(struct xfs_mount *mp,
+		xfs_daddr_t daddr, int bblen, const void *base, unsigned int len,
+		uint64_t *inop, uint32_t *imgp, uint32_t *committedp)
+{
+	struct mxfs_iunl_rec *r;
+	int n = 0;
+
+	spin_lock(&mp->m_mxfs_iunl_lock);
+	list_for_each_entry(r, &mp->m_mxfs_iunl_list, l) {
+		const struct xfs_dinode *dip;
+
+		if (r->daddr < daddr || r->daddr >= daddr + bblen ||
+		    r->boffset + sizeof(struct xfs_dinode) > len)
+			continue;
+		dip = (const struct xfs_dinode *)((const char *)base + r->boffset);
+		if (be16_to_cpu(dip->di_magic) != MXFS_DINODE_MAGIC ||
+		    be32_to_cpu(dip->di_gen) != r->gen ||
+		    be32_to_cpu(dip->di_next_unlinked) == r->next_agino)
+			continue;
+		if (!n) {
+			*inop = r->ino;
+			*imgp = be32_to_cpu(dip->di_next_unlinked);
+			*committedp = r->next_agino;
+		}
+		n++;
+	}
+	spin_unlock(&mp->m_mxfs_iunl_lock);
+	return n;
+}
+
+/*
+ * The overlay for a buffer install or send site: on a multi-node mount always,
+ * on a sole survivor unless iunl_overlay_sole is 0, never on a mount that has
+ * not had a peer.  Returns the slots grafted.
+ */
+int mxfs_iunl_store_overlay_at(struct xfs_mount *mp, xfs_daddr_t daddr,
+			       int bblen, void *base, unsigned int len,
+			       const char *site)
+{
+	struct mxfs_v5_dlm	*dlm = mp->m_mxfs_dlm;
+	int			hits;
+
+	if (!dlm)
+		return 0;
+	if (!mxfs_v5_dlm_is_single_node(dlm))
+		return mxfs_iunl_store_overlay(mp, daddr, bblen, base, len);
+	if (!mp->m_mxfs_iunl_count || !mxfs_v5_dlm_sole_survivor(dlm))
+		return 0;
+	if (!READ_ONCE(mxfs_iunl_overlay_sole)) {
+		uint64_t	ino = 0;
+		uint32_t	img = 0, committed = 0;
+		int		n;
+
+		n = mxfs_iunl_store_would_overlay(mp, daddr, bblen, base, len,
+						  &ino, &img, &committed);
+		if (n) {
+			static atomic_t	skip_n = ATOMIC_INIT(0);
+			long long	total;
+
+			total = atomic64_inc_return(&mxfs_iunl_sole_skipped);
+			if (atomic_inc_return(&skip_n) <= 256)
+				mxfs_probe("mxfs: P-IUNLSTORE-SOLE-SKIP site=%s daddr=%lld slots=%d ino=%llu img_next=0x%x committed=0x%x total=%lld comm=%s -- control (iunl_overlay_sole=0): a sole survivor's cluster image lacks next pointers this node committed, and the overlay is skipped\n",
+					site, (long long)daddr, n,
+					(unsigned long long)ino, img, committed,
+					total, current->comm);
+		}
+		return 0;
+	}
+	hits = mxfs_iunl_store_overlay(mp, daddr, bblen, base, len);
+	if (hits) {
+		static atomic_t	ov_n = ATOMIC_INIT(0);
+		long long	total;
+
+		total = atomic64_inc_return(&mxfs_iunl_sole_overlaid);
+		if (atomic_inc_return(&ov_n) <= 256)
+			mxfs_probe("mxfs: P-IUNLSTORE-SOLE-OVERLAY site=%s daddr=%lld hits=%d total=%lld comm=%s -- a sole survivor's cluster image took the next pointers this node committed\n",
+				site, (long long)daddr, hits, total,
+				current->comm);
+	}
+	return hits;
+}
+EXPORT_SYMBOL(mxfs_iunl_store_overlay_at);
+
+/*
  * Whether this node holds a record for this incarnation of @ino at all, homed
  * or not: a next pointer it committed itself, which is why its buffer may
  * legitimately differ from the platter.
@@ -535,6 +653,38 @@ static bool mxfs_iunl_store_owed(struct xfs_mount *mp, struct xfs_inode *ip,
 	}
 	spin_unlock(&mp->m_mxfs_iunl_lock);
 	return owed;
+}
+
+/*
+ * For the reload's next-pointer refresh (mxfs_reload_kept_next): whether this
+ * node holds a live record for @ip's incarnation whose committed next pointer
+ * is not @disk_next, the value the reload is about to import.  Not "owed"
+ * (no covering write): a write can complete without carrying the committed
+ * value (P-IUNLSTORE-FOSSILWR, "record kept"), and its stamp made a kept
+ * reload import the platter's older next anyway (lap pcb3/2, ino 16829935).
+ * A record survives only while the platter has not taken its value; the lock
+ * cannot leave this node before it lands (mxfs_iunl_store_land), so a peer
+ * cannot have written a newer one.
+ */
+bool mxfs_iunl_store_ahead_of(struct xfs_mount *mp, struct xfs_inode *ip,
+			      uint32_t disk_next, uint32_t *committedp)
+{
+	struct mxfs_iunl_rec *r;
+	bool ahead = false;
+
+	if (!mp->m_mxfs_iunl_count)
+		return false;
+	spin_lock(&mp->m_mxfs_iunl_lock);
+	list_for_each_entry(r, &mp->m_mxfs_iunl_list, l) {
+		if (r->ino != ip->i_ino)
+			continue;
+		ahead = r->gen == VFS_I(ip)->i_generation &&
+			r->next_agino != disk_next;
+		*committedp = r->next_agino;
+		break;
+	}
+	spin_unlock(&mp->m_mxfs_iunl_lock);
+	return ahead;
 }
 
 /*
@@ -591,6 +741,19 @@ int mxfs_iunl_store_land(struct xfs_mount *mp, struct xfs_inode *ip,
 	return error ? error : -EIO;
 }
 EXPORT_SYMBOL(mxfs_iunl_store_land);
+
+/*
+ * Whether mxfs_iunl_store_land would have a next pointer to carry home for
+ * @ip: the reclaim batch (dl_reclaim_page_batch) commits its staged releases
+ * before the landing's log force and synchronous write.
+ */
+bool mxfs_iunl_store_owed_at_release(struct xfs_mount *mp, struct xfs_inode *ip)
+{
+	uint32_t committed = NULLAGINO;
+
+	return !xfs_iflags_test(ip, MXFS_IF_FREE_COMMITTED) &&
+	       mxfs_iunl_store_owed(mp, ip, &committed);
+}
 
 /*
  * (D-0524) fault injection: widen the post-commit window of
@@ -947,6 +1110,55 @@ void mxfs_pubob_free_pending(struct xfs_mount *mp, struct xfs_inode *ip,
 EXPORT_SYMBOL(mxfs_pubob_free_pending);
 
 /*
+ * (D-2TCP-SURVIVOR-SHUTS-DOWN-AT-AG-RELEASE-ON-AN-IFREE-PENDING-22S-AT-PEER-
+ * REJOIN) mxfs_pubob_free_pending decides at the START of an ifree whether to
+ * record FREE_PENDING (multi-node membership), and the commit and the abort
+ * decided again at their END from the membership then.  A peer's clean
+ * departure between the two left the entry FREE_PENDING forever: recorded
+ * multi-node, the commit skipped single-node.  It was harmless while the node
+ * stayed alone and fatal at the first AG release after any peer joined: the
+ * release gate found FREE_PENDING on a later life's live shell, deferred 8 x 2 s
+ * and shut the filesystem down (lapq_sol3 lap 24: the ifree of ino 521632
+ * began at 8373.7158, the membership dropped to one at 8373.7222, the ifree
+ * finished at 8373.7240, the gate refused at 8430.21 after the rejoin).
+ * freeob_resolve_pending=1 (the default): an ifree whose start recorded
+ * FREE_PENDING (i_mxfs_freeob == 1) resolves it at its commit or abort
+ * (every one of xfs_inactive_ifree's: the commit, the failed commit, and the
+ * clean cancels at out_unlock_ag) whatever the membership is by then; 0 = the
+ * commit and abort run only under multi-node membership at that moment, as
+ * before (the same-build control).  Measured (lapq_sol4, a departure forced
+ * inside each ifree's commit window by freeob_commit_delay_ms): 0 shut the
+ * survivor down at the rejoin in 3 of 3 laps, 1 was clean in 3 of 3.
+ */
+static int mxfs_freeob_resolve_pending = 1;
+module_param_named(freeob_resolve_pending, mxfs_freeob_resolve_pending, int, 0644);
+MODULE_PARM_DESC(freeob_resolve_pending,
+	"an ifree whose start recorded FREE_PENDING resolves it at its commit/abort even if the node is alone by then: 1=on (default), 0=only under multi-node membership at that moment (the control)");
+static atomic_t mxfs_freeob_resolved_alone_n = ATOMIC_INIT(0);
+module_param_named(freeob_resolved_alone_n, mxfs_freeob_resolved_alone_n.counter, int, 0644);
+MODULE_PARM_DESC(freeob_resolved_alone_n,
+	"FREE_PENDING entries an ifree's commit or abort resolved after the node became alone (freeob_resolve_pending=1): counted where the entry actually changed, once per ifree");
+
+/* does the node, alone now, still owe this ifree's own FREE_PENDING? */
+static bool
+mxfs_pubob_alone_owes(struct xfs_inode *ip)
+{
+	return READ_ONCE(mxfs_freeob_resolve_pending) &&
+	       READ_ONCE(ip->i_mxfs_freeob) == 1;
+}
+
+bool mxfs_pubob_free_owed(struct xfs_mount *mp, struct xfs_inode *ip)
+{
+	if (!mp->m_mxfs_dlm)
+		return false;
+	if (!mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm))
+		return true;
+	/* alone now: only a FREE_PENDING this ifree recorded under a peer */
+	return mxfs_pubob_alone_owes(ip);
+}
+EXPORT_SYMBOL(mxfs_pubob_free_owed);
+
+/*
  * The ifree COMMITTED: the obligation owes mode=0 at @gen, under @epoch.
  * (D-0524, ruling S0-4): a successful ifree may NEVER end without a
  * FREE entry, whatever the entry's state was found to be — FREE_PENDING and
@@ -964,9 +1176,17 @@ void mxfs_pubob_free_commit(struct xfs_mount *mp, struct xfs_inode *ip,
 	uint8_t okind = 0;
 	uint64_t pend_ep = 0;
 	bool created = false, skew = false, anomaly = false;
+	bool alone;
 
-	if (!mp->m_mxfs_dlm || mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm))
+	/* alone now: only a FREE_PENDING this ifree recorded under a peer is
+	 * resolved (freeob_resolve_pending) */
+	if (!mp->m_mxfs_dlm)
 		return;
+	alone = mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm);
+	if (alone && !mxfs_pubob_alone_owes(ip))
+		return;
+	if (alone)
+		atomic_inc(&mxfs_freeob_resolved_alone_n);
 	n = kzalloc(sizeof(*n), GFP_NOFS | __GFP_NOFAIL);
 	spin_lock(&mp->m_mxfs_pubob_lock);
 	ob = mxfs_pubob_find_locked(mp, ip->i_ino);
@@ -1049,8 +1269,14 @@ void mxfs_pubob_free_abort(struct xfs_mount *mp, struct xfs_inode *ip)
 	struct mxfs_pubob *ob;
 	bool dropped = false;
 	uint8_t restored = MXFS_PUBOB_PRED_NONE;
+	bool alone;
 
-	if (!mp->m_mxfs_dlm || mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm))
+	/* as mxfs_pubob_free_commit: alone now, only this ifree's own
+	 * FREE_PENDING (freeob_resolve_pending) */
+	if (!mp->m_mxfs_dlm)
+		return;
+	alone = mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm);
+	if (alone && !mxfs_pubob_alone_owes(ip))
 		return;
 	spin_lock(&mp->m_mxfs_pubob_lock);
 	ob = mxfs_pubob_find_locked(mp, ip->i_ino);
@@ -1065,6 +1291,8 @@ void mxfs_pubob_free_abort(struct xfs_mount *mp, struct xfs_inode *ip)
 		return;
 	}
 	restored = ob->pred;
+	if (alone)	/* the entry changes here; a second abort finds it restored */
+		atomic_inc(&mxfs_freeob_resolved_alone_n);
 	WRITE_ONCE(ip->i_mxfs_freeob, 0);
 	ob->pending_epoch = 0;
 	ob->inflight = MXFS_PUBOB_INFLIGHT_NONE;
@@ -1181,6 +1409,13 @@ EXPORT_SYMBOL(mxfs_pubob_flush_abort);
  *     obligation or already be live.  Drop, loud.
  * The per-inode fields of the previous life are reset here as well
  * (i_mxfs_freeob is not an iflag and survives the recycle otherwise).
+ *
+ * A create never reaches here for a number that still holds a FREE,
+ * FREE_PENDING or CHAIN_LIVE entry while the allocator validates its pick
+ * (mxfs_dialloc_validate_candidate refuses it, P946-VALIDATE-PUBPEND), and the
+ * validator runs on every mount that has had a peer (sole_survivor_multi).  So
+ * the single-node return below cannot leave a store entry actionable against a
+ * new life on the default build.
  */
 void mxfs_pubob_recycle(struct xfs_mount *mp, struct xfs_inode *ip,
 			bool deadshell)
@@ -1195,8 +1430,9 @@ void mxfs_pubob_recycle(struct xfs_mount *mp, struct xfs_inode *ip,
 	WRITE_ONCE(ip->i_mxfs_freeob, 0);
 	WRITE_ONCE(ip->i_mxfs_freeob_strikes, 0);
 	mxfs_freepub_claim_clear(ip, "recycle");
-	if (!mp->m_mxfs_dlm || mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm) ||
-	    !mp->m_mxfs_pubob_count)
+	if (!mp->m_mxfs_dlm || !mp->m_mxfs_pubob_count)
+		return;
+	if (mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm))
 		return;
 	epoch = mxfs_ag_grant_epoch_of(mp, ip->i_ino);
 	spin_lock(&mp->m_mxfs_pubob_lock);

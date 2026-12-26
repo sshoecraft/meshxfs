@@ -57,6 +57,57 @@ module_param_named(dbg_barrier_open_hold_ms, mxfs_dbg_barrier_open_hold_ms,
 MODULE_PARM_DESC(dbg_barrier_open_hold_ms,
 	"TEST: one-shot: when the mount barrier completes, note a synthetic OPEN obligation case for slot 62 and hold the mount this many ms inside xfs_mountfs, then take it back; self-clears");
 
+/*
+ * TEST ONLY, one-shot, self-clears: a mount whose barrier handed OPEN
+ * obligation cases waits after settling them, before its own log recovery,
+ * until a freeze install lands or this many ms pass.  The disklock monitor
+ * installs a handed case's freeze asynchronously (measured 304 ms and 5.18 s
+ * after the settle), so the hold makes that install land ahead of
+ * xfs_log_mount_finish every time instead of racing it
+ * (D-HANDED-OPEN-CASE-FREEZE-STALLS-THE-OWNERS-OWN-LOG-RECOVERY-IN-THE-FROZEN-AG).
+ * 0 = off (default).
+ */
+static int mxfs_dbg_settle_hold_ms;
+module_param_named(dbg_settle_hold_ms, mxfs_dbg_settle_hold_ms, int, 0644);
+MODULE_PARM_DESC(dbg_settle_hold_ms,
+	"TEST: one-shot hold (ms) after a mount settles the obligation cases its barrier handed, before its own log recovery; self-clears");
+
+/*
+ * A mount whose authority closed inside the barrier -- fenced while it joined,
+ * its key gone -- can never be admitted, and nothing else ends its wait: the
+ * barrier runs inside xfs_mountfs, before the fence notification that shuts a
+ * mount down is installed.  A fenced joiner waited out its 72 s ghost extension
+ * (D-FENCED-JOINER-MOUNT-WAITS-OUT-72S-RECOVERY-BARRIER-AFTER-AUTHORITY-CLOSED),
+ * and on a clean cut the same mount would be admitted with every write
+ * refused.  Each round now asks the authority, before the clean-cut test, and
+ * fails the mount -EIO once it is closed.  0 = as before: the same-build
+ * control.
+ */
+static int mxfs_barrier_auth_abort = 1;
+module_param_named(barrier_auth_abort, mxfs_barrier_auth_abort, int, 0644);
+MODULE_PARM_DESC(barrier_auth_abort,
+	"the mount barrier fails a mount whose authority has closed (1, default); 0 = wait out the bound (test control)");
+
+/*
+ * The barrier's opening terminal-guard sweep classifies all 64 heartbeat slots,
+ * one sector read each, one after another.  Under the host write storm on the
+ * 2-node TCP rig (lapq_vf2 vf2_s1, D-2TCP-REMOUNT-ROOT-INODE-EIO-AT-25S-DEADLINE)
+ * a remount spent ~10 s silent between its log-tail adoption and its admission
+ * hold, the window this sweep runs in, at ~0.15 s a read.  1 = the sweep reads
+ * the whole heartbeat table in one command (mxfs_v5_dlm_recovery_read_outcomes)
+ * and classifies every slot from its copy with the same verdict function; a
+ * failed table read falls back to the per-slot reads.  The later sweeps (the
+ * rounds and the poll, over the pending slots only) are unchanged.  0 = one read
+ * a slot, as before (the same-build control).  Default 1 since lapq_mnt3: with
+ * this and the four other mount-path read cuts on, storm remounts took 7.8-17.8 s
+ * against 45.3-90.9 s for the control on the same build (sweep 56-72 ms against
+ * 11.9-12.9 s).  P-BARRIER-TERMSWEEP names the sweep's wall in both settings.
+ */
+static int mxfs_barrier_term_table_read = 1;
+module_param_named(barrier_term_table_read, mxfs_barrier_term_table_read, int, 0644);
+MODULE_PARM_DESC(barrier_term_table_read,
+	"the mount barrier's opening terminal-guard sweep reads the heartbeat table in one command (1, default); 0 = one read a slot (the control)");
+
 static int mxfs_dbg_barrier_refuse_after_claim;
 module_param_named(dbg_barrier_refuse_after_claim,
 		   mxfs_dbg_barrier_refuse_after_claim, int, 0644);
@@ -90,16 +141,22 @@ MODULE_PARM_DESC(dbg_barrier_refuse_after_claim,
  *          common abort, which hands un-replayed late deaths back to the
  *          mphase record.  (The old -EIO return skipped both.)
  */
+/* with have_read, the slot is classified from the orc and ocp that one table
+ * read returned for it instead of being read again (barrier_term_table_read) */
 static int
-mxfs_barrier_classify_slot(
-	struct xfs_mount	*mp,
-	unsigned int		slot,
-	bool			*fswide)
+mxfs_barrier_classify_slot_from(
+	struct xfs_mount		*mp,
+	unsigned int			slot,
+	bool				have_read,
+	int				orc,
+	const struct mxfs_recov_outcome	*ocp,
+	bool				*fswide)
 {
 	int			crc;
 
 	*fswide = false;
-	crc = mxfs_freplay_classify_terminal(mp, slot);
+	crc = have_read ? mxfs_freplay_classify_terminal_from(mp, slot, orc, ocp) :
+			  mxfs_freplay_classify_terminal(mp, slot);
 	if (crc <= 0)
 		return crc;
 	spin_lock(&mp->m_mxfs_quar_lock);
@@ -113,6 +170,15 @@ mxfs_barrier_classify_slot(
 			"victim's slice targets, clear the outcome record, "
 			"and remount", slot);
 	return 1;
+}
+
+static int
+mxfs_barrier_classify_slot(
+	struct xfs_mount	*mp,
+	unsigned int		slot,
+	bool			*fswide)
+{
+	return mxfs_barrier_classify_slot_from(mp, slot, false, 0, NULL, fswide);
 }
 
 /*
@@ -163,12 +229,14 @@ mxfs_mount_barrier_run(
 	uint64_t		quarblocked = 0;
 	uint64_t		published = 0;
 	uint64_t		residue = 0;
+	uint64_t		opened = 0;	/* OPEN cases handed to the worker */
 	unsigned int		slot;
 	unsigned int		waited_ms = 0;
 	unsigned int		wait_bound = MXFS_BARRIER_ADMISSION_WAIT_MS;
 	unsigned int		deadwin = 0;
 	int			undecl = 0;
 	bool			extend_logged = false;
+	bool			admit_held = false;	/* see the loop's entry */
 	/*
 	 * D-0980: the admission wait is bounded by ELAPSED time on the
 	 * monotonic clock, never by a count of its own poll sleeps.  The
@@ -259,13 +327,49 @@ mxfs_mount_barrier_run(
 	 * the cut members get: it imports the verdict, latches the slot, and
 	 * fails closed on anything it cannot validate.
 	 */
-	for (slot = 0; slot < 64; slot++) {
-		crc = mxfs_barrier_classify_slot(mp, slot, &fswide);
-		if (crc > 0) {
-			terminal |= (1ULL << slot);
-			if (fswide)
-				goto abort_fswide;
+	{
+		/* barrier_term_table_read: one table read, every slot judged
+		 * from its copy; NULL = one read a slot (the control, or the
+		 * table read failed) */
+		struct mxfs_recov_outcome *ocs = NULL;
+		int		*orcs = NULL;
+		int		table_on = READ_ONCE(mxfs_barrier_term_table_read);
+		int		table_rc = -EOPNOTSUPP;
+		unsigned long	t_sweep = jiffies;
+
+		if (table_on) {
+			ocs = kcalloc(64, sizeof(*ocs), GFP_NOFS);
+			orcs = kcalloc(64, sizeof(*orcs), GFP_NOFS);
+			table_rc = (ocs && orcs) ?
+				mxfs_v5_dlm_recovery_read_outcomes(mp->m_mxfs_dlm,
+								   orcs, ocs) :
+				-ENOMEM;
+			if (table_rc) {
+				kfree(ocs);
+				kfree(orcs);
+				ocs = NULL;
+				orcs = NULL;
+			}
 		}
+		for (slot = 0; slot < 64; slot++) {
+			crc = mxfs_barrier_classify_slot_from(mp, slot, ocs != NULL,
+						ocs ? orcs[slot] : 0,
+						ocs ? &ocs[slot] : NULL, &fswide);
+			if (crc > 0) {
+				terminal |= (1ULL << slot);
+				if (fswide) {
+					kfree(ocs);
+					kfree(orcs);
+					goto abort_fswide;
+				}
+			}
+		}
+		kfree(ocs);
+		kfree(orcs);
+		mxfs_xfs_probe(mp,
+			"MXFS mount barrier: P-BARRIER-TERMSWEEP table=%d table_rc=%d ms=%u terminal=0x%llx -- the opening terminal-guard sweep of the 64 heartbeat slots (barrier_term_table_read: 1 = one table read, 0 = one read a slot)",
+			table_on, table_rc, jiffies_to_msecs(jiffies - t_sweep),
+			(unsigned long long)terminal);
 	}
 
 	/*
@@ -420,6 +524,21 @@ replay_rounds:
 	}
 	t_loop = jiffies;
 	deadline = t_loop + msecs_to_jiffies(wait_bound);
+	/*
+	 * The admission hold (dlm/disklock.h mxfs_disklock_obl_admit_held).
+	 * Nothing on this mount has allocated and nothing can until it is
+	 * admitted: its own log's images are replayed but its intents and
+	 * unlinked lists are recovered only in xfs_log_mount_finish, after this
+	 * barrier, and a re-run comes from the root lookup with nothing dirty and
+	 * nothing held (inodegc and blockgc have started, with no inode in core).
+	 * Its obligation consumer is registered only after xfs_mountfs, so
+	 * without the hold its monitor could never acknowledge a freeze scan, and
+	 * a custodian's freeze proof would wait on this mount while this mount
+	 * waits on the custodian's case below GRANTS_RELEASED.  While held, a
+	 * monitor pass that began and ended inside the hold acknowledges.
+	 */
+	mxfs_v5_dlm_obl_admit_held(mp->m_mxfs_dlm, true);
+	admit_held = true;
 	for (;;) {
 		/*
 		 * Shape A: drain the mount-phase death record at the TOP of
@@ -485,7 +604,7 @@ replay_rounds:
 
 		/*
 		 * 0.75.80 (measured s567 on 0.75.77,
-		 * tests/evidence/20260909T011714Z_ghost_s567): an EMPTY cut is
+		 * /mxfs/evidence/20260909T011714Z_ghost_s567): an EMPTY cut is
 		 * not a CLEAN cut while this node is still watching a frozen
 		 * foreign heartbeat record.
 		 *
@@ -520,8 +639,32 @@ replay_rounds:
 		 * the ghost extension below.
 		 */
 		undecl = mxfs_v5_dlm_deaths_undeclared(mp->m_mxfs_dlm, &deadwin);
-		if (!todo && !error && undecl <= 0)
+		/* a fenced mount is neither admitted on a clean cut nor kept
+		 * waiting on a dirty one (barrier_auth_abort) */
+		if (READ_ONCE(mxfs_barrier_auth_abort) &&
+		    mxfs_v5_dlm_authority_lost(mp->m_mxfs_dlm)) {
+			waited_ms = jiffies_to_msecs(jiffies - t_loop);
+			goto abort_auth_closed;
+		}
+		if (!todo && !error && undecl <= 0) {
+			/*
+			 * The hold ends BEFORE the sweep that admits: a monitor
+			 * pass credited inside it ended before this clear, so a
+			 * case whose freeze proof that credit served was durable
+			 * before the sweep the next pass makes, and that sweep
+			 * finds it pending and holds the cut again.
+			 */
+			if (admit_held) {
+				mxfs_v5_dlm_obl_admit_held(mp->m_mxfs_dlm, false);
+				admit_held = false;
+				continue;
+			}
 			break;		/* clean admission cut */
+		}
+		if (!admit_held) {
+			mxfs_v5_dlm_obl_admit_held(mp->m_mxfs_dlm, true);
+			admit_held = true;
+		}
 		if (xfs_is_shutdown(mp))
 			break;
 
@@ -613,6 +756,125 @@ replay_rounds:
 				todo &= ~terminal;
 				if (!todo)
 					continue;
+			}
+			/*
+			 * D-SHARED-MOUNT-REFUSING-A-REGISTERED-LEGACY-KEY-BLOCKS-
+			 * 31S-BEFORE-EBUSY: on the shared attachment, a legacy
+			 * slot whose PR key every settle has read REGISTERED for
+			 * shared_registered_refuse_ms holds this cut with an
+			 * answer no later poll can change (a shared mount neither
+			 * retires nor removes a key), so the mount is refused now,
+			 * as the bound would refuse it, instead of 30 s later.
+			 */
+			{
+				uint32_t	rf_slot = 0;
+				uint64_t	rf_key = 0, rf_ms = 0;
+
+				if (mxfs_v5_dlm_mount_shared_refused(mp->m_mxfs_dlm,
+						&rf_slot, &rf_key, &rf_ms)) {
+					mxfs_barrier_clock(mp, "refused", t_entry,
+							   t_loop, wait_bound, round,
+							   last_round_ms);
+					if (drained & ~replayed & ~terminal)
+						mxfs_v5_dlm_mount_defer_late_deaths(
+							mp->m_mxfs_dlm,
+							drained & ~replayed &
+							~terminal);
+					xfs_alert(mp,
+						"MXFS mount ABORTED: "
+						"P-ADMIT-SHARED-KEY-REGISTERED "
+						"slot=%u key=0x%llx registered_ms=%llu "
+						"waited_ms=%u -- a scsipr incarnation's "
+						"clean release on this volume still has "
+						"its PR key registered on the device, and "
+						"a shared-attachment mount can neither "
+						"retire it nor outwait it; clear the "
+						"device's registrations (with no mount "
+						"using them) and mount again",
+						rf_slot, (unsigned long long)rf_key,
+						(unsigned long long)rf_ms, waited_ms);
+					return -EBUSY;
+				}
+			}
+			/*
+			 * D-UNPROVEN-TARGET-VICTIMS-REMOUNT-WAITS-74S-ON-A-FINAL-
+			 * REFUSAL-THEN-EBUSY: a slot whose recovery its prover refused
+			 * for good (its fence excluded the victim but cannot certify
+			 * it, and nothing re-drives it), with the prover still
+			 * standing, holds this cut with an answer no later poll can
+			 * change.  The mount is refused now, as the bound would
+			 * refuse it, instead of 72 s later (lapq_lfr4: EBUSY at
+			 * 73.8 s).  barrier_final_block_refuse_ms 0 is the wait.
+			 */
+			{
+				uint32_t	fb_slot = 0, fb_term = 0;
+				mxfs_node_id_t	fb_victim = 0, fb_prover = 0;
+				uint64_t	fb_ms = 0;
+				bool		fb_taken = false;
+
+				if (mxfs_v5_dlm_mount_final_block_refused(mp->m_mxfs_dlm,
+						&fb_slot, &fb_victim, &fb_prover,
+						&fb_term, &fb_taken, &fb_ms)) {
+					mxfs_barrier_clock(mp, "final-block", t_entry,
+							   t_loop, wait_bound, round,
+							   last_round_ms);
+					if (drained & ~replayed & ~terminal)
+						mxfs_v5_dlm_mount_defer_late_deaths(
+							mp->m_mxfs_dlm,
+							drained & ~replayed &
+							~terminal);
+					/*
+					 * D-BLOCKED-SLICE-RETURN-WAITS-TO-BOUND-VIA-A-
+					 * NON-PROVER-MEMBER-AT-3-NODES: the same refusal
+					 * for an attempt a standing survivor took over,
+					 * whose victim key this mount read absent
+					 * (barrier_final_block_taken_over).
+					 */
+					if (fb_taken)
+						xfs_alert(mp,
+							"MXFS mount ABORTED: "
+							"P-ADMIT-FINAL-BLOCK slot=%u victim=%u "
+							"prover=%u term=%u via=taken-over "
+							"blocked_ms=%llu waited_ms=%u -- this "
+							"slice's recovery is BLOCKED by a "
+							"survivor that still stands and took "
+							"its fencing attempt over: no fence "
+							"has proved that the victim's accepted "
+							"commands were retired, so the slice "
+							"may not be replayed, and the victim's "
+							"key is already gone from the target, "
+							"so the survivor's re-drives have no "
+							"command to issue and nothing can "
+							"certify the slice while this mount "
+							"waits.  Admitting this mount would let "
+							"it take locks over that unreplayed "
+							"slice, and waiting cannot change the "
+							"answer.  See docs/retirement-witness-"
+							"and-what-refusal-means.md",
+							fb_slot, fb_victim, fb_prover, fb_term,
+							(unsigned long long)fb_ms, waited_ms);
+					else
+						xfs_alert(mp,
+							"MXFS mount ABORTED: "
+							"P-ADMIT-FINAL-BLOCK slot=%u victim=%u "
+							"prover=%u term=%u via=command "
+							"blocked_ms=%llu waited_ms=%u -- this "
+							"slice's recovery is BLOCKED for good "
+							"by a survivor that still stands: its "
+							"fence excluded the victim but the "
+							"target did not state that the "
+							"victim's accepted commands were "
+							"retired, so the slice may not be "
+							"replayed and nothing re-drives it.  "
+							"Admitting this mount would let it take "
+							"locks over that unreplayed slice, and "
+							"waiting cannot change the answer.  See "
+							"docs/retirement-witness-and-what-"
+							"refusal-means.md",
+							fb_slot, fb_victim, fb_prover, fb_term,
+							(unsigned long long)fb_ms, waited_ms);
+					return -EBUSY;
+				}
 			}
 			/*
 			 * The ghost extension is applied at the top of the
@@ -1103,7 +1365,7 @@ barrier_slice_replayed:
 			nreplayed++;
 
 			/*
-			 * 0.75.73 (measured s561 on 0.75.72, tests/evidence/
+			 * 0.75.73 (measured s561 on 0.75.72, /mxfs/evidence/
 			 * 20260909T001304Z_ghost_s561): publish THIS slice now,
 			 * inside the cut, the way the live reap path does after
 			 * every foreign replay (mxfs_dlm_foreign_replay_work_fn
@@ -1146,6 +1408,7 @@ barrier_slice_replayed:
 						mp->m_mxfs_dlm, 1ULL << slot,
 						&pub, &opn);
 				published |= pub;
+				opened |= opn;
 				if (opn)
 					mxfs_barrier_note_open_cases(mp, opn,
 								     &published);
@@ -1261,6 +1524,7 @@ barrier_slice_replayed:
 							  replayed & ~published,
 							  &pub, &opn);
 		published |= pub;
+		opened |= opn;
 		if (opn)
 			mxfs_barrier_note_open_cases(mp, opn, &published);
 		if (error) {
@@ -1320,6 +1584,10 @@ barrier_slice_replayed:
 
 	mxfs_barrier_clock(mp, "admitted", t_entry, t_loop, wait_bound, round,
 			   last_round_ms);
+	/* the root lookup's deadline counts from here (mount_root_deadline_from_admit):
+	 * the wait above has its own bound, and what the mount does after it gets
+	 * the whole root-lookup budget */
+	mp->m_mxfs_barrier_admit_ns = ktime_get_ns();
 	xfs_notice(mp,
 		"MXFS mount recovery barrier complete%s: cohort=0x%llx "
 		"late=0x%llx replayed=%d published=0x%llx quarantined=0x%llx",
@@ -1369,6 +1637,58 @@ barrier_slice_replayed:
 			"P-BOOT-* lines", error);
 		return error;
 	}
+	/*
+	 * (D-HANDED-OPEN-CASE-FREEZE-STALLS-THE-OWNERS-OWN-LOG-RECOVERY-IN-THE-
+	 * FROZEN-AG): the OPEN cases handed to the post-mount worker are frozen
+	 * on this node, and xfs_log_mount_finish below runs this node's own
+	 * intent recovery and unlinked processing in the mount task, where a
+	 * frozen AG would hold it for the whole freeze budget: the engine that
+	 * lifts the freeze starts only after xfs_mountfs.  Settle them now --
+	 * after the finish, which is when a bootstrap owner may take grants --
+	 * unless a slice this barrier did not replay could still carry a prior
+	 * custodian's frees.
+	 */
+	if (opened) {
+		mxfs_barrier_settle_open_cases(mp, opened,
+			(drained & ~replayed & ~terminal) | todo);
+		if (unlikely(mxfs_dbg_settle_hold_ms > 0)) {
+			int		hold = mxfs_dbg_settle_hold_ms;
+			uint64_t	m0 = READ_ONCE(mp->m_mxfs_oblf_mask);
+			bool		f0 = READ_ONCE(mp->m_mxfs_oblf_fswide);
+			unsigned long	start = jiffies;
+			unsigned long	end = start + msecs_to_jiffies(hold);
+			bool		landed = false;
+
+			mxfs_dbg_settle_hold_ms = 0;	/* one shot */
+			xfs_alert(mp,
+	"MXFS: P-DBG-SETTLE-HOLD open=0x%llx ms=%d freeze_union=0x%llx/%d -- TEST: the mount waits after settling its handed cases, before its own log recovery, until an asynchronous install of a freeze lands or the hold runs out",
+				  (unsigned long long)opened, hold,
+				  (unsigned long long)m0, f0 ? 1 : 0);
+			/*
+			 * End on the install, not on a clock: the monitor's
+			 * install landed 304 ms after the settle on one lap and
+			 * 5.18 s after it on another (ksctlB, 108 ms after a
+			 * fixed 5 s hold ended), so a fixed hold makes the
+			 * control a race again.  A settle that marked its case
+			 * suppresses the install, and the hold then runs out.
+			 */
+			while (time_before(jiffies, end)) {
+				if ((READ_ONCE(mp->m_mxfs_oblf_mask) & ~m0) ||
+				    (READ_ONCE(mp->m_mxfs_oblf_fswide) && !f0)) {
+					landed = true;
+					break;
+				}
+				msleep(20);
+			}
+			xfs_alert(mp,
+	"MXFS: P-DBG-SETTLE-HOLD-END open=0x%llx freeze_union=0x%llx/%d landed=%d waited_ms=%u -- TEST: the mount goes on to its own log recovery",
+				  (unsigned long long)opened,
+				  (unsigned long long)READ_ONCE(mp->m_mxfs_oblf_mask),
+				  READ_ONCE(mp->m_mxfs_oblf_fswide) ? 1 : 0,
+				  landed ? 1 : 0,
+				  jiffies_to_msecs(jiffies - start));
+		}
+	}
 	return 0;
 
 abort_cancelled:
@@ -1396,6 +1716,23 @@ abort_cancelled:
 		"mount or a survivor",
 		waited_ms, (unsigned long long)todo);
 	return -EINTR;
+
+abort_auth_closed:
+	/* the cancellation's hand-back, for a mount that can no longer write */
+	if (drained & ~replayed & ~terminal)
+		mxfs_v5_dlm_mount_defer_late_deaths(mp->m_mxfs_dlm,
+						    drained & ~replayed &
+						    ~terminal);
+	mxfs_barrier_clock(mp, "auth-closed", t_entry, t_loop, wait_bound,
+			   round, last_round_ms);
+	xfs_alert(mp,
+		"MXFS mount ABORTED: P-BARRIER-AUTH-CLOSED this node's authority "
+		"over the shared LUN closed after %u ms of the admission wait "
+		"(slot mask 0x%llx still requires recovery, %d undeclared) -- it "
+		"was fenced and can never be admitted; the slices stay frozen and "
+		"pending for the next mount or a survivor",
+		waited_ms, (unsigned long long)todo, undecl);
+	return -EIO;
 
 abort_fswide:
 	/*
@@ -1432,6 +1769,9 @@ mxfs_dlm_mount_recovery_barrier(
 {
 	int			error = mxfs_mount_barrier_run(mp, false);
 
+	/* however the barrier ended, the mount is no longer held in it */
+	if (mp->m_mxfs_dlm)
+		mxfs_v5_dlm_obl_admit_held(mp->m_mxfs_dlm, false);
 	if (!error && unlikely(mxfs_dbg_barrier_admit_hold_ms > 0)) {
 		int	hold = mxfs_dbg_barrier_admit_hold_ms, slept = 0;
 
@@ -1524,6 +1864,8 @@ mxfs_dlm_mount_late_death_rebarrier(
 		"MXFS mount: P-MPHASE-REBARRIER lap=%d error=%d late=0x%llx -- the root lookup gave up on a grant held by a peer that died during this mount; running the recovery barrier again to replay it, then retrying the lookup",
 		*laps, error, (unsigned long long)mask);
 	rc = mxfs_mount_barrier_run(mp, true);
+	/* however the re-run ended, the mount is no longer held in it */
+	mxfs_v5_dlm_obl_admit_held(mp->m_mxfs_dlm, false);
 	if (rc) {
 		xfs_alert(mp,
 			"MXFS mount: P-MPHASE-REBARRIER-FAILED lap=%d rc=%d -- the late death could not be replayed; the mount is refused",

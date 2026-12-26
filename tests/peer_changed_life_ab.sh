@@ -113,7 +113,7 @@ read -r A B rest <<< "$(tools/mxfs_lab.sh group "$GROUP")"
 . tests/lib/runlock.sh
 vmhold_take "peer_changed_life_ab $LABEL" "$A" "$B" \
     || { echo "RESULT: ABORT label=$LABEL -- could not hold $A $B"; exit 2; }
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_peer_changed_life_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_peer_changed_life_$LABEL
 mkdir -p "$OUT"
 MARK="PEER-CHANGED-LIFE-$LABEL-$$"
 P=/sys/module/mxfs/parameters

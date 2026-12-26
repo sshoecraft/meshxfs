@@ -71,7 +71,7 @@ export MXFS_NODE_LIST=${MXFS_NODE_LIST:-test1,test2}
 export MXFS_CONFIG=${MXFS_CONFIG:-2/net/mesh/direct}
 A=${MXFS_NODE_LIST%%,*}          # the node under test; the peer just stays up
 MNT=/mnt/shared
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_lazyts_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_lazyts_$LABEL
 mkdir -p "$OUT"
 fails=0
 . "$(dirname "$0")/lib/rig.sh"

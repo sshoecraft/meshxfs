@@ -91,7 +91,7 @@ if [ "$STORM" = 1 ]; then
 fi
 . tests/lib/runlock.sh
 vmhold_take "caw_umount_storm $LABEL" "$A" "$B" || { echo "RESULT: ABORT label=$LABEL -- could not hold $A $B"; exit 2; }
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_caw_umount_storm_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_caw_umount_storm_$LABEL
 mkdir -p "$OUT"
 rs() { timeout "$1" "$SSH" "$2" "$3" < /dev/null 2>/dev/null | grep -av '^Warning\|^Unauthorized\|^If you'; }
 echo "=== caw_umount_storm label=$LABEL storm=$STORM $CONFIG $GROUP [$A $B] files=$FILES build=$(modinfo -F srcversion mxfs.ko) out=$OUT $(date -u +%FT%TZ) ==="

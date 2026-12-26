@@ -40,9 +40,14 @@
 #include <linux/mman.h>
 #include <linux/fadvise.h>
 #include <linux/mount.h>
+#if __has_include(<linux/filelock.h>)	/* split out of fs.h in 6.3 */
 #include <linux/filelock.h>
+#endif
+#include <linux/hashtable.h>
 
 #include "mxfs_ioq.h"	/* the DRBD write bound on direct writes */
+
+static void mxfs_open_estale_note(struct file *file, int rc, const char *site);
 
 static const struct vm_operations_struct xfs_file_vm_ops;
 
@@ -347,6 +352,189 @@ xfs_ilock_iocb_for_write(
 	return 0;
 }
 
+/*
+ * A READ ANSWERS FOR ITS BYTES WHEN THEY ARRIVE
+ * (D-WITHDRAWAL-DOES-NOT-WAIT-FOR-READS-ALREADY-PAST-THE-SHUTDOWN-CHECK).
+ *
+ * A read is admitted before it starts: the shutdown check, and the
+ * incarnation's authority through the cluster lock it takes.  Then it takes an
+ * extent mapping and submits a bio, or copies folios already cached, and
+ * nothing waits for it at the withdrawal.  Nothing could: a bio queued on a
+ * dead path, in the multipath queue or in an iSCSI session's recovery is
+ * served whenever it reaches the target, and a Write Exclusive reservation
+ * stops no read.  Served after the survivors recovered this node, it returns
+ * blocks they freed and wrote to another file.  So a read answers at the end
+ * as well: once its bytes are in the caller's buffer it asks
+ * mxfs_mount_read_trusted (the mount not shut down, and the clock before the
+ * earliest moment a peer may count this node dead), and on no it fails with
+ * EIO, its file position unmoved and, where this task can reach the caller's
+ * buffer, the bytes it copied zeroed.  What a read returns was then on the LUN
+ * before any survivor could have changed it.  Three places:
+ *   - every return of ->read_iter that carries bytes (xfs_file_read_iter);
+ *   - the completion of an asynchronous direct read, which comes after the
+ *     call returned (xfs_dio_read_recheck_end_io); its buffer cannot be
+ *     reached from there, so it is the EIO alone;
+ *   - splice, whose bytes would reach the pipe before any check: it reads
+ *     through ->read_iter into pages of its own (copy_splice_read) and gives
+ *     the pipe nothing on a refusal.
+ * 1 is the default: a read parked past its shutdown check through the
+ * survivor's recovery returned another file's bytes with 0 and failed with EIO
+ * with 1, twice each on one build.  0, the control, does none of it.
+ */
+int mxfs_withdraw_read_recheck = 1;
+module_param_named(withdraw_read_recheck, mxfs_withdraw_read_recheck, int, 0644);
+MODULE_PARM_DESC(withdraw_read_recheck,
+	"on a clustered mount a read whose bytes arrive after the mount shut down, or once its authority could have lapsed, fails with EIO instead of returning them (1 = on, the default; 0 = off)");
+static atomic_t mxfs_read_recheck_refused = ATOMIC_INIT(0);
+module_param_named(withdraw_read_recheck_refused,
+		   mxfs_read_recheck_refused.counter, int, 0444);
+MODULE_PARM_DESC(withdraw_read_recheck_refused,
+	"reads whose arrived bytes withdraw_read_recheck refused (EIO)");
+
+static void
+mxfs_read_recheck_note(
+	struct xfs_inode	*ip,
+	const char		*site,
+	ssize_t			bytes)
+{
+	atomic_inc(&mxfs_read_recheck_refused);
+	pr_warn_ratelimited(
+	    "mxfs: P-READ-RECHECK-REFUSED ino=%llu site=%s bytes=%zd shutdown=%d -- the read's bytes arrived after this node's reads stopped being current (shut down, or its authority could have lapsed); EIO instead of them\n",
+		(unsigned long long)ip->i_ino, site, bytes,
+		xfs_is_shutdown(ip->i_mount) ? 1 : 0);
+}
+
+/* a read into user memory, which reaches ->read_iter holding no lock */
+static bool
+mxfs_read_recheck_may_wait(
+	const struct iov_iter	*it)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
+	return user_backed_iter(it);
+#else
+	/* a backported ITER_UBUF reads as not user-backed here, and the read
+	 * answers without waiting: the refusal, never a wait under a lock */
+	return iter_is_iovec(it);
+#endif
+}
+
+/*
+ * withdraw_read_recheck at a return of ->read_iter.  @saved is the destination
+ * as the read received it, @pos0 the file position.  A queued asynchronous
+ * direct read answers in its completion; any other error stands, with the
+ * buffer zeroed when the mount's reads are no longer current, since a direct
+ * read's DMA may have landed in it (and an asynchronous one that completed
+ * before the call returned comes back here as its completion's EIO).
+ */
+static ssize_t
+mxfs_read_recheck(
+	struct kiocb		*iocb,
+	struct iov_iter		*saved,
+	loff_t			pos0,
+	ssize_t			ret)
+{
+	struct xfs_inode	*ip = XFS_I(file_inode(iocb->ki_filp));
+	size_t			n;
+	ssize_t			err = -EIO;
+	bool			nowait;
+
+	if (ret <= 0 && ret != -EIO)
+		return ret;
+	/*
+	 * Under dl_auth_deep_suspend an unclosed suspension is waited out, but
+	 * only by a read into user memory (read(2) and its kin, io_uring), which
+	 * comes here holding no lock.  A splice read reaches ->read_iter with a
+	 * kernel iterator (copy_splice_read's pages, or before 6.5 the pipe)
+	 * under pipe_lock (splice_file_to_pipe), and kernel_read's callers hold
+	 * their own locks (exec, cred_guard_mutex): a wait there would hold
+	 * every other user of the lock, uninterruptibly, for as long as the
+	 * stall lasts.  Those answer at once, as a read that may not sleep does.
+	 */
+	/*
+	 * Nor does a read that asked not to block (IOCB_NOWAIT: RWF_NOWAIT, and
+	 * io_uring's inline first attempt, issued under the ring's uring_lock).
+	 * While the suspension may still end in a readmission it answers
+	 * -EAGAIN, so io_uring retries from its worker, which holds no lock.
+	 */
+	nowait = (iocb->ki_flags & IOCB_NOWAIT) != 0;
+	if ((mxfs_read_recheck_may_wait(saved) && !nowait) ?
+	    mxfs_mount_read_trusted_wait(ip->i_mount, "read-recheck") :
+	    mxfs_mount_read_trusted(ip->i_mount))
+		return ret;
+	if (nowait && mxfs_mount_read_may_resume(ip->i_mount))
+		err = -EAGAIN;
+	n = ret > 0 ? (size_t)ret : iov_iter_count(saved);
+#ifdef MXFS_HAVE_FILEMAP_SPLICE_READ
+	/* From 6.5 no read is handed a pipe iterator (splice reads into pages
+	 * of its own), so a copy of the iterator the read came in with writes
+	 * over exactly what it was given.  Before, a splice's pipe discards
+	 * what it was given when the read fails. */
+	if (n)
+		iov_iter_zero(n, saved);
+#endif
+	iocb->ki_pos = pos0;
+	if (ret > 0)
+		mxfs_read_recheck_note(ip,
+			(iocb->ki_flags & IOCB_DIRECT) ? "dio" : "buffered", ret);
+	return err;
+}
+
+/*
+ * withdraw_read_recheck for a direct read whose completion comes after the
+ * call returned.  The completion may run in the bio's interrupt, so it asks the
+ * question that never sleeps, and it cannot reach the caller's buffer.  A
+ * synchronous read is answered by xfs_file_read_iter instead, which can.
+ */
+static int
+xfs_dio_read_recheck_end_io(
+	struct kiocb		*iocb,
+	ssize_t			size,
+	int			error,
+	unsigned		flags)
+{
+	struct xfs_inode	*ip = XFS_I(file_inode(iocb->ki_filp));
+
+	if (error || size <= 0 || is_sync_kiocb(iocb))
+		return error;
+	if (mxfs_mount_read_trusted(ip->i_mount))
+		return 0;
+	mxfs_read_recheck_note(ip, "dio-async", size);
+	return -EIO;
+}
+
+static const struct iomap_dio_ops xfs_dio_read_recheck_ops = {
+	.end_io		= xfs_dio_read_recheck_end_io,
+};
+
+/*
+ * THE SHARED-LUN BOUND, direct-read arm (lun_inflight_gate, pal/linux/drbd.c):
+ * on a shared LUN a direct read waits at the target behind the same queue as
+ * the heartbeat, so the mount's bound holds reads too.  Used only when the
+ * mount's bound takes reads (mxfs_pal_ioq_bounds_reads); otherwise the read
+ * goes to iomap's own submission as before.  Like the write arm, it submits
+ * with submit_bio, which is iomap's own path for a bio that carries no
+ * integrity payload or inline-encryption context, and XFS attaches neither.
+ */
+static void
+xfs_dio_read_bound_submit_io(
+	const struct iomap_iter	*iter,
+	struct bio		*bio,
+	loff_t			file_offset)
+{
+	mxfs_pal_ioq_submit(XFS_I(iter->inode)->i_mount->m_mxfs_ioq, bio,
+			    MXFS_IOQ_DATA);
+}
+
+static const struct iomap_dio_ops xfs_dio_read_bound_ops = {
+	.submit_io	= xfs_dio_read_bound_submit_io,
+};
+
+/* the same, answering for its bytes (withdraw_read_recheck) */
+static const struct iomap_dio_ops xfs_dio_read_bound_recheck_ops = {
+	.submit_io	= xfs_dio_read_bound_submit_io,
+	.end_io		= xfs_dio_read_recheck_end_io,
+};
+
 /* Bouncing a direct read for a stable-writes mapping needs the kernel's iomap
  * to bounce (IOMAP_DIO_BOUNCE) and iomap_dio_ops to name its ioend bio_set.
  * Where either is missing (6.8, RHEL 9, any kernel before iomap bounced) the
@@ -372,12 +560,27 @@ static const struct iomap_dio_ops xfs_dio_read_bounce_ops = {
 	.submit_io	= xfs_dio_read_bounce_submit_io,
 	.bio_set	= &iomap_ioend_bioset,
 };
+
+/* the same, answering for its bytes (withdraw_read_recheck) */
+static const struct iomap_dio_ops xfs_dio_read_bounce_recheck_ops = {
+	.submit_io	= xfs_dio_read_bounce_submit_io,
+	.bio_set	= &iomap_ioend_bioset,
+	.end_io		= xfs_dio_read_recheck_end_io,
+};
 #endif
 
+/* the read's IOLOCK flags: shared, with the write intent of this node's POSIX
+ * write lock when cplock_wr_ex is on (defined with the cluster POSIX locks) */
+unsigned int mxfs_read_iolock(struct inode *inode);
+
+/* iolock: the read's IOLOCK flags, decided once by xfs_file_read_iter before
+ * its coherency envelope, which asked the cluster lock in the mode they imply */
 STATIC ssize_t
 xfs_file_dio_read(
 	struct kiocb		*iocb,
-	struct iov_iter		*to)
+	struct iov_iter		*to,
+	bool			recheck,
+	unsigned int		iolock)
 {
 	struct xfs_inode	*ip = XFS_I(file_inode(iocb->ki_filp));
 	unsigned int		dio_flags = 0;
@@ -409,7 +612,7 @@ xfs_file_dio_read(
 
 	file_accessed(iocb->ki_filp);
 
-	ret = xfs_ilock_iocb_read(iocb, XFS_IOLOCK_SHARED);
+	ret = xfs_ilock_iocb_read(iocb, iolock);
 	if (ret)
 		return ret;
 	/* 0.89.0 (D-0977): re-check under the I/O lock — the acquire the lock
@@ -418,18 +621,26 @@ xfs_file_dio_read(
 	 * own verdict is returned (see xfs_file_read_iter). */
 	ret = mxfs_inode_incarn_estale(ip);
 	if (ret) {
-		xfs_iunlock(ip, XFS_IOLOCK_SHARED);
+		xfs_iunlock(ip, iolock);
+		mxfs_open_estale_note(iocb->ki_filp, ret, "dio-read");
 		return ret;
 	}
+	/* withdraw_read_recheck: an asynchronous read answers in its completion */
+	if (recheck)
+		dio_ops = &xfs_dio_read_recheck_ops;
+	if (mxfs_pal_ioq_bounds_reads(ip->i_mount->m_mxfs_ioq))
+		dio_ops = recheck ? &xfs_dio_read_bound_recheck_ops :
+				    &xfs_dio_read_bound_ops;
 #ifdef MXFS_DIO_READ_BOUNCE
 	if (mapping_stable_writes(iocb->ki_filp->f_mapping)) {
-		dio_ops = &xfs_dio_read_bounce_ops;
+		dio_ops = recheck ? &xfs_dio_read_bounce_recheck_ops :
+				    &xfs_dio_read_bounce_ops;
 		dio_flags |= IOMAP_DIO_BOUNCE;
 	}
 #endif
 	ret = mxfs_iomap_dio_rw(iocb, to, &xfs_read_iomap_ops, dio_ops, dio_flags,
 			NULL, 0);
-	xfs_iunlock(ip, XFS_IOLOCK_SHARED);
+	xfs_iunlock(ip, iolock);
 
 	return ret;
 }
@@ -457,17 +668,19 @@ xfs_file_dax_read(
 	return ret;
 }
 
+/* iolock: as xfs_file_dio_read's */
 STATIC ssize_t
 xfs_file_buffered_read(
 	struct kiocb		*iocb,
-	struct iov_iter		*to)
+	struct iov_iter		*to,
+	unsigned int		iolock)
 {
 	struct xfs_inode	*ip = XFS_I(file_inode(iocb->ki_filp));
 	ssize_t			ret;
 
 	trace_xfs_file_buffered_read(iocb, to);
 
-	ret = xfs_ilock_iocb_read(iocb, XFS_IOLOCK_SHARED);
+	ret = xfs_ilock_iocb_read(iocb, iolock);
 	if (ret)
 		return ret;
 	/* 0.89.0 (D-0977): see xfs_file_dio_read — the gate at entry ran
@@ -477,7 +690,8 @@ xfs_file_buffered_read(
 	 * gate's own verdict is returned (see xfs_file_read_iter). */
 	ret = mxfs_inode_incarn_estale(ip);
 	if (ret) {
-		xfs_iunlock(ip, XFS_IOLOCK_SHARED);
+		xfs_iunlock(ip, iolock);
+		mxfs_open_estale_note(iocb->ki_filp, ret, "buffered-read");
 		return ret;
 	}
 	/*
@@ -490,7 +704,7 @@ xfs_file_buffered_read(
 	 * stale grant-less-inode refresh MUST be EVENT-DRIVEN at the DLM layer.
 	 */
 	ret = generic_file_read_iter(iocb, to);
-	xfs_iunlock(ip, XFS_IOLOCK_SHARED);
+	xfs_iunlock(ip, iolock);
 
 	return ret;
 }
@@ -503,6 +717,12 @@ xfs_file_read_iter(
 	struct inode		*inode = file_inode(iocb->ki_filp);
 	struct xfs_mount	*mp = XFS_I(inode)->i_mount;
 	ssize_t			ret = 0;
+	/* withdraw_read_recheck, read once for the whole read */
+	bool			recheck = READ_ONCE(mxfs_withdraw_read_recheck) &&
+					  READ_ONCE(mp->m_mxfs_clustered);
+	struct iov_iter		saved;
+	loff_t			pos0;
+	unsigned int		iolock;
 
 	XFS_STATS_INC(mp, xs_read_calls);
 
@@ -520,8 +740,10 @@ xfs_file_read_iter(
 	 * through held descriptors, each an inode the dead node mastered
 	 * (P-RBLK-COVERS-DEAD-MASTER).  Every gate in this file does the same. */
 	ret = mxfs_inode_incarn_estale(XFS_I(inode));
-	if (ret)
+	if (ret) {
+		mxfs_open_estale_note(iocb->ki_filp, ret, "read-iter");
 		return ret;
+	}
 
 	/*
 	 * STICKY-PR coherency envelope (see coherency-sticky-pr-fix.md):
@@ -530,27 +752,122 @@ xfs_file_read_iter(
 	 * registered as a grant holder (so a future writer's EX BASTs us).  Sticky:
 	 * repeat reads hit the cached-PR fast path with no CAW.  No-op single-node /
 	 * non-regular.  Gating + the actual work live in the helper.
+	 *
+	 * The read's IOLOCK flags are decided here, once, before the envelope:
+	 * a read carrying this node's POSIX write intent (cplock_wr_ex) asks
+	 * EX in the envelope as its I/O lock does, so the hand-off that grants
+	 * the envelope also covers the I/O lock and the write that follows.
 	 */
+	iolock = IS_DAX(inode) ? XFS_IOLOCK_SHARED : mxfs_read_iolock(inode);
 	{
-		extern int mxfs_read_coherency_envelope(struct xfs_inode *);
+		extern int mxfs_read_coherency_envelope(struct xfs_inode *, uint8_t);
 		/* 0.84.2: the envelope's acquire was abandoned (unacknowledged
 		 * past the budget, or this task was killed) — fail the read. */
-		ret = mxfs_read_coherency_envelope(XFS_I(inode));
+		ret = mxfs_read_coherency_envelope(XFS_I(inode),
+				(iolock & XFS_IOLOCK_MXFS_WRINT) ?
+				MXFS_LOCK_EX : MXFS_LOCK_PR);
 		if (ret)
 			return ret;
 	}
 
+	/* r7_census class 1: a cached-install file whose first read starts at
+	 * or past its in-core size maps nothing, so xfs_read_iomap_begin never
+	 * sees it; follow it here, after the envelope's reload (count-only) */
+	if (unlikely(READ_ONCE(mxfs_r7_census)) &&
+	    unlikely(READ_ONCE(XFS_I(inode)->i_flags) & MXFS_IF_R7_CINST) &&
+	    iocb->ki_pos >= i_size_read(inode))
+		mxfs_r7_cinst_firstmap(XFS_I(inode), true);
+
+	/* the destination and position as the read found them, for a refusal
+	 * of what it returns (mxfs_read_recheck) */
+	saved = *to;
+	pos0 = iocb->ki_pos;
 	if (IS_DAX(inode))
 		ret = xfs_file_dax_read(iocb, to);
 	else if (iocb->ki_flags & IOCB_DIRECT)
-		ret = xfs_file_dio_read(iocb, to);
+		ret = xfs_file_dio_read(iocb, to, recheck, iolock);
 	else
-		ret = xfs_file_buffered_read(iocb, to);
+		ret = xfs_file_buffered_read(iocb, to, iolock);
+	if (recheck)
+		ret = mxfs_read_recheck(iocb, &saved, pos0, ret);
 
 	if (ret > 0)
 		XFS_STATS_ADD(mp, xs_read_bytes, ret);
 	return ret;
 }
+
+/*
+ * Which way each splice read went, so an A/B of the two can be read from what
+ * ran rather than from the switches: through the wrapper's own I/O lock
+ * (xfs_file_splice_read below; before 6.5 the generic read it calls takes the
+ * lock again), or through ->read_iter alone (withdraw_read_recheck on a
+ * clustered mount, or splice_read_iolock_once).  lapq_spl1's control arm never
+ * took the wrapper: withdraw_read_recheck, 1 by default on its build, sent
+ * every splice of its clustered mount through ->read_iter first.
+ */
+static atomic_t mxfs_splice_wrapper_lock_n = ATOMIC_INIT(0);
+module_param_named(splice_wrapper_lock_n, mxfs_splice_wrapper_lock_n.counter,
+		   int, 0444);
+MODULE_PARM_DESC(splice_wrapper_lock_n,
+	"splice reads that took the splice wrapper's own I/O lock (before 6.5 the generic read they call takes it again)");
+static atomic_t mxfs_splice_read_iter_n = ATOMIC_INIT(0);
+module_param_named(splice_read_iter_n, mxfs_splice_read_iter_n.counter, int,
+		   0444);
+MODULE_PARM_DESC(splice_read_iter_n,
+	"splice reads that went through ->read_iter alone (withdraw_read_recheck on a clustered mount, or splice_read_iolock_once)");
+
+/*
+ * withdraw_read_recheck's splice: read through ->read_iter into pages of the
+ * splice's own, so the read answers for its bytes before any reaches the pipe
+ * (see mxfs_withdraw_read_recheck).  ->read_iter takes the gates and the locks
+ * itself.
+ */
+static ssize_t
+mxfs_splice_read_through_read_iter(
+	struct file		*in,
+	loff_t			*ppos,
+	struct pipe_inode_info	*pipe,
+	size_t			len,
+	unsigned int		flags)
+{
+	atomic_inc(&mxfs_splice_read_iter_n);
+#ifdef MXFS_HAVE_FILEMAP_SPLICE_READ
+	/* copy_splice_read came in the 6.5 series that added
+	 * filemap_splice_read and retired the pipe iterator */
+	return copy_splice_read(in, ppos, pipe, len, flags);
+#else
+	/* before it, the generic splice read is itself a ->read_iter into the
+	 * pipe, and discards what it emitted when the read fails */
+	return generic_file_splice_read(in, ppos, pipe, len, flags);
+#endif
+}
+
+/*
+ * BEFORE 6.5 THE GENERIC SPLICE READ IS ITSELF A ->read_iter
+ * (D-PRE65-SPLICE-READ-TAKES-THE-IOLOCK-AGAIN-INSIDE-THE-GENERIC-READ-IT-CALLS).
+ * A kernel without filemap_splice_read (Debian 12's 6.1; RHEL 9 unless it
+ * carries the 6.5 splice series) gets generic_file_splice_read in its place
+ * (xfs/xfs_platform.h), which builds a pipe iterator and calls ->read_iter, and
+ * xfs_file_read_iter takes the gates, the coherency envelope and IOLOCK_SHARED
+ * itself.  Taking IOLOCK_SHARED below first makes that a second shared
+ * acquisition of the same i_rwsem by one task: a writer that queues between
+ * the two makes the second wait behind it (a reader that already holds the
+ * lock is not let past a queued writer) while the writer waits for the first,
+ * and both hang for good.  Upstream XFS on those kernels has no wrapper; its
+ * .splice_read is generic_file_splice_read, which takes the lock once, inside
+ * ->read_iter.  splice_read_iolock_once=1, the default, does the same here.
+ * Measured on Debian 12 (6.1.0-53, no filemap_splice_read; lapq_spl2,
+ * 2026-11-07, withdraw_read_recheck=0 so the wrapper's path was reached):
+ * at 0 every lap (4 of 4) hung a splicer and a writer within a minute, the
+ * splicers in xfs_ilock under two read frames; at 1 every lap (3 of 3) ran
+ * 120 s clean, 6.3-8.7 million splices through ->read_iter.  0 keeps the
+ * wrapper's own lock: the control, test only.  A kernel with
+ * filemap_splice_read never reads it.
+ */
+static int mxfs_splice_read_iolock_once = 1;
+module_param_named(splice_read_iolock_once, mxfs_splice_read_iolock_once, int, 0644);
+MODULE_PARM_DESC(splice_read_iolock_once,
+	"kernels before 6.5 only: splice reads through ->read_iter alone, taking the inode's I/O lock once as upstream XFS does there (1, the default), instead of also taking it in the splice wrapper (0, the control, test only); a kernel with filemap_splice_read ignores it");
 
 STATIC ssize_t
 xfs_file_splice_read(
@@ -564,6 +881,17 @@ xfs_file_splice_read(
 	struct xfs_inode	*ip = XFS_I(inode);
 	struct xfs_mount	*mp = ip->i_mount;
 	ssize_t			ret = 0;
+
+	/* withdraw_read_recheck: ->read_iter counts the call */
+	if (READ_ONCE(mxfs_withdraw_read_recheck) && READ_ONCE(mp->m_mxfs_clustered))
+		return mxfs_splice_read_through_read_iter(in, ppos, pipe, len,
+							  flags);
+#ifndef MXFS_HAVE_FILEMAP_SPLICE_READ
+	/* the generic splice read takes the gates and the I/O lock itself */
+	if (READ_ONCE(mxfs_splice_read_iolock_once))
+		return mxfs_splice_read_through_read_iter(in, ppos, pipe, len,
+							  flags);
+#endif
 
 	XFS_STATS_INC(mp, xs_read_calls);
 
@@ -588,6 +916,7 @@ xfs_file_splice_read(
 	} else {
 		xfs_ilock(ip, XFS_IOLOCK_SHARED);
 	}
+	atomic_inc(&mxfs_splice_wrapper_lock_n);
 	/* 0.89.0 (D-0977): re-check under the lock (see xfs_file_dio_read) */
 	ret = mxfs_inode_incarn_estale(ip);
 	if (ret) {
@@ -968,6 +1297,10 @@ xfs_dio_write_submit_io(
 	struct bio		*bio,
 	loff_t			file_offset)
 {
+	/* a direct write that may still have a copy in flight on a failed
+	 * multipath path is not complete until that copy can no longer execute
+	 * (mp_abandoned_fence, pal/linux/kern.c) */
+	mxfs_pal_mp_wrap_bio(bio);
 	mxfs_pal_ioq_submit(XFS_I(iter->inode)->i_mount->m_mxfs_ioq, bio,
 			    MXFS_IOQ_DATA);
 }
@@ -2107,7 +2440,86 @@ static unsigned long long mxfs_dbg_incarn_poison_ino;
 module_param_named(dbg_incarn_poison_ino, mxfs_dbg_incarn_poison_ino,
 		   ullong, 0644);
 MODULE_PARM_DESC(dbg_incarn_poison_ino,
-	"DEBUG: poison this inode number as a dead incarnation at next open (self-clears)");
+	"DEBUG: poison this inode number as a dead incarnation at next open (self-clears); its committed changes are landed first under the EX held, and a shell that cannot be landed is refused, never poisoned");
+
+/*
+ * The injector holds the precondition every genuine poison site holds: a shell
+ * with no local provenance.  The platter names another incarnation only after a
+ * peer took the number, and this node's release to that peer passed the
+ * publication gate first, so its committed changes were home.  The genuine
+ * sites test exactly that (xfs_mxfs_reload.c: the fresh-source, freed-reuse and
+ * cross-incarnation arms poison only with no pin, no logged fields and nothing
+ * in the AIL; the one dirty arm, P-D512-DIRTY-MISMATCH, shuts the node down
+ * itself), and the retirement in xfs_lookup relies on it ("the poison site only
+ * fires with no local provenance").  Forced onto a file this node has just
+ * written, the poison discarded a committed change that never reached home,
+ * and the eviction tripwire (P237-EVICT-OBLIGATION) shut the node down, as it
+ * must: D-FORCED-POISON-OF-AN-EX-HELD-INODE-IN-THE-AIL-SHUTS-THE-FS-DOWN,
+ * every run of lapq_prc1/prc2 poisoned ili=0x4005 in_ail=1 dlm_mode=5.
+ *
+ * So the injector first does what that release would have done: under the EX
+ * this node holds it lands the shell's inode cluster with the evict-side
+ * last-chance publish, then poisons only when nothing is left (no pin, no
+ * logged fields, out of the AIL, pending == durable).  Otherwise it refuses
+ * and says why.  The knob is spent either way.  Dirty data pages are not
+ * landed: discarding a dead incarnation's dirty page is the revocation's job,
+ * and the d512 matrix asserts it.
+ */
+static bool
+mxfs_dbg_poison_provenance(
+	struct xfs_inode	*ip)
+{
+	struct xfs_inode_log_item *iip = ip->i_itemp;
+
+	return atomic_read(&ip->i_pincount) > 0 ||
+	       (iip && (iip->ili_fields ||
+			test_bit(XFS_LI_IN_AIL, &iip->ili_item.li_flags))) ||
+	       READ_ONCE(ip->i_mxfs_pub_pending_seq) !=
+			READ_ONCE(ip->i_mxfs_pub_durable_seq);
+}
+
+static void
+mxfs_dbg_incarn_poison_at_open(
+	struct xfs_inode	*ip)
+{
+	extern bool mxfs_inode_cluster_durable(struct xfs_inode *ip);
+	struct xfs_inode_log_item *iip = ip->i_itemp;
+	uint64_t	pend0 = READ_ONCE(ip->i_mxfs_pub_pending_seq);
+	uint64_t	dur0 = READ_ONCE(ip->i_mxfs_pub_durable_seq);
+	unsigned int	ili0 = iip ? iip->ili_fields : 0;
+	int		ail0 = (iip && test_bit(XFS_LI_IN_AIL,
+						&iip->ili_item.li_flags)) ? 1 : 0;
+	int		pin0 = atomic_read(&ip->i_pincount);
+	unsigned int	mode = READ_ONCE(ip->i_dlm_mode);
+	bool		landed = false;
+
+	if (mxfs_dbg_poison_provenance(ip) && mode == MXFS_LOCK_EX &&
+	    !xfs_iflags_test(ip, XFS_ISTALE_CAW)) {
+		(void)mxfs_inode_cluster_durable(ip);
+		landed = true;
+	}
+	if (mxfs_dbg_poison_provenance(ip)) {
+		pr_warn("mxfs: P34H-DBG-POISON-REFUSED ino=%llu dlm_mode=%u landed=%d pend=%llu->%llu dur=%llu->%llu pin=%d->%d ili=0x%x->0x%x in_ail=%d->%d -- the shell keeps local provenance no genuine poison meets; not poisoned\n",
+			(unsigned long long)ip->i_ino, mode, landed ? 1 : 0,
+			(unsigned long long)pend0,
+			(unsigned long long)READ_ONCE(ip->i_mxfs_pub_pending_seq),
+			(unsigned long long)dur0,
+			(unsigned long long)READ_ONCE(ip->i_mxfs_pub_durable_seq),
+			pin0, atomic_read(&ip->i_pincount),
+			ili0, iip ? iip->ili_fields : 0,
+			ail0, (iip && test_bit(XFS_LI_IN_AIL,
+					       &iip->ili_item.li_flags)) ? 1 : 0);
+		return;
+	}
+	pr_warn("mxfs: P34H-DBG-POISON ino=%llu dlm_mode=%u landed=%d pend=%llu->%llu dur=%llu->%llu was_pin=%d was_ili=0x%x was_in_ail=%d -- debug-forced incarnation poison at open\n",
+		(unsigned long long)ip->i_ino, mode, landed ? 1 : 0,
+		(unsigned long long)pend0,
+		(unsigned long long)READ_ONCE(ip->i_mxfs_pub_pending_seq),
+		(unsigned long long)dur0,
+		(unsigned long long)READ_ONCE(ip->i_mxfs_pub_durable_seq),
+		pin0, ili0, ail0);
+	mxfs_incarn_poison(ip);
+}
 
 /*
  * D-512 race-injection legs (ruling verification matrix;
@@ -2149,6 +2561,47 @@ mxfs_dbg_incarn_racewin(
 	msleep(ms);
 }
 
+/*
+ * Every -ESTALE an open or a read returns, with the name it was opened by and
+ * how the last open of this inode was admitted (open_arm: 1 = on the cached
+ * grant with no ride, otherwise the admitting arm's source line; see
+ * mxfs_drevalidate_traced: with the LOOKUP_REVAL revalidation lines, one
+ * application-visible ESTALE reads as refusal, re-walk verdict, refusal).
+ */
+static void
+mxfs_open_estale_note(
+	struct file	*file,
+	int		rc,
+	const char	*site)
+{
+	static atomic_t		n = ATOMIC_INIT(0);
+	struct dentry		*de = file->f_path.dentry;
+	struct xfs_inode	*ip = XFS_I(file_inode(file));
+	extern void mxfs_estale_out_file(struct file *file, bool read);
+
+	if (rc != -ESTALE)
+		return;
+	/* counted exactly, first attempt or retry, before this line's cap */
+	mxfs_estale_out_file(file, strstr(site, "read") != NULL);
+	if (atomic_inc_return(&n) > 4000)
+		return;
+	/* rl / prev_rl: the last two reloads' image source, its generation,
+	 * their age and task (H-E5, see i_mxfs_rl_src) */
+	mxfs_probe("mxfs: P-OPEN-ESTALE site=%s ino=%llu mode=0%o gen=%u name=%.*s open_arm=%u pid=%d comm=%s rl=%s/%u/%lldms/%d prev_rl=%s/%u/%lldms/%d\n",
+		site, (unsigned long long)ip->i_ino, VFS_I(ip)->i_mode,
+		VFS_I(ip)->i_generation, de->d_name.len, de->d_name.name,
+		READ_ONCE(ip->i_mxfs_openprot_arm), current->pid,
+		current->comm,
+		mxfs_rl_src_name(READ_ONCE(ip->i_mxfs_rl_src)),
+		READ_ONCE(ip->i_mxfs_rl_gen),
+		mxfs_rl_age_ms(READ_ONCE(ip->i_mxfs_rl_ns)),
+		READ_ONCE(ip->i_mxfs_rl_pid),
+		mxfs_rl_src_name(READ_ONCE(ip->i_mxfs_rl_prev_src)),
+		READ_ONCE(ip->i_mxfs_rl_prev_gen),
+		mxfs_rl_age_ms(READ_ONCE(ip->i_mxfs_rl_prev_ns)),
+		READ_ONCE(ip->i_mxfs_rl_prev_pid));
+}
+
 STATIC int
 xfs_file_open(
 	struct inode	*inode,
@@ -2162,9 +2615,7 @@ xfs_file_open(
 	    XFS_M(inode->i_sb)->m_mxfs_dlm &&
 	    READ_ONCE(mxfs_dbg_incarn_poison_ino) == XFS_I(inode)->i_ino) {
 		WRITE_ONCE(mxfs_dbg_incarn_poison_ino, 0);
-		pr_warn("mxfs: P34H-DBG-POISON ino=%llu -- debug-forced incarnation poison at open\n",
-			(unsigned long long)XFS_I(inode)->i_ino);
-		mxfs_incarn_poison(XFS_I(inode));
+		mxfs_dbg_incarn_poison_at_open(XFS_I(inode));
 	}
 	/* TEST ONLY: see dbg_open_delay_ms (xfs_mxfs_dlm.c) */
 	{
@@ -2180,8 +2631,10 @@ xfs_file_open(
 	 * verdict is returned: its fail-fast and quarantine answers are -EIO,
 	 * and a re-walk would only meet the same refusal at the lookup. */
 	rc = mxfs_inode_incarn_estale(XFS_I(inode));
-	if (rc)
+	if (rc) {
+		mxfs_open_estale_note(file, rc, "incarn-gate");
 		return rc;
+	}
 	/*
 	 * NOTE: an open-time mxfs_dlm_reload_inode for peer-AG regular
 	 * files was TRIED here (build F3CA2903) to trigger the reused-inode
@@ -2241,8 +2694,11 @@ xfs_file_open(
 			/* usable (or refused) from here: no longer in flight */
 			smp_mb__before_atomic();
 			atomic_dec(&XFS_I(inode)->i_mxfs_open_inflight);
-			if (mxfs_prc)
+			if (mxfs_prc) {
+				mxfs_open_estale_note(file, mxfs_prc,
+						      "open-protect");
 				return mxfs_prc;
+			}
 		}
 		return mxfs_rc;
 	}
@@ -2748,8 +3204,712 @@ xfs_is_write_fault(
 	       (vmf->vma->vm_flags & VM_SHARED);
 }
 
+/*
+ * D-WITHDRAWN-NODE-SERVES-STALE-MMAP-PAGES: a shut-down MeshXFS mount has
+ * withdrawn, or is about to, and the survivors will fence it, replay its
+ * journal slice and grant its resources to others.  read() is refused from
+ * the shutdown on (xfs_file_read_iter), but a load through a resident mapping
+ * takes no fault and asks nothing, so a process holding a MAP_SHARED mapping
+ * went on reading the pages this node had cached while a survivor changed the
+ * file.  The withdrawal rulings require the node's reads, loads through
+ * resident mappings included, to end before the earliest moment survivors may
+ * recover it (docs/rulings/silent-peer-death-under-the-stall-limit.md item 2,
+ * docs/rulings/lock-network-partition-at-three-or-more-nodes.md condition 3).
+ * Two halves, both behind withdraw_read_stop (default 1 = on; 0 = the
+ * control, the behaviour before it, kept for an A/B):
+ *   - every fault and fault-around on a shut-down mount is refused (SIGBUS,
+ *     or nothing mapped), including a fault that found its folio before the
+ *     shutdown and returns after it: that folio is released, never mapped;
+ *   - the withdrawal zaps the page-table entries of every mapped regular file
+ *     (mxfs_withdraw_stop_mappings) before it stops the heartbeat whose
+ *     silence lets survivors recover this node, so the next load faults into
+ *     the refusal.  Copies a process already made of a private mapping are
+ *     its own data and stay (even_cows = 0).
+ */
+int mxfs_withdraw_read_stop = 1;
+module_param_named(withdraw_read_stop, mxfs_withdraw_read_stop, int, 0644);
+MODULE_PARM_DESC(withdraw_read_stop,
+	"on a shut-down mount refuse page faults and zap every file mapping before the withdrawal stops the heartbeat (default 1 = on, 0 = the control)");
+static atomic_t mxfs_withdraw_mmap_refused = ATOMIC_INIT(0);
+module_param_named(withdraw_mmap_refused, mxfs_withdraw_mmap_refused.counter,
+		   int, 0444);
+MODULE_PARM_DESC(withdraw_mmap_refused,
+	"faults and fault-arounds refused because the mount was shut down (withdraw_read_stop=1)");
+static atomic_t mxfs_withdraw_read_stop_runs = ATOMIC_INIT(0);
+module_param_named(withdraw_read_stop_runs, mxfs_withdraw_read_stop_runs.counter,
+		   int, 0444);
+MODULE_PARM_DESC(withdraw_read_stop_runs,
+	"withdrawals that ran the mapping read stop");
+static atomic_t mxfs_withdraw_read_stop_files = ATOMIC_INIT(0);
+module_param_named(withdraw_read_stop_files, mxfs_withdraw_read_stop_files.counter,
+		   int, 0444);
+MODULE_PARM_DESC(withdraw_read_stop_files,
+	"mapped regular files whose page-table entries a read stop zapped (first pass)");
+/* faults and fault-arounds inside the MeshXFS handlers while the switch is on */
+static atomic_t mxfs_mmap_fault_inflight = ATOMIC_INIT(0);
+/* of them, the fault-arounds: they never wait on I/O, so they can be drained */
+static atomic_t mxfs_mmap_mappages_inflight = ATOMIC_INIT(0);
+
+/* the withdrawal's drain of the faults in flight, and its grace before the
+ * second zap (mxfs_withdraw_stop_mappings) */
+#define MXFS_WITHDRAW_FAULT_DRAIN_MS	1000
+#define MXFS_WITHDRAW_MAP_GRACE_MS	20
+
+/*
+ * THE FAULT IN TRANSIT TO THE CORE'S MAPPING
+ * (D-WITHDRAWAL-DOES-NOT-WAIT-FOR-READS-ALREADY-PAST-THE-SHUTDOWN-CHECK, sites
+ * 2 and 3).
+ *
+ * A fault that passed its late shutdown check returns its folio locked, and
+ * the core maps it after the handler has returned.  The withdrawal's drain
+ * stops waiting at MXFS_WITHDRAW_FAULT_DRAIN_MS and its second zap follows
+ * MXFS_WITHDRAW_MAP_GRACE_MS later, so a fault held longer anywhere between
+ * that check and the core's mapping maps the folio after the last zap, and
+ * every later load through it serves what this node cached while a survivor
+ * changes the file.  Nothing in the kernel tells the handler when the core
+ * has mapped, but one thing marks it exactly: the core maps a folio returned
+ * locked and only then unlocks it, and nobody else can unlock a folio this
+ * fault holds.  So the fault queues a waiter of its own on the folio's lock
+ * bit before the late check (mxfs_fault_transit_begin), and the unlock that
+ * ends the transit, mapped or given up, takes it off the transit list
+ * (mxfs_fault_transit_end).  The withdrawal then waits for its mount's
+ * transits to end, after its second zap, and zaps once more
+ * (mxfs_withdraw_transit_stop): every folio a fault was carrying is mapped by
+ * then, so the last zap takes it, and a fault that queues itself after the
+ * withdrawal looked finds the shutdown at its late check, since the list's
+ * lock orders the look before that check.  A transit still running after
+ * MXFS_WITHDRAW_FAULT_DRAIN_MS is CPU work only (no I/O lies between the
+ * check and the mapping), so the wait has no time bound; its task is sent
+ * SIGKILL at that point, so a sleep the fault is held in ends and the
+ * process, whose mapping this withdrawal is revoking, never runs again.  The
+ * fault-arounds, which map under the folio lock too but never wait on I/O,
+ * are drained to zero first.  A private mapping's write fault maps a copy of
+ * its own, not the folio, and is not tracked.
+ *
+ * withdraw_fault_transit: 1 is the default: a fault parked inside the in-flight
+ * count, or after leaving it and before the core mapped its folio, outlived the
+ * drain and served the file's old copy after the survivor rewrote it with 0,
+ * and was stopped before any such load with 1, twice each at both places on
+ * one build.  0, the control, does none of it.  Only with withdraw_read_stop
+ * on.
+ */
+/* both mechanisms count here: the folio waiter below, and the polled records
+ * after it, which every kernel has */
+static atomic_t mxfs_withdraw_transit_waited = ATOMIC_INIT(0);
+module_param_named(withdraw_fault_transit_waited,
+		   mxfs_withdraw_transit_waited.counter, int, 0444);
+MODULE_PARM_DESC(withdraw_fault_transit_waited,
+	"faults in transit a withdrawal waited for (withdraw_fault_transit, withdraw_fault_transit_poll or withdraw_mkwrite_transit)");
+static atomic_t mxfs_withdraw_transit_killed = ATOMIC_INIT(0);
+module_param_named(withdraw_fault_transit_killed,
+		   mxfs_withdraw_transit_killed.counter, int, 0444);
+MODULE_PARM_DESC(withdraw_fault_transit_killed,
+	"tasks a withdrawal sent SIGKILL because their fault was still in transit after the drain");
+
+/* one zap of every mapped regular file of the mount; how many it found */
+static int mxfs_withdraw_zap_pass(struct super_block *sb);
+
+#ifdef MXFS_HAVE_FOLIO_ADD_WAIT_QUEUE
+int mxfs_withdraw_fault_transit = 1;
+module_param_named(withdraw_fault_transit, mxfs_withdraw_fault_transit, int, 0644);
+MODULE_PARM_DESC(withdraw_fault_transit,
+	"with withdraw_read_stop, the withdrawal waits for every fault carrying a folio to the core's mapping and zaps after it (SIGKILL to one still running after the drain); 1 = on, the default; 0 = off");
+
+struct mxfs_fault_transit {
+	struct wait_page_queue	wpq;	/* on the folio's lock bit */
+	struct list_head	list;	/* mxfs_fault_transits */
+	struct super_block	*sb;
+	struct task_struct	*task;	/* referenced */
+	xfs_ino_t		ino;
+	u64			t0_ns;
+};
+static LIST_HEAD(mxfs_fault_transits);
+static DEFINE_SPINLOCK(mxfs_fault_transit_lock);
+
+/*
+ * The unlock of the folio: the core has mapped it, or given up on it, or the
+ * fault itself let it go.  Runs under the folio waitqueue's lock with
+ * interrupts off, from whoever unlocks; the caller keeps its own cursor, so
+ * the entry may be freed here.
+ */
+static int
+mxfs_fault_transit_end(
+	wait_queue_entry_t	*wait,
+	unsigned int		mode,
+	int			sync,
+	void			*arg)
+{
+	struct wait_page_queue	*wpq = container_of(wait, struct wait_page_queue,
+						    wait);
+	struct mxfs_fault_transit *ft = container_of(wpq,
+					struct mxfs_fault_transit, wpq);
+	unsigned long		flags;
+
+	if (!wake_page_match(wpq, arg))
+		return 0;
+	list_del_init(&wait->entry);
+	spin_lock_irqsave(&mxfs_fault_transit_lock, flags);
+	list_del(&ft->list);
+	spin_unlock_irqrestore(&mxfs_fault_transit_lock, flags);
+	put_task_struct(ft->task);
+	kfree(ft);
+	return 0;
+}
+
+/* With the folio locked by this fault and not yet handed to the core. */
+static int
+mxfs_fault_transit_begin(
+	struct vm_fault		*vmf,
+	struct xfs_inode	*ip)
+{
+	struct folio		*folio = page_folio(vmf->page);
+	struct mxfs_fault_transit *ft;
+	unsigned long		flags;
+
+	ft = kmalloc(sizeof(*ft), GFP_NOFS);
+	if (!ft)
+		return -ENOMEM;
+	ft->wpq.folio = folio;
+	ft->wpq.bit_nr = PG_locked;
+	init_waitqueue_func_entry(&ft->wpq.wait, mxfs_fault_transit_end);
+	ft->sb = VFS_I(ip)->i_sb;
+	ft->task = get_task_struct(current);
+	ft->ino = ip->i_ino;
+	ft->t0_ns = ktime_get_ns();
+	spin_lock_irqsave(&mxfs_fault_transit_lock, flags);
+	list_add_tail(&ft->list, &mxfs_fault_transits);
+	spin_unlock_irqrestore(&mxfs_fault_transit_lock, flags);
+	/* only this fault can unlock the folio before this is queued */
+	folio_add_wait_queue(folio, &ft->wpq.wait);
+	return 0;
+}
+
+static bool
+mxfs_fault_transit_on(
+	struct vm_fault		*vmf)
+{
+	/* a private mapping's write fault maps a copy, not the folio */
+	return READ_ONCE(mxfs_withdraw_fault_transit) &&
+	       !((vmf->flags & FAULT_FLAG_WRITE) &&
+		 !(vmf->vma->vm_flags & VM_SHARED));
+}
+
+/* Kill the tasks of this mount's transits still running; how many. */
+static int
+mxfs_withdraw_transit_kill(
+	struct super_block	*sb)
+{
+	struct task_struct	*tasks[16];
+	struct mxfs_fault_transit *ft;
+	unsigned long		flags;
+	int			n = 0, i;
+
+	spin_lock_irqsave(&mxfs_fault_transit_lock, flags);
+	list_for_each_entry(ft, &mxfs_fault_transits, list) {
+		if (ft->sb != sb)
+			continue;
+		pr_warn("mxfs: P-WITHDRAW-TRANSIT-KILL ino=%llu pid=%d comm=%s age_ms=%llu -- this fault was still carrying a folio to the core's mapping after the drain; its process is sent SIGKILL, so it never loads through the mapping it is making\n",
+			(unsigned long long)ft->ino, task_pid_nr(ft->task),
+			ft->task->comm,
+			(unsigned long long)((ktime_get_ns() - ft->t0_ns) /
+					     NSEC_PER_MSEC));
+		if (n < ARRAY_SIZE(tasks))
+			tasks[n++] = get_task_struct(ft->task);
+	}
+	spin_unlock_irqrestore(&mxfs_fault_transit_lock, flags);
+	for (i = 0; i < n; i++) {
+		send_sig(SIGKILL, tasks[i], 1);
+		put_task_struct(tasks[i]);
+	}
+	atomic_add(n, &mxfs_withdraw_transit_killed);
+	return n;
+}
+
+/*
+ * After the withdrawal's second zap: the fault-arounds drained, this mount's
+ * transits ended, and one more zap of every mapping.  Every wait is on CPU
+ * work alone.  Returns the files the last zap found mapped.
+ */
+static int
+mxfs_withdraw_transit_stop(
+	struct super_block	*sb,
+	u64			suspend_by_ns)
+{
+	struct mxfs_fault_transit *ft;
+	unsigned long		flags;
+	u64			t0 = ktime_get_ns(), t1, now, next_note;
+	int			n, max_n = 0, killed = 0, third;
+
+	next_note = t0 + 5 * NSEC_PER_SEC;
+	while (atomic_read(&mxfs_mmap_mappages_inflight) > 0) {
+		now = ktime_get_ns();
+		if (now >= next_note) {
+			pr_warn("mxfs: P-WITHDRAW-TRANSIT-WAIT fault-arounds=%d waited_ms=%llu -- fault-arounds that entered before the shutdown are still mapping\n",
+				atomic_read(&mxfs_mmap_mappages_inflight),
+				(unsigned long long)((now - t0) / NSEC_PER_MSEC));
+			next_note = now + 5 * NSEC_PER_SEC;
+		}
+		/* a suspension's stop is bounded and re-run (see the caller) */
+		if (suspend_by_ns && now >= suspend_by_ns)
+			return -1;
+		msleep(1);
+	}
+	t1 = ktime_get_ns();
+	next_note = t1 + 5 * NSEC_PER_SEC;
+	for (;;) {
+		n = 0;
+		spin_lock_irqsave(&mxfs_fault_transit_lock, flags);
+		list_for_each_entry(ft, &mxfs_fault_transits, list)
+			if (ft->sb == sb)
+				n++;
+		spin_unlock_irqrestore(&mxfs_fault_transit_lock, flags);
+		if (n > max_n)
+			max_n = n;
+		if (!n)
+			break;
+		now = ktime_get_ns();
+		/* a suspension may end in a readmission: its stop kills nobody;
+		 * it gives up after the drain and is run again (see the caller) */
+		if (suspend_by_ns && now >= suspend_by_ns)
+			return -1;
+		if (!killed &&
+		    now - t1 >= (u64)MXFS_WITHDRAW_FAULT_DRAIN_MS * NSEC_PER_MSEC)
+			killed = mxfs_withdraw_transit_kill(sb);
+		if (now >= next_note) {
+			pr_warn("mxfs: P-WITHDRAW-TRANSIT-WAIT transits=%d waited_ms=%llu killed=%d -- faults carrying a folio to the core's mapping have not ended; the heartbeat keeps going until they do\n",
+				n, (unsigned long long)((now - t1) / NSEC_PER_MSEC),
+				killed);
+			next_note = now + 5 * NSEC_PER_SEC;
+		}
+		msleep(10);
+	}
+	now = ktime_get_ns();
+	atomic_add(max_n, &mxfs_withdraw_transit_waited);
+	third = mxfs_withdraw_zap_pass(sb);
+	pr_warn("mxfs: P-WITHDRAW-TRANSIT transits=%d killed=%d transit_wait_ms=%llu faultaround_wait_ms=%llu files_third=%d ms=%llu -- every fault that passed its late check before the shutdown has mapped or given up, and the mappings were zapped once more after it\n",
+		max_n, killed,
+		(unsigned long long)((now - t1) / NSEC_PER_MSEC),
+		(unsigned long long)((t1 - t0) / NSEC_PER_MSEC), third,
+		(unsigned long long)((ktime_get_ns() - t0) / NSEC_PER_MSEC));
+	return third;
+}
+
+static bool
+mxfs_withdraw_transit_armed(void)
+{
+	return READ_ONCE(mxfs_withdraw_fault_transit);
+}
+#else
+/* no waiter of one's own on a folio's lock: the switch does not exist */
+static inline bool
+mxfs_fault_transit_on(struct vm_fault *vmf)
+{
+	return false;
+}
+
+static inline int
+mxfs_fault_transit_begin(struct vm_fault *vmf, struct xfs_inode *ip)
+{
+	return 0;
+}
+
+static inline bool
+mxfs_withdraw_transit_armed(void)
+{
+	return false;
+}
+
+static inline int
+mxfs_withdraw_transit_stop(struct super_block *sb, u64 suspend_by_ns)
+{
+	return 0;
+}
+#endif
+
+/*
+ * THE FAULT IN TRANSIT, POLLED
+ * (D-WITHDRAWAL-DOES-NOT-WAIT-FOR-READS-ALREADY-PAST-THE-SHUTDOWN-CHECK: sites
+ * 2 and 3 on every kernel, and site 4).
+ *
+ * The waiter above needs folio_add_wait_queue, which the 6.17 and 7.0 kernels
+ * of Proxmox VE 9 and Ubuntu 26.04 do not have, so there the fault sites had
+ * no fix.  This follows the same transit with nothing from the kernel but the
+ * task's own fault count.  A record is made while the fault holds its folio
+ * locked and before the late shutdown check.  The core maps that folio, only
+ * then unlocks it, and once the whole fault has returned it counts it on the
+ * task (mm_account_fault: maj_flt or min_flt, for every fault that was neither
+ * retried nor failed).  A task carries one fault at a time.  So a record has
+ * ended once
+ *   - its task's maj_flt + min_flt differ from their sum at the record's
+ *     creation (this fault completed, or a later one did), or
+ *   - its task is exiting, or
+ *   - a newer record was made for the same task, or for the same folio (the
+ *     newer record's fault holds that folio's lock, so this one let it go).
+ * A fault that failed after taking its folio over and was not counted (out of
+ * memory, a retry) faults again or dies, and ends its record either way.
+ * The record holds a task reference and nothing of the folio: the folio's
+ * address is compared, never followed.  A reference would make the cross-node
+ * reload's invalidate_mapping_pages skip that folio for as long as the record
+ * lived, and a clean stale page it skips is served to the next read.
+ * Records are reaped at every new record, and a mount's at its kill_sb, when
+ * nothing maps it and so no fault on it can be in transit.
+ *
+ * Read faults only, at ->fault.  A shared mapping's write fault unlocks the
+ * folio ->fault returned and maps it after ->page_mkwrite, which returns it
+ * locked again (do_shared_fault), so its transit is page_mkwrite's (site 4,
+ * withdraw_mkwrite_transit).  A private mapping's write fault maps a copy.
+ *
+ * withdraw_fault_transit_poll: with withdraw_read_stop on, read faults are
+ * followed this way, in place of withdraw_fault_transit's waiter where the
+ * kernel has both.  1 is the default: on Ubuntu 26.04's 7.0 (no
+ * folio_add_wait_queue, so no waiter; lapq_wtp5, 2026-11-08) a read fault
+ * parked past the drain left the reader loading superseded data 8-11 times
+ * after the survivor's write in 4 of 4 laps at 0, and the withdrawal killed
+ * the reader before any such load in 4 of 4 at 1.  0 is the control.
+ * withdraw_mkwrite_transit: with withdraw_read_stop on, page_mkwrite's locked
+ * return is a record of its own, made before a late shutdown check there, so
+ * a shared write fault cannot map this node's copy after the withdrawal's last
+ * zap.  1 is the default: on Ubuntu 26.04's 7.0 (lapq_wtp5, 2026-11-08) a
+ * shared write fault parked in page_mkwrite left the reader loading the
+ * superseded copy 11 times after the survivor's write in one of two laps at 0
+ * (the other died of SIGBUS first), and the withdrawal killed it before any
+ * such load in both laps at 1.  0 is the control.
+ * The withdrawal waits for this mount's records after the waiter's, sends
+ * SIGKILL once to the tasks of those still open after
+ * MXFS_WITHDRAW_FAULT_DRAIN_MS, and zaps once more when none is left.
+ */
+int mxfs_withdraw_fault_transit_poll = 1;
+module_param_named(withdraw_fault_transit_poll, mxfs_withdraw_fault_transit_poll,
+		   int, 0644);
+MODULE_PARM_DESC(withdraw_fault_transit_poll,
+	"with withdraw_read_stop, follow every read fault carrying a folio to the core's mapping by its task's fault count, on any kernel, in place of withdraw_fault_transit's waiter; the withdrawal waits for them (SIGKILL to one still open after the drain) and zaps after; 1 = on (default), 0 = off (the control)");
+int mxfs_withdraw_mkwrite_transit = 1;
+module_param_named(withdraw_mkwrite_transit, mxfs_withdraw_mkwrite_transit,
+		   int, 0644);
+MODULE_PARM_DESC(withdraw_mkwrite_transit,
+	"with withdraw_read_stop, a shared write fault's page_mkwrite re-checks the shutdown with its folio locked and is a transit the withdrawal waits for; 1 = on (default), 0 = off (the control)");
+
+struct mxfs_fault_poll {
+	struct list_head	list;	/* mxfs_fault_polls */
+	struct super_block	*sb;	/* compared, never followed */
+	const void		*folio;	/* likewise */
+	struct task_struct	*task;	/* referenced */
+	unsigned long		flt0;	/* the task's maj_flt + min_flt at creation */
+	xfs_ino_t		ino;
+	u64			t0_ns;
+	int			site;	/* 2: ->fault, 4: ->page_mkwrite */
+};
+static LIST_HEAD(mxfs_fault_polls);
+static DEFINE_SPINLOCK(mxfs_fault_poll_lock);
+
+static inline unsigned long
+mxfs_task_faults(
+	struct task_struct	*t)
+{
+	return READ_ONCE(t->maj_flt) + READ_ONCE(t->min_flt);
+}
+
+static bool
+mxfs_fault_poll_ended(
+	const struct mxfs_fault_poll *fp)
+{
+	return (READ_ONCE(fp->task->flags) & PF_EXITING) ||
+	       mxfs_task_faults(fp->task) != fp->flt0;
+}
+
+/* Free the records the caller took off the list under its lock. */
+static void
+mxfs_fault_poll_free(
+	struct list_head	*dead)
+{
+	struct mxfs_fault_poll	*fp, *n;
+
+	list_for_each_entry_safe(fp, n, dead, list) {
+		list_del(&fp->list);
+		put_task_struct(fp->task);
+		kfree(fp);
+	}
+}
+
+static inline bool
+mxfs_fault_poll_on(
+	struct vm_fault		*vmf)
+{
+	return READ_ONCE(mxfs_withdraw_fault_transit_poll) &&
+	       !(vmf->flags & FAULT_FLAG_WRITE);
+}
+
+/*
+ * With the folio locked by this fault and not yet handed to the core: the
+ * record, after every record that has ended is reaped.  NULL when none could
+ * be allocated; the caller then gives the folio up.  Made under the list's
+ * lock before the late shutdown check, so a withdrawal that looks at the list
+ * after it sees it, and one that looked before set the shutdown that check
+ * reads.
+ */
+static struct mxfs_fault_poll *
+mxfs_fault_poll_begin(
+	struct vm_fault		*vmf,
+	struct xfs_inode	*ip,
+	int			site)
+{
+	struct mxfs_fault_poll	*fp, *old, *n;
+	LIST_HEAD(dead);
+
+	fp = kmalloc(sizeof(*fp), GFP_NOFS);
+	if (!fp)
+		return NULL;
+	fp->sb = VFS_I(ip)->i_sb;
+	fp->folio = page_folio(vmf->page);
+	fp->task = get_task_struct(current);
+	fp->flt0 = mxfs_task_faults(current);
+	fp->ino = ip->i_ino;
+	fp->t0_ns = ktime_get_ns();
+	fp->site = site;
+	spin_lock(&mxfs_fault_poll_lock);
+	list_for_each_entry_safe(old, n, &mxfs_fault_polls, list)
+		if (old->task == current || old->folio == fp->folio ||
+		    mxfs_fault_poll_ended(old))
+			list_move(&old->list, &dead);
+	list_add_tail(&fp->list, &mxfs_fault_polls);
+	spin_unlock(&mxfs_fault_poll_lock);
+	mxfs_fault_poll_free(&dead);
+	return fp;
+}
+
+/*
+ * The fault gives its folio up itself (refused by the late check, or out of
+ * memory): its record ends here.  Nothing else frees it meanwhile: no other
+ * fault can return this folio locked, and this task's count does not move
+ * until its fault returns.
+ */
+static void
+mxfs_fault_poll_drop(
+	struct mxfs_fault_poll	*fp)
+{
+	spin_lock(&mxfs_fault_poll_lock);
+	list_del(&fp->list);
+	spin_unlock(&mxfs_fault_poll_lock);
+	put_task_struct(fp->task);
+	kfree(fp);
+}
+
+/* Is there anything for the withdrawal to wait for: a switch on, or a record
+ * from when one was. */
+static bool
+mxfs_fault_poll_armed(void)
+{
+	bool			armed;
+
+	if (READ_ONCE(mxfs_withdraw_fault_transit_poll) ||
+	    READ_ONCE(mxfs_withdraw_mkwrite_transit))
+		return true;
+	spin_lock(&mxfs_fault_poll_lock);
+	armed = !list_empty(&mxfs_fault_polls);
+	spin_unlock(&mxfs_fault_poll_lock);
+	return armed;
+}
+
+/*
+ * How many of this mount's records are still open, every ended record reaped
+ * on the way.  With kill, the tasks of the open ones are sent SIGKILL (at most
+ * 16), added to *killed.
+ */
+static int
+mxfs_fault_poll_open(
+	struct super_block	*sb,
+	bool			kill,
+	int			*killed)
+{
+	struct task_struct	*tasks[16];
+	struct mxfs_fault_poll	*fp, *n;
+	LIST_HEAD(dead);
+	int			open = 0, nt = 0, i;
+
+	spin_lock(&mxfs_fault_poll_lock);
+	list_for_each_entry_safe(fp, n, &mxfs_fault_polls, list) {
+		if (mxfs_fault_poll_ended(fp)) {
+			list_move(&fp->list, &dead);
+			continue;
+		}
+		if (fp->sb != sb)
+			continue;
+		open++;
+		if (!kill)
+			continue;
+		pr_warn("mxfs: P-WITHDRAW-TRANSIT-KILL ino=%llu pid=%d comm=%s site=%d age_ms=%llu mech=poll -- this fault was still carrying a folio to the core's mapping after the drain; its process is sent SIGKILL, so it never loads through the mapping it is making\n",
+			(unsigned long long)fp->ino, task_pid_nr(fp->task),
+			fp->task->comm, fp->site,
+			(unsigned long long)((ktime_get_ns() - fp->t0_ns) /
+					     NSEC_PER_MSEC));
+		if (nt < ARRAY_SIZE(tasks))
+			tasks[nt++] = get_task_struct(fp->task);
+	}
+	spin_unlock(&mxfs_fault_poll_lock);
+	mxfs_fault_poll_free(&dead);
+	for (i = 0; i < nt; i++) {
+		send_sig(SIGKILL, tasks[i], 1);
+		put_task_struct(tasks[i]);
+	}
+	if (nt) {
+		atomic_add(nt, &mxfs_withdraw_transit_killed);
+		*killed += nt;
+	}
+	return open;
+}
+
+/*
+ * After the withdrawal's second zap (and the waiter's wait, where it ran): the
+ * fault-arounds drained, this mount's records ended, and one more zap of
+ * every mapping.  Every wait is on CPU work alone, as in the waiter's.
+ * Returns the files the last zap found mapped.
+ */
+static int
+mxfs_withdraw_poll_stop(
+	struct super_block	*sb,
+	u64			suspend_by_ns)
+{
+	u64			t0 = ktime_get_ns(), t1, now, next_note;
+	int			n, max_n = 0, killed = 0, last;
+	bool			kill_sent = false;
+
+	next_note = t0 + 5 * NSEC_PER_SEC;
+	while (atomic_read(&mxfs_mmap_mappages_inflight) > 0) {
+		now = ktime_get_ns();
+		if (now >= next_note) {
+			pr_warn("mxfs: P-WITHDRAW-TRANSIT-WAIT fault-arounds=%d waited_ms=%llu mech=poll -- fault-arounds that entered before the shutdown are still mapping\n",
+				atomic_read(&mxfs_mmap_mappages_inflight),
+				(unsigned long long)((now - t0) / NSEC_PER_MSEC));
+			next_note = now + 5 * NSEC_PER_SEC;
+		}
+		if (suspend_by_ns && now >= suspend_by_ns)
+			return -1;
+		msleep(1);
+	}
+	t1 = ktime_get_ns();
+	next_note = t1 + 5 * NSEC_PER_SEC;
+	for (;;) {
+		bool	kill;
+
+		now = ktime_get_ns();
+		/* a suspension's stop kills nobody (see the waiter's) */
+		kill = !suspend_by_ns && !kill_sent &&
+		       now - t1 >= (u64)MXFS_WITHDRAW_FAULT_DRAIN_MS * NSEC_PER_MSEC;
+		n = mxfs_fault_poll_open(sb, kill, &killed);
+		if (kill)
+			kill_sent = true;
+		if (n > max_n)
+			max_n = n;
+		if (!n)
+			break;
+		if (suspend_by_ns && now >= suspend_by_ns)
+			return -1;
+		if (now >= next_note) {
+			pr_warn("mxfs: P-WITHDRAW-TRANSIT-WAIT transits=%d waited_ms=%llu killed=%d mech=poll -- faults carrying a folio to the core's mapping have not ended; the heartbeat keeps going until they do\n",
+				n, (unsigned long long)((now - t1) / NSEC_PER_MSEC),
+				killed);
+			next_note = now + 5 * NSEC_PER_SEC;
+		}
+		msleep(10);
+	}
+	now = ktime_get_ns();
+	atomic_add(max_n, &mxfs_withdraw_transit_waited);
+	last = mxfs_withdraw_zap_pass(sb);
+	pr_warn("mxfs: P-WITHDRAW-TRANSIT transits=%d killed=%d transit_wait_ms=%llu faultaround_wait_ms=%llu files_third=%d ms=%llu mech=poll -- every fault that passed its late check before the shutdown has mapped or given up, and the mappings were zapped once more after it\n",
+		max_n, killed,
+		(unsigned long long)((now - t1) / NSEC_PER_MSEC),
+		(unsigned long long)((t1 - t0) / NSEC_PER_MSEC), last,
+		(unsigned long long)((ktime_get_ns() - t0) / NSEC_PER_MSEC));
+	return last;
+}
+
+/* A mount's kill_sb: nothing maps it, so none of its records is open. */
+void
+mxfs_fault_poll_sb_gone(
+	struct super_block	*sb)
+{
+	struct mxfs_fault_poll	*fp, *n;
+	LIST_HEAD(dead);
+
+	spin_lock(&mxfs_fault_poll_lock);
+	list_for_each_entry_safe(fp, n, &mxfs_fault_polls, list)
+		if (fp->sb == sb || mxfs_fault_poll_ended(fp))
+			list_move(&fp->list, &dead);
+	spin_unlock(&mxfs_fault_poll_lock);
+	mxfs_fault_poll_free(&dead);
+}
+
+/* The module's unload, after every mount's kill_sb. */
+void
+mxfs_fault_poll_exit(void)
+{
+	LIST_HEAD(dead);
+
+	spin_lock(&mxfs_fault_poll_lock);
+	list_splice_init(&mxfs_fault_polls, &dead);
+	spin_unlock(&mxfs_fault_poll_lock);
+	mxfs_fault_poll_free(&dead);
+}
+
+/*
+ * A shut-down mount, or (dl_auth_deep_suspend) one whose authority has closed
+ * and whose shutdown has not landed yet: a fault parked at the authority gate
+ * that the close lets go must not map a folio this node cached before a peer's
+ * replay (mxfs_authority_closed_refuses).  Both reads are atomic, so
+ * fault-around asks it under rcu_read_lock.
+ */
+static inline bool
+mxfs_mmap_refused(
+	struct xfs_inode	*ip)
+{
+	return ip->i_mount->m_mxfs_dlm &&
+	       (xfs_is_shutdown(ip->i_mount) ||
+		mxfs_mount_auth_closed(ip->i_mount));
+}
+
+/*
+ * dl_auth_suspend_readstop: the authority is suspended under
+ * dl_auth_deep_suspend.  Unlike a shutdown, this may end in a readmission, so
+ * a fault is held, not refused: it waits at the authority gate on entry, a
+ * folio found before the suspension and returned after it is released and the
+ * access retried (VM_FAULT_NOPAGE), and fault-around maps nothing.
+ */
+static atomic_t mxfs_suspend_mmap_held = ATOMIC_INIT(0);
+module_param_named(suspend_mmap_held, mxfs_suspend_mmap_held.counter, int, 0444);
+MODULE_PARM_DESC(suspend_mmap_held,
+	"faults that found the authority suspended (dl_auth_suspend_readstop): held at the gate, or their folio released and the access retried");
+
+static inline bool
+mxfs_mmap_held(
+	struct xfs_inode	*ip)
+{
+	return ip->i_mount->m_mxfs_dlm && mxfs_mount_mmap_held(ip->i_mount);
+}
+
+static void
+mxfs_mmap_held_note(
+	struct xfs_inode	*ip,
+	const char		*site)
+{
+	atomic_inc(&mxfs_suspend_mmap_held);
+	pr_warn_ratelimited(
+	    "mxfs: P-MMAP-HELD-SUSPENDED ino=%llu site=%s comm=%s -- this node's authority is suspended (dl_auth_deep_suspend): a load through a mapping waits for the readmission instead of being served from this node's cache\n",
+		(unsigned long long)ip->i_ino, site, current->comm);
+}
+
+static void
+mxfs_mmap_refused_note(
+	struct xfs_inode	*ip,
+	const char		*site)
+{
+	atomic_inc(&mxfs_withdraw_mmap_refused);
+	pr_warn_ratelimited(
+	    "mxfs: P-MMAP-REFUSED-SHUTDOWN ino=%llu site=%s comm=%s -- the mount is shut down and withdrawing: a load through a mapping is refused (SIGBUS) instead of served from this node's cache\n",
+		(unsigned long long)ip->i_ino, site, current->comm);
+}
+
 static vm_fault_t
-xfs_filemap_fault(
+xfs_filemap_fault_body(
 	struct vm_fault		*vmf)
 {
 	struct inode		*inode = file_inode(vmf->vma->vm_file);
@@ -2819,6 +3979,412 @@ xfs_filemap_fault(
 	return ret;
 }
 
+/*
+ * The read stop's fault half (see mxfs_withdraw_read_stop).  The switch is
+ * read once: a fault that entered with it on leaves the in-flight count it
+ * entered, whatever the switch does meanwhile.
+ */
+static vm_fault_t
+xfs_filemap_fault(
+	struct vm_fault		*vmf)
+{
+	struct xfs_inode	*ip = XFS_I(file_inode(vmf->vma->vm_file));
+	struct mxfs_fault_poll	*fp = NULL;
+	vm_fault_t		ret;
+	bool			transit, poll;
+
+	if (!READ_ONCE(mxfs_withdraw_read_stop))
+		return xfs_filemap_fault_body(vmf);
+	/* dl_auth_suspend_readstop: wait out a suspension before entering the
+	 * in-flight count, so the read stop's drain never waits on this */
+	if (mxfs_mmap_held(ip)) {
+		mxfs_mmap_held_note(ip, "fault");
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 5, 0)
+		/*
+		 * A suspension can last as long as the storage stall it rides.
+		 * Parked here, the fault holds the mm's fault lock: one queued
+		 * mmap_write_lock (munmap, mmap, brk on another thread) then
+		 * blocks every reader of that mm, /proc/<pid>/cmdline included.
+		 * Where the core allows it, the lock is dropped before the wait
+		 * (the file pinned, so the inode stays) and the fault retried.
+		 */
+		if ((vmf->flags & FAULT_FLAG_ALLOW_RETRY) &&
+		    !(vmf->flags & FAULT_FLAG_RETRY_NOWAIT)) {
+			struct file	*file = get_file(vmf->vma->vm_file);
+
+			release_fault_lock(vmf);
+			mxfs_mount_auth_gate(ip->i_mount, "fault");
+			fput(file);
+			return VM_FAULT_RETRY;
+		}
+#endif
+		mxfs_mount_auth_gate(ip->i_mount, "fault");
+	}
+	/* one mechanism per fault: the polled record where its switch is on */
+	poll = mxfs_fault_poll_on(vmf);
+	transit = !poll && mxfs_fault_transit_on(vmf);
+	atomic_inc(&mxfs_mmap_fault_inflight);
+	smp_mb__after_atomic();
+	if (mxfs_mmap_refused(ip)) {
+		mxfs_mmap_refused_note(ip, "fault");
+		ret = VM_FAULT_SIGBUS;
+	} else {
+		ret = xfs_filemap_fault_body(vmf);
+		/*
+		 * withdraw_fault_transit: from here to the folio's unlock this
+		 * fault carries it to the core's mapping.  Queued before the
+		 * late check below, under the transit list's lock: a
+		 * withdrawal that looks at the list after this sees it, and
+		 * one that looked before set the shutdown that check reads.
+		 */
+		if ((ret & VM_FAULT_LOCKED) && transit &&
+		    mxfs_fault_transit_begin(vmf, ip)) {
+			struct folio	*folio = page_folio(vmf->page);
+
+			folio_unlock(folio);
+			folio_put(folio);
+			ret = VM_FAULT_OOM;
+		}
+		/*
+		 * withdraw_fault_transit_poll: the same transit, followed by
+		 * the task's fault count; the record is made before the late
+		 * check below, under the record list's lock, for the same
+		 * reason as the waiter.
+		 */
+		if ((ret & VM_FAULT_LOCKED) && poll) {
+			fp = mxfs_fault_poll_begin(vmf, ip, 2);
+			if (!fp) {
+				struct folio	*folio = page_folio(vmf->page);
+
+				folio_unlock(folio);
+				folio_put(folio);
+				ret = VM_FAULT_OOM;
+			}
+		}
+		/*
+		 * Found before the shutdown, back after it: filemap_fault
+		 * returns its folio locked for the caller to map.  Release it
+		 * instead; nothing has been mapped yet.
+		 */
+		if ((ret & VM_FAULT_LOCKED) && mxfs_mmap_refused(ip)) {
+			struct folio	*folio = page_folio(vmf->page);
+
+			/* nothing will be mapped: no transit, no record */
+			if (fp)
+				mxfs_fault_poll_drop(fp);
+			folio_unlock(folio);
+			folio_put(folio);
+			mxfs_mmap_refused_note(ip, "fault-late");
+			ret = VM_FAULT_SIGBUS;
+		} else if ((ret & VM_FAULT_LOCKED) && mxfs_mmap_held(ip)) {
+			struct folio	*folio = page_folio(vmf->page);
+
+			/* found before the suspension, back during it: nothing
+			 * is mapped, and the retried access waits at the gate */
+			if (fp)
+				mxfs_fault_poll_drop(fp);
+			folio_unlock(folio);
+			folio_put(folio);
+			mxfs_mmap_held_note(ip, "fault-late");
+			ret = VM_FAULT_NOPAGE;
+		} else if (ret & VM_FAULT_LOCKED) {
+			/* TEST ONLY (dbg_withdraw_read_park site 2): past the late
+			 * re-check, still counted in flight */
+			mxfs_dbg_read_park_at(ip, 2);
+		}
+	}
+	smp_mb__before_atomic();
+	atomic_dec(&mxfs_mmap_fault_inflight);
+	/* TEST ONLY (dbg_withdraw_read_park site 3): out of the count, before the
+	 * core maps the folio returned locked */
+	if (ret & VM_FAULT_LOCKED)
+		mxfs_dbg_read_park_at(ip, 3);
+	return ret;
+}
+
+/*
+ * Fault-around maps folios already in the page cache without calling
+ * ->fault, so on a shut-down mount it maps nothing and the fault goes on to
+ * xfs_filemap_fault, which refuses.
+ */
+static vm_fault_t
+xfs_filemap_map_pages(
+	struct vm_fault		*vmf,
+	pgoff_t			start_pgoff,
+	pgoff_t			end_pgoff)
+{
+	struct xfs_inode	*ip = XFS_I(file_inode(vmf->vma->vm_file));
+	vm_fault_t		ret = 0;
+
+	if (!READ_ONCE(mxfs_withdraw_read_stop))
+		return filemap_map_pages(vmf, start_pgoff, end_pgoff);
+	atomic_inc(&mxfs_mmap_fault_inflight);
+	atomic_inc(&mxfs_mmap_mappages_inflight);
+	smp_mb__after_atomic();
+	/* under rcu_read_lock (do_fault_around): the non-evaluating question,
+	 * which neither suspends nor closes the authority, so takes no lock */
+	if (!mxfs_mmap_refused(ip) && !mxfs_mount_mmap_held_now(ip->i_mount))
+		ret = filemap_map_pages(vmf, start_pgoff, end_pgoff);
+	smp_mb__before_atomic();
+	atomic_dec(&mxfs_mmap_mappages_inflight);
+	atomic_dec(&mxfs_mmap_fault_inflight);
+	return ret;
+}
+
+/*
+ * The read stop's withdrawal half (see mxfs_withdraw_read_stop): zap the
+ * page-table entries of every mapped regular file of the mount, wait a
+ * bounded time for faults that were inside the handlers to leave them, and
+ * zap again, so a fault that mapped a folio found before the shutdown while
+ * the first pass ran is caught by the second.  Called by the withdrawal work
+ * before it stops the heartbeat.  It waits on nothing a dead path can hold:
+ * unmap_mapping_range takes i_mmap_rwsem and page-table locks, never a folio
+ * lock and never I/O, and the drain is bounded.  (The two bounds are defined
+ * above the fault handlers, which the transit wait shares.)
+ */
+
+/*
+ * The zap pass's reference on an inode is never the last one while the file is
+ * mapped, but the mapping can go away while the pass holds it.  Dropping the
+ * last reference to an unlinked inode evicts it, and eviction waits on folio
+ * locks held by reads stuck in the very storage stall a suspension rides: the
+ * withdraw thread would never come back to finish the stop or report it.  So a
+ * last reference is dropped on a workqueue instead; xfs_kill_sb waits for those
+ * (mxfs_zap_iput_drain) before the superblock's inodes are evicted.
+ */
+struct mxfs_zap_iput_work {
+	struct work_struct	work;
+	struct inode		*inode;
+};
+
+static atomic_t mxfs_zap_iput_pending = ATOMIC_INIT(0);
+
+static void
+mxfs_zap_iput_fn(
+	struct work_struct	*w)
+{
+	struct mxfs_zap_iput_work *z =
+		container_of(w, struct mxfs_zap_iput_work, work);
+
+	iput(z->inode);
+	kfree(z);
+	if (atomic_dec_and_test(&mxfs_zap_iput_pending))
+		wake_up_var(&mxfs_zap_iput_pending);
+}
+
+static void
+mxfs_zap_iput(
+	struct inode		*inode)
+{
+	struct mxfs_zap_iput_work *z;
+
+	if (!inode)
+		return;
+	/* not the last reference: what iput would do, without its final step */
+	if (atomic_add_unless(&inode->i_count, -1, 1))
+		return;
+	z = kmalloc(sizeof(*z), GFP_NOFS);
+	if (!z) {
+		iput(inode);
+		return;
+	}
+	INIT_WORK(&z->work, mxfs_zap_iput_fn);
+	z->inode = inode;
+	atomic_inc(&mxfs_zap_iput_pending);
+	queue_work(system_unbound_wq, &z->work);
+}
+
+void
+mxfs_zap_iput_drain(void)
+{
+	wait_var_event(&mxfs_zap_iput_pending,
+		       atomic_read(&mxfs_zap_iput_pending) == 0);
+}
+
+static int
+mxfs_withdraw_zap_pass(
+	struct super_block	*sb)
+{
+	struct inode		*inode, *toput = NULL;
+	int			n = 0;
+
+	spin_lock(&sb->s_inode_list_lock);
+	list_for_each_entry(inode, &sb->s_inodes, i_sb_list) {
+		if (!S_ISREG(inode->i_mode) || !mapping_mapped(inode->i_mapping))
+			continue;
+		if (!igrab(inode))
+			continue;
+		spin_unlock(&sb->s_inode_list_lock);
+		unmap_mapping_range(inode->i_mapping, 0, 0, 0);
+		n++;
+		/* the reference held keeps this inode on the list we resume */
+		mxfs_zap_iput(toput);
+		toput = inode;
+		cond_resched();
+		spin_lock(&sb->s_inode_list_lock);
+	}
+	spin_unlock(&sb->s_inode_list_lock);
+	mxfs_zap_iput(toput);
+	return n;
+}
+
+static bool mxfs_stop_mappings_run(struct super_block *sb, bool suspend);
+
+void
+mxfs_withdraw_stop_mappings(
+	struct xfs_mount	*mp)
+{
+	if (!READ_ONCE(mxfs_withdraw_read_stop) || !mp->m_super)
+		return;
+	(void)mxfs_stop_mappings_run(mp->m_super, false);
+}
+
+/*
+ * dl_auth_suspend_readstop: the authority suspended under dl_auth_deep_suspend,
+ * a reserve's worth of time before any peer may declare this node and replay
+ * its slice.  The same passes as the withdrawal's; the late checks they rely on
+ * find the suspension (mxfs_mmap_held) as the withdrawal's find the shutdown,
+ * and a readmission before they finish only costs the zapped mappings a fault.
+ */
+static atomic_t mxfs_suspend_read_stop_runs = ATOMIC_INIT(0);
+module_param_named(suspend_read_stop_runs, mxfs_suspend_read_stop_runs.counter,
+		   int, 0444);
+MODULE_PARM_DESC(suspend_read_stop_runs,
+	"suspensions that ran the mapping read stop (dl_auth_suspend_readstop)");
+
+/*
+ * Returns 1 when faults that passed their late check before the suspension were
+ * still carrying a folio to a mapping when the stop gave up (it kills nobody: a
+ * suspension may end in a readmission), so the stop is owed again
+ * (mxfs_authority_readstop_incomplete); 0 when it is done; -1 when it did not
+ * run at all (withdraw_read_stop=0, or no super yet), which must not count as
+ * done: nothing was zapped, and a suspension that went deep on it would leave
+ * resident mappings serving cached bytes after a peer replays.
+ */
+int
+mxfs_suspend_stop_mappings(
+	void			*data)
+{
+	struct xfs_mount	*mp = data;
+
+	if (!mp || !READ_ONCE(mxfs_withdraw_read_stop) || !mp->m_super)
+		return -1;
+	atomic_inc(&mxfs_suspend_read_stop_runs);
+	return mxfs_stop_mappings_run(mp->m_super, true) ? 0 : 1;
+}
+
+/* false only for a suspension's stop that gave up on a fault in transit */
+static bool
+mxfs_stop_mappings_run(
+	struct super_block	*sb,
+	bool			suspend)
+{
+	u64			t0 = ktime_get_ns();
+	/* a suspension's whole run, every wait in it, ends by one deadline:
+	 * MXFS_AUTH_READSTOP_RUN_MS (dlm/disklock.c) re-arms it only with
+	 * this much and the zaps left before revalidate_by */
+	u64			by = suspend ? t0 + (u64)MXFS_WITHDRAW_FAULT_DRAIN_MS *
+					    NSEC_PER_MSEC : 0;
+	int			first, second, infl0, infl1, waited = 0;
+	bool			done = true;
+
+	infl0 = atomic_read(&mxfs_mmap_fault_inflight);
+	first = mxfs_withdraw_zap_pass(sb);
+	while ((infl1 = atomic_read(&mxfs_mmap_fault_inflight)) > 0 &&
+	       waited < MXFS_WITHDRAW_FAULT_DRAIN_MS) {
+		msleep(10);
+		waited += 10;
+	}
+	/* a fault leaves the handler before the core maps what it returned */
+	msleep(MXFS_WITHDRAW_MAP_GRACE_MS);
+	second = mxfs_withdraw_zap_pass(sb);
+	/* withdraw_fault_transit: the faults still carrying a folio to the
+	 * core's mapping, waited for, and a last zap after them */
+	if (mxfs_withdraw_transit_armed() &&
+	    mxfs_withdraw_transit_stop(sb, by) < 0)
+		done = false;
+	/* withdraw_fault_transit_poll and withdraw_mkwrite_transit: the polled
+	 * records, waited for after the waiter's, and a last zap after them */
+	if (done && mxfs_fault_poll_armed() &&
+	    mxfs_withdraw_poll_stop(sb, by) < 0)
+		done = false;
+	if (suspend) {
+		pr_warn("mxfs: P-SUSPEND-READSTOP files=%d files_second=%d inflight_at_start=%d inflight_left=%d drained_ms=%d ms=%llu complete=%d -- the authority suspended (dl_auth_deep_suspend): every mapping of a regular file zapped before any peer may declare this node; a load through one now waits for the readmission%s\n",
+			first, second, infl0, infl1, waited,
+			(unsigned long long)((ktime_get_ns() - t0) / NSEC_PER_MSEC),
+			done ? 1 : 0,
+			done ? "" : " (a fault was still carrying a folio to a mapping; nobody is killed and the stop runs again)");
+		return done;
+	}
+	atomic_inc(&mxfs_withdraw_read_stop_runs);
+	atomic_add(first, &mxfs_withdraw_read_stop_files);
+	pr_warn("mxfs: P-WITHDRAW-READSTOP files=%d files_second=%d inflight_at_start=%d inflight_left=%d drained_ms=%d ms=%llu -- every mapping of a regular file zapped before the heartbeat stops; a load through one now faults and is refused\n",
+		first, second, infl0, infl1, waited,
+		(unsigned long long)((ktime_get_ns() - t0) / NSEC_PER_MSEC));
+	return true;
+}
+
+/*
+ * TEST ONLY: the reproducer of
+ * D-WITHDRAWAL-DOES-NOT-WAIT-FOR-READS-ALREADY-PAST-THE-SHUTDOWN-CHECK
+ * (tests/withdrawn_mmap_lap.sh PARK=read|fault-in|fault-out).  Parks one read
+ * or fault of one inode, at one site past its shutdown check, for a set time,
+ * so the mount can shut down, withdraw and be recovered by a survivor while
+ * it is parked.  Sites:
+ *   1  xfs_read_iomap_begin: the extent mapping taken, its bio next (not a
+ *      FIEMAP report, which takes the same mapping)
+ *   2  xfs_filemap_fault: past its late shutdown re-check and still counted
+ *      in flight, so the withdrawal's drain waits for it, at most
+ *      MXFS_WITHDRAW_FAULT_DRAIN_MS
+ *   3  xfs_filemap_fault: past the late re-check and out of the count,
+ *      before the core maps the folio the fault returns
+ *   4  xfs_filemap_page_mkwrite: its folio returned locked for the core to
+ *      map writable, past the late check withdraw_mkwrite_transit adds (with
+ *      the switch at 0 there is no such check, and the park is the defect's)
+ * dbg_withdraw_read_park_ino names the inode.  One park per arming: the knob
+ * goes back to 0 as it fires.  The sleep is interruptible (a signal ends it)
+ * and at most 100 s.  0, the default, parks nothing.
+ */
+int mxfs_dbg_withdraw_read_park;
+module_param_named(dbg_withdraw_read_park, mxfs_dbg_withdraw_read_park, int, 0644);
+MODULE_PARM_DESC(dbg_withdraw_read_park,
+	"TEST ONLY: park the next read (1: its mapping taken, bio next) or fault (2: past the late shutdown re-check, counted in flight; 3: past it and out of the count; 4: page_mkwrite's locked return) of dbg_withdraw_read_park_ino for dbg_withdraw_read_park_ms; one park per arming; 0 = off (default)");
+static unsigned long long mxfs_dbg_withdraw_read_park_ino;
+module_param_named(dbg_withdraw_read_park_ino, mxfs_dbg_withdraw_read_park_ino,
+		   ullong, 0644);
+MODULE_PARM_DESC(dbg_withdraw_read_park_ino,
+	"TEST ONLY: the inode dbg_withdraw_read_park parks");
+static unsigned int mxfs_dbg_withdraw_read_park_ms = 60000;
+module_param_named(dbg_withdraw_read_park_ms, mxfs_dbg_withdraw_read_park_ms,
+		   uint, 0644);
+MODULE_PARM_DESC(dbg_withdraw_read_park_ms,
+	"TEST ONLY: how long dbg_withdraw_read_park parks, in ms (at most 100000)");
+
+void
+mxfs_dbg_read_park_at(
+	struct xfs_inode	*ip,
+	int			site)
+{
+	unsigned int		ms;
+	unsigned long		left;
+	u64			t0;
+
+	if (likely(READ_ONCE(mxfs_dbg_withdraw_read_park) != site) ||
+	    READ_ONCE(mxfs_dbg_withdraw_read_park_ino) != ip->i_ino ||
+	    cmpxchg(&mxfs_dbg_withdraw_read_park, site, 0) != site)
+		return;
+	ms = min_t(unsigned int, READ_ONCE(mxfs_dbg_withdraw_read_park_ms), 100000);
+	pr_warn("mxfs: P-DBG-READ-PARK begin site=%d ino=%llu ms=%u shutdown=%d pid=%d comm=%s -- TEST ONLY: a read or fault parked past its shutdown check\n",
+		site, (unsigned long long)ip->i_ino, ms,
+		xfs_is_shutdown(ip->i_mount) ? 1 : 0, current->pid, current->comm);
+	t0 = ktime_get_ns();
+	left = msleep_interruptible(ms);
+	pr_warn("mxfs: P-DBG-READ-PARK end site=%d ino=%llu slept_ms=%llu left_ms=%lu shutdown=%d pid=%d comm=%s\n",
+		site, (unsigned long long)ip->i_ino,
+		(unsigned long long)((ktime_get_ns() - t0) / NSEC_PER_MSEC), left,
+		xfs_is_shutdown(ip->i_mount) ? 1 : 0, current->pid, current->comm);
+}
+
 static vm_fault_t
 xfs_filemap_huge_fault(
 	struct vm_fault		*vmf,
@@ -2837,10 +4403,82 @@ static vm_fault_t
 xfs_filemap_page_mkwrite(
 	struct vm_fault		*vmf)
 {
+	struct xfs_inode	*ip = XFS_I(file_inode(vmf->vma->vm_file));
+	struct mxfs_fault_poll	*fp = NULL;
+	struct folio		*folio;
+	vm_fault_t		ret;
+
 	/* no dirty page may be created against a poisoned shell */
-	if (mxfs_inode_incarn_estale(XFS_I(file_inode(vmf->vma->vm_file))))
+	if (mxfs_inode_incarn_estale(ip))
 		return VM_FAULT_SIGBUS;
-	return xfs_write_fault(vmf, 0);
+	/* nor through a mapping of a shut-down mount (withdraw_read_stop) */
+	if (READ_ONCE(mxfs_withdraw_read_stop) && mxfs_mmap_refused(ip)) {
+		mxfs_mmap_refused_note(ip, "mkwrite");
+		return VM_FAULT_SIGBUS;
+	}
+	/* dl_auth_suspend_readstop: wait out a suspension first */
+	if (READ_ONCE(mxfs_withdraw_read_stop) && mxfs_mmap_held(ip)) {
+		mxfs_mmap_held_note(ip, "mkwrite");
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 5, 0)
+		/*
+		 * As the read fault: never wait out a stall with the fault lock.
+		 * do_page_mkwrite passes a return on only with VM_FAULT_NOPAGE
+		 * (its callers then drop their folio reference and return it, so
+		 * the retry reaches the arch handler with nothing else touched);
+		 * without it the core would go on as if the page were made
+		 * writable, under a lock this has already dropped.
+		 */
+		if ((vmf->flags & FAULT_FLAG_ALLOW_RETRY) &&
+		    !(vmf->flags & FAULT_FLAG_RETRY_NOWAIT)) {
+			struct file	*file = get_file(vmf->vma->vm_file);
+
+			release_fault_lock(vmf);
+			mxfs_mount_auth_gate(ip->i_mount, "mkwrite");
+			fput(file);
+			return VM_FAULT_RETRY | VM_FAULT_NOPAGE;
+		}
+#endif
+		mxfs_mount_auth_gate(ip->i_mount, "mkwrite");
+	}
+	ret = xfs_write_fault(vmf, 0);
+	if (!(ret & VM_FAULT_LOCKED) || IS_DAX(VFS_I(ip)))
+		return ret;
+	/*
+	 * withdraw_mkwrite_transit (site 4): a shared write fault with no PTE
+	 * maps, writable, the folio returned locked here (do_shared_fault's
+	 * finish_fault), and the check at entry is behind the whole write
+	 * fault.  The transit's record first, then the late check, as in
+	 * xfs_filemap_fault.  On a refusal the folio goes back unlocked with
+	 * the error, and the core puts it.
+	 */
+	folio = page_folio(vmf->page);
+	if (READ_ONCE(mxfs_withdraw_read_stop) &&
+	    READ_ONCE(mxfs_withdraw_mkwrite_transit)) {
+		fp = mxfs_fault_poll_begin(vmf, ip, 4);
+		if (!fp) {
+			folio_unlock(folio);
+			return VM_FAULT_OOM;
+		}
+		if (mxfs_mmap_refused(ip)) {
+			mxfs_fault_poll_drop(fp);
+			folio_unlock(folio);
+			mxfs_mmap_refused_note(ip, "mkwrite-late");
+			return VM_FAULT_SIGBUS;
+		}
+	}
+	/* dl_auth_suspend_readstop: suspended since the entry check; nothing is
+	 * mapped, the folio goes back unlocked and the access is retried */
+	if (READ_ONCE(mxfs_withdraw_read_stop) && mxfs_mmap_held(ip)) {
+		if (fp)
+			mxfs_fault_poll_drop(fp);
+		folio_unlock(folio);
+		mxfs_mmap_held_note(ip, "mkwrite-late");
+		return VM_FAULT_NOPAGE;
+	}
+	/* TEST ONLY (dbg_withdraw_read_park site 4): past that check where it
+	 * is on, the folio locked for the core to map writable */
+	mxfs_dbg_read_park_at(ip, 4);
+	return ret;
 }
 
 /*
@@ -2852,16 +4490,22 @@ static vm_fault_t
 xfs_filemap_pfn_mkwrite(
 	struct vm_fault		*vmf)
 {
+	struct xfs_inode	*ip = XFS_I(file_inode(vmf->vma->vm_file));
+
 	/* see xfs_filemap_page_mkwrite */
-	if (mxfs_inode_incarn_estale(XFS_I(file_inode(vmf->vma->vm_file))))
+	if (mxfs_inode_incarn_estale(ip))
 		return VM_FAULT_SIGBUS;
+	if (READ_ONCE(mxfs_withdraw_read_stop) && mxfs_mmap_refused(ip)) {
+		mxfs_mmap_refused_note(ip, "pfn-mkwrite");
+		return VM_FAULT_SIGBUS;
+	}
 	return xfs_write_fault(vmf, 0);
 }
 
 static const struct vm_operations_struct xfs_file_vm_ops = {
 	.fault		= xfs_filemap_fault,
 	.huge_fault	= xfs_filemap_huge_fault,
-	.map_pages	= filemap_map_pages,
+	.map_pages	= xfs_filemap_map_pages,
 	.page_mkwrite	= xfs_filemap_page_mkwrite,
 	.pfn_mkwrite	= xfs_filemap_pfn_mkwrite,
 };
@@ -2935,6 +4579,1543 @@ xfs_file_mmap(
 }
 #endif
 
+/*
+ * flock(2) ACROSS THE CLUSTER.
+ *
+ * Without a ->flock the VFS keeps flock locks in the inode's own list, so a
+ * LOCK_EX taken on one node excludes nothing on another.  With cluster_flock
+ * on, this node holds the inode's FLOCK resource (MXFS_LTYPE_FLOCK) at the
+ * strongest mode its own open files hold: PR while any holds LOCK_SH, EX while
+ * one holds LOCK_EX.  Exclusion among this node's open files stays the VFS's
+ * (locks_lock_file_wait); the cluster resource excludes the other nodes.
+ *
+ * What keeps a holder from ever relying on a grant that is not there:
+ *  - One operation at a time per open file (`ops`), since flock owns its
+ *    locks per open file description: a thread sharing the file never reads
+ *    "held already" off a local grant whose raise is still in flight, or
+ *    failed and is about to be undone.
+ *  - A lock is granted locally first, then the node's grant is raised to
+ *    cover it.  A raise from PR to EX releases the PR and acquires EX afresh:
+ *    the local EX proves no LOCK_SH holder is left, and an upgrade in place
+ *    would deadlock two nodes converting at once.
+ *  - The node's grant changes one step at a time per inode (`busy`).  An
+ *    unlock marks busy BEFORE its local removal, so a local waiter that the
+ *    removal lets in finds busy, waits, and raises from what the unlock left;
+ *    it never returns on the grant the unlock is about to release.
+ *  - An unlock of the EX holder releases the grant; an unlock of a LOCK_SH
+ *    holder releases it once no LOCK_SH holder is left.  EX is never lowered
+ *    to PR in place: the TCP lock manager has no remote convert, and with the
+ *    rule above nothing needs one.
+ *  - A conversion (LOCK_SH <-> LOCK_EX on one open file) is an unlock and
+ *    then a lock; Linux's own conversion is not atomic either.
+ *  - Waiting on another node is a loop of single no-queue attempts.  The
+ *    local grant is undone after each one that fails, so a waiter holds
+ *    nothing on this node or on the cluster while it sleeps (a jittered
+ *    backoff up to 64 ms, a signal check each round), and a LOCK_SH|LOCK_NB
+ *    from another local file is not refused on a waiter's behalf.  Never the
+ *    lock layer's bounded wait and never a revoke, because an application may
+ *    hold a flock for days; a no-queue loser leaves nothing on the resource.
+ *
+ * A node declared dead loses its grant with its recovery (fence, replay,
+ * purge); only then may another node take the lock.  A process on a
+ * falsely-declared-dead node may still believe it holds the lock: the fence
+ * ends its storage access, not its belief.
+ */
+/* read-only once loaded: a lock taken node-local while it was 0 would read
+ * as held, uncovered, the moment it became 1 */
+int mxfs_cluster_flock = 1;
+module_param_named(cluster_flock, mxfs_cluster_flock, int, 0444);
+MODULE_PARM_DESC(cluster_flock,
+	"flock(2) on a clustered mount: 1 = a lock excludes processes on every node (the inode's FLOCK resource, held PR for LOCK_SH and EX for LOCK_EX); 0 = node-local, the VFS's own list only.  Default 1.  Every node of a cluster must load the same value: a node whose value differs from a live member's is refused at mount.  Set at load only");
+
+#ifdef MXFS_HAVE_FILE_LOCK_CORE
+#define MXFS_FL_TYPE(fl)	((fl)->c.flc_type)
+#define MXFS_FL_FLAGS(fl)	((fl)->c.flc_flags)
+#define MXFS_FL_FILE(fl)	((fl)->c.flc_file)
+#define MXFS_FL_OWNER(fl)	((fl)->c.flc_owner)
+#define MXFS_FL_PID(fl)		((fl)->c.flc_pid)
+#define MXFS_FL_LIST		c.flc_list
+#else
+#define MXFS_FL_TYPE(fl)	((fl)->fl_type)
+#define MXFS_FL_FLAGS(fl)	((fl)->fl_flags)
+#define MXFS_FL_FILE(fl)	((fl)->fl_file)
+#define MXFS_FL_OWNER(fl)	((fl)->fl_owner)
+#define MXFS_FL_PID(fl)		((fl)->fl_pid)
+#define MXFS_FL_LIST		fl_list
+#endif
+
+/* this node's hold on one inode's FLOCK resource */
+struct mxfs_cflock {
+	struct hlist_node	hash;
+	struct xfs_mount	*mp;	/* compared, never followed */
+	xfs_ino_t		ino;
+	uint8_t			mode;	/* MXFS_LOCK_NL, MXFS_LOCK_PR or MXFS_LOCK_EX */
+	bool			busy;	/* a change of mode is in progress */
+	unsigned int		refs;	/* threads inside an operation on it */
+	struct list_head	ops;	/* operations in progress, at most one per file */
+};
+
+/* one thread's operation on one open file's flock, while it runs */
+struct mxfs_cflock_op {
+	struct list_head	link;
+	struct file		*file;
+};
+static DEFINE_SPINLOCK(mxfs_cflock_lock);
+static DEFINE_HASHTABLE(mxfs_cflock_tab, 8);
+static DECLARE_WAIT_QUEUE_HEAD(mxfs_cflock_wq);	/* some entry's busy cleared */
+
+static unsigned long
+mxfs_cflock_key(struct xfs_mount *mp, xfs_ino_t ino)
+{
+	return (unsigned long)ino ^ ((unsigned long)mp >> 4);
+}
+
+/* (mp, ino)'s entry with a reference taken; made when `create`; NULL if none */
+static struct mxfs_cflock *
+mxfs_cflock_get(struct xfs_mount *mp, xfs_ino_t ino, bool create)
+{
+	unsigned long		key = mxfs_cflock_key(mp, ino);
+	struct mxfs_cflock	*cf, *n = NULL;
+
+	for (;;) {
+		spin_lock(&mxfs_cflock_lock);
+		hash_for_each_possible(mxfs_cflock_tab, cf, hash, key) {
+			if (cf->mp == mp && cf->ino == ino) {
+				cf->refs++;
+				spin_unlock(&mxfs_cflock_lock);
+				kfree(n);
+				return cf;
+			}
+		}
+		if (n) {
+			n->mp = mp;
+			n->ino = ino;
+			n->mode = MXFS_LOCK_NL;
+			n->refs = 1;
+			INIT_LIST_HEAD(&n->ops);
+			hash_add(mxfs_cflock_tab, &n->hash, key);
+			spin_unlock(&mxfs_cflock_lock);
+			return n;
+		}
+		spin_unlock(&mxfs_cflock_lock);
+		if (!create)
+			return NULL;
+		n = kzalloc(sizeof(*n), GFP_KERNEL);
+		if (!n)
+			return NULL;
+	}
+}
+
+/* the entry goes once nobody is inside it and this node holds nothing */
+static void
+mxfs_cflock_put(struct mxfs_cflock *cf)
+{
+	spin_lock(&mxfs_cflock_lock);
+	if (--cf->refs == 0 && cf->mode == MXFS_LOCK_NL && !cf->busy) {
+		hash_del(&cf->hash);
+		spin_unlock(&mxfs_cflock_lock);
+		kfree(cf);
+		return;
+	}
+	spin_unlock(&mxfs_cflock_lock);
+}
+
+/* Enter an operation on op->file's flock: false while another thread's
+ * operation on the same open file is in progress (a wait condition) */
+static bool
+mxfs_cflock_op_enter(struct mxfs_cflock *cf, struct mxfs_cflock_op *op)
+{
+	struct mxfs_cflock_op	*o;
+
+	spin_lock(&mxfs_cflock_lock);
+	list_for_each_entry(o, &cf->ops, link) {
+		if (o->file == op->file) {
+			spin_unlock(&mxfs_cflock_lock);
+			return false;
+		}
+	}
+	list_add_tail(&op->link, &cf->ops);
+	spin_unlock(&mxfs_cflock_lock);
+	return true;
+}
+
+static void
+mxfs_cflock_op_exit(struct mxfs_cflock *cf, struct mxfs_cflock_op *op)
+{
+	spin_lock(&mxfs_cflock_lock);
+	list_del(&op->link);
+	spin_unlock(&mxfs_cflock_lock);
+	wake_up_all(&mxfs_cflock_wq);
+}
+
+/* The strongest flock this node's open files hold on the inode
+ * (MXFS_LOCK_NL, _PR or _EX), and in *mine the type `file` holds (F_UNLCK if
+ * it holds none, or if `file` is NULL). */
+static uint8_t
+mxfs_cflock_local(struct inode *inode, struct file *file, int *mine)
+{
+	struct file_lock_context *flctx = smp_load_acquire(&inode->i_flctx);
+	struct file_lock	*fl;
+	uint8_t			need = MXFS_LOCK_NL;
+
+	*mine = F_UNLCK;
+	if (!flctx)
+		return need;
+	spin_lock(&flctx->flc_lock);
+	list_for_each_entry(fl, &flctx->flc_flock, MXFS_FL_LIST) {
+		if (file && MXFS_FL_FILE(fl) == file)
+			*mine = MXFS_FL_TYPE(fl);
+		if (MXFS_FL_TYPE(fl) == F_WRLCK)
+			need = MXFS_LOCK_EX;
+		else if (need == MXFS_LOCK_NL)
+			need = MXFS_LOCK_PR;
+	}
+	spin_unlock(&flctx->flc_lock);
+	return need;
+}
+
+/* an unlock of `file`'s flock, built as the kernel's flock(2) builds one */
+static void
+mxfs_cflock_unlock_req(struct file *file, struct file_lock *fl)
+{
+	locks_init_lock(fl);
+#ifdef MXFS_HAVE_FILE_LOCK_CORE
+	fl->c.flc_file = file;
+	fl->c.flc_owner = file;
+	fl->c.flc_pid = current->tgid;
+	fl->c.flc_flags = FL_FLOCK;
+	fl->c.flc_type = F_UNLCK;
+#else
+	fl->fl_file = file;
+	fl->fl_owner = file;
+	fl->fl_pid = current->tgid;
+	fl->fl_flags = FL_FLOCK;
+	fl->fl_type = F_UNLCK;
+#endif
+	fl->fl_end = OFFSET_MAX;
+}
+
+/* The lock layer's release of the node's grant.  A failure is the lock
+ * layer's to retry (TCP re-sends a release until it is acknowledged, CAW
+ * publishes a residue obligation), so the node's view moves on either way. */
+static void
+mxfs_cflock_release(struct mxfs_cflock *cf, struct xfs_mount *mp, uint8_t mode)
+{
+	int rc = mxfs_v5_dlm_flock_release(mp->m_mxfs_dlm, cf->ino);
+
+	if (rc && rc != -ESHUTDOWN)
+		pr_warn_ratelimited("mxfs: P-CFLOCK-RELEASE-FAIL ino=%llu mode=%u rc=%d -- the lock layer owns its retry\n",
+				    (unsigned long long)cf->ino, mode, rc);
+}
+
+/*
+ * One attempt to raise this node's grant to cover a lock of `need` that a
+ * file was just granted locally.  0; -EAGAIN when another node holds a
+ * conflicting mode; -ERESTARTSYS on a signal; -EIO when the lock layer failed
+ * or the mount withdrew.  On an error the node holds nothing more than before
+ * and the caller undoes its local grant.
+ */
+static int
+mxfs_cflock_raise(struct mxfs_cflock *cf, struct xfs_mount *mp, uint8_t need)
+{
+	uint8_t		old;
+	int		rc;
+
+	spin_lock(&mxfs_cflock_lock);
+	while (cf->busy) {
+		spin_unlock(&mxfs_cflock_lock);
+		if (wait_event_interruptible(mxfs_cflock_wq, !READ_ONCE(cf->busy)))
+			return -ERESTARTSYS;
+		spin_lock(&mxfs_cflock_lock);
+	}
+	if (cf->mode >= need) {
+		spin_unlock(&mxfs_cflock_lock);
+		return 0;
+	}
+	cf->busy = true;
+	old = cf->mode;
+	spin_unlock(&mxfs_cflock_lock);
+
+	/* a PR for LOCK_SH holders that are gone (this file's local EX says
+	 * so): released, never upgraded in place */
+	if (old != MXFS_LOCK_NL)
+		mxfs_cflock_release(cf, mp, old);
+	rc = mxfs_v5_dlm_flock_try(mp->m_mxfs_dlm, cf->ino, need);
+	spin_lock(&mxfs_cflock_lock);
+	cf->mode = rc == 0 ? need : MXFS_LOCK_NL;
+	cf->busy = false;
+	spin_unlock(&mxfs_cflock_lock);
+	wake_up_all(&mxfs_cflock_wq);
+	if (rc && rc != -EAGAIN) {
+		pr_warn_ratelimited("mxfs: P-CFLOCK-ACQUIRE-FAIL ino=%llu mode=%u rc=%d -- flock refused with EIO\n",
+				    (unsigned long long)cf->ino, need, rc);
+		rc = -EIO;
+	}
+	return rc;
+}
+
+/*
+ * An unlock of `file`'s flock: its local removal inside `busy`, then the
+ * node's grant lowered to what is left.  Returns the VFS's answer.
+ */
+static int
+mxfs_cflock_unlock(struct mxfs_cflock *cf, struct xfs_mount *mp,
+		   struct inode *inode, struct file *file, struct file_lock *fl)
+{
+	uint8_t		old, left, newmode;
+	int		mine, rc;
+
+	/* a file that holds none (the close of one that never locked) owns
+	 * nothing of the node's grant */
+	mxfs_cflock_local(inode, file, &mine);
+	if (mine == F_UNLCK)
+		return locks_lock_file_wait(file, fl);
+
+	spin_lock(&mxfs_cflock_lock);
+	while (cf->busy) {
+		spin_unlock(&mxfs_cflock_lock);
+		wait_event(mxfs_cflock_wq, !READ_ONCE(cf->busy));
+		spin_lock(&mxfs_cflock_lock);
+	}
+	cf->busy = true;
+	old = cf->mode;
+	spin_unlock(&mxfs_cflock_lock);
+
+	rc = locks_lock_file_wait(file, fl);
+	/* every holder present now was let in by this removal and waits on
+	 * busy to raise, except LOCK_SH holders that were there before it */
+	left = mxfs_cflock_local(inode, NULL, &mine);
+	newmode = old;
+	if (old == MXFS_LOCK_EX || (old == MXFS_LOCK_PR && left != MXFS_LOCK_PR))
+		newmode = MXFS_LOCK_NL;
+	if (newmode != old)
+		mxfs_cflock_release(cf, mp, old);
+	spin_lock(&mxfs_cflock_lock);
+	cf->mode = newmode;
+	cf->busy = false;
+	spin_unlock(&mxfs_cflock_lock);
+	wake_up_all(&mxfs_cflock_wq);
+	return rc;
+}
+
+STATIC int
+xfs_file_flock(
+	struct file		*file,
+	int			cmd,
+	struct file_lock	*fl)
+{
+	struct inode		*inode = file_inode(file);
+	struct xfs_inode	*ip = XFS_I(inode);
+	struct xfs_mount	*mp = ip->i_mount;
+	struct mxfs_cflock_op	op = { .file = file };
+	struct mxfs_cflock	*cf;
+	struct file_lock	un;
+	unsigned int		backoff = 1;
+	uint8_t			need;
+	bool			can_sleep;
+	int			mine, rc;
+
+	if (!(MXFS_FL_FLAGS(fl) & FL_FLOCK))
+		return -ENOLCK;
+	if (!mp->m_mxfs_dlm)
+		return locks_lock_file_wait(file, fl);
+
+	/* an unlock lowers whatever grant the node holds for the inode */
+	cf = mxfs_cflock_get(mp, ip->i_ino, false);
+	if (MXFS_FL_TYPE(fl) == F_UNLCK) {
+		if (!cf)
+			return locks_lock_file_wait(file, fl);
+		/* close's unlock (FL_CLOSE) must remove the lock whatever is
+		 * pending, and no other thread can be inside an operation on a
+		 * file being released; an explicit LOCK_UN gives way only to a
+		 * fatal signal */
+		if (MXFS_FL_FLAGS(fl) & FL_CLOSE) {
+			wait_event(mxfs_cflock_wq, mxfs_cflock_op_enter(cf, &op));
+		} else if (wait_event_killable(mxfs_cflock_wq,
+					       mxfs_cflock_op_enter(cf, &op))) {
+			mxfs_cflock_put(cf);
+			return -EINTR;
+		}
+		rc = mxfs_cflock_unlock(cf, mp, inode, file, fl);
+		mxfs_cflock_op_exit(cf, &op);
+		mxfs_cflock_put(cf);
+		return rc;
+	}
+	if (!mxfs_cluster_flock || xfs_is_shutdown(mp)) {
+		if (cf)
+			mxfs_cflock_put(cf);
+		if (mxfs_cluster_flock)
+			return -EIO;
+		return locks_lock_file_wait(file, fl);
+	}
+	if (!cf) {
+		cf = mxfs_cflock_get(mp, ip->i_ino, true);
+		if (!cf)
+			return -ENOMEM;
+	}
+	need = MXFS_FL_TYPE(fl) == F_WRLCK ? MXFS_LOCK_EX : MXFS_LOCK_PR;
+	/* flock(2) sets FL_SLEEP for every blocking request; the only other
+	 * caller of ->flock is close's unlock */
+	can_sleep = (MXFS_FL_FLAGS(fl) & FL_SLEEP) != 0;
+	for (;;) {
+		if (wait_event_interruptible(mxfs_cflock_wq,
+					     mxfs_cflock_op_enter(cf, &op))) {
+			rc = -ERESTARTSYS;
+			break;
+		}
+		/* held already, with no other operation on this file in
+		 * flight: the node's grant covers it */
+		mxfs_cflock_local(inode, file, &mine);
+		if (mine == MXFS_FL_TYPE(fl)) {
+			mxfs_cflock_op_exit(cf, &op);
+			rc = 0;
+			break;
+		}
+		if (mine != F_UNLCK) {		/* a conversion: unlock, then lock */
+			mxfs_cflock_unlock_req(file, &un);
+			mxfs_cflock_unlock(cf, mp, inode, file, &un);
+		}
+		rc = locks_lock_file_wait(file, fl);
+		if (!rc) {
+			rc = mxfs_cflock_raise(cf, mp, need);
+			if (rc) {
+				/* nothing of the node's grant was raised
+				 * for it */
+				mxfs_cflock_unlock_req(file, &un);
+				locks_lock_file_wait(file, &un);
+			}
+		}
+		mxfs_cflock_op_exit(cf, &op);
+		if (rc != -EAGAIN || !can_sleep)
+			break;
+		/* another node holds a conflicting mode: wait holding
+		 * nothing, then try again */
+		if (signal_pending(current)) {
+			rc = -ERESTARTSYS;
+			break;
+		}
+		if (xfs_is_shutdown(mp)) {
+			rc = -EIO;
+			break;
+		}
+		msleep_interruptible(backoff + (current->pid % (backoff + 1)));
+		if (backoff < 64)
+			backoff <<= 1;
+	}
+	mxfs_cflock_put(cf);
+	return rc;
+}
+
+/*
+ * POSIX AND OFD LOCKS ACROSS THE CLUSTER (docs/cluster-posix-locks.md).
+ *
+ * Without a ->lock the VFS keeps fcntl/lockf and OFD byte-range locks in the
+ * inode's own list, so a write lock on one node excludes nothing on another.
+ * With cluster_plock on, each node publishes the POSIX and OFD locks its own
+ * processes hold as records in its slot of the lock-record region, one bucket
+ * per inode hash (dlm/v5_mount.c, "POSIX and OFD lock records").  A lock is
+ * granted only when no other node's record in force conflicts with it, and
+ * the VFS's list still does all the local work: merging and splitting, waits
+ * on this node's own holders, deadlock detection among this node's processes,
+ * /proc/locks, and the removal at close.
+ *
+ * One operation per bucket at a time on this node (mxfs_cplock_busy), and
+ * inside it the bucket's cluster mutex (MXFS_LTYPE_PLOCK: EX to change this
+ * node's records, PR to read them):
+ *  - A set checks the other nodes' records first, applies the lock to the
+ *    VFS's list (posix_lock_file), then publishes this node's records of the
+ *    inode, all inside the mutex, so no other node can grant a conflicting
+ *    lock between the check and the publish.  Room for the records is
+ *    reserved before the VFS's list changes (one lock can split a range into
+ *    three, an unlock one into two), so a full slot refuses with ENOLCK and
+ *    leaves nothing half done.
+ *  - A conflict on another node is waited for holding nothing: a jittered
+ *    backoff up to 64 ms with a signal check each round.  A conflict on this
+ *    node is the VFS's own wait (FILE_LOCK_DEFERRED), also taken outside the
+ *    mutex; the VFS calls back here when it ends, and the other nodes are
+ *    checked again.
+ *  - An unlock removes, then publishes.  An unlock that removes nothing its
+ *    owner holds (most closes of a file somebody else locked) touches no
+ *    record.  A close's unlock never fails and never gives way to a signal:
+ *    if the mutex cannot be had for a reason other than another node's brief
+ *    hold, or the slot has no room for the copy-on-write, the removal is kept
+ *    in memory and published with the bucket's next change (until then the
+ *    other nodes see a lock that is gone, which over-excludes, never
+ *    under-excludes).
+ *  - F_GETLK reports this node's conflicting lock first (posix_test_lock),
+ *    then another node's, with a negative pid (an OFD lock's as -1), which is
+ *    how the VFS reports any remote lock.
+ * A record that fails its checks fails the call with EIO; it never reads as
+ * "no lock".  A publish that fails after the VFS's list changed shuts the
+ * mount down, since this node's records no longer say what it holds.  A
+ * node's records count until its recovery completes (fence, replay, purge).
+ * A process on a falsely-declared-dead node may still believe it holds its
+ * lock: the fence ends its storage access, not its belief.
+ *
+ * lockd and nfsd send their blocking requests non-blocking here (no
+ * FOP_ASYNC_LOCK): the server answers "blocked" and the client asks again.
+ * At cluster_plock=0 every call goes to the VFS's own functions, as it would
+ * with no ->lock.
+ */
+/* read-only once loaded, as cluster_flock: a lock taken node-local while it
+ * was 0 has no record, and would be invisible to the other nodes at 1 */
+/*
+ * (D-2TCP-NOINO-SOAK-OPS-STALL-OVER-30S-WITH-LOCK-TIMEOUTS-ON-THE-SHARED-DIR)
+ * A blocking lock that meets another node's conflicting record takes the
+ * bucket's cluster mutex EX, reads the records, finds the conflict, hands the
+ * mutex back and backs off -- two lock-manager transitions for nothing, each a
+ * durable ledger commit on TCP: under a host write storm ~0.5 s each, ~8 ledger
+ * ops per lock/unlock pair of the soak's counter, 37% of its master's ledger
+ * work (lapq_typ1).  1 = a blocking set (F_SETLKW) first reads the other
+ * nodes' records without the mutex; a conflict seen there backs off exactly as
+ * the mutex path would, having taken nothing.  No conflict seen, or any read
+ * failure, goes on to the mutex path unchanged, which decides as before: the
+ * peek only skips mutex acquisitions that the records already show would fail.
+ * A non-blocking set never peeks (an unlocked view must not refuse it).
+ * 0 = every attempt takes the mutex, as before (the same-build control).
+ *
+ * On since the waiters of a contended lock were seen to starve each other and
+ * the node that unlocks, which needs the mutex too: 16 nodes, 64 processes on
+ * two locks held 2 ms a turn, longest wait 24 to 36 s without it, 4 s with it.
+ * Polling more often the longer a call has waited made it worse without this
+ * (54 and 65 s) and no better with it.
+ */
+static int mxfs_cplock_peek = 1;
+module_param_named(cplock_peek, mxfs_cplock_peek, int, 0644);
+MODULE_PARM_DESC(cplock_peek,
+	"a blocking cluster POSIX/OFD lock reads the other nodes' records before taking the bucket mutex and backs off on a conflict seen there: 1=on (default), 0=always take the mutex (the same-build control)");
+static atomic_t mxfs_cplock_peek_backoffs = ATOMIC_INIT(0);
+module_param_named(cplock_peek_backoffs, mxfs_cplock_peek_backoffs.counter, int, 0444);
+MODULE_PARM_DESC(cplock_peek_backoffs,
+	"read-only: blocking lock attempts that backed off on a conflict seen without the bucket mutex");
+
+int mxfs_cluster_plock = 1;
+module_param_named(cluster_plock, mxfs_cluster_plock, int, 0444);
+MODULE_PARM_DESC(cluster_plock,
+	"POSIX (fcntl/lockf) and OFD locks on a clustered mount: 1 = a lock excludes processes on every node (each node's lock records, checked under the record bucket's cluster mutex); 0 = node-local, the VFS's own list only.  Default 1.  Every node of a cluster must load the same value: a node whose value differs from a live member's is refused at mount.  Set at load only");
+
+/* one operation per (mount, bucket) at a time on this node; two pairs that
+ * share a bit only wait for each other */
+#define MXFS_CPLOCK_SLOTS	1024
+static DECLARE_BITMAP(mxfs_cplock_busy, MXFS_CPLOCK_SLOTS);
+static DECLARE_WAIT_QUEUE_HEAD(mxfs_cplock_wq);
+
+/*
+ * The busy bit of (mp, b): this mount's own bitmap, one bit per bucket, once
+ * mxfs_cplock_mount_init allocated it; the shared hash only before that (or
+ * when the allocation failed, where nothing is ever kept).  A kept grant's
+ * hand-back takes the busy bit, so it must never contend with another mount's
+ * operation: two mounts sharing a hashed slot on two nodes could each wait on
+ * the other node's hand-back.
+ */
+static unsigned long *
+mxfs_cplock_busy_bit(struct xfs_mount *mp, uint32_t b, unsigned int *bit)
+{
+	if (mp->m_mxfs_cplock_busy && b < 1024) {
+		*bit = b;
+		return mp->m_mxfs_cplock_busy;
+	}
+	*bit = (b ^ (unsigned int)((unsigned long)mp >> 6)) % MXFS_CPLOCK_SLOTS;
+	return mxfs_cplock_busy;
+}
+
+/* Enter this node's one operation on bucket b: 0, or -EINTR on a fatal
+ * signal.  A close waits without counting as uninterruptible. */
+static int
+mxfs_cplock_enter(struct xfs_mount *mp, uint32_t b, bool closing)
+{
+	unsigned int	s;
+	unsigned long	*map = mxfs_cplock_busy_bit(mp, b, &s);
+
+	if (closing) {
+		wait_event_idle(mxfs_cplock_wq, !test_and_set_bit_lock(s, map));
+		return 0;
+	}
+	if (wait_event_killable(mxfs_cplock_wq, !test_and_set_bit_lock(s, map)))
+		return -EINTR;
+	return 0;
+}
+
+/* The non-blocking enter the hand-back work uses: true when taken. */
+static bool
+mxfs_cplock_tryenter(struct xfs_mount *mp, uint32_t b)
+{
+	unsigned int	s;
+	unsigned long	*map = mxfs_cplock_busy_bit(mp, b, &s);
+
+	return !test_and_set_bit_lock(s, map);
+}
+
+static void
+mxfs_cplock_exit(struct xfs_mount *mp, uint32_t b)
+{
+	unsigned int	s;
+	unsigned long	*map = mxfs_cplock_busy_bit(mp, b, &s);
+
+	clear_bit_unlock(s, map);
+	wake_up_all(&mxfs_cplock_wq);
+}
+
+/*
+ * (D-2TCP-NOINO-SOAK-OPS-STALL-OVER-30S-WITH-LOCK-TIMEOUTS-ON-THE-SHARED-DIR)
+ * cplock_cache: keep a bucket's cluster mutex (EX) between this node's
+ * operations instead of handing it back after every set and unlock, and let it
+ * go when a peer asks (a BAST).  Under a saturated host disk the soak's counter
+ * paid 7.36 bucket transitions a lock/unlock pair against 4.74 on a quiet host
+ * (each a ~0.5-0.7 s ledger commit at the master); with the grant kept, two
+ * nodes alternating on one counter pay one hand-off each way.
+ *
+ * Exclusion is unchanged: a node publishes its records only under the mutex
+ * and a peer reads them only after taking the mutex, which it cannot while
+ * this node keeps it; a kept grant is handed back through the same unlock,
+ * after this node's last publish.  A node that dies keeping one is recovered
+ * as one that died inside an operation (its records count until its recovery
+ * completes).  A peer refused once asks again with DEMAND
+ * (mxfs_v5_dlm_plock_try_demand), so the master tells the holder; DEMAND is
+ * sent whatever this node's own switch says, so a holder whose switch differs
+ * is still told.  The flags are this mount's own (m_mxfs_cplock_*), never the
+ * shared busy hash: a mount that wrongly believed it held a bucket would
+ * exclude nothing.  0 = hand back after every operation (default, the A/B
+ * control); turning it off hands a kept grant back at its next operation.
+ */
+#define MXFS_CPLOCK_BUCKETS	1024	/* mxfs_v5_dlm_plock_bucket: 10 bits */
+static int mxfs_cplock_cache;
+module_param_named(cplock_cache, mxfs_cplock_cache, int, 0644);
+MODULE_PARM_DESC(cplock_cache,
+	"cluster POSIX/OFD locks: keep a record bucket's cluster mutex between this node's operations and hand it back when a peer asks: 1=on, 0=hand back after every operation (default, the A/B control)");
+static atomic_t mxfs_cplock_cache_hits = ATOMIC_INIT(0);
+module_param_named(cplock_cache_hits, mxfs_cplock_cache_hits.counter, int, 0444);
+MODULE_PARM_DESC(cplock_cache_hits, "read-only: bucket mutex acquisitions answered by a kept grant, no lock-manager call");
+static atomic_t mxfs_cplock_cache_kept = ATOMIC_INIT(0);
+module_param_named(cplock_cache_kept, mxfs_cplock_cache_kept.counter, int, 0444);
+MODULE_PARM_DESC(cplock_cache_kept, "read-only: bucket grants kept at the end of an operation");
+static atomic_t mxfs_cplock_cache_basts = ATOMIC_INIT(0);
+module_param_named(cplock_cache_basts, mxfs_cplock_cache_basts.counter, int, 0444);
+MODULE_PARM_DESC(cplock_cache_basts, "read-only: peer requests (BASTs) received for a bucket of this mount");
+static atomic_t mxfs_cplock_cache_released = ATOMIC_INIT(0);
+module_param_named(cplock_cache_released, mxfs_cplock_cache_released.counter, int, 0444);
+MODULE_PARM_DESC(cplock_cache_released, "read-only: kept bucket grants handed back (on a BAST, the switch turned off, or unmount)");
+
+static void mxfs_cplock_bucket_put_raw(struct xfs_mount *mp, uint32_t b);
+
+/*
+ * (D-2TCP-NOINO-SOAK-OPS-STALL-OVER-30S-WITH-LOCK-TIMEOUTS-ON-THE-SHARED-DIR)
+ * cplock_fair_ms: a node that has just let go of a POSIX lock a peer is waiting
+ * for gives the peer its turn.  A waiter that meets another node's record backs
+ * off holding nothing (1..64 ms, jittered) and asks again; the holder's own next
+ * lock, 0-2 ms after its unlock in the soak's counter loop, takes the bucket
+ * first and re-publishes before the waiter's next look.  Measured, lapq_nit2 d1
+ * (host write storm, every bucket transfer 1-3 s): B's counter lock waited
+ * 59.6 s while A took the bucket every 3-6 s; B took the bucket itself twice in
+ * that time and found A's record in force both times.
+ * >0 = a blocking set on a bucket a peer has asked for since this node last
+ * took a lock in it waits, holding nothing, until this node's last unlock in
+ * that bucket is twice its mean bucket acquisition old (at least 50 ms, at most
+ * this many ms).  Only when a set may happen: the records still decide every
+ * grant, so exclusion is unchanged; the wait is bounded and killable.  0 = no
+ * wait (default, the A/B control).
+ */
+struct mxfs_cplock_fair {
+	u64	peer_ns;	/* a peer's request reached this node (BAST) */
+	u64	lock_ns;	/* this node's last lock set in the bucket */
+	u64	unlock_ns;	/* this node's last unlock published in it */
+};
+static int mxfs_cplock_fair_ms;
+module_param_named(cplock_fair_ms, mxfs_cplock_fair_ms, int, 0644);
+MODULE_PARM_DESC(cplock_fair_ms,
+	"cluster POSIX/OFD locks: after this node's unlock in a record bucket a peer asked for, its next blocking lock there waits up to twice its mean bucket acquisition, at most this many ms, so the waiting peer gets its turn; 0 = no wait (default, the A/B control)");
+static atomic_t mxfs_cplock_fair_defers = ATOMIC_INIT(0);
+module_param_named(cplock_fair_defers, mxfs_cplock_fair_defers.counter, int, 0444);
+MODULE_PARM_DESC(cplock_fair_defers, "read-only: blocking locks that waited for a peer's turn (cplock_fair_ms)");
+static atomic_t mxfs_cplock_fair_defer_ms = ATOMIC_INIT(0);
+module_param_named(cplock_fair_defer_ms, mxfs_cplock_fair_defer_ms.counter, int, 0444);
+MODULE_PARM_DESC(cplock_fair_defer_ms, "read-only: total ms those waits took");
+
+static struct mxfs_cplock_fair *
+mxfs_cplock_fair_of(struct xfs_mount *mp, uint32_t b)
+{
+	return (mp->m_mxfs_cplock_fair && b < 1024) ? &mp->m_mxfs_cplock_fair[b] : NULL;
+}
+
+/* Before a blocking set: wait out the peer's turn if one is owed.  0, or
+ * -ERESTARTSYS / -EIO as the set's own backoff returns them.  *waited_ms is
+ * what the wait took. */
+static int
+mxfs_cplock_fair_wait(struct xfs_mount *mp, uint32_t b, unsigned int *waited_ms)
+{
+	struct mxfs_cplock_fair	*f = mxfs_cplock_fair_of(mp, b);
+	unsigned int		cap = READ_ONCE(mxfs_cplock_fair_ms);
+	u64			now, u, until, win_ns, t0;
+
+	*waited_ms = 0;
+	if (!cap || !f)
+		return 0;
+	u = READ_ONCE(f->unlock_ns);
+	if (!u || READ_ONCE(f->peer_ns) <= READ_ONCE(f->lock_ns))
+		return 0;
+	win_ns = 2 * READ_ONCE(mp->m_mxfs_cplock_get_mean_us) * NSEC_PER_USEC;
+	win_ns = clamp_t(u64, win_ns, 50 * NSEC_PER_MSEC, (u64)cap * NSEC_PER_MSEC);
+	until = u + win_ns;
+	t0 = now = ktime_get_ns();
+	if (now >= until)
+		return 0;
+	while (now < until) {
+		if (signal_pending(current))
+			return -ERESTARTSYS;
+		if (xfs_is_shutdown(mp))
+			return -EIO;
+		msleep_interruptible(min_t(u64, 50, div_u64(until - now, NSEC_PER_MSEC) + 1));
+		now = ktime_get_ns();
+	}
+	*waited_ms = (unsigned int)div_u64(now - t0, NSEC_PER_MSEC);
+	atomic_inc(&mxfs_cplock_fair_defers);
+	atomic_add(*waited_ms, &mxfs_cplock_fair_defer_ms);
+	return 0;
+}
+
+static bool
+mxfs_cplock_is_cached(struct xfs_mount *mp, uint32_t b)
+{
+	return mp->m_mxfs_cplock_cached && b < MXFS_CPLOCK_BUCKETS &&
+	       test_bit(b, mp->m_mxfs_cplock_cached);
+}
+
+/*
+ * Caller holds the bucket's busy bit: hand a kept grant back.  One handed back
+ * because a peer asked marks the bucket yielded: the next operation of this
+ * node does not keep its grant, so the asking peer gets the gaps between this
+ * node's operations it had before the cache (without it a busy holder re-takes
+ * the bucket at once and the peer, never queued, can lose every round).
+ */
+static void
+mxfs_cplock_release_kept(struct xfs_mount *mp, uint32_t b)
+{
+	if (!test_and_clear_bit(b, mp->m_mxfs_cplock_cached))
+		return;
+	if (test_and_clear_bit(b, mp->m_mxfs_cplock_bastp))
+		set_bit(b, mp->m_mxfs_cplock_yielded);
+	mxfs_cplock_bucket_put_raw(mp, b);
+	atomic_inc(&mxfs_cplock_cache_released);
+}
+
+/* A peer wants bucket `ino`: lock-manager receive context, so queue only.
+ * Nothing is queued once the unmount has begun. */
+static void
+mxfs_cplock_bast_notify(void *data, uint64_t ino, uint8_t mode)
+{
+	struct xfs_mount	*mp = data;
+	uint32_t		b = (uint32_t)ino;
+
+	(void)mode;
+	if (!mp || !mp->m_mxfs_cplock_bastp || ino >= MXFS_CPLOCK_BUCKETS)
+		return;
+	if (mp->m_mxfs_cplock_fair)
+		WRITE_ONCE(mp->m_mxfs_cplock_fair[b].peer_ns, ktime_get_ns());
+	set_bit(b, mp->m_mxfs_cplock_bastp);
+	smp_mb__after_atomic();
+	atomic_inc(&mxfs_cplock_cache_basts);
+	if (test_bit(b, mp->m_mxfs_cplock_cached) &&
+	    !READ_ONCE(mp->m_mxfs_cplock_stopping))
+		mod_delayed_work(system_unbound_wq, &mp->m_mxfs_cplock_rel_work, 0);
+}
+
+/*
+ * Hand back every kept grant a peer has asked for whose bucket no operation of
+ * this node is inside; one that is busy hands back at its own end (the bit is
+ * set).  The busy bits are this mount's own, so only an operation on the same
+ * bucket can hold one, and it ends promptly on a kept grant: retry shortly.
+ */
+static void
+mxfs_cplock_rel_work_fn(struct work_struct *work)
+{
+	struct xfs_mount	*mp = container_of(to_delayed_work(work),
+						   struct xfs_mount,
+						   m_mxfs_cplock_rel_work);
+	unsigned long		b;
+	bool			again = false;
+
+	for_each_set_bit(b, mp->m_mxfs_cplock_bastp, MXFS_CPLOCK_BUCKETS) {
+		if (!test_bit(b, mp->m_mxfs_cplock_cached))
+			continue;
+		if (!mxfs_cplock_tryenter(mp, b)) {
+			again = true;
+			continue;
+		}
+		mxfs_cplock_release_kept(mp, b);
+		mxfs_cplock_exit(mp, b);
+	}
+	if (again && !READ_ONCE(mp->m_mxfs_cplock_stopping))
+		mod_delayed_work(system_unbound_wq, &mp->m_mxfs_cplock_rel_work,
+				 msecs_to_jiffies(5));
+}
+
+static void
+mxfs_cplock_bitmaps_free(struct xfs_mount *mp)
+{
+	bitmap_free(mp->m_mxfs_cplock_cached);
+	bitmap_free(mp->m_mxfs_cplock_bastp);
+	bitmap_free(mp->m_mxfs_cplock_yielded);
+	bitmap_free(mp->m_mxfs_cplock_busy);
+	kvfree(mp->m_mxfs_cplock_fair);
+	mp->m_mxfs_cplock_fair = NULL;
+	mp->m_mxfs_cplock_cached = NULL;
+	mp->m_mxfs_cplock_bastp = NULL;
+	mp->m_mxfs_cplock_yielded = NULL;
+	mp->m_mxfs_cplock_busy = NULL;
+}
+
+/* At mount, once the lock manager is up and before any file is open: the
+ * flags, this mount's busy bits and the BAST handler.  An allocation failure
+ * leaves the cache off for this mount (and the shared busy hash in use). */
+void
+mxfs_cplock_mount_init(struct xfs_mount *mp)
+{
+	INIT_DELAYED_WORK(&mp->m_mxfs_cplock_rel_work, mxfs_cplock_rel_work_fn);
+	mp->m_mxfs_cplock_stopping = false;
+	mp->m_mxfs_cplock_cached = bitmap_zalloc(MXFS_CPLOCK_BUCKETS, GFP_KERNEL);
+	mp->m_mxfs_cplock_bastp = bitmap_zalloc(MXFS_CPLOCK_BUCKETS, GFP_KERNEL);
+	mp->m_mxfs_cplock_yielded = bitmap_zalloc(MXFS_CPLOCK_BUCKETS, GFP_KERNEL);
+	mp->m_mxfs_cplock_busy = bitmap_zalloc(MXFS_CPLOCK_BUCKETS, GFP_KERNEL);
+	/* cplock_fair_ms's times; without them the switch does nothing here */
+	mp->m_mxfs_cplock_fair = kvcalloc(MXFS_CPLOCK_BUCKETS,
+					  sizeof(struct mxfs_cplock_fair), GFP_KERNEL);
+	mp->m_mxfs_cplock_get_mean_us = 0;
+	if (!mp->m_mxfs_cplock_cached || !mp->m_mxfs_cplock_bastp ||
+	    !mp->m_mxfs_cplock_yielded || !mp->m_mxfs_cplock_busy) {
+		mxfs_cplock_bitmaps_free(mp);
+		return;
+	}
+	mxfs_v5_dlm_set_plock_bast_notify(mp->m_mxfs_dlm,
+					  mxfs_cplock_bast_notify, mp);
+}
+
+/*
+ * At unmount, while the lock manager is still up and no file is open: stop
+ * the handler and the work and hand back every kept grant, exactly once each
+ * (test_and_clear: a work run that a notification in flight queued may race
+ * this loop), then wait out that run before the lock manager's context goes.
+ * The flags stay allocated until mxfs_cplock_free.
+ */
+void
+mxfs_cplock_unmount(struct xfs_mount *mp)
+{
+	unsigned long	b;
+
+	if (!mp->m_mxfs_cplock_cached)
+		return;
+	WRITE_ONCE(mp->m_mxfs_cplock_stopping, true);
+	smp_mb();
+	if (mp->m_mxfs_dlm)
+		mxfs_v5_dlm_set_plock_bast_notify(mp->m_mxfs_dlm, NULL, NULL);
+	cancel_delayed_work_sync(&mp->m_mxfs_cplock_rel_work);
+	for_each_set_bit(b, mp->m_mxfs_cplock_cached, MXFS_CPLOCK_BUCKETS) {
+		if (!test_and_clear_bit(b, mp->m_mxfs_cplock_cached))
+			continue;
+		if (mp->m_mxfs_dlm)
+			mxfs_cplock_bucket_put_raw(mp, b);
+		atomic_inc(&mxfs_cplock_cache_released);
+	}
+	cancel_delayed_work_sync(&mp->m_mxfs_cplock_rel_work);
+}
+
+/* After the lock manager's shutdown (its receive threads joined): no handler
+ * can run any more; free the flags.  A work run a late notification queued
+ * finds nothing kept. */
+void
+mxfs_cplock_free(struct xfs_mount *mp)
+{
+	if (!mp->m_mxfs_cplock_cached)
+		return;
+	cancel_delayed_work_sync(&mp->m_mxfs_cplock_rel_work);
+	mxfs_cplock_bitmaps_free(mp);
+}
+
+/*
+ * The bucket's cluster mutex, EX to change this node's records or PR to read
+ * the others', retried while another node holds it for its own few I/Os or a
+ * dead holder awaits its recovery (the lock layer answers busy until the
+ * recovery purges that grant).  0; -EIO when the mount is shut down or the
+ * lock layer failed; -EINTR on a fatal signal.  A close keeps waiting while
+ * the bucket is busy and returns the lock layer's error otherwise.
+ */
+/*
+ * (D-2TCP-NOINO-SOAK-OPS-STALL-OVER-30S-WITH-LOCK-TIMEOUTS-ON-THE-SHARED-DIR)
+ * cplock_queued: after a refusal, a blocking set (F_SETLKW) waits for the
+ * bucket's mutex as a QUEUED ask, two attempts at a time
+ * (mxfs_v5_dlm_plock_wait), instead of re-asking no-queue on a timer: the
+ * master then grants waiters in arrival order, and the peer is no longer
+ * overtaken by the master's own local requests or dropped as a stale no-queue
+ * ask -- the unfairness that turns a ~9 s mean cycle into a 30+ s counter tail
+ * under a saturated host disk.  The wait holds nothing but this node's busy
+ * bit.  A non-blocking set, a close and F_GETLK keep the no-queue path.
+ * 0 = no-queue retries only (default, the A/B control).
+ */
+static int mxfs_cplock_queued;
+module_param_named(cplock_queued, mxfs_cplock_queued, int, 0644);
+MODULE_PARM_DESC(cplock_queued,
+	"a blocking cluster POSIX/OFD lock waits for its record bucket's mutex as a queued (arrival-order) ask after a refusal: 1=on, 0=no-queue retries only (default, the A/B control)");
+static atomic_t mxfs_cplock_queued_waits = ATOMIC_INIT(0);
+module_param_named(cplock_queued_waits, mxfs_cplock_queued_waits.counter, int, 0444);
+MODULE_PARM_DESC(cplock_queued_waits, "read-only: queued bucket-mutex asks made (cplock_queued)");
+#define MXFS_CPLOCK_QUEUED_ATTEMPTS	2
+
+/*
+ * The tasks inside a queued bucket wait, for the lock manager's
+ * fallible-boundary question (v5_acq_fallible_cb): without it the wait is
+ * treated as a boundary that cannot fail, so during a page takeover it neither
+ * spends its budget nor sees a fatal signal and sleeps uninterruptibly while
+ * holding the bucket's busy bit.  Stack entries keyed by task: a task is in at
+ * most one bucket wait.
+ */
+struct mxfs_cplock_qent {
+	struct hlist_node	node;
+	struct task_struct	*task;
+};
+static DEFINE_SPINLOCK(mxfs_cplock_q_lock);
+static DEFINE_HASHTABLE(mxfs_cplock_q_hash, 6);
+
+int
+mxfs_acq_task_fallible_plock(void)
+{
+	struct mxfs_cplock_qent	*e;
+	int			hit = 0;
+
+	spin_lock(&mxfs_cplock_q_lock);
+	hash_for_each_possible(mxfs_cplock_q_hash, e, node,
+			       (unsigned long)current) {
+		if (e->task == current) {
+			hit = 1;
+			break;
+		}
+	}
+	spin_unlock(&mxfs_cplock_q_lock);
+	return hit;
+}
+
+/* One queued attempt, registered as a fallible boundary for its duration. */
+static int
+mxfs_cplock_wait_registered(struct xfs_mount *mp, uint32_t b, bool ex)
+{
+	struct mxfs_cplock_qent	ent = { .task = current };
+	int			rc;
+
+	spin_lock(&mxfs_cplock_q_lock);
+	hash_add(mxfs_cplock_q_hash, &ent.node, (unsigned long)current);
+	spin_unlock(&mxfs_cplock_q_lock);
+	rc = mxfs_v5_dlm_plock_wait(mp->m_mxfs_dlm, b, ex,
+				    MXFS_CPLOCK_QUEUED_ATTEMPTS);
+	spin_lock(&mxfs_cplock_q_lock);
+	hash_del(&ent.node);
+	spin_unlock(&mxfs_cplock_q_lock);
+	return rc;
+}
+
+static int
+mxfs_cplock_bucket_get(struct xfs_mount *mp, uint32_t b, bool ex, bool closing,
+		       bool can_queue)
+{
+	unsigned int	backoff = 1;
+	bool		refused = false;
+	bool		queued = false;	/* a queued ask was made: abandon it on failure */
+	int		rc;
+
+	/* cplock_cache: this node kept the grant (EX, which covers a PR) */
+	if (mxfs_cplock_is_cached(mp, b) && !xfs_is_shutdown(mp)) {
+		atomic_inc(&mxfs_cplock_cache_hits);
+		return 0;
+	}
+	for (;;) {
+		if (xfs_is_shutdown(mp)) {
+			rc = -EIO;
+			goto fail;
+		}
+		if (refused && can_queue && !closing &&
+		    READ_ONCE(mxfs_cplock_queued) &&
+		    mxfs_v5_dlm_is_tcp(mp->m_mxfs_dlm)) {
+			/* cplock_queued: wait in the master's queue */
+			atomic_inc(&mxfs_cplock_queued_waits);
+			queued = true;
+			rc = mxfs_cplock_wait_registered(mp, b, ex);
+			if (rc == 0)
+				return 0;
+			if (rc == -EINTR)	/* killed inside the wait */
+				goto fail;
+			/* not yet (a timed-out last attempt), a transport
+			 * error the no-queue path also retries, or a stalled
+			 * takeover failing this boundary (-EREMCHG): the record
+			 * waits on; check the signals and ask again */
+			if (rc == -ETIMEDOUT || rc == -ENOTCONN ||
+			    rc == -EPIPE || rc == -ECONNRESET ||
+			    rc == -EHOSTDOWN || rc == -EREMCHG) {
+				if (fatal_signal_pending(current)) {
+					rc = -EINTR;
+					goto fail;
+				}
+				if (rc != -ETIMEDOUT)
+					schedule_timeout_killable(
+						msecs_to_jiffies(64));
+				continue;
+			}
+		} else {
+			/* after a refusal, DEMAND: a holder keeping the grant
+			 * is told */
+			rc = refused ?
+			     mxfs_v5_dlm_plock_try_demand(mp->m_mxfs_dlm, b, ex) :
+			     mxfs_v5_dlm_plock_try(mp->m_mxfs_dlm, b, ex);
+		}
+		if (rc == 0)
+			return 0;
+		refused = true;
+		if (rc == -ESHUTDOWN) {
+			rc = -EIO;
+			goto fail;
+		}
+		if (rc != -EAGAIN && (closing || rc != -EHOSTDOWN)) {
+			pr_warn_ratelimited("mxfs: P-CPLOCK-BUCKET-FAIL bucket=%u ex=%d rc=%d closing=%d -- %s\n",
+					    b, ex, rc, closing,
+					    closing ? "the close's removal is kept in memory" :
+						      "the lock call is refused with EIO");
+			rc = closing ? rc : -EIO;
+			goto fail;
+		}
+		if (closing) {
+			schedule_timeout_idle(msecs_to_jiffies(backoff));
+		} else {
+			if (fatal_signal_pending(current)) {
+				rc = -EINTR;
+				goto fail;
+			}
+			schedule_timeout_killable(msecs_to_jiffies(backoff));
+		}
+		if (backoff < 64)
+			backoff <<= 1;
+	}
+fail:
+	/* a queued ask left behind would become a grant nobody releases */
+	if (queued)
+		mxfs_v5_dlm_plock_abandon(mp->m_mxfs_dlm, b, ex);
+	return rc;
+}
+
+/* The bucket's mutex handed back.  A failure is the lock layer's to retry (TCP
+ * re-sends a release until it is acknowledged, CAW publishes a residue). */
+static void
+mxfs_cplock_bucket_put_raw(struct xfs_mount *mp, uint32_t b)
+{
+	int	rc = mxfs_v5_dlm_plock_release(mp->m_mxfs_dlm, b);
+
+	if (rc && rc != -ESHUTDOWN)
+		pr_warn_ratelimited("mxfs: P-CPLOCK-RELEASE-FAIL bucket=%u rc=%d -- the lock layer owns its retry\n",
+				    b, rc);
+}
+
+/*
+ * The end of an operation on the bucket, its busy bit still held.  `ex`: the
+ * grant taken was EX; `keep`: the operation ended normally, so cplock_cache may
+ * keep an EX grant.  A conflict or a refusal hands it back (keep false): the
+ * peer whose record conflicts needs the mutex to change it.  A kept grant
+ * leaves when a peer has asked, when this operation says not to keep, or when
+ * the switch has been turned off.
+ */
+static void
+mxfs_cplock_bucket_put(struct xfs_mount *mp, uint32_t b, bool ex, bool keep)
+{
+	bool	on = READ_ONCE(mxfs_cplock_cache) != 0;
+
+	if (mxfs_cplock_is_cached(mp, b)) {
+		if (!keep || !on || test_bit(b, mp->m_mxfs_cplock_bastp))
+			mxfs_cplock_release_kept(mp, b);
+		return;
+	}
+	/* the first operation after a hand-back a peer asked for does not
+	 * keep (the yielded mark is consumed here either way) */
+	if (mp->m_mxfs_cplock_yielded && b < MXFS_CPLOCK_BUCKETS &&
+	    test_and_clear_bit(b, mp->m_mxfs_cplock_yielded))
+		keep = false;
+	if (ex && keep && on && mp->m_mxfs_cplock_cached &&
+	    b < MXFS_CPLOCK_BUCKETS &&
+	    !test_bit(b, mp->m_mxfs_cplock_bastp)) {
+		set_bit(b, mp->m_mxfs_cplock_cached);
+		smp_mb__after_atomic();
+		/* a peer's request that raced in before the bit was set */
+		if (test_bit(b, mp->m_mxfs_cplock_bastp))
+			mxfs_cplock_release_kept(mp, b);
+		else
+			atomic_inc(&mxfs_cplock_cache_kept);
+		return;
+	}
+	if (mp->m_mxfs_cplock_bastp && b < MXFS_CPLOCK_BUCKETS)
+		clear_bit(b, mp->m_mxfs_cplock_bastp);
+	mxfs_cplock_bucket_put_raw(mp, b);
+}
+
+/* how many POSIX and OFD locks this node's processes hold on the inode */
+static uint32_t
+mxfs_cplock_count(struct inode *inode)
+{
+	struct file_lock_context *flctx = smp_load_acquire(&inode->i_flctx);
+	struct file_lock	*l;
+	uint32_t		n = 0;
+
+	if (!flctx)
+		return 0;
+	spin_lock(&flctx->flc_lock);
+	list_for_each_entry(l, &flctx->flc_posix, MXFS_FL_LIST)
+		n++;
+	spin_unlock(&flctx->flc_lock);
+	return n;
+}
+
+/*
+ * D-2TCP-NOINO-SOAK-OPS-STALL-OVER-30S-WITH-LOCK-TIMEOUTS-ON-THE-SHARED-DIR:
+ * a read of a regular file by a process of a node that holds a cluster POSIX
+ * write lock on it asks the file's cluster lock at EX (XFS_IOLOCK_MXFS_WRINT,
+ * xfs/xfs_inode.h).  A write lock held around a read is a read-then-write: the
+ * integ soak's counter (lock, read, write+fsync, unlock) paid two serial ledger
+ * commits on the master per hand-off -- the release granting the reader PR,
+ * then the reader's PR->EX conversion at the write's timestamp update -- and
+ * those conversions were 35-40% of every commit the master made.  With the
+ * read asking EX the hand-off that grants it also covers the write.  Only the
+ * cluster mode changes: the local i_rwsem stays shared, and EX is a stronger
+ * grant than the read needs, never a weaker one.  A peer's plain read of the
+ * file meanwhile waits for one hand-off it could otherwise have shared, which
+ * is why the knob exists; 0 is the A/B control and the default until measured.
+ */
+static int mxfs_cplock_wr_ex;
+module_param_named(cplock_wr_ex, mxfs_cplock_wr_ex, int, 0644);
+MODULE_PARM_DESC(cplock_wr_ex,
+	"1 = a read of a regular file whose cluster POSIX write lock this node holds asks the file's cluster lock at EX, so the hand-off that grants the read also covers the write that follows; 0 = the read asks PR (default, the A/B control)");
+static atomic_t mxfs_cplock_wr_ex_reads = ATOMIC_INIT(0);
+module_param_named(cplock_wr_ex_reads, mxfs_cplock_wr_ex_reads.counter, int, 0444);
+MODULE_PARM_DESC(cplock_wr_ex_reads,
+	"read-only: reads that asked the cluster lock at EX under this node's POSIX write lock (cplock_wr_ex)");
+
+/* whether a process of this node holds a POSIX or OFD write lock on the inode */
+static bool
+mxfs_cplock_wr_held(struct inode *inode)
+{
+	struct file_lock_context *flctx = smp_load_acquire(&inode->i_flctx);
+	struct file_lock	*l;
+	bool			wr = false;
+
+	if (!flctx)
+		return false;
+	spin_lock(&flctx->flc_lock);
+	list_for_each_entry(l, &flctx->flc_posix, MXFS_FL_LIST) {
+		if (MXFS_FL_TYPE(l) == F_WRLCK) {
+			wr = true;
+			break;
+		}
+	}
+	spin_unlock(&flctx->flc_lock);
+	return wr;
+}
+
+/*
+ * The IOLOCK flags a read takes, decided once: the caller passes the same
+ * value to every unlock of that read, so the cluster holder released is the
+ * one taken even if the POSIX lock changes meanwhile.
+ */
+unsigned int
+mxfs_read_iolock(struct inode *inode)
+{
+	if (!READ_ONCE(mxfs_cplock_wr_ex) || !mxfs_cluster_plock ||
+	    !S_ISREG(inode->i_mode) || !XFS_I(inode)->i_mount->m_mxfs_dlm ||
+	    !mxfs_cplock_wr_held(inode))
+		return XFS_IOLOCK_SHARED;
+	atomic_inc(&mxfs_cplock_wr_ex_reads);
+	return XFS_IOLOCK_SHARED | XFS_IOLOCK_MXFS_WRINT;
+}
+
+/* This node's POSIX and OFD locks on the inode as records, at most cap of
+ * them in recs; returns how many there are (more than cap: they did not fit). */
+static uint32_t
+mxfs_cplock_collect(struct inode *inode, xfs_ino_t ino, uint32_t igen,
+		    struct mxfs_plock_rec *recs, uint32_t cap)
+{
+	struct file_lock_context *flctx = smp_load_acquire(&inode->i_flctx);
+	struct file_lock	*l;
+	uint32_t		n = 0;
+
+	if (!flctx)
+		return 0;
+	spin_lock(&flctx->flc_lock);
+	list_for_each_entry(l, &flctx->flc_posix, MXFS_FL_LIST) {
+		if (n < cap) {
+			struct mxfs_plock_rec *r = &recs[n];
+
+			r->ino = ino;
+			r->igen = igen;
+			r->start = l->fl_start;
+			r->end = l->fl_end;
+			r->pid = MXFS_FL_PID(l);
+			r->type = MXFS_FL_TYPE(l) == F_WRLCK ? MXFS_PLOCK_WR :
+							       MXFS_PLOCK_RD;
+			r->ofd = (MXFS_FL_FLAGS(l) & FL_OFDLCK) != 0;
+		}
+		n++;
+	}
+	spin_unlock(&flctx->flc_lock);
+	return n;
+}
+
+/* whether the unlock `fl` would remove or shrink anything its owner holds */
+static bool
+mxfs_cplock_unlock_hits(struct inode *inode, struct file_lock *fl)
+{
+	struct file_lock_context *flctx = smp_load_acquire(&inode->i_flctx);
+	struct file_lock	*l;
+	bool			hit = false;
+
+	if (!flctx)
+		return false;
+	spin_lock(&flctx->flc_lock);
+	list_for_each_entry(l, &flctx->flc_posix, MXFS_FL_LIST) {
+		if (MXFS_FL_OWNER(l) == MXFS_FL_OWNER(fl) &&
+		    l->fl_start <= fl->fl_end && fl->fl_start <= l->fl_end) {
+			hit = true;
+			break;
+		}
+	}
+	spin_unlock(&flctx->flc_lock);
+	return hit;
+}
+
+/*
+ * A set or an unlock (F_SETLK, F_SETLKW and their OFD and 64-bit forms, and a
+ * close's unlock).  Returns what the VFS's posix_lock_file returned (0,
+ * FILE_LOCK_DEFERRED, -EAGAIN, -EDEADLK, ...), -EAGAIN for a conflict on
+ * another node, -ERESTARTSYS when a wait for one is interrupted, -ENOLCK when
+ * the slot has no room for the records, or -EIO.
+ */
+static int
+mxfs_cplock_set(struct file *file, struct xfs_mount *mp, struct inode *inode,
+		struct file_lock *fl)
+{
+	struct xfs_inode	*ip = XFS_I(inode);
+	struct mxfs_v5_dlm	*ctx = mp->m_mxfs_dlm;
+	uint32_t		b = mxfs_v5_dlm_plock_bucket(ip->i_ino);
+	uint32_t		igen = inode->i_generation;
+	bool			unlock = MXFS_FL_TYPE(fl) == F_UNLCK;
+	bool			closing = unlock &&
+					  (MXFS_FL_FLAGS(fl) & FL_CLOSE);
+	bool			can_sleep = !unlock &&
+					    (MXFS_FL_FLAGS(fl) & FL_SLEEP);
+	struct mxfs_plock_rec	want, found, *recs;
+	unsigned int		backoff = 1;
+	uint32_t		cap, n;
+	int			rc, prc;
+	/* instrument (both modes): a blocking set's whole wait, its record
+	 * conflicts and peek backoffs, and any cplock_fair_ms wait */
+	u64			t_set0 = ktime_get_ns(), t_get;
+	unsigned int		conflicts = 0, peeks = 0, fair_waited = 0;
+	struct mxfs_cplock_fair	*fair = mxfs_cplock_fair_of(mp, b);
+
+	if (can_sleep) {
+		rc = mxfs_cplock_fair_wait(mp, b, &fair_waited);
+		if (rc)
+			return rc;
+	}
+	for (;;) {
+		rc = mxfs_cplock_enter(mp, b, closing);
+		if (rc)
+			return rc;
+		/* an unlock of nothing its owner holds changes no record */
+		if (unlock && !mxfs_cplock_unlock_hits(inode, fl)) {
+			rc = posix_lock_file(file, fl, NULL);
+			mxfs_cplock_exit(mp, b);
+			return rc;
+		}
+		if (can_sleep && READ_ONCE(mxfs_cplock_peek)) {
+			/* cplock_peek: a conflict the records already show is
+			 * waited out without taking the mutex */
+			memset(&want, 0, sizeof(want));
+			want.ino = ip->i_ino;
+			want.igen = igen;
+			want.start = fl->fl_start;
+			want.end = fl->fl_end;
+			want.type = MXFS_FL_TYPE(fl) == F_WRLCK ? MXFS_PLOCK_WR :
+								  MXFS_PLOCK_RD;
+			if (mxfs_v5_dlm_plock_find(ctx, b, &want, &found) == 1) {
+				atomic_inc(&mxfs_cplock_peek_backoffs);
+				peeks++;
+				/* the record's owner needs the mutex to change
+				 * it: a kept grant goes back before the wait */
+				if (mxfs_cplock_is_cached(mp, b))
+					mxfs_cplock_release_kept(mp, b);
+				mxfs_cplock_exit(mp, b);
+				if (signal_pending(current))
+					return -ERESTARTSYS;
+				if (xfs_is_shutdown(mp))
+					return -EIO;
+				msleep_interruptible(backoff + (current->pid % (backoff + 1)));
+				if (backoff < 64)
+					backoff <<= 1;
+				continue;
+			}
+		}
+		t_get = ktime_get_ns();
+		rc = mxfs_cplock_bucket_get(mp, b, true, closing, can_sleep);
+		if (rc) {
+			if (closing)
+				goto close_unpublished;
+			mxfs_cplock_exit(mp, b);
+			return rc;
+		}
+		{
+			/* the running mean cplock_fair_ms scales its wait by */
+			u64 dt = div_u64(ktime_get_ns() - t_get, NSEC_PER_USEC);
+			u64 m = READ_ONCE(mp->m_mxfs_cplock_get_mean_us);
+
+			WRITE_ONCE(mp->m_mxfs_cplock_get_mean_us,
+				   m ? div_u64(7 * m + dt, 8) : dt);
+		}
+		if (unlock)
+			break;
+		memset(&want, 0, sizeof(want));
+		want.ino = ip->i_ino;
+		want.igen = igen;
+		want.start = fl->fl_start;
+		want.end = fl->fl_end;
+		want.type = MXFS_FL_TYPE(fl) == F_WRLCK ? MXFS_PLOCK_WR :
+							  MXFS_PLOCK_RD;
+		rc = mxfs_v5_dlm_plock_find(ctx, b, &want, &found);
+		if (rc == 0)
+			break;
+		/* a conflict (or a failed read): hand the mutex back, the
+		 * record's owner needs it */
+		mxfs_cplock_bucket_put(mp, b, true, false);
+		mxfs_cplock_exit(mp, b);
+		if (rc < 0) {
+			pr_warn_ratelimited("mxfs: P-CPLOCK-FIND-FAIL ino=%llu bucket=%u rc=%d -- the lock call is refused with EIO\n",
+					    (unsigned long long)ip->i_ino, b, rc);
+			return -EIO;
+		}
+		/* another node holds a conflicting lock */
+		conflicts++;
+		if (!can_sleep)
+			return -EAGAIN;
+		if (signal_pending(current))
+			return -ERESTARTSYS;
+		if (xfs_is_shutdown(mp))
+			return -EIO;
+		msleep_interruptible(backoff + (current->pid % (backoff + 1)));
+		if (backoff < 64)
+			backoff <<= 1;
+	}
+
+	/*
+	 * The mutex is held EX and the other nodes' records allow the lock.
+	 * Room first: a lock can split one of its owner's ranges into three,
+	 * an unlock one into two, a close's unlock only removes.
+	 */
+	cap = mxfs_cplock_count(inode) + (closing ? 0 : unlock ? 1 : 2);
+	recs = kmalloc_array(cap ? cap : 1, sizeof(*recs), GFP_KERNEL);
+	rc = recs ? mxfs_v5_dlm_plock_reserve(ctx, b, ip->i_ino, cap) : -ENOMEM;
+	if (rc) {
+		kfree(recs);
+		mxfs_cplock_bucket_put(mp, b, true, false);
+		if (closing)
+			goto close_unpublished;
+		mxfs_cplock_exit(mp, b);
+		return rc;
+	}
+	rc = posix_lock_file(file, fl, NULL);
+	if (rc) {
+		/* the VFS's list did not change (a wait on this node, a local
+		 * conflict, a deadlock, no memory): nothing to publish */
+		mxfs_v5_dlm_plock_unreserve(ctx, b);
+	} else {
+		n = mxfs_cplock_collect(inode, ip->i_ino, igen, recs, cap);
+		prc = n <= cap ? mxfs_v5_dlm_plock_publish(ctx, b, ip->i_ino,
+							   recs, n) : -EOVERFLOW;
+		if (prc) {
+			pr_err("mxfs: P-CPLOCK-PUBLISH-FAIL ino=%llu bucket=%u records=%u cap=%u rc=%d -- this node's lock records do not say what it holds; shutting the mount down\n",
+			       (unsigned long long)ip->i_ino, b, n, cap, prc);
+			mxfs_v5_dlm_plock_unreserve(ctx, b);
+			xfs_force_shutdown(mp, SHUTDOWN_META_IO_ERROR);
+			if (!unlock)
+				rc = -EIO;
+		} else if (fair) {
+			/* published: what cplock_fair_ms compares a peer's ask to */
+			if (unlock)
+				WRITE_ONCE(fair->unlock_ns, ktime_get_ns());
+			else
+				WRITE_ONCE(fair->lock_ns, ktime_get_ns());
+		}
+	}
+	kfree(recs);
+	/* a normal end may keep the grant (cplock_cache); a shutdown never */
+	mxfs_cplock_bucket_put(mp, b, true, !xfs_is_shutdown(mp));
+	mxfs_cplock_exit(mp, b);
+	if (can_sleep) {
+		u64 waited = div_u64(ktime_get_ns() - t_set0, NSEC_PER_MSEC);
+
+		if (waited >= 5000)
+			pr_warn_ratelimited("mxfs: P-CPLOCK-WAIT-LONG ino=%llu bucket=%u waited_ms=%llu conflicts=%u peeks=%u fair_wait_ms=%u get_mean_us=%llu rc=%d -- a blocking POSIX/OFD lock's whole wait; conflicts = mutex takes that found another node's record in force\n",
+					    (unsigned long long)ip->i_ino, b,
+					    (unsigned long long)waited, conflicts, peeks,
+					    fair_waited,
+					    (unsigned long long)READ_ONCE(mp->m_mxfs_cplock_get_mean_us),
+					    rc);
+	}
+	return rc;
+
+close_unpublished:
+	/*
+	 * A close's unlock without the mutex or without room, still inside
+	 * the operation's bit: the VFS's list loses the locks (a closed file
+	 * must keep none), and this node's records of the inode shrink in
+	 * memory, to be published with the bucket's next change.  Nothing is
+	 * written now, so the disk keeps showing the locks: the other nodes
+	 * are excluded too much meanwhile, never too little.
+	 */
+	rc = posix_lock_file(file, fl, NULL);
+	cap = mxfs_cplock_count(inode);
+	recs = kmalloc_array(cap ? cap : 1, sizeof(*recs), GFP_KERNEL);
+	if (recs) {
+		n = mxfs_cplock_collect(inode, ip->i_ino, igen, recs, cap);
+		if (n <= cap)
+			mxfs_v5_dlm_plock_forget(ctx, b, ip->i_ino, recs, n);
+		kfree(recs);
+	}
+	mxfs_cplock_exit(mp, b);
+	return rc;
+}
+
+/*
+ * F_GETLK and F_OFD_GETLK: this node's conflicting lock first, then another
+ * node's.  0 with the conflict in *fl, or F_UNLCK in its type; -EINTR on a
+ * fatal signal; -EIO.
+ */
+static int
+mxfs_cplock_test(struct file *file, struct xfs_mount *mp, struct inode *inode,
+		 struct file_lock *fl)
+{
+	struct xfs_inode	*ip = XFS_I(inode);
+	uint32_t		b = mxfs_v5_dlm_plock_bucket(ip->i_ino);
+	struct mxfs_plock_rec	want, found;
+	int			rc;
+
+	memset(&want, 0, sizeof(want));
+	want.ino = ip->i_ino;
+	want.igen = inode->i_generation;
+	want.start = fl->fl_start;
+	want.end = fl->fl_end;
+	want.type = MXFS_FL_TYPE(fl) == F_WRLCK ? MXFS_PLOCK_WR : MXFS_PLOCK_RD;
+	posix_test_lock(file, fl);
+	if (MXFS_FL_TYPE(fl) != F_UNLCK)
+		return 0;
+	rc = mxfs_cplock_enter(mp, b, false);
+	if (rc)
+		return rc;
+	rc = mxfs_cplock_bucket_get(mp, b, false, false, false);
+	if (rc) {
+		mxfs_cplock_exit(mp, b);
+		return rc;
+	}
+	rc = mxfs_v5_dlm_plock_find(mp->m_mxfs_dlm, b, &want, &found);
+	/* a PR is never kept; a kept EX that answered it stays kept */
+	mxfs_cplock_bucket_put(mp, b, false, true);
+	mxfs_cplock_exit(mp, b);
+	if (rc < 0) {
+		pr_warn_ratelimited("mxfs: P-CPLOCK-FIND-FAIL ino=%llu bucket=%u rc=%d -- F_GETLK refused with EIO\n",
+				    (unsigned long long)ip->i_ino, b, rc);
+		return -EIO;
+	}
+	if (rc == 0)
+		return 0;	/* F_UNLCK, as posix_test_lock left it */
+	/* reported as locks_copy_conflock reports a conflict: the holder's
+	 * type, range and flags, no file and no owner of this node's */
+	MXFS_FL_TYPE(fl) = found.type == MXFS_PLOCK_WR ? F_WRLCK : F_RDLCK;
+	MXFS_FL_FLAGS(fl) = FL_POSIX | (found.ofd ? FL_OFDLCK : 0);
+	MXFS_FL_PID(fl) = found.pid > 0 ? -found.pid : -1;
+	MXFS_FL_OWNER(fl) = NULL;
+	MXFS_FL_FILE(fl) = NULL;
+	fl->fl_start = found.start;
+	fl->fl_end = found.end;
+	return 0;
+}
+
+STATIC int
+xfs_file_lock(
+	struct file		*file,
+	int			cmd,
+	struct file_lock	*fl)
+{
+	struct inode		*inode = file_inode(file);
+	struct xfs_mount	*mp = XFS_I(inode)->i_mount;
+
+	/* what the VFS does with no ->lock: nothing to cancel here, since no
+	 * request is ever left pending in this method */
+	if (cmd == F_CANCELLK)
+		return 0;
+	if (!mxfs_cluster_plock || !mp->m_mxfs_dlm) {
+		if (IS_GETLK(cmd)) {
+			posix_test_lock(file, fl);
+			return 0;
+		}
+		return posix_lock_file(file, fl, NULL);
+	}
+	if (!(MXFS_FL_FLAGS(fl) & FL_POSIX))
+		return -ENOLCK;
+	if (!mxfs_v5_dlm_plock_ready(mp->m_mxfs_dlm)) {
+		/* a close must still drop the VFS's locks; P-PLOCK-UNAVAILABLE
+		 * at mount said why nothing else is served */
+		if (MXFS_FL_TYPE(fl) == F_UNLCK &&
+		    (MXFS_FL_FLAGS(fl) & FL_CLOSE))
+			return posix_lock_file(file, fl, NULL);
+		return -ENOLCK;
+	}
+	if (IS_GETLK(cmd))
+		return mxfs_cplock_test(file, mp, inode, fl);
+	return mxfs_cplock_set(file, mp, inode, fl);
+}
+
+/*
+ * File leases are refused: F_SETLEASE, and the kernel's own lease users
+ * (nfsd's delegations and pNFS layouts, Samba's kernel oplocks).  A lease
+ * promises its holder that a conflicting open, truncate or rename is
+ * announced to it before that proceeds.  The VFS keeps leases in the in-core
+ * inode's own list, so only an open on the holder's node would ever break
+ * one: a holder caching under its lease would go on serving data another node
+ * had changed, and later write its cached copy over that node's.  A node
+ * alone is no exception, since another node may mount at any moment and
+ * nothing would break the leases granted before it came.
+ *
+ * Refusal is what every lease user is built to meet: nfsd hands out no
+ * delegation or layout, Samba grants no kernel oplock, and each serves the
+ * file uncached.  An F_UNLCK still reaches the VFS, so a lease granted while
+ * dbg_lease_node_local was set can be given up.
+ */
+static int mxfs_dbg_lease_node_local;
+module_param_named(dbg_lease_node_local, mxfs_dbg_lease_node_local, int, 0644);
+MODULE_PARM_DESC(dbg_lease_node_local,
+	"Test only: 1 = grant file leases node-locally (the VFS's generic_setlease), which no other node's open ever breaks; 0 = refuse every lease (default)");
+static atomic_t mxfs_lease_refused_n = ATOMIC_INIT(0);
+module_param_named(lease_refused_n, mxfs_lease_refused_n.counter, int, 0444);
+MODULE_PARM_DESC(lease_refused_n,
+	"lease requests refused (F_SETLEASE, nfsd delegations and layouts, Samba kernel oplocks)");
+
+#if defined(MXFS_HAVE_SETLEASE_FILE_LEASE)
+#define MXFS_SETLEASE_ARGS	int arg, struct file_lease **flp, void **priv
+#elif defined(MXFS_HAVE_SETLEASE_INT_FILE_LOCK)
+#define MXFS_SETLEASE_ARGS	int arg, struct file_lock **flp, void **priv
+#else
+#define MXFS_SETLEASE_ARGS	long arg, struct file_lock **flp, void **priv
+#endif
+
+static int
+xfs_file_setlease(
+	struct file		*file,
+	MXFS_SETLEASE_ARGS)
+{
+	if (arg == F_UNLCK || READ_ONCE(mxfs_dbg_lease_node_local))
+		return generic_setlease(file, arg, flp, priv);
+	atomic_inc(&mxfs_lease_refused_n);
+	return -EINVAL;
+}
+
 const struct file_operations xfs_file_operations = {
 	.llseek		= xfs_file_llseek,
 	.read_iter	= xfs_file_read_iter,
@@ -2954,6 +6135,8 @@ const struct file_operations xfs_file_operations = {
 	.open		= xfs_file_open,
 	.release	= xfs_file_release,
 	.fsync		= xfs_file_fsync,
+	.lock		= xfs_file_lock,
+	.flock		= xfs_file_flock,
 	.get_unmapped_area = thp_get_unmapped_area,
 	.fallocate	= xfs_file_fallocate,
 	.fadvise	= xfs_file_fadvise,
@@ -2966,7 +6149,7 @@ const struct file_operations xfs_file_operations = {
 			  FOP_BUFFER_WASYNC | FOP_DIO_PARALLEL_WRITE |
 			  MXFS_FOP_DONTCACHE,
 #endif
-	.setlease	= generic_setlease,
+	.setlease	= xfs_file_setlease,
 };
 
 const struct file_operations xfs_dir_file_operations = {
@@ -2979,5 +6162,6 @@ const struct file_operations xfs_dir_file_operations = {
 	.compat_ioctl	= xfs_file_compat_ioctl,
 #endif
 	.fsync		= xfs_dir_fsync,
-	.setlease	= generic_setlease,
+	.setlease	= xfs_file_setlease,
+	.flock		= xfs_file_flock,
 };

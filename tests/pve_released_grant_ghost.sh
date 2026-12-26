@@ -93,7 +93,7 @@ JOIN_BUDGET=${JOIN_BUDGET:-300}
 EVICT_S=${EVICT_S:-20}
 RECOVER_BUDGET=${RECOVER_BUDGET:-120}
 RESTART_BUDGET=${RESTART_BUDGET:-400}
-EVID="$REPO/tests/evidence/pve_released_grant_ghost/$(date -u +%Y%m%dT%H%M%SZ)"
+EVID="/mxfs/evidence/pve_released_grant_ghost/$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$EVID" || exit 1
 
 on() {  # <host> <cmd> [timeout]

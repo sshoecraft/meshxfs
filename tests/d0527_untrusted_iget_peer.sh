@@ -33,7 +33,7 @@ C=${1:?creator node}; P=${2:?peer node}; LABEL=${3:-d0527}
 SSH=tools/mxfs_sshpass.sh
 MNT=/mnt/shared
 TS=$(date -u +%Y%m%dT%H%M%SZ)
-OUT=tests/evidence/${TS}_d0527_${LABEL}
+OUT=/mxfs/evidence/${TS}_d0527_${LABEL}
 mkdir -p "$OUT"
 PROBE=/src/mxfs/tools/handle_probe
 [ -x "$PROBE" ] || cc -O2 -static -o "$PROBE" tools/handle_probe.c || { echo "RESULT INFRA d0527: handle_probe did not compile"; exit 3; }

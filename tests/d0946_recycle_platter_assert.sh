@@ -67,7 +67,7 @@ B=${MXFS_NODE_LIST##*,}
 SSH=tools/mxfs_sshpass.sh
 MNT=${MXFS_MNT:-/mnt/shared}
 P=/sys/module/mxfs/parameters
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0946recycle_${ARM}_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0946recycle_${ARM}_$LABEL
 mkdir -p "$OUT"
 # rs/rsx/measure/capture_require/value_now_into/window_into (tests/lib/rig.sh):
 # every capture a verdict is taken from crosses the boundary in the parent

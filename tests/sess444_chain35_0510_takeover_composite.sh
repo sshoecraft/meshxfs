@@ -9,14 +9,14 @@
 #   prep; bootstrap_takeover 13; prep; bootstrap_takeover 14; prep2
 # Budgets as chain 31: prep bound 300; takeover bound 1500 x2.  No rebuild.
 cd /src/mxfs || exit 1
-while ! grep -q "^DONE" tests/evidence/sess444_chain34_0510_board_s444c.log 2>/dev/null; do sleep 30; done
+while ! grep -q "^DONE" /mxfs/evidence/sess444_chain34_0510_board_s444c.log 2>/dev/null; do sleep 30; done
 LABEL=${1:-s444d}
-LOG=tests/evidence/sess444_chain35_0510_takeover_composite_$LABEL.log
-EV=tests/evidence/sess444_chain35_0510_takeover_composite_$LABEL
+LOG=/mxfs/evidence/sess444_chain35_0510_takeover_composite_$LABEL.log
+EV=/mxfs/evidence/sess444_chain35_0510_takeover_composite_$LABEL
 mkdir -p "$EV"
 {
   echo "=== sess444 chain35 start $(date -u +%FT%TZ) sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') VERSION=$(cat VERSION) ==="
-  if grep -q '^ABORT' tests/evidence/sess444_chain32_0510_icreate_syncinit_s444a.log; then echo "ABORT: chain 32 aborted (no 0.51.0 build)"; echo "DONE $(date -u +%FT%TZ)"; exit 1; fi
+  if grep -q '^ABORT' /mxfs/evidence/sess444_chain32_0510_icreate_syncinit_s444a.log; then echo "ABORT: chain 32 aborted (no 0.51.0 build)"; echo "DONE $(date -u +%FT%TZ)"; exit 1; fi
   for pt in 13 14; do
     timeout 300 ./run.sh 32/disk/caw/mpath prep_cluster; prc=$?; echo "STAGE prep_before_takeover$pt rc=$prc"
     if [ "$prc" -ne 0 ]; then echo "ABORT: prep failed before takeover $pt"; echo "DONE $(date -u +%FT%TZ)"; exit 1; fi

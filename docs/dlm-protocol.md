@@ -96,16 +96,19 @@ All daemon-to-daemon messages are length-prefixed and begin with
 **LOCK_RELEASE_ACK** — (sess422, TCP authority ledger step 3) the master
 retired the releaser's durable record (or it was already superseded)
 - Payload: `mxfs_dlm_release_ack` (resource, rel_id, grant id)
-- The holder keeps `rel_pending` state and re-sends the RELEASE every 500 ms
-  until the ACK; `release_all` waits (bounded) for every ACK
+- The holder keeps `rel_pending` state and re-sends the RELEASE until the ACK,
+  after 1 s and then at growing intervals; `release_all` waits (bounded) for every
+  ACK.  When a release may no longer be sent: "Messages of an earlier tenure"
 
 **PAGE_HANDOFF** — (sess423-424, step 4) ledger page authority handoff
 - Payload: `mxfs_dlm_page_handoff` (page, kind, target node+inc, config_id,
   prepared_seq, authority node+inc)
 - kinds: FREEZE_REQ (view-named owner asks the current authority), FROZEN
   (authority wrote PREPARED durably; carries the exact prepared_seq the
-  target must consume), DEFER (config mismatch / not yet), NOT_OWNER
-  (sender is not the authority; requester re-reads and re-routes)
+  target must consume), DEFER (the asker is not the page's next owner in the
+  authority's own view / not yet), NOT_OWNER (sender is not the authority;
+  requester re-reads and re-routes).  Who may have a page while members leave:
+  "A node that leaves"
 
 **LOCK_CONVERT** — Convert lock mode (upgrade or downgrade)
 - Uses LOCK_REQ with MXFS_LKF_CONVERT flag
@@ -414,9 +417,24 @@ durable state:
   that) and two descriptor-sweep periods.
 - **The state.**  `RECOVERY_BLOCKED`: `MXFS_RECOV_F_FENCE_BLOCKED` on the
   standing FENCING descriptor (durable, cluster-visible, set under the same
-  attempt lease, cleared by the certify CAS or by a fencing-attempt takeover),
+  attempt lease, cleared only by the certify CAS that proves exclusion),
   reason `FENCE_BLOCKED` in `/sys/kernel/debug/mxfs/<dev>/recovery_blocked`
   with the last observed fence kind, and one `P238-FENCE-BLOCKED` line.
+- **A takeover keeps it.**  The verdict says no attempt has proved the victim
+  excluded, and the death of the survivor that reached it changes nothing
+  about that.  When the prover dies and another survivor takes the attempt
+  over (new fence term), the flag stays on the descriptor, so no other
+  survivor lifts its imported block, and the new prover adopts the verdict as
+  its own before its first attempt (`P238-FENCE-BLOCKED-ADOPTED`): its
+  fail-fast never lapses, and it runs a fresh series of its own at the
+  backoff pace under the verdict rather than inheriting the dead prover's
+  30 s re-drive.  When that series is spent as well it logs
+  `P238-FENCE-BLOCKED-RESERIES-SPENT`, re-asserts the durable flag and falls
+  to the 30 s re-drive.  If the takeover cleared the flag, every other
+  survivor would stop failing fast while the victim's frozen grants still
+  held their operations, and nothing would ever put the verdict back.
+  `mxfs.dl_tko_keep_blocked=0` restores the clearing, as a same-build
+  control.
 - **The re-drive.**  The identical attempt is still issued, every 30 s, so a
   change in PR state completes the recovery without operator involvement: the
   victim's key present again (it rebooted and re-registered — a proper PREEMPT
@@ -439,8 +457,9 @@ durable state:
   as before.
 - **Fail-fast on a re-aligned page.**  A member's clean departure shrinks the
   active view while the dead member stays in it until its recovery completes,
-  and page-aligned mastership (`active_nodes[page % N]`) then moves pages the
-  dead incarnation authored onto live masters.  A request on such a page needs
+  and page-aligned mastership (`dlm_pick_master`) can then move pages the
+  dead incarnation authored onto live masters (most of them under the modulo
+  control `dl_page_master_hrw=0`, few under the default rendezvous choice).  A request on such a page needs
   the master's takeover of the dead authority, which the retention judgement
   refuses below `IMAGES_REPLAYED` — for as long as the block stands.  While
   the authority's recovery is blocked the master denies the request
@@ -620,12 +639,20 @@ under a discarded request and landed behind a legitimate 240 s holder:
   refusal cancels a clean reservation through the operation's ordinary error
   path; a dirty transaction is never cancelled as an escape, because
   `xfs_trans_cancel` is not undo;
-- the lookup's two acquires of the parent (the consumer refresh and the
-  directory read inside `xfs_dir_lookup`).  `xfs_ilock` returns void and takes
+- the lookup's acquire of the parent, by the directory read inside
+  `xfs_dir_lookup` (which also drops the directory's cached blocks under it;
+  with `dir_lookup_one_lock=0` the consumer refresh takes the parent a first time
+  for that).  `xfs_ilock` returns void and takes
   the local lock whether or not the grant came, so `xfs_dir_lookup` asks,
   right after its lock and before it reads a block, whether the acquire it
-  rode was refused (`mxfs_acqfall_refused`); a refused lookup reads nothing
-  and caches nothing;
+  rode was refused (`mxfs_dir_lookup_granted`); a refused lookup reads nothing
+  and caches nothing.  The same question fails the lookup with `-ESTALE` when
+  the reload under that acquire found another incarnation of the directory,
+  and samples the epoch the lookup compares later (docs/reuse-barrier.md).  In a
+  btree-format directory that reload also unloads the extent map, and the lock is
+  taken a second time to read it in: exclusive on this node, shared in the cluster
+  (`XFS_ILOCK_MXFS_PRIREAD`, `ilock_recheck_pr`), because an exclusive request
+  from every reader after every change would take the grant from all the others;
 - an attribute change's transaction (chmod, chown, utimensat): the
   ILOCK_EXCL inside `xfs_trans_alloc_ichange` is the change's first request,
   taken on a reserved reservation with nothing joined.  The setattr path
@@ -1232,7 +1259,7 @@ lock master; the sequence is:
    in-closure grants stay frozen.  Otherwise `foreign replay of slot N complete`
    and the CAW authority purge + completion record follow.
 
-sess402 measurement (tests/tmpfile_churn_kill.sh, tests/evidence/sess402_v02315/):
+sess402 measurement (tests/tmpfile_churn_kill.sh, /mxfs/evidence/sess402_v02315/):
 enforcement OFF refuses every dead slice with buffer images (by design);
 enforcement ARMED refused the two-owner-AG victims too — their tokens evaluated
 `not_held` (victim bit absent from the AG slot at replay) or `staleep` (bit
@@ -1248,7 +1275,7 @@ EFSCORRUPTED-402 (symptom).
 
 ### Clean-release marker and REDUNDANT_CLEAN (0.24.0, sess403)
 
-Evidence (kill5b, 0.23.16, enforce armed, `tests/evidence/sess402_v02316/`):
+Evidence (kill5b, 0.23.16, enforce armed, `/mxfs/evidence/sess402_v02316/`):
 the victim logged AG1 images at grant epoch 19, cleanly released AG1 to its
 co-owner (Invariant-1 drain + CAS), the co-owner took epoch 20 and handed it
 back at 04:39:26.0 (holders=0, ex_epoch=20); the victim was destroyed at
@@ -1383,7 +1410,7 @@ counts a release that finds a kept identity owed a marker
 
 ### Courtesy ticket vs. a dead registered waiter (0.24.2, sess404)
 
-Evidence (kill5c/kill5d, `tests/evidence/sess403_v0240/`, `sess404_v0241/`,
+Evidence (kill5c/kill5d, `/mxfs/evidence/sess403_v0240/`, `sess404_v0241/`,
 ledger D-DEAD-WAITER-AG-TICKET-CREATE-ETIMEDOUT-404): two nodes share an AG
 and hand it back and forth; the victim registers as an EX waiter, the
 co-owner's release rebuilds the AG batch ticket `yield_to = waiters`
@@ -1435,6 +1462,391 @@ resource, justifies waiting for fence/purge.
   free AG until purge.  Longer term the bound should become an elapsed budget
   (~150-200 ms from registration) instead of 16 × (3-12 ms), never tied to the
   heartbeat timeout.
+
+## Writers of one lock slot take turns (`caw_turns`)
+
+Every change of a lock on the CAW transport is one COMPARE AND WRITE of its
+512-byte slot, built from a read just before it.  When an exclusive request
+recalls a shared batch, all its holders release at once and come straight back
+to register again, on that one sector.  Whoever loses the compare reads and
+swaps again, so with many nodes most of the sector's time goes to swaps that
+miscompare: at 16 nodes a release lost six compares on average and a shared
+phase took about 100 ms per write that landed.
+
+The slot image itself gives the nodes an order, so they need no messages to
+agree on one.  A turn is the time this node's own read plus swap takes, a
+running mean in microseconds:
+
+- **Release.**  With an exclusive waiter on the slot every shared holder is
+  leaving, and a holder waits one turn for each holder with a lower node bit.
+  Without one it leaves alone, and waits only after a lost compare, a random
+  number of turns.  An exclusive holder never waits.
+- **Register.**  A request that finds two or more shared holders leaving waits
+  until they are out, and then one turn for each lower node that used this slot
+  within the last second or two and is not on it.  After a lost compare it draws
+  its wait from a window that doubles with each of the first three losses and is
+  never wider than the slot has users.  From the fourth loss on the window halves
+  again: a node whose path to the storage is slower than the others' has longer
+  turns and loses more often, and would otherwise come back to try too rarely.
+- **Claim.**  Of the readers one ticket names, the lowest claims for all of them
+  and wakes the others as holders.
+- **Sleep.**  An exclusive waiter behind shared holders sleeps until the last of
+  them hands it the lock, or until its recall is due again; a release that leaves
+  holders behind does not wake it.  A node without the multicast socket polls.
+
+Order and length of a turn are guesses, never a claim: only the moment of a write
+moves, the compare still decides.  So whoever waits looks at the slot again every
+eight turns, sleeps for no more than 250 ms before it tries, and never past its
+own deadline.  A node that does not take turns (an older module, `caw_turns=0`)
+costs the others lost compares and nothing else.
+
+## A recall received during an acquire (`acq_recall_check`)
+
+A recall that arrives while this node is still acquiring the same inode cannot be
+acted on, so it is remembered and honoured when the acquire ends: the grant is
+given back after one use.  On the CAW transport that is usually wrong.  A waiter
+repeats its recall for as long as it waits, whatever it waits for, so nearly every
+acquire that queued has received one, and most of them came from a request that
+was served before this grant.
+
+The slot is the truth and the recall a hint.  A node registers on the slot before
+it sends its recall, so when the image behind a shared grant was read after the
+last recall arrived and shows no other node waiting exclusively (and no sticky
+revoke), the sender has been served or has given up, and the grant is kept.  A
+request made after that read sends its own recall, which arrives later and is
+honoured.  The TCP transport sends a recall once and records no image, so nothing
+changes there.
+
+A kept grant must be one this node still has: see the next section.
+
+## A release run that comes late (`rel_late_run`)
+
+Several release runs of one inode can be on their way at once: a recall queues a
+work item, the hold-time window arms a delayed one, and the last unlock can run
+the release itself.  The first gives the grant up.  When this node then asks for
+the inode again, another run can arrive while the lock manager has granted the
+new request and its acquirer has not installed the mode or counted its hold yet.
+A release there is one the acquirer cannot see: it installs its mode over it, and
+the node uses the inode under a grant the cluster has given away.
+
+So a run identifies the grant it came for when it enters, and checks it again
+under the inode's lock where it commits:
+
+- **The generation moved.**  Every grant has its own generation.  One that changed
+  between the entry and the decision is another grant, and the run ends.
+- **The run entered on no mode.**  A live grant on an inode whose mode reads "none"
+  belongs to an acquirer that has not installed it.  The run does not commit;
+  only a grant nobody takes up for long enough is given back.
+- **An acquire is in flight on a mode this node holds.**  The run keeps the grant and
+  runs again when the acquire has ended.  That holds for an upgrade as well: once
+  the lock manager has granted it, the generation already names the new exclusive
+  grant while the mode still reads shared.  Nobody waits for the release that is
+  held back.  An upgrade that is blocked is refused at once on both transports, and
+  the release its acquirer then asks for is exempt from this rule.
+- **A refused upgrade is not in flight between two tries.**  Another task of the node
+  may still be using the shared grant when the exempt release runs.  The release that
+  ends the wait is then that task's own, at its unlock, and it carries no exemption.
+  So the upgrade stops counting as in flight before it pauses.  A request refused 64
+  times in a row shuts the mount down; `upg_laps_max` is the longest row so far.
+
+The entry reads the generation first and the mode after it.  The other way round, a
+whole release and a new grant fit between the two reads, and the run pairs the mode
+of the old grant with the generation of the new one: nothing moves after that, and
+every test above passes.
+
+Two more tests stand at the decision.  A mode above the one the run entered on is a
+new grant like a moved generation: an upgrade can be granted before the run enters
+and be used up during its drain, and that drain was one for a shared grant.  And a
+release that an upgrader asked for, but that enters on another grant than the one it
+was asked to drop, is treated like any other run that finds a grant nobody has
+installed.
+
+## Between a release's commit and its unlock (`rel_late_run`, bits 8, 64 and 128)
+
+A release commits by setting the inode's mode to "none".  It then drains once more
+(the inode core, a directory's blocks, the marker a journal's replayer reads) and
+only after that unlocks.  In between the lock manager still counts this node as the
+holder.  An acquire of the same node that asks then is answered "granted" at once,
+with the very generation the unlock is about to name.  The unlock's own check of the
+generation therefore passes, takes the grant from under the acquirer, and a peer is
+given the inode beside it.
+
+The state DEMOTING keeps acquirers out of that stretch, but several parties write
+that field: a second release run that found nothing to release used to store NONE
+over it.  So the stretch has a record of its own, under the inode's lock.
+`i_dlm_rel_open` counts the releases that have committed and whose unlock has not
+returned; `i_dlm_rel_seq` moves at every commit.
+
+- **An acquire asks the lock manager only while no release is open**, and notes
+  `i_dlm_rel_seq` as it asks.
+- **The answer counts only if the number has not moved**, and it is compared again
+  where the acquire installs its mode and where it counts its hold.  An acquire that
+  finds it moved installs nothing and asks again.  "No release is open now" would not
+  be enough: an acquirer that is slow between the answer and the install can find
+  the release already finished.
+- **A trylock does not wait.**  It fails, and a grant it may have been given is found
+  by the next acquire or given back at the next recall.
+- **The release's own work goes on.**  The task that runs the release, and the
+  inode's writeback and direct-I/O completions it waits for, are admitted under the
+  grant that is still held.  A release commits only when no task of the node holds
+  the inode, so a hold counted in the stretch is one of those.
+- **No other kernel thread is let in** (bit 128).  A loop device's worker and an NFS
+  server's threads start new work, which can go on after the unlock.  "Kernel thread"
+  is therefore no reason to be admitted; being one of the completions above is.  The
+  inactivation of an inode is admitted too: it holds a grant it took for itself, and
+  an inode under eviction has no release to wait for.
+- **A second run that comes to its decision in the stretch leaves.**  The first run
+  gives the grant up, answers the recall and wakes the waiters.  Nor is the first run
+  taken for a dead one, however long its last drain takes.
+
+A release that enters on no mode stores "none" over "none".  Nothing falls then, so
+the store does not end the inode's certificate as it otherwise does, and the
+release ends it itself.  Left in the releasing state it would refuse the next
+grant its certificate, and a replayer refuses what such a grant logs.
+
+`rel_lost_grant_n` counts releases that finished while a mode stood installed that
+the lock manager does not hold for this node (`P-REL-LOST-GRANT`).  It counts with
+every setting of the switch and must stay 0.
+
+## A file is used only after it has been read again (`acq_reload_gate`, `file_reload_again`)
+
+An acquire installs a fresh grant's mode first and reads the inode again after it, so that a
+recall arriving meanwhile is deferred.  A regular file's fast path admits on the mode alone,
+because writeback completions must get in while a release runs.  Between the two, every other
+task of the node was let in on the inode as it was before the grant.  An append then went to
+the old end of the file, the reload found the node's own dirty page and kept the old size, and
+the write-back covered what other nodes had written.
+
+- **Nobody but the acquirer is admitted until the reload has ended** (`i_dlm_reload_task`).
+  The exceptions are a task that already held the inode when the mode was installed, decided
+  once at that point, and the completions the reload itself waits for.  The trylock looks
+  again after it has the lock.
+- **A file's reload that gives up is repeated** while the inode is still marked stale, as a
+  directory's is, for up to `file_reload_wait_ms`.  After that the file is marked like one
+  whose read failed and answers `EIO`, never old data.
+
+It takes two tasks on one node to see this; one writer a node never does.
+
+## Messages of an earlier tenure (network lock manager)
+
+A tenure begins with a grant and ends when the holder's release takes its entry off
+the holder's table.  Two messages can outlive it.  The release is sent again until the
+master acknowledges it, and a grant can be on its way while the wait it was made for
+is given up.  Neither may touch a later tenure of the same node.
+
+**A node states what is over, and that stays true** (`dl_rel_names`).  Every acquisition of
+a node has a name, a number that only rises (`acq_seq`).  A release, a cancellation, the
+return of a grant nobody waited for and the answer "I hold nothing" all state one thing:
+nothing of mine on this resource lives under a name up to q (`acq_upto`).  No order of
+arrival and no number of copies makes that false.  The master ends an entry of the sender's
+iff its name is not above q.  The rules around it:
+
+- **q is taken under the table lock**, as the entry leaves the table: the highest name given
+  out, or the one below the oldest wait that still stands (`dlm_acq_over`).
+- **A grant is taken only for a wait that stands** and is not younger than the grant's name
+  (`dlm_grant_wanted`).  Any other is given back with such a statement.
+- **A grant that became part of a later tenure is not given back** (bit 2).  Its entry can
+  have gone on under the next master's grant, or a task of the node has taken it from the
+  table (`unclaimed`); a statement made then would cover the tenure that stands.
+- **An entry known from the ledger only has no name.**  The master answers "say it again" and
+  has a value of its own echoed (`acq_view`), so a statement made before it read the page
+  ends nothing.  The name of the first request that meets such an entry is only a guess, for
+  the request can be a late copy from before that tenure (`name_unsure`, bit 2): it is asked
+  again too.
+- **Releases on the list are ordered by the end of their tenures** (`order`), not by the
+  number their acknowledgement names, which changes when a release takes over an open mark.
+  A later release that states a mark decides it; an older mark is handed on only if none does.
+- **The open mark goes with whatever ends the tenure.**  The master ends an entry and lets the
+  next node in by one ledger write, and that node reads the marks as they are then.  So a
+  release is listed while the table is still held as its entry leaves it (`dlm_unlock_tenure`):
+  every statement made later finds it on the list and takes its mark along.  An orphan answer
+  and a cancellation carry no mark and are not sent while a release of the resource is listed.
+  A cancellation ends queued requests of any name it covers, but granted entries only from the
+  cancelled wait's own name upward, for an older tenure has a release on the way.  A
+  release that meets a grant still being written gives it its mark.  A master's own release that
+  the ledger refuses goes on the list like one to another node, if it states a mark; so does one
+  whose master is dead.  Such marks wait for the next master: they take a quarter of a pass of
+  the release tick at most, and a node that departs drops them, for it has nothing open.
+- **A release goes out only while it is on the list.**  The mark write of a release that meets
+  no entry has no order, so an old "closed" behind a newer "open" would undo it.  Every send
+  (the first one, its repeats 100 ms apart, the tick's, one the master asked for) and the
+  carrying out of a node's own release first looks, under `rel_lock`, whether the release is
+  still listed.  The record is marked `sending` for that time, and a task that takes the lock
+  again waits until it is over, at most 1 s (`dlm_rel_pending_supersede`).
+- **What is noted on an entry ends with its name.**  "Ends when its write lands" (`cancelled`)
+  and the mark to end it with were noted for one acquisition; an entry confirmed under a new
+  name starts without them.
+- **"Nothing to end" is said only of a page as it is now** (`dlm_page_read_under`).  A membership
+  change between a release's page check and its look at the table takes the sender's entry away
+  while its record stands; a refused mark write says the same.  Both are answered "again".  A run
+  of releases the ledger refuses has its page read again, as a single one has.
+- **A granted task takes its entry** (`dlm_own_take`, `unclaimed`).  Until then the lock can go
+  back: a wait that kept an earlier copy of the grant gives back only what nobody has taken, and
+  a task that finds the entry gone asks again (`dl_grant_gone_n`).
+- **A tenure's name is spent with it** (`dlm_acq_name_ended`).  Where an older wait stands, the
+  release cannot state the name, so the node remembers it and refuses a late grant for it.
+- **A wait keeps its record while it waits.**  512 are tracked (`dl_acq_slots`); one more takes
+  the oldest one's, whose grant is then refused and asked for again.  A grant kept for a wait
+  nobody has come back to for 15 s goes back from the release tick (`dlm_acq_idle_tick`).
+- **A refused grant does not end the wait beside it.**  That wait's own request is at the
+  master or on the way there.  Told to ask again, the task would ask under a new name and
+  refuse that grant too; with a master whose answers take longer than the pause between two
+  tries, every one after it.  The attempt runs out as any other, the task asks again under the
+  same name, and each grant for it is wanted.
+- **A wait older than an ended acquisition takes a new name** (`dlm_acq_rename_older`,
+  `dl_acq_renamed_n`).  Where the request made last was served first, no release can say that it
+  is over, and the master answers the older wait under the ended name for as long as its entry
+  stands, each time with a new generation.  When such a grant is refused the wait is renamed,
+  and what is given back covers the ended name whatever generation the entry has by then.
+- **Another master's status says nothing of a grant this node is writing.**  A task that waits
+  for its own node's grant (`PENDING_DURABLE`) asks again whatever status reaches its wait: a
+  former master's late refusal is a number no caller knows.
+- **The look for an orphan and the end of its waits are one hold of the table lock**
+  (`mxfs_dlm_send_unconditional_release`), so no grant can be taken in between.
+
+What follows is older and still holds.  It decides alone with `dl_rel_names` 0, and it keeps
+the extra question for entries without a name rare.
+
+**The generation tells tenures apart.**  The master stamps a new one on every answer to
+a request, also when it only confirms a lock the node holds already.  A release names the
+generation of the grant it ends, so a late one names an older generation than the entry
+has, and ends nothing.  Nothing depends on the order in which releases and requests are
+sent.  The ledger does not record the generation, though, and at every membership change
+a master drops the other nodes' entries and reads them again from the ledger.  Hence the
+first two rules.
+
+On the master:
+
+- **A generation outlives a membership change** (`dl_import_keeps_gen`).  Only its master
+  writes a page, so while a page stays a node's own, the record it reads again is the
+  grant it dropped.  The dropped entries wait in a second table (`ctx->kept`).  A record
+  read again gets back its generation, the name of its acquisition and its request
+  number, if owner, incarnation, mode and grant id (for a shared grant, lineage) agree and
+  the page has not left the node in between (`page_left_n`).  Entries of pages that were
+  not read again by the next change stay, all others are forgotten.
+- **A new master's generations are its own.**  It has none for the records it finds and
+  stamps one when it answers.  Its counter starts at a random number, so an old release
+  does not match by chance.
+- **Mode and lineage are compared as well** (`dl_rel_superseded` bit 2), where one of the
+  generations is unknown: a shared and an exclusive tenure are never the same, nor are two
+  shared ones of different lineages.  The ledger refuses exactly these.  An entry dropped
+  although the ledger refused leaves the node's bit on the platter with no entry behind
+  it, and nobody is asked for the resource any more.
+- **A record of this node's own that nobody asked for stays a leftover** until a request
+  adopts it (`dl_residue_spares_adopted`).  Its release names a record without a
+  generation, so it is refused once a request has adopted it, and a further membership
+  change does not turn the leftover into a grant.
+
+On the holder:
+
+- **A grant ends the earlier releases of its resource** (`dl_rel_superseded` bit 1).  They
+  come off the list unsent.  Where the master has carried one out there is nothing left to
+  do; where it has not, the record now stands for the new tenure, whose own release ends
+  it.  While the node's own entry stands, every release of the resource on the list is an
+  earlier one's: a release takes its number together with the entry, under the table lock.
+  List and table are looked at together (`table_rwlock`, then `rel_lock`; nothing nests
+  them the other way).  A read grant this node made for itself while the master was dead
+  (`rblk_shadow`) does not count, for no master knows of it.
+- **A release ends the earlier releases of its resource too**, when it is listed: one
+  listed later stands for all of them.
+- **The tick looks before it sends** (bit 4): nothing goes out for a resource the node
+  holds again or is waiting for.  This is for a resource with a new master, which could
+  not tell the release from one of the grant it read from the ledger.
+- **The open mark of a release that is dropped is owed** (bit 8).  It stays with the entry
+  and goes out with the next release of the resource, unless that one states a mark
+  itself.
+- **A grant answers the acquisition that asked for it** (`dl_grant_names_wait`).  Grants
+  name the request they answer and a node numbers its requests upward.  A grant older than
+  the first request of a wait does not complete it and is not kept for it (bit 1).  Two
+  tasks of a node can ask at once, and their requests can reach the master out of number
+  order, so between two grants of one master the generation decides which is the newer one
+  (bit 2); the number decides between masters.
+- **Giving up a wait takes nothing away** (`dl_cancel_spares_held`).  A cancellation names an
+  acquisition and the master ends whatever entry carries the name, and a request gives its
+  name to a grant the node already has.  So nothing is cancelled while the node holds the
+  resource; what the master still grants then updates the node's entry and ends with it.
+  Otherwise the wait's record ends and every grant that answers a request numbered so far
+  is refused, in one step, before the cancellation goes out.  Grants are installed under
+  the same lock, so a grant is either there in time or refused.
+
+### A master's entry for another node ends with its page (`dl_entry_needs_page`)
+
+A master's table entry for another node says what the ledger said while the entry's page was
+this node's.  Once the page has gone, the next master grants and ends locks the entry knows
+nothing of.  A membership change drops such entries, but a page can come back without one: a
+member that announces its departure hands its pages back before the view changes.  The import
+then takes a left entry for the record of a live lock, and a request of its owner was affirmed
+from it without a look at the ledger, beside the node that held the lock.
+
+- **A grant that lands after its page has gone is delivered and its entry freed** (bit 1).
+  The purge of a membership change spares what is in flight, so this is the way one was left.
+  The record is on the platter, and the next master reads it.
+- **Before a page comes back, the entries of other nodes on all pages that are not this
+  node's are dropped** (bit 2), in one walk of the table, and only when a page has left since
+  the last one.
+- **A lock is confirmed without a commit only when the ledger names the sender** (bit 4).  The
+  record is read without the table lock; an entry that keeps its generation over that look
+  has not changed.  `dl_affirm_refused_n` counts entries the first two rules missed and must
+  stay 0.
+
+`tests/tauth/late_release_test.sh` stages the cases one by one on a simulated cluster, each
+with the switch that turns its rule off as the control.  `tests/member_churn_load_lap.sh`
+runs the rules on real nodes: one node leaves and joins without a pause while the others
+append to shared files.
+
+## A node that leaves: its pages and its last releases (network lock manager)
+
+A node that unmounts cleanly announces itself (`MXFS_HANDOFF_DEPARTING`), gives every lock
+back, waits until the masters have confirmed that, hands its ledger pages over and says
+GOODBYE.  The wait is what makes the departure clean.  After a GOODBYE a staying member drops
+everything of the node that is left, so a release still under way would be overtaken; a node
+whose wait ends with releases left therefore sends no GOODBYE and is recovered like one that
+died (`mxfs_dlm_relall_unclean`).
+
+When several nodes leave together, a release can need a page that another leaving node still
+owns.  The staying member that masters the resource from then on answers the release with "not
+here yet" (`MXFS_ERR_REMASTER`), asks the page's owner for the page, and carries the release
+out when it is sent again.  Three rules keep that short:
+
+- **A page's owner judges an ask by its own view** (`dl_ask_judge_own_view`,
+  `dl_depart_ask_own_view`).  Every member takes a leaving one out of its view when that
+  one's GOODBYE arrives, so while a cluster empties hardly any two members have the same view
+  at the same time.  An ask carries a cookie of the asker's view.  Equal cookies are a sign
+  that both name the same owner, not the condition for a hand-over: a page changes hands only
+  by the PREPARED record its owner writes, for one named incarnation, and at the end of its
+  departure the owner hands the page over from its own view with nobody asking.  So a page
+  the node no longer masters goes to the member its view names, and a page it masters while
+  it leaves goes to the member its view names without the leaving ones.  Any other asker is
+  put off (`DEFER`) and asks again.  The target activates the page whatever cookie the
+  answer carries.
+- **The wait lasts while it is answered** (`dl_relall_refused_waits`).  Silence ends it: 3 s
+  without a confirmed release, or twice the measured time of an answer and one second more,
+  at most 15 s.  "Not here yet" is not silence, for it comes from a master that is there and
+  waits for the page itself.  While such answers come, the wait goes on for up to 15 s after
+  the last confirmed release.  The 30 s ceiling of the whole wait stands.
+- **A refused release is not a queued one** (`dl_relall_refused_by_page`,
+  `lock_rx_gather_page_here`).  A release that has had no answer is queued at the master, or
+  lost.  Sent again it costs the master a ledger commit for nothing, so the wait repeats
+  those only when no confirmation has come for a while.  A refused one is queued nowhere and
+  has a clock of its own.  What it waits for is the ledger page, and the page's other
+  releases wait for the same, so one asks for all: 250 ms after the page's last refusal one of
+  them goes again, and once it is confirmed the others follow at once.  Each such question
+  costs the master a read of the page's owner from the shared disk; asked by page, that load
+  does not grow with the number of releases.  A pass over the list, every 20 ms, asks for at
+  most 16 pages, and the pages take turns, so that late ones at the head of the list do not
+  keep the others from being asked for.  A question that gets no answer passes to the
+  next release of the page after a second.  What is known of a page is kept by page while the
+  wait lasts: an answer costs the same however many releases are listed.  The master in turn holds a leaving node's
+  releases back, up to 2 s, to write a burst of them in one commit, but only for a page it
+  has.  For any other it answers at once: that answer commits nothing, and it is what makes
+  the master ask for the page.
+
+`tests/tauth/depart_ask_view_test.sh` stages them on a simulated cluster, with each rule's
+switch as the control (the master's gather is not in that model), and what they must leave
+alone: an ask from a member that is not next in line, a master that says nothing, one that
+refuses for ever, and one that loses a question.  `tests/tauth/rel_list_test.sh` times the
+wait over long lists and many late pages against a stand-in for the master.
+`tests/pool_unmount_together.sh` with `WAVES` unmounts real nodes in groups.
 
 ## CAW admission probe (0.41.3, sess435, D-0359 step 1)
 
@@ -1866,3 +2278,91 @@ Every hit logs `P470-UNLK-INJECT ag= site= forced_rc=`.  Harness:
 contends, the arm fires on X's release, then X allocates in its own AG and Y
 again; PASS = expected lines, no QUARANTINE / REARM-FAIL / splat, every create
 inside its bound).  Chain: `tests/sess470_chain111_d488_unlock_exits.sh`.
+
+## Own-slot reclaim and the clean-table certificate
+
+A mount that claims heartbeat slot k runs the own-slot reclaim (`dlm/v5_mount.c`
+step 4) before the CAW engine starts.  It reads all 65,536 lock records and, for
+every bit of index k, drops PR/CR, waiter and open-holder bits and retains EX/PW
+bits for log replay.  It guarantees that no bit an earlier tenant of slot k left
+survives into this tenancy.  On a 4K-native LUN each 512-byte record sits alone in
+a 4 KiB block, so the read is 256 MiB (32 MiB at 512).  Under host-disk load it
+took 8.6-9.1 s of a first mount, finding nothing.
+
+**What the slot's record can say, and what it cannot.**
+- A zero heartbeat record is what mkfs leaves. It is also what a completed peer
+  recovery leaves, and the dead node's lock purge may still be pending. A zero
+  record therefore vouches for nothing.
+- A clean departure's EMPTY record certifies the departing node's held list and
+  owed registry, not the table. Waiter and open-holder bits can lie outside both,
+  and peers reclaim a clean departure without purging it.
+- The deferred settle stays in every case: it is the only cleanup for bits that
+  appear after the reclaim (a peer's handoff of a stale waiter, an ambiguous grant,
+  held-table overflow).
+
+**The certificate.** `mkfs_mxfs` zeroes the disklock region and reads all of it
+back; `zero_region`'s own verify only samples one block every 4 MB. Only then does
+it write a 48-byte block (`struct mxfs_hb_clean_cert`, `include/mxfs/mxfs_super.h`)
+at the start of the 320-byte body of each of the 64 zero heartbeat records, and
+read each record back. The body is the evict ring only while the record is ACTIVE,
+and nothing else reads it. The header stays zero, and every other byte too.
+
+**The skip.** A fresh claim (`caw_own_reclaim_cert`) reads the certificate from
+exactly the image its COMPARE AND WRITE replaced, so no other writer can slip in
+between. If that image carries a valid certificate, the mount does not run the
+reclaim: there is nothing to drop or retain. It logs `P-CAW-OWN-RECLAIM-CERT` and
+counts `caw_own_reclaim_cert_skips`. The deferred settle still runs.
+
+**Why the certificate cannot outlive what it certifies.**
+- The crc binds the block to {slot, fs_gen} and a zero identity.
+- The module and `chk_mxfs` honour it only in a record that is zero but for the
+  block.
+- A claim memsets its record, so taking the slot destroys the certificate. Every
+  zero-record writer (a completed recovery) memsets the whole record too.
+- No record a node wrote can carry it.
+- A slot that has ever been claimed therefore always scans on its next claim.
+  That covers death, fence, recovery, a kill during unmount and a clean
+  departure.
+- A volume made by an older mkfs has no certificate, and every mount on it scans.
+- A volume whose records carry certificates says so in its superblock
+  (`MXFS_FORMAT_F_HBCERT`, incompatible). A module that does not know the
+  certificate refuses the volume. Mounting, it would read a never-claimed
+  certified record as an unrecognised sector, and its fence-holder judge could
+  not prove a dead prover's tenancy over.
+
+Readers that judge a heartbeat record by its bytes treat the certified record as
+the zero record it is:
+- `v5_holder_slot_state`'s whole-sector test uses `mxfs_disklock_hb_is_mkfs_zero`.
+  Without that, a never-claimed slot would read as unrecognised, and every
+  revocation proof resting on the table would fall to UNKNOWN.
+- `chk_mxfs` accepts the record. It then reads the whole lock table once and
+  reports every live record holding a bit of a certified index: a lying
+  certificate is an error. It reads tombstones too, for their `open_holders`:
+  a tombstone keeps them, and a same-resource re-claim restores them.
+- A `chk_mxfs` built before the certificate reports these records as bad magic.
+  The tools of one release go together. `MKFS_MXFS_NO_CLEAN_CERT=1` formats
+  without them.
+
+**A certificate written at clean departure was reviewed and not taken.** The
+shape: the mount marks every lock record it writes, and the departure re-reads
+those records and certifies the table clean if none holds a bit of its index.
+Two holes:
+- Any node's open-set dedup (`caw_open_set_dedup`) merges every node's open bits
+  into a canonical record, which can leave index k's bit on a record k never
+  wrote.
+- Bits a tenancy inherited but never wrote fall outside its map: retained bits,
+  bits the settle skips as live, holds taken through the untracked already-held
+  branch, and yield_to or waiters_ex bits neither scan touches.
+
+So a remount after a clean departure keeps its reclaim scan.
+
+**Shapes not taken.**
+- Packing eight records per 4 KiB block: every COMPARE AND WRITE would cover
+  eight resources, with false conflicts and a 4 KiB read-modify-write on every
+  acquire.
+- A durable on-disk index of where index k's bits may be: crash-safe upkeep on
+  every acquire path.
+- Keying a skip on a record that merely looks fresh: a zero record is also
+  post-recovery.
+- Skipping the settle: it is the only cleanup for bits that arise after the
+  reclaim.

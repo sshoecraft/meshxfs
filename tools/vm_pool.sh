@@ -24,8 +24,16 @@
 # (tools/mxfs_lab.sh: rig groups, platform sets, fixed addresses).  Any other
 # domain is not the lab's and is never touched.
 #
+# TAKING VMs.  A run gets its VMs from the pool, never from a fixed list: a driver sources
+# tests/lib/vmpool.sh and calls vmpool_take <what> <count> [--role <r>] [--wait <s>] in its own
+# shell, which holds them for its lifetime (a separate `vm_pool.sh` process could not: its locks
+# would die with it).  ROLES (`role <name>=<vm>,...` in the lab file) say which VMs fit a kind of
+# run; tests/lib/vmpool.sh documents them.
+#
 # Usage:
 #   tools/vm_pool.sh status            each pool VM: state, holder, memory
+#   tools/vm_pool.sh free [--role <r>] the pool VMs nobody holds (of role <r>), one a line
+#   tools/vm_pool.sh roles             every role and its VMs
 #   tools/vm_pool.sh idle [--dry-run]  shut off every running pool VM nobody
 #                                      holds (scripts/lab_power.sh down: MXFS
 #                                      unmounted first, ACPI, destroy past bound)
@@ -40,35 +48,14 @@
 set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 VIRSH="sudo virsh -c qemu:///system"
+VMPOOL_VIRSH="$VIRSH"
 LAB="${MXFS_LAB:-$(getent passwd "${SUDO_USER:-$(id -un)}" | cut -d: -f6)/.config/mxfslab/lab}"
+. "$REPO/tests/lib/vmpool.sh"
 
-pool_vms() {  # every libvirt domain the lab file names, once each
-    local named
-    named=$(awk '$1=="group" || $1=="nodes" || $1=="pair" || $1=="addr" {
-                 for (i = 2; i <= NF; i++) { n = index($i, "="); if (!n) continue
-                     if ($1 == "addr") print substr($i, 1, n - 1)
-                     else { s = substr($i, n + 1); gsub(",", "\n", s); print s } } }' "$LAB" | awk 'NF && !seen[$0]++')
-    timeout 30 $VIRSH list --all --name 2>/dev/null | awk 'NF' | grep -Fxf <(printf '%s\n' "$named")
-}
-
-lock_held() {  # <file> <shared|exclusive> -> 0 iff another process holds it in a way that blocks <mode>
-    local file=$1 flag=-x fd
-    [ "$2" = shared ] && flag=-s
-    [ -e "$file" ] || return 1
-    exec {fd}<"$file" || return 1
-    if flock -n $flag "$fd"; then exec {fd}<&-; return 1; fi
-    exec {fd}<&-
-    return 0
-}
-
-holder() {  # <vm> -> what holds it, or nothing
-    local v=$1
-    lock_held "/tmp/mxfs_node.$v.lock" exclusive && { echo "run: $(head -1 "/tmp/mxfs_node.$v.lock")"; return; }
-    lock_held "/tmp/mxfs_vmhold.$v.lock" exclusive && { echo "hold: $(tail -1 "/tmp/mxfs_vmhold.$v.lock")"; return; }
-    case $v in test*) lock_held /tmp/mxfs_run.lock shared && { echo "whole-rig run: $(head -1 /tmp/mxfs_run.lock)"; return; } ;; esac
-}
-
-state() { timeout 20 $VIRSH domstate "$1" 2>/dev/null | head -1; }
+# the pool's own view lives in tests/lib/vmpool.sh, shared with the drivers that take from it
+pool_vms() { vmpool_vms; }
+holder() { vmpool_holder "$1"; }
+state() { vmpool_state "$1"; }
 
 idle_set() {  # [<vm>...] -> the running pool VMs among them (default all) nobody holds
     local v
@@ -79,6 +66,10 @@ idle_set() {  # [<vm>...] -> the running pool VMs among them (default all) nobod
 }
 
 case "${1:-}" in
+free)
+    shift; vmpool_free "$@" ;;
+roles)
+    awk '$1=="role" { for (i = 2; i <= NF; i++) print $i }' "$LAB" ;;
 status)
     for v in $(pool_vms); do
         st=$(state "$v"); h=$(holder "$v")
@@ -90,7 +81,11 @@ idle)
     [ -n "$vms" ] || { echo "vm_pool: no idle VM running"; exit 0; }
     echo "vm_pool: idle: $vms"
     [ "${2:-}" = --dry-run ] && exit 0
-    "$REPO/scripts/lab_power.sh" down $vms ;;
+    # held while they go down, so no run takes one mid-shutdown (vmpool_hold_down)
+    # shellcheck disable=SC2086  # one VM per word
+    vmpool_hold_down "vm_pool idle" $vms
+    [ "${#VMPOOL_DOWN[@]}" -gt 0 ] || { echo "vm_pool: every idle VM was taken meanwhile"; exit 0; }
+    "$REPO/scripts/lab_power.sh" down "${VMPOOL_DOWN[@]}" ;;
 release)
     [ "${2:-}" = --after ] || { echo "usage: $0 release --after <pid> [--grace <s>] <vm>..." >&2; exit 2; }
     pid=${3:?pid}; shift 3
@@ -118,8 +113,12 @@ release)
     done
     vms=$keep
     [ -n "$vms" ] || exit 0
-    echo "vm_pool: released by $pid: $vms"
-    "$REPO/scripts/lab_power.sh" down $vms ;;
+    # held while they go down, so no run takes one mid-shutdown (vmpool_hold_down)
+    # shellcheck disable=SC2086  # one VM per word
+    vmpool_hold_down "vm_pool release after $pid" $vms
+    [ "${#VMPOOL_DOWN[@]}" -gt 0 ] || exit 0
+    echo "vm_pool: released by $pid: ${VMPOOL_DOWN[*]}"
+    "$REPO/scripts/lab_power.sh" down "${VMPOOL_DOWN[@]}" ;;
 up)
     shift
     off=""; for v in "$@"; do [ "$(state "$v")" = running ] || off="$off $v"; done

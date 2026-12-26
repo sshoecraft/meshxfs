@@ -187,6 +187,8 @@ void	mxfs_xlog_snap_prefetch_tagged(struct xfs_mount *mp, uint32_t slot,
 				       uint64_t victim_tag);
 void	mxfs_xlog_snap_prefetch_settle(struct xfs_mount *mp, uint32_t slot,
 				       uint64_t victim_tag);
+void	mxfs_xlog_snap_trust(struct xfs_mount *mp, uint32_t slot,
+			     uint64_t victim_tag, uint16_t fence_kind);
 void	mxfs_xlog_snap_prefetch_cancel(struct xfs_mount *mp);
 int	mxfs_xlog_recover_foreign_slice(struct xfs_mount *mp,
 				uint32_t dead_slot,
@@ -207,7 +209,9 @@ void	xlog_cil_process_committed(struct list_head *list);
 bool	xfs_log_item_in_current_chkpt(struct xfs_log_item *lip);
 
 void	xfs_log_work_queue(struct xfs_mount *mp);
+void	mxfs_xfs_log_work_kick(struct xfs_mount *mp);
 int	xfs_log_quiesce(struct xfs_mount *mp);
+int	mxfs_log_final_nocover(struct xfs_mount *mp);
 void	xfs_log_clean(struct xfs_mount *mp);
 bool	xfs_log_check_lsn(struct xfs_mount *, xfs_lsn_t);
 

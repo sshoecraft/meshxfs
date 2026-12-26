@@ -17,8 +17,8 @@
 # 5 runs) ~ 5 x (100 + 5 x 110) s ~ 55 min.
 cd /src/mxfs || exit 1
 LABEL=${1:-s466c}
-GATE=${GATE:-tests/evidence/sess466_chain97_dirshard_stage1_s466b.log}
-LOG=tests/evidence/sess466_chain98_dirshard_pace_$LABEL.log
+GATE=${GATE:-/mxfs/evidence/sess466_chain97_dirshard_stage1_s466b.log}
+LOG=/mxfs/evidence/sess466_chain98_dirshard_pace_$LABEL.log
 SSH=tools/mxfs_sshpass.sh
 LAPS=${LAPS:-5}
 while ! grep -q "^DONE" "$GATE" 2>/dev/null; do sleep 30; done

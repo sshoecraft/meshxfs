@@ -13,7 +13,7 @@
 # link paused.  This is the witness that lap lacked.
 #
 # Usage: tests/io_lat_watch.sh start <label> <node>...
-#        tests/io_lat_watch.sh stop  <label> <node>...   -> tests/evidence/<ts>_iolat_<label>/<node>.txt
+#        tests/io_lat_watch.sh stop  <label> <node>...   -> /mxfs/evidence/<ts>_iolat_<label>/<node>.txt
 # The stop action prints per-node counts: slow completions, max latency,
 # retransmits by destination port (3260 = iSCSI to the LUN).
 set -u
@@ -39,7 +39,7 @@ start)
     done
     ;;
 stop)
-    OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_iolat_$LABEL
+    OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_iolat_$LABEL
     mkdir -p "$OUT"
     for n in "$@"; do
         # SIGTERM ends the trace and prints the maps (histogram, counts) at the tail of the log.

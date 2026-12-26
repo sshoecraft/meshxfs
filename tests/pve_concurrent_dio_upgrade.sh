@@ -43,7 +43,7 @@ WRITERS=${WRITERS:-4}
 READERS=${READERS:-2}
 STAT_MS=${STAT_MS:-100}
 SIZE=${SIZE:-4G}
-EVID="$REPO/tests/evidence/pve_concurrent_dio_upgrade/$(date -u +%Y%m%dT%H%M%SZ)"
+EVID="/mxfs/evidence/pve_concurrent_dio_upgrade/$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$EVID" || exit 1
 PROBES="P15-REL-ABORT P79-STALEBAST-CLEAR P79-NESTADMIT P109-EDEADLK"
 

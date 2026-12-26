@@ -57,7 +57,7 @@ LABEL=${1:?label}; A=${2:-test1}; B=${3:-test2}
 cd "$(dirname "$0")/.." || exit 2
 SSH=tools/mxfs_sshpass.sh
 MNT=${MXFS_MNT:-/mnt/shared}
-OUT=${D0977_OUT:-tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0977}
+OUT=${D0977_OUT:-/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0977}
 mkdir -p "$OUT"
 fails=0
 . "$(dirname "$0")/lib/rig.sh"

@@ -77,6 +77,35 @@
 #define MXFS_SCSIPR_RESV_TYPE   MXFS_PAL_PR_TYPE_WR_EX_AR
 
 /*
+ * resize_mxfs's own registrations (tools/resize_mxfs.c MXRZ KEYS): a key whose top
+ * 32 bits read "MXRZ", registered only for the instants of its stale-claim settle
+ * (its preempts, an unmark under a dead claim's reservation) and let go before it
+ * returns.  One an interruption leaves is no node's and no ledger entry's: a mount
+ * past its post-claim recheck (mxfs_v5_dlm_retire_tool_keys) and the whole-cluster
+ * bootstrap (v5_boot_classify_keys), which both found no offline mark, retire it --
+ * from any host but the one whose initiator holds it, whose own REGISTER meets it
+ * first (P305); a resize_mxfs run on that host removes it.
+ * A module key never carries the prefix (mxfs_prledger_derive_key).
+ */
+#define MXFS_TOOL_KEY_PREFIX    0x4D58525A00000000ULL
+#define MXFS_TOOL_KEY_MASK      0xFFFFFFFF00000000ULL
+/*
+ * An offline run's own key (tools/mxfs_offline.h THE RUN'S RESERVATION): top 32 bits
+ * "MXOR", registered by chk_mxfs, mxfs_admin and resize_mxfs while their run's mark
+ * stands, under a Write Exclusive - Registrants Only reservation.  A mount meets that
+ * reservation at its RESERVE and is refused; it never reaches its recheck while the
+ * run holds.  One found by a mount past its recheck (no mark: no run holds the
+ * volume) is a leftover, retired like an MXRZ key.  Never a module key.
+ */
+#define MXFS_RUN_KEY_PREFIX     0x4D584F5200000000ULL
+
+static inline bool mxfs_tool_key(uint64_t key)
+{
+	return (key & MXFS_TOOL_KEY_MASK) == MXFS_TOOL_KEY_PREFIX ||
+	       (key & MXFS_TOOL_KEY_MASK) == MXFS_RUN_KEY_PREFIX;
+}
+
+/*
  * Does a reservation of this type exclude NON-REGISTRANTS from writing?
  *
  * That — not "is it the type we would have created" — is the question every
@@ -638,6 +667,114 @@ enum mxfs_fence_kind {
 	 * fence.  resv_type 0.
 	 */
 	MXFS_FENCE_KIND_SHARED_QUORUM_V1 = 30,
+	/*
+	 * 0.90.138.  THE SHARED ATTACHMENT, fence=vcenter under
+	 * vcenter_fence_reset_only=1 (the default; docs/shared-disk-attachment.md,
+	 * "The vCenter fence").  vCenter recorded a HARD end of the victim's VM: it
+	 * read poweredOff with the VM and its ESXi host connected, or a power-off
+	 * this attempt asked for completed (VCENTER_VM_POWERED_OFF), or it holds a
+	 * power-off, power-on or reset event on that VM after the vCenter anchor of
+	 * the victim's boot or of a later boot of the same VM
+	 * (VCENTER_HARD_END_EVENT).  A later boot's tag alone, a guest reboot or
+	 * runtime.bootTime is never evidence.  Kept apart from kind 29 so that a
+	 * certificate a node at vcenter_fence_reset_only=0 minted (which may stand
+	 * on a warm reboot's tag) is never read as this one: each is accepted only
+	 * on a mount running its own value (mxfs_disklock_cert_method_ok).  Basis
+	 * NODE_STOPPED, a death certificate, not a fence.  resv_type 0.
+	 */
+	MXFS_FENCE_KIND_SHARED_VCENTER_STRICT_V1 = 31,
+	/*
+	 * 0.90.138 — THE PREEMPT AND ABORT PROFILE, WITH THE TARGET'S OWN
+	 * RETIREMENT CLASS (D-LIO-PREEMPT-AND-ABORT-SELECTS-VICTIMS-BY-HOLDER-KEY).
+	 * Kind 23's contract rests on the target aborting the victim's accepted
+	 * commands before the PR OUT completes.  LIO selects the commands it aborts
+	 * by the reservation HOLDER's key (target_core_pr.c overwrites
+	 * cmd->pr_res_key with the holder's; target_core_tmr.c filters on it), so on
+	 * LIO a completed PREEMPT AND ABORT can leave a victim's command executing
+	 * after the certificate: 23 is unsound there, and a durable 23 carries no
+	 * target class.  Its consumption is disabled and this value replaces it.
+	 *
+	 * THE CONSTRUCTION CONTRACT: kind 23's, in full, plus one clause.  Before
+	 * the PR OUT and again after it, every path of the attachment (each SCSI
+	 * disk under the multipath map, or the one disk) answered the target's
+	 * retirement page (pal.h MXFS_RETIRE_VPD_PAGE) with
+	 * MXFS_RETIRE_CAP_PA_NEXUS, the same page and the same logical unit on each
+	 * path, and no path showed LIO evidence (mxfs_pal_scsi_retire_class).  The
+	 * page is the target's own statement of a capability, read from it at the
+	 * fence, never an operator's statement about the target (the 0.89.16 rule
+	 * at scsipr.c mxfs_fence_durable_kind_supported stands).  Producer:
+	 * mxfs_scsipr_fence_node_ex only (mxfs_scsipr_exclusion_holds re-reads the
+	 * exclusion half under a certificate already minted and names this kind
+	 * for it, as it named 23).  Never widened; if found unsound its
+	 * consumption is disabled and a new value is allocated.
+	 */
+	MXFS_FENCE_KIND_PREEMPT_ABORT_RETIRE_PROVEN_V2 = 32,
+	/*
+	 * 0.90.138 — THE WITNESSED LOGICAL UNIT RESET, WITH THE TARGET'S OWN
+	 * RETIREMENT CLASS (D-LIO-LU-RESET-WITNESS-OVERCLAIMS-RETIREMENT).  On LIO a
+	 * victim's command can complete after the reset's TMF response three ways:
+	 * a COMPARE AND WRITE's write phase (re-issued HEAD OF QUEUE after its read
+	 * phase, so the reset skips it), the commands of a session in fabric
+	 * teardown (skipped, not waited), and commands an ABORT TASK already took
+	 * off the state list.  Kind 24 is unsound there; its consumption is
+	 * disabled and this value replaces it.
+	 *
+	 * THE CONSTRUCTION CONTRACT: kind 24's, in full, plus two clauses.  Before
+	 * the reset and again after its response, every path answered the
+	 * retirement page with MXFS_RETIRE_CAP_LUR_ALL on one logical unit with no
+	 * LIO evidence; and a COMPARE AND WRITE this initiator issued to the unit
+	 * after the TMF response completed GOOD (a target serializes COMPARE AND
+	 * WRITE per unit, so an earlier one still in its write phase has finished).
+	 * Producer: mxfs_scsipr_fence_by_lu_reset only.  Never widened.
+	 */
+	MXFS_FENCE_KIND_LU_RESET_RETIRE_PROVEN_V2 = 33,
+	/*
+	 * 0.90.138 — NOT A CERTIFICATE.  The fence's operation ran and its
+	 * post-state verified (the victim's registration is gone, so the target
+	 * refuses the victim's new commands at execute time), but the target did
+	 * not state, on every path, a retirement class covering that operation: no
+	 * retirement page, a page without the needed bit, LIO evidence, a path that
+	 * could not be read, or paths that disagree.  Nothing establishes that the
+	 * victim's ALREADY ACCEPTED commands have finished, so the slice stays
+	 * RECOVERY_BLOCKED, the per-path evidence in the log (P-RETIRE-CLASS).
+	 * Never proves exclusion; never consumed as an authority.
+	 */
+	MXFS_FENCE_KIND_RETIRE_CLASS_UNPROVEN = 34,
+	/*
+	 * 0.90.138 — THE PREEMPT AND ABORT PROFILE ON A TARGET THAT STATES NO CLASS
+	 * AND SHOWS NO LIO EVIDENCE
+	 * (D-UNPROVEN-TARGET-NODE-DEATH-NEVER-RECOVERED-ACKED-WRITES-STAY-UNREADABLE).
+	 * Kind 32 needs the target's own retirement page, which only the lab's
+	 * patched SCST serves, so with 32 alone a node death was never recovered on
+	 * any other target: its slice never replayed, its acknowledged writes
+	 * unreadable, its host refused for good, and every survivor without the
+	 * resources whose ledger pages it mastered.  This kind rests where kind 23
+	 * rested: the abort scope SPC-4 defines for PREEMPT AND ABORT, on a
+	 * completed operation that named a registration still present -- reliance on
+	 * a defined operation and the target's conformance to it, which
+	 * docs/rulings/retirement-witness-routes-lu-reset-early-preempt-or-refuse.md
+	 * accepts.  What 23 lacked is the exclusion of the implementations known
+	 * not to conform: LIO, whose PR emulation selects the commands it aborts by
+	 * the reservation holder's key, and FreeBSD's CTL, whose PREEMPT AND ABORT
+	 * aborts nothing at all.
+	 *
+	 * THE CONSTRUCTION CONTRACT: kind 23's, in full, plus one clause.  Before the
+	 * PR OUT and again after it, every path of the attachment answered, no path
+	 * served the retirement page (each answered ILLEGAL REQUEST, or a page that
+	 * is not ours; an offline path answers nothing and counts for nothing), every
+	 * online path answered PERSISTENT RESERVE IN / REPORT CAPABILITIES or did not
+	 * support it, no path showed LIO or CTL evidence -- its identity, or a REPORT
+	 * CAPABILITIES answer equal to LIO's or CTL's compiled-in one (pal.h), which
+	 * no configuration attribute renames -- and every path named the same
+	 * logical unit.  The CTL clause was part of the contract before any build
+	 * that minted this kind ran.
+	 * A target that serves the page without MXFS_RETIRE_CAP_PA_NEXUS said its
+	 * abort does not retire, and is never read as this kind.  Producer:
+	 * mxfs_scsipr_fence_node_ex only, under retire_class_std_pa=1.  Never
+	 * widened; if found unsound its consumption is disabled and a new value is
+	 * allocated.
+	 */
+	MXFS_FENCE_KIND_PREEMPT_ABORT_STANDARD_SCOPE_V1 = 35,
 };
 
 /*
@@ -666,16 +803,24 @@ enum mxfs_fence_kind {
  * select an operating mode; it cannot stand in for an operation the target
  * performed.
  */
+/*
+ * 0.90.138: kinds 23 and 24 are gone from it.  Nothing mints them any more;
+ * their target-class successors 32 and 33 take their places (the reason is
+ * written at MXFS_FENCE_KIND_PREEMPT_ABORT_RETIRE_PROVEN_V2), and 34 is the
+ * outcome of the same operations on a target that did not state its class.
+ */
 static inline bool mxfs_fence_kind_proves_exclusion(enum mxfs_fence_kind k)
 {
-	return k == MXFS_FENCE_KIND_PREEMPT_ABORT_PROVEN_V1 ||
-	       k == MXFS_FENCE_KIND_LU_RESET_WITNESSED_V1 ||   /* 0.89.33 */
+	return k == MXFS_FENCE_KIND_PREEMPT_ABORT_RETIRE_PROVEN_V2 || /* 0.90.138 */
+	       k == MXFS_FENCE_KIND_PREEMPT_ABORT_STANDARD_SCOPE_V1 || /* 0.90.138 */
+	       k == MXFS_FENCE_KIND_LU_RESET_RETIRE_PROVEN_V2 ||      /* 0.90.138 */
 	       k == MXFS_FENCE_KIND_DRBD_STONITH_WITNESSED_V1 || /* 0.90.40 */
 	       k == MXFS_FENCE_KIND_DRBD_REPLICA_EXCLUDED_V1 || /* 0.90.55 */
 	       k == MXFS_FENCE_KIND_DRBD_PEER_SECONDARY_V1 ||  /* 0.90.62 */
 	       k == MXFS_FENCE_KIND_SHARED_MANUAL_V1 ||   /* 0.90.128 */
 	       k == MXFS_FENCE_KIND_SHARED_VCENTER_V1 || /* 0.90.128 */
 	       k == MXFS_FENCE_KIND_SHARED_QUORUM_V1 ||  /* 0.90.128 */
+	       k == MXFS_FENCE_KIND_SHARED_VCENTER_STRICT_V1 || /* 0.90.138 */
 	       k == MXFS_FENCE_KIND_SELF_SUCCESSION_DONE ||    /* */
 	       k == MXFS_FENCE_KIND_EXCLUSIVE_WRITE_GATE ||    /* D-0904 */
 	       k == MXFS_FENCE_KIND_BOOT_SUCCESSION_ABSENT;    /* 0.75.71 */
@@ -727,7 +872,10 @@ static inline bool mxfs_fence_kind_resv_type_ok(enum mxfs_fence_kind k,
 						uint32_t resv_type)
 {
 	switch (k) {
-	case MXFS_FENCE_KIND_PREEMPT_ABORT_PROVEN_V1:
+	case MXFS_FENCE_KIND_PREEMPT_ABORT_RETIRE_PROVEN_V2:
+	case MXFS_FENCE_KIND_PREEMPT_ABORT_STANDARD_SCOPE_V1:
+	case MXFS_FENCE_KIND_LU_RESET_RETIRE_PROVEN_V2:
+	case MXFS_FENCE_KIND_PREEMPT_ABORT_PROVEN_V1:   /* revoked; still decoded */
 	case MXFS_FENCE_KIND_LU_RESET_WITNESSED_V1:     /* the reset retires the
 													 * work already accepted;
 													 * the reservation is what
@@ -747,6 +895,7 @@ static inline bool mxfs_fence_kind_resv_type_ok(enum mxfs_fence_kind k,
 	case MXFS_FENCE_KIND_SHARED_MANUAL_V1:
 	case MXFS_FENCE_KIND_SHARED_VCENTER_V1:
 	case MXFS_FENCE_KIND_SHARED_QUORUM_V1:
+	case MXFS_FENCE_KIND_SHARED_VCENTER_STRICT_V1:
 		/* a DRBD device or a shared disk has no reservation; a certificate claiming
 		 * one was not produced by this profile's only producer */
 		return resv_type == 0;
@@ -764,6 +913,32 @@ static inline bool mxfs_fence_kind_resv_type_ok(enum mxfs_fence_kind k,
  * -ENOKEY: the nexus does not hold old_key (classification stale; refuse).
  */
 int mxfs_scsipr_register_succeed(struct mxfs_scsipr_ctx *ctx, uint64_t old_key);
+
+/*
+ * Before this context registers: take `key` (a residue key of a previous boot
+ * of this host, dlm/prledger.h) off this host's own nexuses that hold it, so
+ * the plain REGISTER that follows does not conflict on them.  Fences nobody.
+ * 0: a nexus gave it up; -ENOKEY: none held it; -EBUSY: already registered.
+ */
+int mxfs_scsipr_unregister_nexus_key(struct mxfs_scsipr_ctx *ctx, uint64_t key);
+
+/*
+ * PREEMPT AND ABORT of a residue key of this host's previous boot, by a mount
+ * that is registered but has not reserved yet.  The PROUT names the type this
+ * build establishes, never the type observed before the registration: a residue
+ * holding a single-holder gate would otherwise hand this node that gate, and the
+ * all-registrants RESERVE after the publish would be refused.  0: done; -EBUSY:
+ * the key was not registered (nothing done).
+ */
+int mxfs_scsipr_preempt_residue(struct mxfs_scsipr_ctx *ctx, uint64_t key);
+
+/*
+ * After mxfs_scsipr_register_succeed: register this context's key on the other
+ * paths of a multipath map (the swap reached only the nexuses that held the
+ * previous key).  0, or the PAL's error; the registration the swap made stands
+ * either way.
+ */
+int mxfs_scsipr_register_rest(struct mxfs_scsipr_ctx *ctx);
 
 const char *mxfs_fence_kind_name(enum mxfs_fence_kind k);
 
@@ -938,6 +1113,12 @@ enum mxfs_retire_observation {
 	 * corosync's vote with the victim's node out of the membership,
 	 * continuously, for the takeover bound (quorum_takeover_ms). */
 	MXFS_RETIRE_OBS_QUORUM_LOSER_DEADLINE_PASSED = 11,
+	/* 0.90.138, the shared attachment, fence=vcenter strict: vCenter holds a
+	 * power-off, power-on or reset event on the VM tagged with the victim's
+	 * host identity, recorded after the vCenter anchor (clock and event key)
+	 * of the victim's boot or of a later boot of that VM, as the helper read in
+	 * this attempt. */
+	MXFS_RETIRE_OBS_VCENTER_HARD_END_EVENT = 12,
 };
 
 static inline const char *mxfs_retire_observation_name(uint8_t o)
@@ -965,6 +1146,8 @@ static inline const char *mxfs_retire_observation_name(uint8_t o)
 		return "host-booted-again";
 	case MXFS_RETIRE_OBS_QUORUM_LOSER_DEADLINE_PASSED:
 		return "quorum-loser-deadline-passed";
+	case MXFS_RETIRE_OBS_VCENTER_HARD_END_EVENT:
+		return "vcenter-hard-end-event";
 	default:
 		return "unknown";
 	}
@@ -1027,6 +1210,12 @@ enum mxfs_retire_claim {
 	 * bound passing is taken as that boot having ended.  Paired with
 	 * MXFS_RETIRE_OBS_QUORUM_LOSER_DEADLINE_PASSED. */
 	MXFS_RETIRE_CLAIM_QUORUM_LOSER_ENDED_ITS_BOOT = 9,
+	/* 0.90.138.  The hypervisor recorded a power-off, power-on or reset of
+	 * the victim's VM after the victim's boot was running: each ends the
+	 * VM's running boot with its virtual disk controller, so nothing that boot
+	 * queued is still outstanding.  Paired with
+	 * MXFS_RETIRE_OBS_VCENTER_HARD_END_EVENT. */
+	MXFS_RETIRE_CLAIM_HYPERVISOR_RECORDED_HARD_END = 10,
 };
 
 static inline const char *mxfs_retire_claim_name(uint8_t c)
@@ -1050,6 +1239,8 @@ static inline const char *mxfs_retire_claim_name(uint8_t c)
 		return "the-victim-boot-ended";
 	case MXFS_RETIRE_CLAIM_QUORUM_LOSER_ENDED_ITS_BOOT:
 		return "the-quorum-loser-ended-its-boot";
+	case MXFS_RETIRE_CLAIM_HYPERVISOR_RECORDED_HARD_END:
+		return "hypervisor-recorded-a-hard-end-of-the-vm";
 	default:
 		return "none";
 	}
@@ -1139,6 +1330,7 @@ struct mxfs_scsipr_ctx *mxfs_scsipr_create(mxfs_bdev_t *dev,
  * ledger's collision check exactly once per candidate before REGISTER.  A
  * truncated or unreadable table answers TRUE (fail closed: redraw/refuse). */
 bool mxfs_scsipr_key_present(struct mxfs_scsipr_ctx *ctx, uint64_t key);
+bool mxfs_scsipr_registered(struct mxfs_scsipr_ctx *ctx);
 
 /*
  * (D-377 / D-0356 design-consult STOP-SHIP blocker 3, merge criteria 2, 5,
@@ -1235,6 +1427,29 @@ typedef int (*mxfs_scsipr_settle_cas_fn)(void *data, uint64_t token);
 int  mxfs_scsipr_settle_absent(struct mxfs_scsipr_ctx *ctx, uint64_t key,
 			       mxfs_scsipr_settle_cas_fn cas_fn, void *cas_data,
 			       enum mxfs_scsipr_settle *out);
+/*
+ * SETTLE-RELEASED: settle-absent with the clean-release grade of proof, for a
+ * mount that holds no PR context of its own (the shared attachment, which
+ * registers and reserves nothing), and ONLY for a RETIRE_PENDING record: a
+ * clean release, written after its incarnation's last filesystem I/O
+ * completed.  What such a record still owes is not an exclusion but the end
+ * of its REGISTRATION, which any registrant's later reservation would make
+ * write-capable again.  So the proof is the key's absence from BOTH reads of
+ * one coherent bracket of complete views (READ KEYS A, READ RESERVATION,
+ * READ KEYS B, one generation), whatever else is or is not registered or
+ * reserved: the fencing grade's own-registration and reservation terms
+ * answer whether the key can write NOW, which the clean release has already
+ * answered.  Everything else is settle-absent's: the departure mutex
+ * (asserted), probe_lock across bracket, token and CAS, the single-use token
+ * the CAS must consume, a truncated or failed view never absence.  A key in
+ * either read is SETTLE_PRESENT; a caller with no fence that can retire a key
+ * must not turn that into a withdrawal.  `ctx` is a context that registers
+ * nothing (mxfs_scsipr_create with key 0, never registered).
+ * (D-SHARED-ATTACHMENT-MOUNT-FAILS-ON-A-VOLUME-LAST-MOUNTED-UNDER-SCSIPR-FENCING)
+ */
+int  mxfs_scsipr_settle_released(struct mxfs_scsipr_ctx *ctx, uint64_t key,
+				 mxfs_scsipr_settle_cas_fn cas_fn, void *cas_data,
+				 enum mxfs_scsipr_settle *out);
 int  mxfs_scsipr_proof_consume(struct mxfs_scsipr_ctx *ctx, uint64_t token);
 
 /*
@@ -1753,6 +1968,14 @@ enum mxfs_lu_reset_fence_verdict {
 												 * convergence did not hold */
 	MXFS_LURESET_FENCE_BARRIER_UNASKABLE   = 10,/* reset done, the barrier
 												 * could not be evaluated */
+	MXFS_LURESET_FENCE_CLASS_UNPROVEN      = 11,/* 0.90.138: the target did not
+												 * state LUR_ALL on every path;
+												 * before the reset: nothing
+												 * issued; after it: no
+												 * certificate (kind 34) */
+	MXFS_LURESET_FENCE_CLASS_UNREAD        = 12,/* 0.90.138: the class could not
+												 * be read before the reset:
+												 * nothing issued, retryable */
 };
 
 const char *mxfs_lu_reset_fence_verdict_name(int v);
@@ -1842,6 +2065,22 @@ int mxfs_scsipr_fence_node(struct mxfs_scsipr_ctx *ctx,
 			   struct mxfs_fence_result *out);
 
 /*
+ * The same fence with the topology test counting like with like: live_members
+ * excludes the victim AND every member whose death the caller has already
+ * declared, and dead_keys[0..ndead) are those members' expected keys, so the
+ * registrations compared with live_members exclude the victim's key and theirs.
+ * ndead < 0 (or dead_keys NULL) is the plain count, exactly
+ * mxfs_scsipr_fence_node().  Excluding a member from the test proves nothing
+ * about it being fenced.
+ */
+int mxfs_scsipr_fence_node_ex(struct mxfs_scsipr_ctx *ctx,
+			      mxfs_node_id_t victim_node, uint64_t victim_key,
+			      int live_members,
+			      const uint64_t *dead_keys, int ndead,
+			      int (*arm_submit)(void *), void *arm_data,
+			      struct mxfs_fence_result *out);
+
+/*
  * — DOES THE EXCLUSION STILL HOLD? A DETECTOR, NOT A FENCE.
  *
  * mxfs_scsipr_fence_node() proves exclusion at an INSTANT.  MEASURED on the rig
@@ -1867,6 +2106,29 @@ int mxfs_scsipr_fence_node(struct mxfs_scsipr_ctx *ctx,
 int mxfs_scsipr_exclusion_holds(struct mxfs_scsipr_ctx *ctx,
 				uint64_t victim_key,
 				struct mxfs_fence_result *out);
+
+/*
+ * The reading mxfs_scsipr_exclusion_holds() makes, for n victim keys at once,
+ * with one READ RESERVATION and one READ KEYS whatever n is, and without its
+ * verdict lines: for a survivor that reads each blocked victim's exclusion
+ * itself every second (v5_mount.c v5_rblk_excl_observe), where a victim key
+ * still registered is an expected answer (an ambiguous fence's slot) and the
+ * caller logs each change of its own answer.
+ *
+ *   0        the reservation excludes non-registrants (or is the gate held
+ *            by our key) and our key is registered; present[i] says whether
+ *            victim_keys[i] is registered (a 0 key reads as registered)
+ *   -EPERM   the reservation no longer excludes them, the table is larger
+ *            than can be read, or we hold no key (out->kind: NO_RESERVATION,
+ *            VIEW_TRUNCATED, NOT_REGISTERED)
+ *   -ESTALE  our own key is absent (SELF_PREEMPTED): we are the fenced node
+ *   other    the target did not answer (ERROR); out->rc has the error
+ * Every present[i] reads true unless 0 is returned.  Like the detector above,
+ * it proves nothing about a key registered after it returns.
+ */
+int mxfs_scsipr_exclusion_observe(struct mxfs_scsipr_ctx *ctx,
+				  const uint64_t *victim_keys, int n,
+				  bool *present, struct mxfs_fence_result *out);
 
 /* Unregister this node's key on clean shutdown */
 int mxfs_scsipr_unregister(struct mxfs_scsipr_ctx *ctx);
@@ -1895,6 +2157,11 @@ int mxfs_scsipr_self_check(struct mxfs_scsipr_ctx *ctx, int live_members);
  * provably absent), 0 = still registered, <0 = unknown (NEVER a verdict).
  * Callable while fenced: PR IN is permitted to unregistered initiators. */
 int mxfs_scsipr_fenced_check(struct mxfs_scsipr_ctx *ctx);
+
+/* pr_known_path_check: does a multipath path registered at mount refuse this
+ * node's key (its nexus preempted, whatever the key's presence elsewhere
+ * says)?  1 = yes (launch the inspection), 0 = no, unanswered, or switched off. */
+int mxfs_scsipr_known_paths_check(struct mxfs_scsipr_ctx *ctx);
 
 /* register this node's key again after an out-of-band removal, as the fence
  * target a peer's PREEMPT AND ABORT proves exclusion on; the registration is

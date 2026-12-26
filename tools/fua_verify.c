@@ -78,11 +78,13 @@ static int do_scsi_io(int fd, unsigned char *cdb, int cdb_len,
     return 0;
 }
 
+static int write16_fua_bit = 0x08;  /* writeplain clears it: the module's writes under fua_disable=1 */
+
 static int scsi_write16_fua(int fd, uint64_t lba, void *buf, uint32_t blocks)
 {
     unsigned char cdb[16] = {0};
     cdb[0]  = 0x8A;                 /* WRITE(16) */
-    cdb[1]  = 0x08;                 /* FUA bit set */
+    cdb[1]  = (unsigned char)write16_fua_bit;
     cdb[2]  = (uint8_t)(lba >> 56);
     cdb[3]  = (uint8_t)(lba >> 48);
     cdb[4]  = (uint8_t)(lba >> 40);
@@ -99,11 +101,15 @@ static int scsi_write16_fua(int fd, uint64_t lba, void *buf, uint32_t blocks)
                       SG_DXFER_TO_DEV);
 }
 
-static int scsi_read16_fua(int fd, uint64_t lba, void *buf, uint32_t blocks)
+/* READ(16), with the FUA bit or (plain) without: plain is the read the module's
+ * post-claim recheck makes under fua_disable=1, and the offline tools' fallback on
+ * a target that refuses the bit (docs/run-exclusion-format.md's companion,
+ * D-RESIZE-RUN-EXCLUSION-ASSUMES-COHERENT-READS-WHERE-FUA-IS-DECLARED-OFF) */
+static int scsi_read16(int fd, uint64_t lba, void *buf, uint32_t blocks, int fua)
 {
     unsigned char cdb[16] = {0};
     cdb[0]  = 0x88;                 /* READ(16) */
-    cdb[1]  = 0x08;                 /* FUA bit set */
+    cdb[1]  = fua ? 0x08 : 0x00;    /* FUA bit */
     cdb[2]  = (uint8_t)(lba >> 56);
     cdb[3]  = (uint8_t)(lba >> 48);
     cdb[4]  = (uint8_t)(lba >> 40);
@@ -118,6 +124,24 @@ static int scsi_read16_fua(int fd, uint64_t lba, void *buf, uint32_t blocks)
     cdb[13] = (uint8_t)(blocks);
     return do_scsi_io(fd, cdb, sizeof(cdb), buf, blocks * lbs,
                       SG_DXFER_FROM_DEV);
+}
+
+/* COMPARE AND WRITE of one block without the FUA bit: the module's slot claim under
+ * fua_disable=1.  buf holds the compare block then the write block. */
+static int scsi_caw_plain(int fd, uint64_t lba, void *buf)
+{
+    unsigned char cdb[16] = {0};
+    cdb[0]  = 0x89;                 /* COMPARE AND WRITE */
+    cdb[2]  = (uint8_t)(lba >> 56);
+    cdb[3]  = (uint8_t)(lba >> 48);
+    cdb[4]  = (uint8_t)(lba >> 40);
+    cdb[5]  = (uint8_t)(lba >> 32);
+    cdb[6]  = (uint8_t)(lba >> 24);
+    cdb[7]  = (uint8_t)(lba >> 16);
+    cdb[8]  = (uint8_t)(lba >> 8);
+    cdb[9]  = (uint8_t)(lba);
+    cdb[13] = 1;                    /* one block */
+    return do_scsi_io(fd, cdb, sizeof(cdb), buf, 2 * lbs, SG_DXFER_TO_DEV);
 }
 
 static int scsi_synchronize_cache16(int fd)
@@ -135,9 +159,12 @@ usage:
                 "usage:\n"
                 "  %s write <device> <lba> <byte_pattern_hex>\n"
                 "  %s read  <device> <lba>\n"
+                "  %s writeplain <device> <lba> <byte_pattern_hex>   (WRITE(16) without FUA)\n"
+                "  %s cawplain <device> <lba> <byte_pattern_hex>   (COMPARE AND WRITE without FUA)\n"
+                "  %s readplain <device> <lba>   (READ(16) without FUA)\n"
                 "  %s sync  <device>\n"
                 "  lba: a device LBA, in the device's own logical blocks\n",
-                argv[0], argv[0], argv[0]);
+                argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
         return 2;
     }
 
@@ -181,8 +208,10 @@ usage:
         return 1;
     }
 
-    if (strcmp(op, "write") == 0) {
+    if (strcmp(op, "write") == 0 || strcmp(op, "writeplain") == 0) {
         if (argc < 5) goto usage;
+        if (strcmp(op, "writeplain") == 0)
+            write16_fua_bit = 0;
         int pattern = strtol(argv[4], NULL, 16);
         memset(buf, pattern & 0xff, lbs);
         /* Stamp a header so we can identify ours */
@@ -193,16 +222,49 @@ usage:
             close(fd);
             return 1;
         }
-        printf("WRITE(16) FUA: lba=%llu pattern=0x%02x OK\n",
+        printf("WRITE(16) %s: lba=%llu pattern=0x%02x OK\n", write16_fua_bit ? "FUA" : "PLAIN",
                (unsigned long long)lba, pattern & 0xff);
-    } else if (strcmp(op, "read") == 0) {
-        memset(buf, 0xCC, lbs);
-        if (scsi_read16_fua(fd, lba, buf, 1) < 0) {
+    } else if (strcmp(op, "cawplain") == 0) {
+        void *two;
+        int pattern;
+
+        if (argc < 5) goto usage;
+        pattern = strtol(argv[4], NULL, 16);
+        if (posix_memalign(&two, 4096, 2 * lbs) != 0) {
             free(buf);
             close(fd);
             return 1;
         }
-        printf("READ(16) FUA: lba=%llu first_64=\"", (unsigned long long)lba);
+        /* compare against what the block holds now (read with FUA), write the pattern */
+        if (scsi_read16(fd, lba, two, 1, 1) < 0) {
+            free(two);
+            free(buf);
+            close(fd);
+            return 1;
+        }
+        memset((char *)two + lbs, pattern & 0xff, lbs);
+        snprintf((char *)two + lbs, 64, "FUATEST pattern=0x%02x lba=%llu pid=%d\n",
+                 pattern & 0xff, (unsigned long long)lba, getpid());
+        if (scsi_caw_plain(fd, lba, two) < 0) {
+            free(two);
+            free(buf);
+            close(fd);
+            return 1;
+        }
+        free(two);
+        printf("COMPARE AND WRITE PLAIN: lba=%llu pattern=0x%02x OK\n",
+               (unsigned long long)lba, pattern & 0xff);
+    } else if (strcmp(op, "read") == 0 || strcmp(op, "readplain") == 0) {
+        int fua = strcmp(op, "read") == 0;
+
+        memset(buf, 0xCC, lbs);
+        if (scsi_read16(fd, lba, buf, 1, fua) < 0) {
+            free(buf);
+            close(fd);
+            return 1;
+        }
+        printf("READ(16) %s: lba=%llu first_64=\"", fua ? "FUA" : "PLAIN",
+               (unsigned long long)lba);
         char *s = buf;
         for (int i = 0; i < 64 && s[i] && s[i] != '\n'; i++)
             putchar(s[i]);

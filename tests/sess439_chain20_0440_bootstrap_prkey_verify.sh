@@ -15,9 +15,9 @@
 # (bound 300), zeroinc ~150 s (bound 300), deaths (chain 14 wall) bound 900.
 cd /src/mxfs || exit 1
 LABEL=${1:-s439b}
-LOG=tests/evidence/sess439_chain20_0440_bootstrap_prkey_verify_$LABEL.log
-EV=tests/evidence/sess439_chain20_0440_bootstrap_prkey_verify_$LABEL
-GATE=tests/evidence/sess439_chain19_takeover_rerun2_s439a.log
+LOG=/mxfs/evidence/sess439_chain20_0440_bootstrap_prkey_verify_$LABEL.log
+EV=/mxfs/evidence/sess439_chain20_0440_bootstrap_prkey_verify_$LABEL
+GATE=/mxfs/evidence/sess439_chain19_takeover_rerun2_s439a.log
 VIRSH="sudo virsh -c qemu:///system"
 SSH="tools/mxfs_sshpass.sh"
 mkdir -p "$EV"

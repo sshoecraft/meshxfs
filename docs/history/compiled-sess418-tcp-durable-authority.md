@@ -9,7 +9,7 @@ for the fix.
 ### Start state
 Prior two sessions had died on "out of usage credits" (08-24 08:38Z) mid-board.
 `tests/sess416_board_0286.sh` was relaunched on 0.28.7 (sv 05B52D987, setsid+nohup, log
-`tests/evidence/sess416_board_0286.log`); all rows PASS except `open_defects` (policy red — see
+`/mxfs/evidence/sess416_board_0286.log`); all rows PASS except `open_defects` (policy red — see
 the zero-defect bar). `docs/history/docs/history/docs/history/compiled-sess418-tcp-durable-authority.md`
 
 ### D-0286 departure state machine — landed in 0.29.0, unbuilt until the 0.28.7 board finished

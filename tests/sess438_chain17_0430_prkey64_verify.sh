@@ -14,9 +14,9 @@
 # (bound 300), zeroinc ~205 s (bound 300).
 cd /src/mxfs || exit 1
 LABEL=${1:-s438c}
-LOG=tests/evidence/sess438_chain17_0430_prkey64_verify_$LABEL.log
-EV=tests/evidence/sess438_chain17_0430_prkey64_verify_$LABEL
-GATE=tests/evidence/sess438_chain16_zeroinc_rerun_s438b.log
+LOG=/mxfs/evidence/sess438_chain17_0430_prkey64_verify_$LABEL.log
+EV=/mxfs/evidence/sess438_chain17_0430_prkey64_verify_$LABEL
+GATE=/mxfs/evidence/sess438_chain16_zeroinc_rerun_s438b.log
 VIRSH="sudo virsh -c qemu:///system"
 SSH="tools/mxfs_sshpass.sh"
 mkdir -p "$EV"

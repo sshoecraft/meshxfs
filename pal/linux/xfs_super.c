@@ -62,6 +62,7 @@
 
 #include <mxfs/mxfs_super.h>
 #include <mxfs/mxfs_tauth.h>	/* MXFS_TAUTH_REGION_BYTES */
+#include <mxfs/mxfs_offrun.h>	/* who holds a marked superblock, for the refusal's message */
 #include "../../dlm/v5_mount.h"
 #include "../../dlm/disklock.h"	/* the authority object the write gate asks */
 #include "../../dlm/hostid.h"	/* host/boot identity at module init */
@@ -1178,6 +1179,7 @@ xfs_fs_sync_fs(
 {
 	struct xfs_mount	*mp = XFS_M(sb);
 	int			error;
+	u64			sync_t0 = ktime_get_ns();
 
 	trace_xfs_fs_sync_fs(mp, __return_address);
 
@@ -1283,6 +1285,16 @@ xfs_fs_sync_fs(
 		xfs_zone_gc_stop(mp);
 	}
 
+	/* the unmount's sync runs here before put_super: a slow one is part of
+	 * the unmount wall P-UMOUNT-PHASES does not see (logging only) */
+	{
+		u64	sms = (ktime_get_ns() - sync_t0) / NSEC_PER_MSEC;
+
+		if (sms >= 1000)
+			mxfs_probe("mxfs: P-SYNCFS-SLOW ms=%llu active=%d -- a sync_fs pass (log force and the cluster AIL push) took over a second; active=0 is an unmount's\n",
+				   (unsigned long long)sms,
+				   (sb->s_flags & SB_ACTIVE) ? 1 : 0);
+	}
 	return 0;
 }
 
@@ -1978,6 +1990,204 @@ mxfs_departure_quiesced(
  *
  * Read-only, shut-down and non-lazy mounts have nothing to write.
  */
+/* test only: one-shot hold right after the seal (see its use below) */
+static int mxfs_dbg_post_seal_park_ms;
+
+/*
+ * sb_cover_carry_unmount: the final sync is going to write nothing, so a
+ * grant a runtime cover carried for it is released here, under the section
+ * mutex, rather than left for the departure's release-all.  The release goes
+ * out before the carried mark comes down, so a peer's BAST meanwhile is
+ * refused (there is then nothing for it to release) and never releases the
+ * grant a second time.
+ */
+static void
+mxfs_sb_summary_carry_drop(
+	struct xfs_mount	*mp,
+	const char		*why)
+{
+	extern void mxfs_sb_summary_unlock(struct xfs_mount *);
+
+	if (!READ_ONCE(mp->m_mxfs_sb_carried))
+		return;
+	mutex_lock(&mp->m_mxfs_sb_summary_mutex);
+	mxfs_sb_unlock_queued_join(mp, "carry-drop");
+	if (mp->m_mxfs_sb_carried) {
+		mxfs_sb_summary_unlock(mp);
+		WRITE_ONCE(mp->m_mxfs_sb_carried, false);
+		mxfs_probe("mxfs: P-SB-COVER-CARRY-DROP slot=%u epoch=%llu why=%s -- the final sync writes nothing; the grant a runtime cover carried for it is released\n",
+			mp->m_mxfs_node_slot,
+			(unsigned long long)mp->m_mxfs_sb_grant_epoch, why);
+	}
+	mutex_unlock(&mp->m_mxfs_sb_summary_mutex);
+}
+
+/*
+ * D-2TCP-SURVIVOR-RX-THREAD-HELD-IN-GOODBYE-DRAIN-UNMOUNT-OVER-30S, fix part H.
+ * put_super releases the superblock summary key synchronously right after the
+ * final sync's quiesce, and only then publishes its AG unlocks
+ * (mxfs_dlm_ag_force_release_all).  Each is one ledger commit when this node
+ * masters the resource, and nothing orders one after the other: the summary
+ * key guards the SB counters, already written durably by the quiesce; the AG
+ * locks guard AG metadata, drained before each unlock.  lapq_gbd6w4
+ * (dbg_tauth_store_delay_ms=5000) measured each at one commit time, in
+ * series: summary unlock 5.1 s then AG publish 5.1 s, two of the six serial
+ * commit times in every fix-arm departer's 30.8-37.8 s unmount.
+ *
+ * 1 = the summary key's release is queued on system_unbound_wq and runs while
+ * the AG publish runs; put_super joins it once the publish has returned, before
+ * the log worker is stopped and the DLM context is detached.  The live-holder
+ * mark (m_mxfs_sb_lock_held) stays up until the work lowers it right before the
+ * release, as the synchronous path lowers it, so a peer's BAST on the key is
+ * refused until the release is under way, never answered by a second release
+ * racing this one.  After the final sync no runtime cover takes the key again
+ * (m_mxfs_sb_summary_done), and the SB is sealed before the work can run.
+ * 0 = released in place, as before (the control).  Default 1.
+ */
+static int mxfs_sb_final_unlock_async = 1;
+module_param_named(sb_final_unlock_async, mxfs_sb_final_unlock_async, int, 0644);
+MODULE_PARM_DESC(sb_final_unlock_async,
+	"put_super releases the superblock summary key on a worker while it publishes its AG unlocks, and waits for both (1, default); 0 = releases it before the AG publish, as before (the control)");
+
+/*
+ * D-2TCP-SURVIVOR-RX-THREAD-HELD-IN-GOODBYE-DRAIN-UNMOUNT-OVER-30S.  With
+ * sb_final_unlock_async the summary key's release overlaps the AG publish, but
+ * a clean unmount usually publishes no AG (P-UMOUNT-AGPUB released=0), so the
+ * release is still one whole commit of its own, joined before the DLM shutdown,
+ * whose release-all is the next commit: lapq_rsw1 o2 (5 s store stand-in), the
+ * last node out's P-SB-UNLOCK-JOIN waited_ms=5106 then P-RELALL-PREREL ms=5096,
+ * two serial commits of its 20.8 s.  The release-all commits each page's
+ * releases as one transition, the pages side by side
+ * (dl_relall_threads_scale), and the summary key is a lock of this node's like
+ * any other.
+ * 1 = the final sync leaves the key held; the DLM shutdown's release-all
+ * releases it with the rest.  The live-holder mark stays up until the context
+ * is gone, so a peer's BAST on the key is refused (mxfs_sb_summary_bast_refuse)
+ * and its bounded poll is answered by the release-all, never by a second
+ * release racing it.  No cover takes the key after the final sync
+ * (m_mxfs_sb_summary_done), and the SB is sealed before the release-all runs.
+ * Takes precedence over sb_final_unlock_async.  0 = as before (the control).
+ * Default 1 since lapq_rsw4: the last node out's median unmount 17.9 s against
+ * 23.0 s, chk clean in all 12 checks.
+ */
+static int mxfs_sb_final_unlock_relall = 1;
+module_param_named(sb_final_unlock_relall, mxfs_sb_final_unlock_relall, int, 0644);
+MODULE_PARM_DESC(sb_final_unlock_relall,
+	"put_super leaves the superblock summary key held for the DLM shutdown's release-all, which commits it beside the other releases (1, default); 0 = released by put_super, as before (the control)");
+
+/*
+ * D-TCP-UNMOUNT-PANIC-RECLAIM-COMMIT-USES-FREED-TAUTH-STORE.  The background
+ * inode reclaim worker commits each gang's staged lock releases through
+ * mp->m_mxfs_dlm (xfs_icwalk_ag -> mxfs_v5_dlm_relbatch_gang_end), and
+ * put_super frees that context (mxfs_v5_dlm_shutdown_defer_release) while
+ * nothing has stopped the worker: xfs_unmountfs_prepare does not cancel it,
+ * and xfs_unmountfs_finish, which does, runs after the free.  A commit in
+ * flight across the free read the freed ledger store: lapq_gbd16w4 b1 and b2,
+ * test25 panicked twice at tauth_page_write_impl+0x51d (dlm/tauth_store.c:965,
+ * the store's first use after the store delay), workqueue mxfs-reclaim.
+ *
+ * 1 = put_super raises m_mxfs_reclaim_stopped (xfs_reclaim_work_queue then
+ * queues nothing; the worker leaves at its next gang boundary) and cancels the
+ * worker synchronously before it clears and frees the DLM context, so a worker
+ * in flight finishes its commit while the context is alive and none starts
+ * after; the inodes left are freed by the unmount's own synchronous reclaim,
+ * as before.  The other per-mount workers that read the context and can be
+ * queued after the earlier flush (directory publish, open-clear rides,
+ * pre-acquire hold expiries, all on m_mxfs_inode_bast_wq) are flushed after
+ * the clear and before the free.  0 = as before (the control,
+ * default).  Both print P-UMOUNT-RECLAIM-STOP with whether the worker was
+ * queued or running at that point.
+ */
+/* default 1 since 2026-11-25: lapq_rcl5, with the teardown-hold injector, the
+ * control (0) panicked in the reclaim worker in 3 of 3 arms and the fix (1)
+ * in 0 of 3 with chk_mxfs clean (D-TCP-UNMOUNT-PANIC-RECLAIM-COMMIT-USES-FREED-
+ * TAUTH-STORE).  0 is the same-build control. */
+static int mxfs_umount_reclaim_stop_early = 1;
+module_param_named(umount_reclaim_stop_early, mxfs_umount_reclaim_stop_early, int, 0644);
+MODULE_PARM_DESC(umount_reclaim_stop_early,
+	"put_super stops the background inode reclaim worker before it frees the DLM context (1, default since 2026-11-25); 0 = leaves it running into the teardown, the old behaviour (the control)");
+
+/*
+ * D-2TCP-SURVIVOR-RX-THREAD-HELD-IN-GOODBYE-DRAIN-UNMOUNT-OVER-30S.  With
+ * umount_reclaim_stop_early the stop flag goes up just before the AG publish,
+ * and the worker leaves only at its next gang boundary; a gang whose releases
+ * take several ledger commits is still committing when the synchronous cancel
+ * before the clear waits for it.  lapq_uph1 arm b, test25:
+ * 'P-UMOUNT-RECLAIM-STOP ... running=1 ... wait_ms=15359' (three 5 s commits,
+ * dbg_tauth_store_delay_ms=5000), the phase that held the unmount to 35.3 s
+ * (P-UMOUNT-PHASES logw_reclaim=15359); arm a test25 wait_ms=5120.
+ *
+ * 1 = the flag goes up at put_super's entry instead, and the worker leaves
+ * between two inodes of its gang (m_mxfs_reclaim_leave_now; a gang whose
+ * single releases each commit can outlast the summary sync and the AG publish),
+ * so its last commit lands while those run and the cancel finds it gone; the
+ * inodes it leaves are freed by the unmount's
+ * synchronous reclaim and their grants by the release-all at DLM shutdown, as
+ * for the inodes it leaves today.  Needs umount_reclaim_stop_early.  0 = the
+ * flag goes up before the AG publish (the control, default).
+ */
+static int mxfs_umount_reclaim_stop_entry;
+module_param_named(umount_reclaim_stop_entry, mxfs_umount_reclaim_stop_entry, int, 0644);
+MODULE_PARM_DESC(umount_reclaim_stop_entry,
+	"with umount_reclaim_stop_early, stop the background inode reclaim worker at put_super's entry rather than just before the AG publish (1); 0 = before the AG publish (the control, default)");
+
+static void
+mxfs_sb_final_unlock_work_fn(
+	struct work_struct	*work)
+{
+	extern void mxfs_sb_summary_unlock(struct xfs_mount *);
+	struct xfs_mount	*mp = container_of(work, struct xfs_mount,
+						   m_mxfs_sb_unlock_work);
+
+	WRITE_ONCE(mp->m_mxfs_sb_lock_held, false);
+	mxfs_sb_summary_unlock(mp);
+	mxfs_probe("mxfs: P-SB-SUMMARY-UNLOCK slot=%u epoch=%llu held=1 at=put_super-async ms=%llu\n",
+		mp->m_mxfs_node_slot,
+		(unsigned long long)mp->m_mxfs_sb_grant_epoch,
+		(unsigned long long)((ktime_get_ns() - mp->m_mxfs_sb_unlock_t0) / NSEC_PER_MSEC));
+}
+
+/* sb_final_unlock_async: wait for the summary key's release queued by the
+ * final sync; a no-op when none was queued */
+static void
+mxfs_sb_final_unlock_join(
+	struct xfs_mount	*mp)
+{
+	u64	t0;
+
+	if (!mp->m_mxfs_sb_unlock_queued)
+		return;
+	t0 = ktime_get_ns();
+	flush_work(&mp->m_mxfs_sb_unlock_work);
+	mp->m_mxfs_sb_unlock_queued = false;
+	mxfs_probe("mxfs: P-SB-UNLOCK-JOIN slot=%u waited_ms=%llu since_queue_ms=%llu -- put_super joined the summary key's release it overlapped with the AG publish (sb_final_unlock_async)\n",
+		mp->m_mxfs_node_slot,
+		(unsigned long long)((ktime_get_ns() - t0) / NSEC_PER_MSEC),
+		(unsigned long long)((ktime_get_ns() - mp->m_mxfs_sb_unlock_t0) / NSEC_PER_MSEC));
+}
+
+/*
+ * D-BLOCKED-SB-SUMMARY-MASTER-MAKES-UNMOUNTS-DIRTY.  While a dead node's recovery
+ * is blocked, a resource whose master, page authority or holder is that node
+ * answers every request with the DLM's fail-fast -EHOSTDOWN, and the SB summary
+ * key is such a resource whenever the dead node owns its page.  Then the final
+ * sync's lock fails for as long as the block stands, and the departure went
+ * DIRTY: no unmount record, slot and PR key kept, so the remaining survivors
+ * fenced this node, and on a target that cannot prove the retirement class
+ * that blocked its slice too (lapq_tni2 lap 3).
+ *
+ * 1 (default) = on that answer, with a blocked recovery on the cluster
+ * (mxfs_v5_dlm_any_recovery_blocked), the final sync writes nothing to the SB
+ * and departs clean: mxfs_log_final_nocover quiesces without the cover and
+ * writes the unmount record with the AIL head moved past it (the P308 boundary),
+ * every grant still held.  Any other lock failure stays DIRTY.  0 = every lock
+ * failure departs DIRTY, as before (the control).
+ */
+static int mxfs_sb_final_nocover_blocked = 1;
+module_param_named(sb_final_nocover_blocked, mxfs_sb_final_nocover_blocked, int, 0644);
+MODULE_PARM_DESC(sb_final_nocover_blocked,
+	"when put_super's SB summary lock fails because a dead node whose recovery is blocked stands in its way, depart clean without the summary cover: nothing written to the SB, the unmount record written at once (1, default); 0 = depart DIRTY, as before (the control)");
+
 static void
 mxfs_sb_summary_final_sync(
 	struct xfs_mount	*mp)
@@ -1986,13 +2196,19 @@ mxfs_sb_summary_final_sync(
 	extern void mxfs_sb_summary_unlock(struct xfs_mount *);
 	extern int mxfs_sb_summary_master_self(struct xfs_mount *);
 	extern int mxfs_dbg_sb_late_dirty_take(void);
+	extern bool mxfs_sb_summary_held_ex(struct xfs_mount *);
+	extern uint64_t mxfs_sb_summary_key(struct xfs_mount *);
 	int		lk, error = 0;
+	bool		carried = false, nocover = false;
 
 	if (!mp->m_mxfs_dlm || !mp->m_mxfs_dlm_was_active ||
-	    !xfs_has_lazysbcount(mp))
+	    !xfs_has_lazysbcount(mp)) {
+		mxfs_sb_summary_carry_drop(mp, "nothing-to-write");
 		return;
+	}
 	if (xfs_is_shutdown(mp) || !xfs_log_writable(mp)) {
 		/* nothing may be written; the later quiesce stays guarded */
+		mxfs_sb_summary_carry_drop(mp, "shutdown-or-readonly");
 		mp->m_mxfs_sb_summary_done = true;
 		xfs_notice(mp,
 	"MXFS: P-SB-SUMMARY-FINAL-SKIP slot=%u shutdown=%d writable=%d -- no final SB summary write",
@@ -2008,8 +2224,15 @@ mxfs_sb_summary_final_sync(
 	 * 0.75.34 (D-0536): wait out a runtime cover of this node that is
 	 * inside the section right now (it holds the cluster lock too); the
 	 * next runtime cover sees m_mxfs_sb_summary_done and writes nothing.
+	 * sb_cover_carry_unmount: a cover that ends while this waits hands its
+	 * grant over instead of releasing it (m_mxfs_sb_final_waiting).
 	 */
+	WRITE_ONCE(mp->m_mxfs_sb_final_waiting, true);
 	mutex_lock(&mp->m_mxfs_sb_summary_mutex);
+	WRITE_ONCE(mp->m_mxfs_sb_final_waiting, false);
+	/* sb_join_unlock_async: a release a join's freeze queued lands first,
+	 * and the work item is free for this sync's own queue below */
+	mxfs_sb_unlock_queued_join(mp, "put_super");
 
 	/*
 	 * (D-0537): raise the holder mark BEFORE the granting CAS, so a
@@ -2020,13 +2243,48 @@ mxfs_sb_summary_final_sync(
 	 */
 	WRITE_ONCE(mp->m_mxfs_sb_lock_held, true);
 	smp_wmb();
-	lk = mxfs_sb_summary_lock(mp, &mp->m_mxfs_sb_grant_epoch);
-	mxfs_probe("mxfs: P-SB-SUMMARY-LOCK slot=%u rc=%d epoch=%llu master_self=%d at=put_super\n",
+	/*
+	 * sb_cover_carry_unmount: a runtime cover that ended while this sync
+	 * waited for the mutex left its EX grant for it (m_mxfs_sb_carried; the live-
+	 * holder mark above is already up, so the BAST refusal is continuous).
+	 * Take it only while this node's table still shows the key at EX;
+	 * otherwise release it and acquire afresh, which is exactly the old
+	 * cover-release-then-acquire (and right whether the "not EX" answer was
+	 * true or a lookup failure).  The cover recorded its grant epoch in
+	 * m_mxfs_sb_grant_epoch.
+	 */
+	if (mp->m_mxfs_sb_carried) {
+		carried = mxfs_sb_summary_held_ex(mp);
+		if (!carried) {
+			mxfs_sb_summary_unlock(mp);
+			mxfs_probe("mxfs: P-SB-COVER-CARRY-LOST slot=%u epoch=%llu -- the grant a runtime cover carried does not read as held at EX; released, acquiring it again\n",
+				mp->m_mxfs_node_slot,
+				(unsigned long long)mp->m_mxfs_sb_grant_epoch);
+		}
+		WRITE_ONCE(mp->m_mxfs_sb_carried, false);
+	}
+	lk = carried ? 0 : mxfs_sb_summary_lock(mp, &mp->m_mxfs_sb_grant_epoch);
+	mxfs_probe("mxfs: P-SB-SUMMARY-LOCK slot=%u rc=%d epoch=%llu master_self=%d at=put_super carried=%d\n",
 		mp->m_mxfs_node_slot, lk,
 		(unsigned long long)mp->m_mxfs_sb_grant_epoch,
-		mxfs_sb_summary_master_self(mp));
+		mxfs_sb_summary_master_self(mp), carried ? 1 : 0);
 	if (lk != 0)
 		WRITE_ONCE(mp->m_mxfs_sb_lock_held, false);
+	if (lk == -EHOSTDOWN && READ_ONCE(mxfs_sb_final_nocover_blocked) &&
+	    mxfs_v5_dlm_any_recovery_blocked(mp->m_mxfs_dlm)) {
+		/* sb_final_nocover_blocked (above): the summary key is out of
+		 * reach until the block lifts; depart clean without it */
+		nocover = true;
+		error = mxfs_log_final_nocover(mp);
+		smp_wmb();
+		WRITE_ONCE(mp->m_mxfs_sb_quiesced, true);
+		xfs_notice(mp,
+	"MXFS: P-SB-FINAL-NOCOVER-BLOCKED slot=%u lock_rc=%d master=%u rc=%d -- the SB summary key is held out of reach by a dead node whose recovery is blocked; nothing written to the SB, unmount record written without the cover (sb_final_nocover_blocked)",
+			   mp->m_mxfs_node_slot, lk,
+			   (unsigned int)mxfs_v5_dlm_inode_master_node(mp->m_mxfs_dlm,
+					mxfs_sb_summary_key(mp)),
+			   error);
+	}
 	if (lk == 0) {
 		/*
 		 * (D-0487) directed arm: pin this node's AIL NOW — with
@@ -2055,15 +2313,41 @@ mxfs_sb_summary_final_sync(
 			}
 		}
 		error = xfs_log_quiesce(mp);
-		WRITE_ONCE(mp->m_mxfs_sb_lock_held, false);
-		mxfs_sb_summary_unlock(mp);
-		mxfs_probe("mxfs: P-SB-SUMMARY-UNLOCK slot=%u epoch=%llu held=1 at=put_super cover_rc=%d\n",
-			mp->m_mxfs_node_slot,
-			(unsigned long long)mp->m_mxfs_sb_grant_epoch, error);
+		/* H-LDC3 instrument: what logs between this quiesce and the seal
+		 * (xfs_trans_alloc P-SB-PRESEAL-TRANS, xlog_sync
+		 * P-SB-PRESEAL-LOGWRITE) is counted and named; nothing counted it
+		 * before, and it leaves the covered state NEED with every seal
+		 * counter 0 */
+		smp_wmb();
+		WRITE_ONCE(mp->m_mxfs_sb_quiesced, true);
+		if (READ_ONCE(mxfs_sb_final_unlock_relall)) {
+			/* left held for the DLM shutdown's release-all, which
+			 * commits it beside this node's other releases; the holder
+			 * mark stays up, so a peer's BAST is refused until then */
+			mxfs_probe("mxfs: P-SB-SUMMARY-UNLOCK-RELALL slot=%u epoch=%llu cover_rc=%d -- the summary key is released by the DLM shutdown's release-all (sb_final_unlock_relall)\n",
+				mp->m_mxfs_node_slot,
+				(unsigned long long)mp->m_mxfs_sb_grant_epoch, error);
+		} else if (READ_ONCE(mxfs_sb_final_unlock_async)) {
+			/* released by the work, overlapped with the AG publish;
+			 * the holder mark stays up until the work lowers it */
+			INIT_WORK(&mp->m_mxfs_sb_unlock_work, mxfs_sb_final_unlock_work_fn);
+			mp->m_mxfs_sb_unlock_t0 = ktime_get_ns();
+			mp->m_mxfs_sb_unlock_queued = true;
+			queue_work(system_unbound_wq, &mp->m_mxfs_sb_unlock_work);
+			mxfs_probe("mxfs: P-SB-SUMMARY-UNLOCK-QUEUED slot=%u epoch=%llu cover_rc=%d -- the summary key's release runs beside the AG publish (sb_final_unlock_async)\n",
+				mp->m_mxfs_node_slot,
+				(unsigned long long)mp->m_mxfs_sb_grant_epoch, error);
+		} else {
+			WRITE_ONCE(mp->m_mxfs_sb_lock_held, false);
+			mxfs_sb_summary_unlock(mp);
+			mxfs_probe("mxfs: P-SB-SUMMARY-UNLOCK slot=%u epoch=%llu held=1 at=put_super cover_rc=%d\n",
+				mp->m_mxfs_node_slot,
+				(unsigned long long)mp->m_mxfs_sb_grant_epoch, error);
+		}
 	}
 	mp->m_mxfs_sb_summary_done = true;
 	mutex_unlock(&mp->m_mxfs_sb_summary_mutex);
-	if (lk || error) {
+	if ((lk && !nocover) || error) {
 		mp->m_mxfs_sb_late_dirty = true;
 		xfs_fs_mark_sick(mp, XFS_SICK_FS_COUNTERS);
 		xfs_alert(mp,
@@ -2077,6 +2361,37 @@ mxfs_sb_summary_final_sync(
 		mp->m_mxfs_node_slot,
 		(unsigned long long)mp->m_mxfs_sb_grant_epoch,
 		mp->m_mxfs_sb_late_dirty ? 1 : 0);
+
+	/*
+	 * Test only (tests/post_seal_release_lap.sh): hold put_super here,
+	 * sealed, while the DLM context and the BAST workers still serve peers,
+	 * so a peer's request for a lock this node still holds (an inode
+	 * cluster, an AG, the summary key) is served after the seal -- the
+	 * window in which a release once published its clean-release marker
+	 * and dirtied a clean departure.  One-shot; the hold is sliced so the
+	 * task is never in D state for more than 100 ms at a time.
+	 */
+	{
+		int	park = xchg(&mxfs_dbg_post_seal_park_ms, 0);
+		int	left;
+
+		if (unlikely(park > 0)) {
+			xfs_alert(mp,
+	"MXFS: P-DBG-POST-SEAL-PARK slot=%u ms=%d late_dirty=%d seal_trans=%d -- INJECTED: parking put_super after the SB summary seal with the DLM still serving peers",
+				  mp->m_mxfs_node_slot, park,
+				  mp->m_mxfs_sb_late_dirty ? 1 : 0,
+				  atomic_read(&mp->m_mxfs_seal_trans));
+			for (left = park; left > 0; left -= 100)
+				msleep(left > 100 ? 100 : left);
+			xfs_alert(mp,
+	"MXFS: P-DBG-POST-SEAL-PARK-END slot=%u late_dirty=%d seal_trans=%d seal_syncsb=%d seal_sbwrite=%d",
+				  mp->m_mxfs_node_slot,
+				  mp->m_mxfs_sb_late_dirty ? 1 : 0,
+				  atomic_read(&mp->m_mxfs_seal_trans),
+				  atomic_read(&mp->m_mxfs_seal_syncsb),
+				  atomic_read(&mp->m_mxfs_seal_sbwrite));
+		}
+	}
 
 	/*
 	 * late-dirty invariant arm (tests/sess475_chain116_d0133_sb_seal.sh).
@@ -2242,10 +2557,57 @@ mxfs_depart_dbg_crash_cut(
  * mount-settle timer (20 s) fires, which a mount waiting on its peers does in
  * production (see reap_active_gate).  With dbg_admission_refuse the held mount
  * then takes the unwind.  One-shot.
+ *
+ * dbg_slife_refuse reports a SUCCESSFUL slice-lifecycle claim as RESERVATION
+ * CONFLICT (-EBADE), the answer a fenced node's claim gets, so the mount takes
+ * the P-SLIFE-REFUSED unwind (out_filestream_unmount) from inside the block
+ * that runs once the DLM context exists.  A fenced node's remount reaches that
+ * unwind in production; nothing downstream of the substituted return code is
+ * changed by the knob.  One-shot.
+ *
+ * mount_reap_init_early (D-REFUSED-MOUNT-UNWIND-WALKS-UNINITIALIZED-REAP-LISTS-
+ * AND-PANICS-THE-NODE): out_filestream_unmount tears down the deferred-reap
+ * state (mxfs_defer_reap_destroy walks its lists and cancels its works) and the
+ * withdraw work whenever the DLM context exists, but they were initialized
+ * further down, after the slice-lifecycle refusals, so a refusal there walked a
+ * zeroed list head and panicked the node.  1 (the default) initializes both
+ * immediately after the context exists, before the first refusal; 0 keeps the
+ * old place, the same-build control.  With 1 the mount-settle timer that
+ * mxfs_defer_reap_init arms starts there too, before the slice claim rather
+ * than after it.
  */
+/*
+ * mount_unwind_late_pr (D-MOUNT-UNWIND-UNREGISTERS-PR-KEY-BEFORE-ITS-LOG-FLUSH-
+ * NEXT-MOUNT-REFUSED): a mount refused after xfs_mountfs takes out_unmount,
+ * which runs xfs_unmountfs AFTER the DLM shutdown.  That shutdown unregistered
+ * the node's PR key, so every write xfs_unmountfs then made (the AIL push, the
+ * log cover, the unmount record, the cache flushes) was refused by the
+ * target's all-registrants reservation: log I/O error -52, the log shut down,
+ * the departure DIRTY and the slot kept ACTIVE.  The node's next mount on the
+ * same boot carries the same boot-derived key, so the peer's fence of that
+ * slot meets the key on a live member and never certifies, and that mount is
+ * refused at its admission bound (lapq_tdw2 laps 4/6, 82.6 s, both arms).
+ * 1 (the default) detaches the key before the shutdown, as put_super does, and
+ * retires it after the slot release commit (mxfs_unwind_late_pr), or keeps it
+ * as the fence target when the departure was not clean.  0 = unregistered
+ * inside the shutdown, as before: the same-build control.  Read once per
+ * unwind; witness P-UNWIND-LATE-PR.
+ */
+int mxfs_mount_unwind_late_pr = 1;
 int mxfs_dbg_auth_tail_blind;
 int mxfs_dbg_unmount_tail_delay_ms;
 int mxfs_dbg_admission_refuse;
+int mxfs_dbg_slife_refuse;
+int mxfs_mount_reap_init_early = 1;
+/* the superblock read again after the heartbeat-slot claim, refusing a mark an
+ * offline tool set in between (xfs_fs_fill_super); 0 = the control */
+int mxfs_resize_mark_recheck = 1;
+/* that recheck's reads with FUA whatever fua_disable declares (pal/linux/kern.c
+ * mxfs_pal_scsi_read_coherent_bdev); 0 = the control, the declared read */
+int mxfs_recheck_read_coherent = 1;
+extern atomic64_t mxfs_coherent_read_plain, mxfs_coherent_read_fua;
+int mxfs_dbg_preclaim_delay_ms;
+static int mxfs_dbg_prerecheck_delay_ms;
 int mxfs_dbg_admission_delay_ms;
 int mxfs_dbg_mount_unwind_park_ms;
 atomic64_t mxfs_auth_tail_blind_n = ATOMIC64_INIT(0);
@@ -2285,6 +2647,93 @@ atomic64_t mxfs_auth_tail_blind_n = ATOMIC64_INIT(0);
  */
 char *mxfs_dbg_admit_park_site;
 int mxfs_dbg_admit_park_ms;
+
+/*
+ * TEST (D-AUTH-GATE-REFUSES-A-WRITE-WHEN-THE-LEASE-RESUMES-BETWEEN-ITS-TWO-
+ * STATE-READS): hold the next submission whose first reading of the lease said
+ * SUSPENDED between that reading and the gate's decision, until the lease
+ * leaves SUSPENDED (a beat readmits it, or it closes) or this many ms pass.  It
+ * makes the measured race certain: the readmission lands inside the gap every
+ * time.  With auth_gate_one_read=0 the decision then reads the state again,
+ * finds ADMITTED, does not wait and refuses (P290-AUTH-REFUSED-*); with 1 the
+ * first verdict decides, so it waits, and the wait admits.  Only a submitter
+ * that may sleep is held (the hold sleeps in 5 ms slices).  One-shot: the
+ * submission that takes it clears it.  Timing only; 0 = off.
+ *
+ * Only a direct write (site "dio") takes it, and it is taken BEFORE the gate
+ * reads the lease: the write is first held until the lease's deadline has
+ * passed (P290-AUTH-GATE-PREHOLD), so that its own first reading is the one
+ * that finds the lease run out.  Without that the race was never met: the dio
+ * gate is the entry of xfs_file_dio_write, a write spends almost all its time
+ * past it, and every later gate it crosses is the inode-lock gate, which
+ * WAITS out a suspension.  So the writers in flight when the lease ran out all
+ * met it at the inode-lock gate and were readmitted there, and no write
+ * reached the dio gate while the lease was SUSPENDED (lapq_agr1: five laps,
+ * four writers each, every one P290-AUTH-GATE-RESUMED site=ilock, no
+ * P290-AUTH-GATE-GAP).  The pre-hold bound and the gap bound are each this
+ * many ms.
+ */
+int mxfs_dbg_auth_gate_gap_ms;
+
+/*
+ * Take the one-shot hold for this submission, if it is armed and this is a
+ * direct write that may sleep, and hold it until the lease's deadline has
+ * passed (or the lease left ADMITTED, or the bound ran out).  Returns the
+ * bound taken (0 = not taken); the caller then reads the lease and, if that
+ * reading said SUSPENDED, holds it again in mxfs_auth_gate_gap().
+ */
+static int
+mxfs_auth_gate_gap_take(
+	struct mxfs_authority	*auth,
+	const char		*site)
+{
+	unsigned long		t0 = jiffies;
+	int			hold;
+
+	if (likely(READ_ONCE(mxfs_dbg_auth_gate_gap_ms) <= 0))
+		return 0;
+	if (!site || strcmp(site, "dio") || !mxfs_pal_may_sleep())
+		return 0;
+	hold = xchg(&mxfs_dbg_auth_gate_gap_ms, 0);
+	if (hold <= 0)
+		return 0;
+	pr_warn("mxfs: P290-AUTH-GATE-PREHOLD site=%s comm=%s ms=%d state=%d deadline_ms=%llu now_ms=%llu -- TEST: this direct write is held before the gate reads the lease, until the lease's deadline has passed\n",
+		site, current->comm, hold, mxfs_atomic32_get(&auth->state),
+		(unsigned long long)auth->deadline_ms,
+		(unsigned long long)mxfs_pal_time_ms());
+	while (mxfs_atomic32_get(&auth->state) == MXFS_AUTH_ADMITTED &&
+	       mxfs_pal_time_ms() <= auth->deadline_ms &&
+	       time_before(jiffies, t0 + msecs_to_jiffies(hold)))
+		msleep(5);
+	pr_warn("mxfs: P290-AUTH-GATE-PREHOLD-DONE site=%s comm=%s held_ms=%u state=%d deadline_ms=%llu now_ms=%llu -- TEST: the held direct write now reads the lease\n",
+		site, current->comm, jiffies_to_msecs(jiffies - t0),
+		mxfs_atomic32_get(&auth->state),
+		(unsigned long long)auth->deadline_ms,
+		(unsigned long long)mxfs_pal_time_ms());
+	return hold;
+}
+
+static void
+mxfs_auth_gate_gap(
+	struct mxfs_authority	*auth,
+	const char		*site,
+	int			hold)
+{
+	unsigned long		t0 = jiffies;
+	int32_t			st;
+
+	pr_warn("mxfs: P290-AUTH-GATE-GAP site=%s comm=%s ms=%d state=%d -- TEST: this submission's first reading of the lease said SUSPENDED; it is held before the gate decides, until the lease leaves SUSPENDED\n",
+		site, current->comm, hold, mxfs_atomic32_get(&auth->state));
+	while ((st = mxfs_atomic32_get(&auth->state)) == MXFS_AUTH_SUSPENDED &&
+	       time_before(jiffies, t0 + msecs_to_jiffies(hold)))
+		msleep(5);
+	pr_warn("mxfs: P290-AUTH-GATE-GAP-END site=%s comm=%s held_ms=%u state=%s -- TEST: the gate now decides for a submission whose first reading said SUSPENDED (auth_gate_one_read=%d)\n",
+		site, current->comm, jiffies_to_msecs(jiffies - t0),
+		st == MXFS_AUTH_ADMITTED ? "ADMITTED" :
+		st == MXFS_AUTH_CLOSED ? "CLOSED" :
+		st == MXFS_AUTH_SUSPENDED ? "SUSPENDED" : "NOT_ADMITTED",
+		READ_ONCE(mxfs_auth_gate_one_read));
+}
 
 atomic64_t mxfs_auth_admit_detached_n = ATOMIC64_INIT(0);
 atomic64_t mxfs_auth_refuse_detached_n = ATOMIC64_INIT(0);
@@ -2339,6 +2788,8 @@ mxfs_mount_write_admitted(
 {
 	struct mxfs_authority	*auth;
 	bool			ok;
+	int			verdict;
+	int			gap;
 
 	/*
 	 * NOT CLUSTERED IS A PROPERTY OF THE MOUNT, decided once before
@@ -2375,16 +2826,37 @@ mxfs_mount_write_admitted(
 	if (READ_ONCE(mp->m_mxfs_fence) == MXFS_V5_FENCE_QUORUM)
 		mxfs_pal_quorum_gate(site);
 
-	ok = mxfs_authority_ok(auth);
+	gap = mxfs_auth_gate_gap_take(auth, site);
+	verdict = mxfs_authority_check_gate(auth);
+	ok = verdict == MXFS_AUTH_ADMITTED;
+	if (unlikely(gap && verdict != MXFS_AUTH_SUSPENDED))
+		pr_warn("mxfs: P290-AUTH-GATE-GAP-MISS site=%s comm=%s verdict=%d -- TEST: the held direct write's first reading of the lease did not say SUSPENDED, so there is no gap to hold\n",
+			site, current->comm, verdict);
 	/*
 	 * SUSPENDED: the lease ran out, but a beat landing inside the peers' dead
 	 * window readmits this incarnation (dlm/disklock.h,
 	 * MXFS_DISKLOCK_SCSI_LEASE_RESERVE_MS).  A submission that may sleep waits
 	 * for that answer instead of failing; one that may not is refused, as a
-	 * closed authority's is.
+	 * closed authority's is.  The one verdict above decides: asking again
+	 * whether the lease is suspended reads the state a second time, and a beat
+	 * readmitting the incarnation in between made that answer no, so a write
+	 * the authority admitted was refused (auth_gate_one_read=0 keeps that
+	 * second read, as the control).
 	 */
-	if (!ok && mxfs_pal_may_sleep() && mxfs_authority_suspended(auth))
-		ok = mxfs_authority_wait(auth, site);
+	if (!ok && mxfs_pal_may_sleep()) {
+		if (gap && verdict == MXFS_AUTH_SUSPENDED)
+			mxfs_auth_gate_gap(auth, site, gap);
+		if (READ_ONCE(mxfs_auth_gate_one_read) ?
+		    verdict == MXFS_AUTH_SUSPENDED :
+		    mxfs_authority_suspended(auth))
+			ok = mxfs_authority_wait(auth, site);
+	}
+	/* the held submission's own outcome, so a lap grades THIS write and not
+	 * any other refusal that happened to land in the suspension */
+	if (unlikely(gap && verdict == MXFS_AUTH_SUSPENDED))
+		pr_warn("mxfs: P290-AUTH-GATE-GAP-DECIDED site=%s comm=%s pid=%d ok=%d auth_gate_one_read=%d -- TEST: the gate's decision for the held submission\n",
+			site, current->comm, current->pid, ok ? 1 : 0,
+			READ_ONCE(mxfs_auth_gate_one_read));
 
 	/*
 	 * The teardown tail, traced.  These are submissions made after
@@ -2428,6 +2900,52 @@ mxfs_mount_write_admitted(
 }
 
 /*
+ * dl_auth_deep_suspend: a gate that finds the authority CLOSED, on arrival or
+ * at the end of its wait, does not hand the operation on until the withdrawal's
+ * shutdown is visible, so the caller's shutdown check after the gate refuses it
+ * (getattr, the ilock gate, a fault's refusal).  Under deep suspension a close
+ * can come after a peer fenced this node and replayed what it held, and the
+ * shutdown is raised on the withdraw thread's tick, not here: the gate never
+ * shuts the mount down itself, because a gate caller may hold locks the
+ * shutdown waits on.  Bounded by MXFS_AUTH_CLOSED_SETTLE_MS; the callers also
+ * test mxfs_mount_auth_closed, so a settle that runs out still refuses.
+ */
+#define MXFS_AUTH_CLOSED_SETTLE_MS	1000
+static atomic_t mxfs_auth_closed_settle_n = ATOMIC_INIT(0);
+static atomic_t mxfs_auth_closed_settle_timeout_n = ATOMIC_INIT(0);
+module_param_named(auth_closed_settle_n, mxfs_auth_closed_settle_n.counter,
+		   int, 0444);
+MODULE_PARM_DESC(auth_closed_settle_n,
+	"gate callers that found the authority closed under dl_auth_deep_suspend and waited for the shutdown before going on");
+module_param_named(auth_closed_settle_timeout_n,
+		   mxfs_auth_closed_settle_timeout_n.counter, int, 0444);
+MODULE_PARM_DESC(auth_closed_settle_timeout_n,
+	"of those, the ones whose wait ran out before the shutdown was visible (the caller refuses on the closed authority instead)");
+
+static void
+mxfs_mount_auth_closed_settle(
+	struct xfs_mount	*mp,
+	struct mxfs_authority	*auth,
+	const char		*site)
+{
+	unsigned long		t0;
+
+	if (!mxfs_authority_closed_refuses(auth) || xfs_is_shutdown(mp))
+		return;
+	atomic_inc(&mxfs_auth_closed_settle_n);
+	t0 = jiffies;
+	while (!xfs_is_shutdown(mp) && !fatal_signal_pending(current) &&
+	       time_before(jiffies, t0 + msecs_to_jiffies(MXFS_AUTH_CLOSED_SETTLE_MS)))
+		msleep(10);
+	if (!xfs_is_shutdown(mp)) {
+		atomic_inc(&mxfs_auth_closed_settle_timeout_n);
+		pr_warn_ratelimited("mxfs: P290-AUTH-CLOSED-SETTLE-TIMEOUT site=%s comm=%s waited_ms=%u -- the authority is closed (dl_auth_deep_suspend) and the withdrawal's shutdown is not visible yet; the operation is refused on the closed authority\n",
+				    site, current->comm,
+				    jiffies_to_msecs(jiffies - t0));
+	}
+}
+
+/*
  * The read side of a SUSPENDED authority (dlm/disklock.h,
  * MXFS_DISKLOCK_SCSI_LEASE_RESERVE_MS): no grant this node holds may be used,
  * for reading either, until a beat inside the peers' dead window readmits the
@@ -2443,14 +2961,114 @@ mxfs_mount_auth_gate(
 	const char		*site)
 {
 	struct mxfs_authority	*auth;
+	int			verdict;
 
 	if (!mp || !READ_ONCE(mp->m_mxfs_clustered))
 		return;
 	auth = READ_ONCE(mp->m_mxfs_auth);
-	if (!auth || mxfs_authority_ok(auth))
+	if (!auth)
 		return;
-	if (mxfs_pal_may_sleep() && mxfs_authority_suspended(auth))
+	verdict = mxfs_authority_check_gate(auth);
+	if (verdict == MXFS_AUTH_ADMITTED || !mxfs_pal_may_sleep())
+		return;
+	/* the write gate's one-verdict decision (mxfs_mount_write_admitted) */
+	if (READ_ONCE(mxfs_auth_gate_one_read) ?
+	    verdict == MXFS_AUTH_SUSPENDED : mxfs_authority_suspended(auth))
 		(void)mxfs_authority_wait(auth, site);
+	mxfs_mount_auth_closed_settle(mp, auth, site);
+}
+
+/*
+ * Asked after a read's bytes have arrived (pal/linux/xfs_file.c,
+ * withdraw_read_recheck), from the read's own task or from a direct read's
+ * completion, which may not sleep.  The shutdown first: a node that shut down
+ * and withdrew can be recovered as soon as its peers hear it go, long before
+ * its lease would have run out.
+ */
+bool
+mxfs_mount_read_trusted(
+	struct xfs_mount	*mp)
+{
+	if (!mp || !READ_ONCE(mp->m_mxfs_clustered))
+		return true;
+	/* the read's bytes, then the shutdown and the authority */
+	smp_rmb();
+	if (xfs_is_shutdown(mp))
+		return false;
+	return mxfs_authority_read_trusted(READ_ONCE(mp->m_mxfs_auth));
+}
+
+/*
+ * dl_auth_deep_suspend: a read whose bytes arrived after revalidate_by_ms, in a
+ * suspension that has not closed, is decided by how the suspension ends.  A
+ * readmission means no peer's fence of this node's record landed before this
+ * node's own beat, so nothing this node held a grant over can have moved, and
+ * the bytes stand; a close means they do not.  Only from a task that may
+ * sleep; anything else answers as mxfs_mount_read_trusted does.
+ */
+bool
+mxfs_mount_read_trusted_wait(
+	struct xfs_mount	*mp,
+	const char		*site)
+{
+	struct mxfs_authority	*auth;
+
+	if (mxfs_mount_read_trusted(mp))
+		return true;
+	auth = READ_ONCE(mp->m_mxfs_auth);
+	if (!auth || xfs_is_shutdown(mp) || !mxfs_pal_may_sleep() ||
+	    !mxfs_authority_deep_on(auth) ||
+	    mxfs_authority_check(auth) != MXFS_AUTH_SUSPENDED)
+		return false;
+	if (!mxfs_authority_wait(auth, site))
+		return false;
+	return mxfs_mount_read_trusted(mp);
+}
+
+/*
+ * A read answered without waiting (it asked not to block): may the suspension
+ * that made it untrusted still end in a readmission?  Then it is worth asking
+ * again later (-EAGAIN) rather than failing (-EIO).  From task context.
+ */
+bool
+mxfs_mount_read_may_resume(
+	struct xfs_mount	*mp)
+{
+	struct mxfs_authority	*auth;
+
+	if (!mp || !READ_ONCE(mp->m_mxfs_clustered) || xfs_is_shutdown(mp))
+		return false;
+	auth = READ_ONCE(mp->m_mxfs_auth);
+	return auth && mxfs_authority_deep_on(auth) &&
+	       mxfs_authority_check(auth) == MXFS_AUTH_SUSPENDED;
+}
+
+/* dl_auth_suspend_readstop: loads through this mount's mappings wait */
+bool
+mxfs_mount_mmap_held(
+	struct xfs_mount	*mp)
+{
+	if (!mp || !READ_ONCE(mp->m_mxfs_clustered))
+		return false;
+	return mxfs_authority_mmap_held(READ_ONCE(mp->m_mxfs_auth));
+}
+
+bool
+mxfs_mount_mmap_held_now(
+	struct xfs_mount	*mp)
+{
+	if (!mp || !READ_ONCE(mp->m_mxfs_clustered))
+		return false;
+	return mxfs_authority_mmap_held_now(READ_ONCE(mp->m_mxfs_auth));
+}
+
+bool
+mxfs_mount_auth_closed(
+	struct xfs_mount	*mp)
+{
+	if (!mp || !READ_ONCE(mp->m_mxfs_clustered))
+		return false;
+	return mxfs_authority_closed_refuses(READ_ONCE(mp->m_mxfs_auth));
 }
 
 /* The DRBD write bound's question for a write it held: the gate's, again. */
@@ -2460,6 +3078,24 @@ mxfs_ioq_write_admitted(
 {
 	return mxfs_mount_write_admitted(ctx, "ioq");
 }
+
+/*
+ * statfs_fold_unmount_stop: a statfs in the second before an unmount queues the
+ * medium fold (mxfs_freecount_statfs_work_fn), which reads the AGF and AGI of
+ * every AG this node does not hold, one after another, and put_super's
+ * cancel_work_sync waits for all of it.  On 2/disk/caw/mpath with the host disk
+ * saturated (lapq_rwl2) that was 38 reads and ~3 s of a 32.4 s clean unmount.
+ * The fold only refreshes what statfs reports, and the unmount's own recount
+ * rebases every counter from the medium under the summary lock right after, so
+ * with this set the fold stops at its next AG once the unmount begins.  1
+ * (default, measured): in lapq_rwl3 the span from 'Unmounting' to the summary
+ * lock was 1.1-2.3 s with the wait and 0.17-0.49 s with the stop.  0: the
+ * cancel waits for the whole fold, as before (the control).
+ */
+static int mxfs_statfs_fold_unmount_stop = 1;
+module_param_named(statfs_fold_unmount_stop, mxfs_statfs_fold_unmount_stop, int, 0644);
+MODULE_PARM_DESC(statfs_fold_unmount_stop,
+		 "an unmount stops a running statfs AG-header fold at its next AG instead of waiting for the whole walk (1, default); 0 waits for it, as before");
 
 static void
 xfs_fs_put_super(
@@ -2472,11 +3108,36 @@ xfs_fs_put_super(
 	bool			unmount_prepared = false;	/* */
 	int			crash_cut = 0;		/* */
 	struct mxfs_v5_dlm_slot_release dl_late = {0};
+	/*
+	 * P-UMOUNT-PHASES: when each step of this teardown ended, ns.  Logging
+	 * only; one line after xfs_unmountfs gives every phase's wall
+	 * (D-2TCP-SURVIVOR-RX-THREAD-HELD-IN-GOODBYE-DRAIN-UNMOUNT-OVER-30S:
+	 * which serial commits make up a 30 s unmount).  0 = not reached.
+	 */
+	u64			uph[13] = {0};
 
+	uph[0] = ktime_get_ns();
 	xfs_notice(mp, "Unmounting Filesystem %pU", &mp->m_sb.sb_uuid);
+	/* dbg_umount_reclaim_hold_ms (TEST) arms from here */
+	WRITE_ONCE(mp->m_mxfs_putsuper_begun, true);
+	/* from here the ledger counts the unmount's own commits */
+	if (mp->m_mxfs_dlm)
+		mxfs_v5_dlm_mark_unmount(mp->m_mxfs_dlm);
+	/* umount_reclaim_stop_entry: the background reclaim worker leaves at its
+	 * next gang boundary from here, while the commits below run */
+	if (READ_ONCE(mxfs_umount_reclaim_stop_early) &&
+	    READ_ONCE(mxfs_umount_reclaim_stop_entry)) {
+		WRITE_ONCE(mp->m_mxfs_reclaim_leave_now, true);
+		WRITE_ONCE(mp->m_mxfs_reclaim_stopped, true);
+		smp_mb();
+	}
 
 	/* statfs's read of the AG headers: queued only while mounted, and it
-	 * reads the AGs and the buftarg the teardown below frees */
+	 * reads the AGs and the buftarg the teardown below frees.  With
+	 * statfs_fold_unmount_stop a running fold stops at its next AG, so the
+	 * cancel waits for at most one AG's two reads rather than the walk */
+	if (READ_ONCE(mxfs_statfs_fold_unmount_stop))
+		WRITE_ONCE(mp->m_mxfs_cnt_statfs_stop, true);
 	cancel_work_sync(&mp->m_mxfs_cnt_statfs_work);
 
 	/*
@@ -2598,6 +3259,7 @@ restart_armsweep:
 			mxfs_probe("mxfs: P6S-ARMSWEEP cancels=%d arm_refs_dropped=%d -- teardown bast-arm sweep engaged\n",
 				p6s_cancels, p6s_refs);
 	}
+	uph[1] = ktime_get_ns();
 
 	/* Shut down MXFS DLM before XFS unmount */
 	if (mp->m_mxfs_dlm) {
@@ -2622,8 +3284,9 @@ restart_armsweep:
 		 * the slot simply stays ACTIVE — fail closed either way,
 		 * never CONSUMABLE with a dirty slice.
 		 */
-		if (xfs_is_shutdown(mp))
-			mxfs_v5_dlm_shutdown_withdraw(v5dlm);
+		if (xfs_is_shutdown(mp) &&
+		    mxfs_v5_dlm_shutdown_withdraw(v5dlm))
+			mxfs_fenced_paths_reset_after_stamp(mp);
 
 		/*
 		 * (D-0483) — THE ORDER OF THIS BLOCK IS THE FIX.
@@ -2666,6 +3329,8 @@ restart_armsweep:
 		mp->m_mxfs_pwtest_dentry = NULL;
 		debugfs_remove(mp->m_mxfs_samenode_dentry);
 		mp->m_mxfs_samenode_dentry = NULL;
+		debugfs_remove(mp->m_mxfs_upgprobe_dentry);
+		mp->m_mxfs_upgprobe_dentry = NULL;
 		/*
 		 * settle any in-flight foreign-slice replay while
 		 * the v5 ctx is still alive.  The old order (NULL the ctx,
@@ -2702,6 +3367,7 @@ restart_armsweep:
 		/* 0.90.16: no retry drain may run beside the unmount's own
 		 * drains below; what it would have written, they write. */
 		cancel_delayed_work_sync(&mp->m_mxfs_alloclist_retry);
+		uph[2] = ktime_get_ns();
 		/*
 		 * the unmount's metadata work, under live grants.  The
 		 * prepare half of xfs_unmountfs performs, in upstream's words,
@@ -2721,6 +3387,7 @@ restart_armsweep:
 		 */
 		xfs_unmountfs_prepare(mp);
 		unmount_prepared = true;
+		uph[3] = ktime_get_ns();
 		/*
 		 * 0.70.1 (D-SB-SUMMARY-LOCK-HELD-ACROSS-UNBOUNDED-LOG-QUIESCE-
 		 * FLEET-CONVOY-0487): the explicit force / whole-AIL push / buffer
@@ -2768,7 +3435,9 @@ restart_armsweep:
 			xfs_ail_push_all_sync(mp->m_ail);
 			xfs_buftarg_wait(mp->m_ddev_targp);
 		}
+		uph[4] = ktime_get_ns();
 		mxfs_sb_summary_final_sync(mp);
+		uph[5] = ktime_get_ns();
 
 		/* ICLUSTER: drop this mount's
 		 * cluster-lock objects.  Must run while inodes are already
@@ -2782,6 +3451,7 @@ restart_armsweep:
 		 * per-inode cluster locks; before, the flush ran after the
 		 * purge. */
 		mxfs_iclus_purge_all(mp);
+		uph[6] = ktime_get_ns();
 		/*
 		 * the release itself now runs the full per-AG drain
 		 * pipeline (alloc buflist, inode clusters, AG metadata, device
@@ -2789,7 +3459,22 @@ restart_armsweep:
 		 * reports how many AGs the drains still found dirty; after the
 		 * quiesce above that count is expected to be zero.
 		 */
+		/*
+		 * umount_reclaim_stop_early: background reclaim stops here, so the
+		 * worker leaves at its next gang boundary while the AG publish's
+		 * own commits run, and the synchronous cancel before the context is
+		 * cleared (below) finds it gone or nearly so instead of adding a
+		 * whole commit to the unmount (lapq_rcl3 f1: wait_ms=5119 with the
+		 * flag raised only at the cancel).
+		 */
+		if (READ_ONCE(mxfs_umount_reclaim_stop_early)) {
+			WRITE_ONCE(mp->m_mxfs_reclaim_stopped, true);
+			smp_mb();
+		}
 		mxfs_dlm_ag_force_release_all(mp);
+		/* sb_final_unlock_async: the summary key's release ran beside it */
+		mxfs_sb_final_unlock_join(mp);
+		uph[7] = ktime_get_ns();
 		/*
 		 * from this line on, every AG grant this node held has
 		 * been published as free and a peer may legitimately take it.
@@ -2823,16 +3508,61 @@ restart_armsweep:
 		 */
 		cancel_delayed_work_sync(&mp->m_log->l_work);
 		/*
+		 * umount_reclaim_stop_early: the background reclaim worker
+		 * commits release batches through the context freed below; stop
+		 * it for good while the context is alive (see the switch).
+		 */
+		{
+			bool	rq = delayed_work_pending(&mp->m_reclaim_work);
+			bool	rb = work_busy(&mp->m_reclaim_work.work) & WORK_BUSY_RUNNING;
+			bool	rc = false;
+			int	sw = READ_ONCE(mxfs_umount_reclaim_stop_early);
+			u64	c0 = ktime_get_ns();
+
+			if (sw) {
+				WRITE_ONCE(mp->m_mxfs_reclaim_stopped, true);
+				smp_mb();
+				rc = cancel_delayed_work_sync(&mp->m_reclaim_work);
+			}
+			mxfs_probe("mxfs: P-UMOUNT-RECLAIM-STOP switch=%d queued=%d running=%d cancelled=%d wait_ms=%llu -- the background inode reclaim worker as put_super is about to free the DLM context (umount_reclaim_stop_early); wait_ms is what stopping it added to the unmount\n",
+				   sw, rq ? 1 : 0, rb ? 1 : 0, rc ? 1 : 0,
+				   (unsigned long long)((ktime_get_ns() - c0) / NSEC_PER_MSEC));
+		}
+		uph[8] = ktime_get_ns();
+		/*
 		 * ( a864): settle the shutdown-withdraw work
 		 * BEFORE freeing the ctx.  NULL the pointer first so a
 		 * withdraw queued in the window no-ops instead of using the
 		 * ctx v5_shutdown is about to free.
 		 */
+		/* cplock_cache: every kept POSIX-lock bucket grant handed back
+		 * while the lock manager is still reachable */
+		mxfs_cplock_unmount(mp);
 		mp->m_mxfs_dlm = NULL;
 		/* a sysfs reader of the ctx (recovery_pending) holds only RCU */
 		synchronize_rcu();
+		/*
+		 * umount_reclaim_stop_early, the rest of the class: the directory
+		 * publish work, the open-clear rides and the pre-acquire hold
+		 * expiries run on m_mxfs_inode_bast_wq and read mp->m_mxfs_dlm
+		 * (the publish work keeps it in a local for its whole run), and the
+		 * flush above (before the final sync) does not cover what the
+		 * inactivations after it queued.  Flushed again here, after the
+		 * clear: an item that starts now reads NULL, and one that read the
+		 * context before the clear finishes while it is still alive.
+		 */
+		if (READ_ONCE(mxfs_umount_reclaim_stop_early) &&
+		    mp->m_mxfs_inode_bast_wq) {
+			u64	f0 = ktime_get_ns();
+
+			flush_workqueue(mp->m_mxfs_inode_bast_wq);
+			mxfs_probe("mxfs: P-UMOUNT-BASTWQ-FLUSH ms=%llu -- the inode BAST workqueue flushed after the DLM context was cleared, before it is freed (umount_reclaim_stop_early)\n",
+				   (unsigned long long)((ktime_get_ns() - f0) / NSEC_PER_MSEC));
+		}
 		cancel_work_sync(&mp->m_mxfs_withdraw_work);
+		cancel_delayed_work_sync(&mp->m_mxfs_fpr_deadline_work);
 		cancel_work_sync(&mp->m_mxfs_foreign_replay_work);
+		uph[9] = ktime_get_ns();
 		/*
 		 * v0.11.74: keep our PR registration alive across
 		 * xfs_unmountfs.  Unregistering inside v5 shutdown fenced
@@ -2857,6 +3587,8 @@ restart_armsweep:
 		 * of a later claim consuming the slice.
 		 */
 		mxfs_v5_dlm_shutdown_defer_release(v5dlm, &dl_late);
+		uph[10] = ktime_get_ns();
+		mxfs_cplock_free(mp);	/* no BAST handler can run any more */
 		/*
 		 * TEST: let the lease run out inside the teardown tail.  The
 		 * heartbeat thread was joined on the line above, so from here
@@ -2896,6 +3628,7 @@ restart_armsweep:
 		/* D-0487: same lifecycle; the push that queues it needs
 		 * m_mxfs_dlm, which is gone by here. */
 		cancel_work_sync(&mp->m_mxfs_ailpin_work);
+		uph[11] = ktime_get_ns();
 	}
 	/*  stop the destage kick while mp->m_log is
 	 * still valid (same teardown-ordering family as foreign_replay). */
@@ -2919,6 +3652,26 @@ restart_armsweep:
 		xfs_unmountfs_finish(mp);
 	else
 		xfs_unmountfs(mp);
+	uph[12] = ktime_get_ns();
+	{
+		/* each phase's wall, ms; -1 where its step was not reached */
+		long long	d[12];
+		u64		prev = uph[0];
+		int		i;
+
+		for (i = 1; i <= 12; i++) {
+			if (uph[i]) {
+				d[i - 1] = (long long)((uph[i] - prev) / NSEC_PER_MSEC);
+				prev = uph[i];
+			} else {
+				d[i - 1] = -1;
+			}
+		}
+		mxfs_probe("mxfs: P-UMOUNT-PHASES total_ms=%llu armsweep=%lld producers=%lld prepare=%lld ailpush=%lld sbsync=%lld iclus=%lld agpub=%lld logw_reclaim=%lld clear=%lld dlm_shutdown=%lld tail=%lld unmountfs=%lld -- put_super's teardown, each phase's wall in ms (-1: not reached)\n",
+			   (unsigned long long)((uph[12] - uph[0]) / NSEC_PER_MSEC),
+			   d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8],
+			   d[9], d[10], d[11]);
+	}
 
 	/*
 	 * the size of the unmount AG-release window, reported once per
@@ -3829,7 +4582,7 @@ static struct mxfs_cache_caps mxfs_cache_caps;
 
 /*
  * DEAD-NODE DETECTION WINDOW in ms.  0 = the attachment's disklock default
- * (12 s on SCSI, 62 s on DRBD or shared).  Test rigs set e.g. 15000 so crash
+ * (12 s on SCSI or shared, 62 s on DRBD).  Test rigs set e.g. 15000 so crash
  * recovery — lock purge + foreign-slice replay — fires promptly.
  *
  * — THE NAME `lease_timeout_ms` IS A LIE, and it is kept only for
@@ -3865,6 +4618,18 @@ static unsigned int mxfs_resolve_dead_timeout_ms(void)
  * (module param defined with the others below).
  */
 static unsigned int mxfs_legacy_rw;
+
+/*
+ * D-ENVELOPE-SUPER-UNCHECKED-CAN-ZERO-SLIFE-OFFSET-AND-SKIP-THE-READY-GATE: 1
+ * (default) = the mount refuses an envelope super whose CRC32C does not match,
+ * a gated gen>=20 envelope without the slice lifecycle region, and a lifecycle
+ * region at offset 0 or inside the bootstrap region (P-ENVELOPE-REFUSED
+ * reason=...); 0 = the magic alone, as before (the control).
+ */
+static int mxfs_envelope_region_strict = 1;
+module_param_named(envelope_region_strict, mxfs_envelope_region_strict, int, 0644);
+MODULE_PARM_DESC(envelope_region_strict,
+	"1 (default): refuse a mount whose envelope super has a bad CRC, lacks the slice lifecycle region at gen>=20, or puts it at offset 0 / inside the bootstrap region; 0: trust the envelope on its magic, as before (control)");
 
 /*
  * (D-FOREIGN-REPLAY-UNGATED-IMAGES, design-consult ruling "scoped
@@ -4060,6 +4825,39 @@ static unsigned int mxfs_fence_capability_override;
  * 0 (the default) leaves every path byte-identical to shipping behaviour.
  */
 static unsigned int mxfs_affine_audit_pct;
+/*
+ * dreval_affine_coord (D-2TCP-UNLINKED-NAME-STILL-RESOLVES-ON-THE-PEER-AFTER-ITS-
+ * UNLINK-RETURNED, default 1; 0 is the same-build control): the affine exit's premise -- a
+ * regular file allocated in this node's own AG is this node's, so its cached
+ * name is authoritative -- holds for allocation, not for the namespace.  A peer
+ * unlinks or renames such a name under the PARENT's lock like any other, and the
+ * exit never looks: lapq_bul2's arms c2/f2 (2/net/mesh/direct) found
+ * d/f still resolving on test1 after test2's unlink returned, inode 132 in
+ * test1's affine AG 0, no lookup of 'f' run at all.  1 sends such a dentry
+ * through the coordinated validation like any other positive dentry; it is
+ * stamped there with the parent's hold epoch, so later lookups under the same
+ * grant still take the zero-I/O epoch fast path.  dreval_affine_blessed counts
+ * the affine exit's blessings (switch 0), dreval_affine_diverted the dentries the
+ * switch sent to the coordinated validation instead (switch 1).
+ *
+ * The chain, measured (lapq_uva5, C F C F on one build): B unlinks a file A
+ * holds open; B's EX on the inode flags A's cached inode stale, and the
+ * stale-flag exit above drops the dentry -- until A re-reads the inode through
+ * its open file (fstat: nlink 0), which clears the flag and leaves the dentry
+ * hashed.  A's next path lookup then met this exit, which blessed the name:
+ * 192 and 190 of 320 names resolved after the peer's unlink, each one blessed
+ * here; with the switch on, 0 of 320.
+ */
+static int mxfs_dreval_affine_coord = 1;
+module_param_named(dreval_affine_coord, mxfs_dreval_affine_coord, int, 0644);
+MODULE_PARM_DESC(dreval_affine_coord,
+	"1 = a cached name of a regular file in this node's own AG is validated against its parent like any other (a peer can unlink or rename it) (default); 0 = blessed unchecked (the control)");
+static atomic_t mxfs_dreval_affine_blessed = ATOMIC_INIT(0);
+module_param_named(dreval_affine_blessed, mxfs_dreval_affine_blessed.counter, int, 0444);
+MODULE_PARM_DESC(dreval_affine_blessed, "Own-AG regular-file dentries blessed without validation, since load (read-only)");
+static atomic_t mxfs_dreval_affine_diverted = ATOMIC_INIT(0);
+module_param_named(dreval_affine_diverted, mxfs_dreval_affine_diverted.counter, int, 0444);
+MODULE_PARM_DESC(dreval_affine_diverted, "Own-AG regular-file dentries dreval_affine_coord sent to the coordinated validation, since load (read-only)");
 /* 0.75.35 (D-482 verification): parent inode whose zero-I/O dentry
  * blessings are printed (P-DREVAL-EPOCH-FAST); 0 = off. */
 unsigned long long mxfs_dbg_dreval_trace_ino;	/* also read by xfs_vn_lookup */
@@ -4096,6 +4894,56 @@ module_param_cb(affine_audit_stats, &mxfs_affine_audit_stats_ops, NULL, 0444);
 MODULE_PARM_DESC(affine_audit_stats, "read-only: affine fast-path audit counters n/ok/gone/rebind/incarn/operr");
 
 /*
+ * A LOOKUP_REVAL revalidation is the VFS's one recovery from an -ESTALE.
+ *
+ * A namespace operation that finds its cached binding stale under held
+ * locks -- a rename's target the peer unlinked or re-pointed, an unlink's
+ * victim the name no longer holds, an open of a dead incarnation -- answers
+ * -ESTALE, and the VFS walks the path again with LOOKUP_REVAL.  It does that
+ * once: if the second walk ends in -ESTALE too, the application sees it.
+ *
+ * Two exits of mxfs_drevalidate bless a positive dentry with no directory
+ * lookup: the affine exit, for a regular file whose inode is in this node's
+ * own allocation group, and the hold-epoch exit, for a dentry stamped under
+ * the parent's current grant.  Served to a LOOKUP_REVAL walk, they hand the
+ * retry the very binding the first attempt refused, so the retry repeats the
+ * operation against the dead incarnation and is refused again.  Measured on
+ * 2/disk/caw/direct (lapq_ice1 line 5, node A, every rename the soak saw
+ * fail): the rename's target check found the name gone or re-pointed, and
+ * the retry's revalidation, 22-90 us later, blessed the same freed inode
+ * with d_time 0 -- the affine exit -- before its lock reload found the inode
+ * free and the operation was refused a second time.
+ *
+ * dreval_reval_coordinated=1: a LOOKUP_REVAL revalidation never takes a
+ * fast exit; it always makes the coordinated lookup below, which drops a
+ * dentry whose name the directory no longer maps to that inode.  0 lets it
+ * take the fast exits like any other revalidation.
+ *
+ * Counted at either setting (dreval_reval_stats, read-only): fast, the
+ * LOOKUP_REVAL revalidations a fast exit blessed; coord, those that made the
+ * coordinated lookup; coord_invalid, those of them that dropped the dentry.
+ */
+static unsigned int mxfs_dreval_reval_coordinated;
+module_param_named(dreval_reval_coordinated, mxfs_dreval_reval_coordinated, uint, 0644);
+MODULE_PARM_DESC(dreval_reval_coordinated, "1 = a LOOKUP_REVAL dentry revalidation (the VFS's one retry after -ESTALE) always makes the coordinated directory lookup instead of a fast exit; 0 = it may take the affine or hold-epoch fast exit");
+static atomic64_t mxfs_dreval_reval_fast = ATOMIC64_INIT(0);
+static atomic64_t mxfs_dreval_reval_coord = ATOMIC64_INIT(0);
+static atomic64_t mxfs_dreval_reval_coord_invalid = ATOMIC64_INIT(0);
+
+static int mxfs_dreval_reval_stats_get(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE, "fast=%lld coord=%lld coord_invalid=%lld\n",
+			 (long long)atomic64_read(&mxfs_dreval_reval_fast),
+			 (long long)atomic64_read(&mxfs_dreval_reval_coord),
+			 (long long)atomic64_read(&mxfs_dreval_reval_coord_invalid));
+}
+static const struct kernel_param_ops mxfs_dreval_reval_stats_ops = {
+	.get = mxfs_dreval_reval_stats_get,
+};
+module_param_cb(dreval_reval_stats, &mxfs_dreval_reval_stats_ops, NULL, 0444);
+MODULE_PARM_DESC(dreval_reval_stats, "read-only: LOOKUP_REVAL dentry revalidations blessed by a fast exit / that made the coordinated lookup / that it dropped");
+
+/*
  * mxfs dentry revalidation for cluster coordination.
  *
  * Upstream XFS installs no dentry_operations (single-node).  Without
@@ -4128,6 +4976,12 @@ mxfs_drevalidate(struct dentry *dentry, unsigned int flags)
 	 * the coordinated verdict can be compared against the blessing that
 	 * exit would have given.  See mxfs_affine_audit_pct. */
 	bool			affine_audited = false;
+	/* dreval_affine_coord sent this own-AG dentry to the coordinated path */
+	bool			affine_diverted = false;
+	/* the VFS's retry after -ESTALE, kept off the fast exits: see
+	 * mxfs_dreval_reval_coordinated */
+	bool			reval_coord = (flags & LOOKUP_REVAL) &&
+				READ_ONCE(mxfs_dreval_reval_coordinated);
 
 	/* RCU-walk can't block; force ref-walk retry. */
 	if (flags & LOOKUP_RCU)
@@ -4280,7 +5134,8 @@ mxfs_drevalidate(struct dentry *dentry, unsigned int flags)
 		 * dentry (d_time 0 != epoch >= 1) and any validation after a
 		 * lock bounce still take the full coordinated path below.
 		 */
-		if (READ_ONCE(dp->i_dlm_mode) != MXFS_LOCK_NL &&
+		if (!reval_coord &&
+		    READ_ONCE(dp->i_dlm_mode) != MXFS_LOCK_NL &&
 		    !READ_ONCE(dp->i_dlm_stale) &&
 		    !xfs_iflags_test(dp, XFS_ISTALE_CAW) &&
 		    dentry->d_time == READ_ONCE(dp->i_dlm_epoch)) {
@@ -4293,6 +5148,8 @@ mxfs_drevalidate(struct dentry *dentry, unsigned int flags)
 					(unsigned long long)dp->i_ino,
 					dentry->d_name.len, dentry->d_name.name,
 					dentry->d_time, READ_ONCE(dp->i_dlm_epoch));
+			if (unlikely(flags & LOOKUP_REVAL))
+				atomic64_inc(&mxfs_dreval_reval_fast);
 			dput(parent);
 			return 1;
 		}
@@ -4315,7 +5172,8 @@ mxfs_drevalidate(struct dentry *dentry, unsigned int flags)
 		 * fua_disable=1 (plain reads).  Regular FILES keep the fast-path
 		 * (they are genuinely authoritative under node-affine allocation).
 		 */
-		if (dp->i_mount->m_maxagi &&
+		if (!reval_coord &&
+		    dp->i_mount->m_maxagi &&
 		    !S_ISDIR(VFS_I(ip)->i_mode) &&
 		    XFS_INO_TO_AGNO(dp->i_mount, ip->i_ino) ==
 			(dp->i_mount->m_mxfs_node_slot % dp->i_mount->m_maxagi)) {
@@ -4411,7 +5269,11 @@ mxfs_drevalidate(struct dentry *dentry, unsigned int flags)
 			 * path below already decides precisely that.  So send a
 			 * sampled fraction down it and compare verdicts.
 			 */
-			if (READ_ONCE(mxfs_affine_audit_pct)) {
+			if (READ_ONCE(mxfs_dreval_affine_coord)) {
+				affine_diverted = true;
+				atomic_inc(&mxfs_dreval_affine_diverted);
+			}
+			if (!affine_diverted && READ_ONCE(mxfs_affine_audit_pct)) {
 				unsigned int pct = READ_ONCE(mxfs_affine_audit_pct);
 
 				if (pct > 100)
@@ -4432,11 +5294,15 @@ mxfs_drevalidate(struct dentry *dentry, unsigned int flags)
 					(unsigned long)READ_ONCE(dp->i_dlm_epoch),
 					READ_ONCE(dp->i_dlm_mode),
 					affine_audited ? 1 : 0);
-			if (!affine_audited) {
+			if (!affine_audited && !affine_diverted) {
+				atomic_inc(&mxfs_dreval_affine_blessed);
+				if (unlikely(flags & LOOKUP_REVAL))
+					atomic64_inc(&mxfs_dreval_reval_fast);
 				dput(parent);
 				return 1;
 			}
-			/* fall through to the coordinated validation */
+			/* fall through to the coordinated validation (stamped there
+			 * when diverted; an audited one stays unstamped, see below) */
 		}
 	} else {
 		ip = NULL;
@@ -4448,7 +5314,8 @@ mxfs_drevalidate(struct dentry *dentry, unsigned int flags)
 		 * loss -> epoch bump.  Grant held + epoch match => still a
 		 * valid negative dentry, zero I/O.
 		 */
-		if (READ_ONCE(dp->i_dlm_mode) != MXFS_LOCK_NL &&
+		if (!reval_coord &&
+		    READ_ONCE(dp->i_dlm_mode) != MXFS_LOCK_NL &&
 		    !READ_ONCE(dp->i_dlm_stale) &&
 		    !xfs_iflags_test(dp, XFS_ISTALE_CAW) &&
 		    dentry->d_time == READ_ONCE(dp->i_dlm_epoch)) {
@@ -4457,6 +5324,8 @@ mxfs_drevalidate(struct dentry *dentry, unsigned int flags)
 					(unsigned long long)dp->i_ino,
 					dentry->d_name.len, dentry->d_name.name,
 					dentry->d_time, READ_ONCE(dp->i_dlm_epoch));
+			if (unlikely(flags & LOOKUP_REVAL))
+				atomic64_inc(&mxfs_dreval_reval_fast);
 			dput(parent);
 			return 1;
 		}
@@ -4560,7 +5429,7 @@ mxfs_drevalidate(struct dentry *dentry, unsigned int flags)
 		} else if (VFS_I(ip)->i_mode == 0 &&
 			   READ_ONCE(ip->i_dlm_mode) == MXFS_LOCK_NL &&
 			   dp->i_mount->m_mxfs_dlm &&
-			   !mxfs_v5_dlm_is_single_node(dp->i_mount->m_mxfs_dlm)) {
+			   !mxfs_v5_dlm_alone_skips(dp->i_mount->m_mxfs_dlm, MXFS_SS_DREVAL_RESURRECT)) {
 			/*
 			 * ROOT FIX (instrument step 2b, proven by P-IRESURRECT):
 			 * reused-inode STALE-CACHE on the winner DIRECTORY inode
@@ -4735,8 +5604,68 @@ mxfs_drevalidate(struct dentry *dentry, unsigned int flags)
 	 */
 	if (ret == 1 && !affine_audited)
 		dentry->d_time = dp_epoch;
+	if (unlikely(flags & LOOKUP_REVAL)) {
+		atomic64_inc(&mxfs_dreval_reval_coord);
+		if (ret == 0)
+			atomic64_inc(&mxfs_dreval_reval_coord_invalid);
+	}
 	}
 	dput(parent);
+	return ret;
+}
+
+/*
+ * D-OPEN-OF-A-FILE-A-PEER-DELETED-RETURNS-ESTALE-NOT-ENOENT: an open that
+ * finds a dead incarnation answers -ESTALE so the VFS walks the path again
+ * with LOOKUP_REVAL, which must end in ENOENT for a name a peer removed.  An
+ * application saw the ESTALE itself, so that second walk was refused too; a
+ * churn lap made 213 such refusals that all recovered.  LOOKUP_REVAL walks
+ * happen only after an ESTALE, so every revalidation they make is logged with
+ * its verdict and the facts each exit of mxfs_drevalidate decides on (stale
+ * flags, own-affine AG, parent hold epoch), and xfs_file_open logs each ESTALE
+ * it returns with the name: one incident then reads as first refusal,
+ * revalidation verdict, second refusal.
+ */
+static int
+mxfs_drevalidate_traced(struct dentry *dentry, unsigned int flags)
+{
+	extern void mxfs_estale_reval_mark(unsigned int flags);
+	int	ret;
+
+	/* this task's walk, for the attempt P-ESTALE-OUT names (xfs_iops.c) */
+	mxfs_estale_reval_mark(flags);
+	ret = mxfs_drevalidate(dentry, flags);
+
+	if (unlikely(flags & LOOKUP_REVAL) && ret != -ECHILD) {
+		static atomic_t	reval_n = ATOMIC_INIT(0);
+		struct dentry	*parent = dget_parent(dentry);
+		struct inode	*dir = d_inode(parent);
+
+		if (dir && atomic_inc_return(&reval_n) <= 4000) {
+			struct xfs_inode	*dp = XFS_I(dir);
+			struct xfs_mount	*mp = dp->i_mount;
+			struct xfs_inode	*ip = d_really_is_positive(dentry) ?
+						XFS_I(d_inode(dentry)) : NULL;
+
+			mxfs_probe("mxfs: P-DREVAL-REVAL ret=%d dp=%llu name=%.*s positive=%d ino=%llu mode=0%o gen=%u own_affine=%d d_time=%lu dp_epoch=%lu dp_mode=%u dp_stale=%d dlm_stale=%d incarn_stale=%d comm=%s\n",
+				ret, (unsigned long long)dp->i_ino,
+				dentry->d_name.len, dentry->d_name.name,
+				ip ? 1 : 0,
+				ip ? (unsigned long long)ip->i_ino : 0ULL,
+				ip ? VFS_I(ip)->i_mode : 0,
+				ip ? VFS_I(ip)->i_generation : 0,
+				ip && mp->m_maxagi &&
+				XFS_INO_TO_AGNO(mp, ip->i_ino) ==
+					(mp->m_mxfs_node_slot % mp->m_maxagi) ? 1 : 0,
+				dentry->d_time, READ_ONCE(dp->i_dlm_epoch),
+				READ_ONCE(dp->i_dlm_mode),
+				READ_ONCE(dp->i_dlm_stale) ? 1 : 0,
+				ip && ip->i_dlm_stale ? 1 : 0,
+				ip && xfs_iflags_test(ip, MXFS_IF_INCARN_STALE) ? 1 : 0,
+				current->comm);
+		}
+		dput(parent);
+	}
 	return ret;
 }
 
@@ -4748,7 +5677,7 @@ static int
 mxfs_drevalidate_v617(struct inode *dir, const struct qstr *name,
 		      struct dentry *dentry, unsigned int flags)
 {
-	return mxfs_drevalidate(dentry, flags);
+	return mxfs_drevalidate_traced(dentry, flags);
 }
 #endif
 
@@ -4756,9 +5685,115 @@ static const struct dentry_operations mxfs_dentry_operations = {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
 	.d_revalidate = mxfs_drevalidate_v617,
 #else
-	.d_revalidate = mxfs_drevalidate,
+	.d_revalidate = mxfs_drevalidate_traced,
 #endif
 };
+
+/*
+ * The failed-mount unwind's late PR phase (mount_unwind_late_pr=1), run under
+ * the departure lock after the slot release commit and before
+ * mxfs_v5_dlm_slot_release_finish, by the rules put_super's own late phase
+ * follows: a departure that was not durably clean keeps its key registered as
+ * the fence target the peers need; a released slot retires the key, and a
+ * retirement that cannot be proved hands the record back to the peers'
+ * fencing path.  Only the crash-cut test points are put_super's alone.
+ */
+static void
+mxfs_unwind_late_pr(
+	struct xfs_mount			*mp,
+	uint64_t				key,
+	bool					released,
+	struct mxfs_v5_dlm_slot_release		*late)
+{
+	int prret = 0, rc = 0;
+
+	if (!key) {
+		/* no PR key was registered by this mount: complete our own
+		 * retirement, as put_super does */
+		if (released) {
+			rc = mxfs_v5_dlm_slot_retire_complete(late);
+			if (rc && rc != -ENOENT && rc != -EPERM)
+				xfs_alert(mp,
+"MXFS: P304-RETIRE-SELF-FAILED rc=%d: released slot left RETIRE_PENDING (no PR key, mount unwind); a peer or the next mount settles it.",
+					  rc);
+		}
+	} else if (!released) {
+		xfs_alert(mp,
+"MXFS: P302-PR-KEY-RETAINED-FENCE-TARGET key 0x%llx kept registered: the failed mount's departure was not durably clean (log_shutdown=%d). Peers fence this key with PREEMPT AND ABORT to recover the slice.",
+			  (unsigned long long)key, xfs_is_shutdown(mp) ? 1 : 0);
+	} else {
+		prret = mxfs_pal_scsi_pr_unregister_bdev(
+				mp->m_ddev_targp->bt_bdev, key);
+		if (prret == -EOPNOTSUPP) {
+			rc = mxfs_v5_dlm_slot_retire_complete(late);
+			if (rc && rc != -ENOENT && rc != -EPERM)
+				xfs_alert(mp,
+"MXFS: P304-RETIRE-SELF-FAILED rc=%d: released slot left RETIRE_PENDING (no PR on target, mount unwind); a peer or the next mount settles it.",
+					  rc);
+		} else if (prret) {
+			xfs_alert(mp,
+"MXFS: P301-DEPARTURE-INCOMPLETE PR key 0x%llx was NOT retired (rc=%d) by the failed mount's unwind. This node's initiator can still write to the shared LUN; the cluster must fence this key.",
+				  (unsigned long long)key, prret);
+			if (mxfs_pal_dbg_retire_skip_restamp_take())
+				rc = 0;
+			else
+				rc = mxfs_v5_dlm_slot_restamp_unretired(late);
+			if (rc)
+				xfs_alert(mp,
+"MXFS: P303-DEPARTURE-INDETERMINATE key 0x%llx: the released slot could not be re-stamped for fencing (rc=%d). Peers expire the RETIRE_PENDING record after the retirement grace and fence the key.",
+					  (unsigned long long)key, rc);
+		}
+		/* prret == 0: the key is provably gone; the peers' READ KEYS
+		 * (or the next mount's) completes the RETIRE_PENDING record */
+	}
+	xfs_alert(mp,
+"MXFS: P-UNWIND-LATE-PR switch=1 key=0x%llx released=%d prret=%d rc=%d -- the failed mount kept its PR registration across xfs_unmountfs; released=1 retires it after the slot release, released=0 keeps it as the fence target",
+		  (unsigned long long)key, released ? 1 : 0, prret, rc);
+}
+
+/*
+ * Which offline writer holds a marked primary superblock, for a refused mount's message
+ * (D-MOUNT-ON-OFFLINE-MARK-EFSCORRUPTED-NAMES-RESIZE): the owner record the tools write in the
+ * same sector (include/mxfs/mxfs_offrun.h), so the operator is sent to the run that holds the
+ * volume and not always to resize_mxfs.  A mark with no record is an older resize_mxfs's.  The
+ * hostname is the writer's bytes; anything not printable is shown as '?'.  Nothing is decided
+ * from it.  mxfs_offrun_names=0 is the control: "an offline tool (resize_mxfs)", as before.
+ */
+static int mxfs_offrun_busy = 1;
+module_param_named(offrun_busy, mxfs_offrun_busy, int, 0644);
+MODULE_PARM_DESC(offrun_busy,
+		 "A mount that finds an offline writer's mark fails EBUSY, a busy volume to retry (1, "
+		 "default); 0 fails it EFSCORRUPTED as before");
+
+static int mxfs_offrun_names = 1;
+module_param_named(offrun_names, mxfs_offrun_names, int, 0644);
+MODULE_PARM_DESC(offrun_names,
+		 "Name the offline tool and host that hold a marked volume in a refused mount's "
+		 "message, from the mark's owner record (1, default); 0 names resize_mxfs as before");
+
+static void mxfs_offrun_owner_text(const u8 *sec, char *buf, size_t len)
+{
+	const u8 *o = sec + MXFS_OFFRUN_OWNER_OFF;
+	char host[MXFS_OFFRUN_HOST_LEN + 1];
+	int i;
+
+	if (!READ_ONCE(mxfs_offrun_names)) {
+		snprintf(buf, len, "an offline tool (resize_mxfs)");
+		return;
+	}
+	if (memcmp(o, MXFS_OFFRUN_OWNER_MAGIC, MXFS_OFFRUN_MAGIC_LEN)) {
+		snprintf(buf, len, "resize_mxfs (a mark with no owner record)");
+		return;
+	}
+	memcpy(host, o + MXFS_OFFRUN_HOST_OFF, MXFS_OFFRUN_HOST_LEN);
+	host[MXFS_OFFRUN_HOST_LEN] = 0;
+	for (i = 0; host[i]; i++)
+		if (host[i] < 0x20 || host[i] > 0x7e)
+			host[i] = '?';
+	snprintf(buf, len, "%s (host %s, pid %u)",
+		 mxfs_offrun_tool_name(get_unaligned_le32(o + MXFS_OFFRUN_TOOL_OFF)),
+		 host[0] ? host : "?", get_unaligned_le32(o + MXFS_OFFRUN_PID_OFF));
+}
 
 static int
 xfs_fs_fill_super(
@@ -4773,8 +5808,21 @@ xfs_fs_fill_super(
 	 * the shared teardown chain below, under the departure lock. */
 	bool			late_release = false, late_drained = true;
 	int			late_flush_rc = 0;
+	/* mount_unwind_late_pr: the PR key out_unmount detached before the
+	 * shutdown, retired (or kept) after the slot release */
+	uint64_t		unwind_pr_key = 0;
+	bool			unwind_late_pr = false, unwind_pr_quarantined = false;
+	/* the deferred-reap state and the withdraw work are initialized
+	 * (mount_reap_init_early) */
+	bool			reap_ready = false;
+	/* the envelope's stored CRC as this mount read it, compared again
+	 * after the slot claim (resize_mark_recheck) */
+	uint32_t		env_crc_read = 0;
+	bool			env_was_read = false;
 
 	mp->m_super = sb;
+	/* the root lookup's deadline counts from here (mount_root_deadline_ms) */
+	mp->m_mxfs_mount_t0_ns = ktime_get_ns();
 
 	/*
 	 * Copy VFS mount flags from the context now that all parameter parsing
@@ -4916,6 +5964,9 @@ xfs_fs_fill_super(
 				xfs_daddr_t off = msup->xfs_data_offset >>
 						  BBSHIFT;
 
+				env_crc_read = msup->crc;
+				env_was_read = true;
+
 				/*
 				 * C7: refuse unknown envelope flag bits
 				 * — a flag we do not understand marks a format
@@ -4930,6 +5981,46 @@ xfs_fs_fill_super(
 					kfree(msup);
 					error = -EINVAL;
 					goto out_free_scrub_stats;
+				}
+				/*
+				 * D-ENVELOPE-SUPER-UNCHECKED-CAN-ZERO-SLIFE-OFFSET-AND-
+				 * SKIP-THE-READY-GATE: before any region field is
+				 * trusted, the envelope must be the one a writer made.
+				 * Every writer (mkfs_mxfs, resize_mxfs, mxfs_admin,
+				 * chk_mxfs's repair) keeps its CRC32C current, and no
+				 * kernel code writes it.  And a gated envelope of gen
+				 * 20 or later without the slice lifecycle region is a
+				 * damaged one, never a legacy volume: read as one, it
+				 * mounts the slice payload unzeroed and lets foreign
+				 * recovery replay without the READY gate
+				 * (docs/slice-lifecycle.md invariants 4-5).
+				 */
+				if (READ_ONCE(mxfs_envelope_region_strict)) {
+					uint32_t env_stored = msup->crc, env_calc;
+
+					msup->crc = 0;
+					env_calc = mxfs_pal_crc32c(~0U, msup,
+								   MXFS_SUPER_SIZE);
+					msup->crc = env_stored;
+					if (env_calc != env_stored) {
+						xfs_alert(mp,
+	"MXFS: P-ENVELOPE-REFUSED reason=crc stored=0x%08x computed=0x%08x -- the envelope super is not one any MXFS tool wrote; refusing mount (envelope_region_strict=1)",
+							  env_stored, env_calc);
+						kfree(msup);
+						error = -EFSCORRUPTED;
+						goto out_free_scrub_stats;
+					}
+					if ((msup->flags & MXFS_FORMAT_F_PROTOGATE) &&
+					    msup->cluster_proto_gen >= 20 &&
+					    !(msup->flags & MXFS_FORMAT_F_SLIFE)) {
+						xfs_alert(mp,
+	"MXFS: P-ENVELOPE-REFUSED reason=no-slife flags=0x%x proto_gen=%u -- a gated gen>=20 envelope must carry the slice lifecycle region; refusing mount (envelope_region_strict=1)",
+							  msup->flags,
+							  msup->cluster_proto_gen);
+						kfree(msup);
+						error = -EFSCORRUPTED;
+						goto out_free_scrub_stats;
+					}
 				}
 				/*
 				 * The cluster name must agree before anything
@@ -4973,6 +6064,8 @@ xfs_fs_fill_super(
 				 * byte and a 4K-native array is refused either way.
 				 */
 				mp->m_mxfs_lbs = mxfs_super_lbs(msup);
+				mp->m_mxfs_probe_bound = !!(msup->flags &
+							    MXFS_FORMAT_F_PROBEBOUND);
 				if (mp->m_mxfs_lbs != devlbs) {
 					xfs_alert(mp,
 	"MXFS: this volume was formatted for %u-byte logical blocks and %pg has %u-byte ones; refusing mount",
@@ -5107,7 +6200,25 @@ xfs_fs_fill_super(
 					mp->m_mxfs_slife_offset = msup->slife_offset;
 					mp->m_mxfs_slife_size =
 						mxfs_rec_units(msup->slife_size, mp->m_mxfs_lbs);
-					if (mp->m_mxfs_slife_size <
+					/* strict: the region lies past the bootstrap
+					 * record (mkfs lays it out there); an offset of
+					 * 0 would read as 'no region' at every claim */
+					bool slife_off_bad =
+						READ_ONCE(mxfs_envelope_region_strict) &&
+						(msup->slife_offset == 0 ||
+						 ((msup->flags & MXFS_FORMAT_F_BOOTSTRAP) &&
+						  msup->slife_offset <
+						  msup->bootstrap_offset +
+						  msup->bootstrap_size));
+
+					if (slife_off_bad)
+						xfs_alert(mp,
+	"MXFS: P-ENVELOPE-REFUSED reason=slife-offset offset=%llu bootstrap_end=%llu -- the slice lifecycle region is not where any format puts it (envelope_region_strict=1)",
+							  (unsigned long long)msup->slife_offset,
+							  (unsigned long long)(msup->bootstrap_offset +
+									       msup->bootstrap_size));
+					if (slife_off_bad ||
+					    mp->m_mxfs_slife_size <
 					    (uint64_t)msup->xfs_log_node_count *
 						MXFS_SLIFE_RECORD_SIZE ||
 					    msup->slife_offset % mp->m_mxfs_lbs ||
@@ -5237,8 +6348,24 @@ xfs_fs_fill_super(
 	 * we don't check them at all.
 	 */
 	if (mp->m_sb.sb_inprogress) {
-		xfs_warn(mp, "Offline file system operation in progress!");
-		error = -EFSCORRUPTED;
+		/* an offline writer's mark: a busy volume to retry once that run has
+		 * ended, never corruption (mount units and boot treat EFSCORRUPTED as a
+		 * damaged volume); the message names the run from its owner record
+		 * (D-MOUNT-ON-OFFLINE-MARK-EFSCORRUPTED-NAMES-RESIZE).  offrun_busy=0
+		 * is the control: EFSCORRUPTED as before. */
+		char who[128];
+
+		mxfs_offrun_owner_text(mp->m_sb_bp->b_addr, who, sizeof(who));
+		xfs_warn(mp, "Offline file system operation in progress: %s holds the volume", who);
+		xfs_notice(mp,
+	"MXFS: P-MOUNT-OFFLINE-MARK busy=%d owner=[%s] -- the primary superblock carries an offline writer's mark; refusing mount (retry once that run has ended)",
+			   READ_ONCE(mxfs_offrun_busy) ? 1 : 0, who);
+		if (READ_ONCE(mxfs_offrun_busy)) {
+			errorfc(fc, "Offline file system operation in progress: %s holds the volume; retry the mount when it has ended", who);
+			error = -EBUSY;
+		} else {
+			error = -EFSCORRUPTED;
+		}
 		goto out_free_sb;
 	}
 
@@ -5448,10 +6575,20 @@ xfs_fs_fill_super(
 		 */
 		if (mp->m_mxfs_protogate) {
 			if (mp->m_mxfs_cluster_proto_gen != MXFS_PROTO_GEN) {
-				xfs_alert(mp,
+				/* older: a volume not yet upgraded, or one a previous
+				 * release's chk_mxfs -U stamped back down -- either way
+				 * this release's chk_mxfs -U is the way forward
+				 * (docs/run-exclusion-format.md) */
+				if (mp->m_mxfs_cluster_proto_gen < MXFS_PROTO_GEN)
+					xfs_alert(mp,
+	"mxfs: C7 gate: filesystem cluster_proto_gen=%u but this kernel speaks %u -- refusing mount (stop every node, then run this release's chk_mxfs -U once; never a previous release's chk_mxfs)",
+						  mp->m_mxfs_cluster_proto_gen,
+						  (unsigned)MXFS_PROTO_GEN);
+				else
+					xfs_alert(mp,
 	"mxfs: C7 gate: filesystem cluster_proto_gen=%u but this kernel speaks %u -- refusing mount (upgrade the mismatched side)",
-					  mp->m_mxfs_cluster_proto_gen,
-					  (unsigned)MXFS_PROTO_GEN);
+						  mp->m_mxfs_cluster_proto_gen,
+						  (unsigned)MXFS_PROTO_GEN);
 				error = -EPROTONOSUPPORT;
 				goto out_filestream_unmount;
 			}
@@ -5513,13 +6650,21 @@ xfs_fs_fill_super(
 		}
 		mp->m_mxfs_clustered = true;
 		int refuse_rc = 0;
+		extern uint64_t mxfs_sb_summary_key(struct xfs_mount *mp);
 		struct mxfs_v5_dlm_opts dlm_opts = {
+			/* dl_takeover_hot_first: from the superblock read above */
+			.hot_summary_ino = mxfs_sb_summary_key(mp),
+			.hot_root_ino = mp->m_sb.sb_rootino,
+			.hot_agcount = mp->m_sb.sb_agcount,
 			.authority = mp->m_mxfs_auth,
 			.transport = mp->m_mxfs_transport == MXFS_MOUNT_TRANSPORT_TCP ?
 				     MXFS_V5_TRANSPORT_TCP : MXFS_V5_TRANSPORT_CAW,
 			.transport_explicit = mp->m_mxfs_transport != MXFS_MOUNT_TRANSPORT_MODULE,
 			.fence_method = mp->m_mxfs_fence,
 			.disklock_offset = mp->m_mxfs_disklock_offset,
+			/* bt_sector_offset is in 512-byte units */
+			.sb_offset = (uint64_t)mp->m_ddev_targp->bt_sector_offset << 9,
+			.sb_sectsize = mp->m_sb.sb_sectsize,
 			.journal_offset = mp->m_mxfs_journal_offset,
 			.rman_offset = mp->m_mxfs_rman_offset,
 			.rman_size = mp->m_mxfs_rman_size,
@@ -5535,6 +6680,7 @@ xfs_fs_fill_super(
 			 * are translated by its device handle; the sizes are in
 			 * 512-byte units, as the DLM addresses them */
 			.lbs = mp->m_mxfs_lbs,
+			.probe_bound = mp->m_mxfs_probe_bound,
 			.journal_size = mp->m_mxfs_journal_size,
 			.disklock_size = mp->m_mxfs_disklock_size,
 			.max_nodes = mp->m_mxfs_max_nodes,
@@ -5588,6 +6734,18 @@ xfs_fs_fill_super(
 		 */
 		char *why = kmalloc(MXFS_MOUNT_REFUSAL_LEN, GFP_KERNEL);
 
+		/* TEST ONLY: dbg_preclaim_delay_ms holds this mount between its
+		 * superblock read and its heartbeat-slot claim (one shot), the
+		 * window an offline tool's mark-then-look must not lose */
+		if (unlikely(READ_ONCE(mxfs_dbg_preclaim_delay_ms) > 0)) {
+			int hold = READ_ONCE(mxfs_dbg_preclaim_delay_ms);
+
+			WRITE_ONCE(mxfs_dbg_preclaim_delay_ms, 0);
+			xfs_warn(mp,
+	"MXFS: P-DBG-PRECLAIM-DELAY ms=%d sb_inprogress=%u -- TEST: holding the mount between its superblock read and its slot claim",
+				 hold, mp->m_sb.sb_inprogress);
+			msleep(hold);
+		}
 		mxfs_pal_log_capture_begin(why, why ? MXFS_MOUNT_REFUSAL_LEN : 0);
 		mp->m_mxfs_dlm = mxfs_v5_dlm_init(&dlm_opts);
 		mxfs_pal_log_capture_end();
@@ -5618,6 +6776,20 @@ xfs_fs_fill_super(
 			mp->m_mxfs_node_slot =
 				mxfs_v5_dlm_get_node_slot(mp->m_mxfs_dlm);
 			/*
+			 * From here on every refusal unwinds through
+			 * out_filestream_unmount, which tears down the
+			 * deferred-reap state and the withdraw work: both must
+			 * exist before the first refusal below.
+			 */
+			if (READ_ONCE(mxfs_mount_reap_init_early)) {
+				mxfs_defer_reap_init(mp);
+				INIT_WORK(&mp->m_mxfs_withdraw_work,
+					  mxfs_dlm_withdraw_work_fn);
+				INIT_DELAYED_WORK(&mp->m_mxfs_fpr_deadline_work,
+						  mxfs_fpr_deadline_work_fn);
+				reap_ready = true;
+			}
+			/*
 			 * On a DRBD attachment (armed inside the DLM init just
 			 * returned), bound this mount's data and metadata
 			 * writes in flight before anything below writes:
@@ -5642,6 +6814,160 @@ xfs_fs_fill_super(
 					error = -ENOMEM;
 					goto out_filestream_unmount;
 				}
+			}
+			/*
+			 * An offline tool (resize_mxfs) marks the primary
+			 * superblock sb_inprogress and then looks for a claimed
+			 * heartbeat slot; this mount read the superblock above
+			 * BEFORE it claimed its slot.  A mount that read the
+			 * superblock before the tool's mark and claimed after the
+			 * tool's look would otherwise run beside the tool's
+			 * in-place edits.  So the superblock is read again now
+			 * that the slot is claimed, before this mount's first
+			 * write (the slice zeroing below): either the tool's look
+			 * saw this slot, or this read sees the tool's mark.  And a
+			 * whole offline run can fit between the first read and the
+			 * claim (the mark set and cleared again), so the mark is
+			 * not the only thing looked at: the superblock must be the
+			 * one this mount read, but for the fields live peers
+			 * rewrite (the lazy counters, sb_lsn, the CRC, the log
+			 * incompat features), and the envelope must carry the CRC
+			 * it carried.  Anything else changed is a retryable
+			 * refusal.  The reads are FUA where the target allows it,
+			 * plain reads of the platter otherwise.  Switch
+			 * resize_mark_recheck (0 = the control: no second look).
+			 */
+			/* TEST ONLY: dbg_prerecheck_delay_ms holds this mount
+			 * after its slot claim and before this recheck (one
+			 * shot): the window a mount that dies leaves an ACTIVE
+			 * slot no peer can recover while an offline mark is set
+			 * (D-MOUNT-DEAD-BETWEEN-CLAIM-AND-RECHECK-UNDER-A-
+			 * RESIZE-MARK-STRANDS-ITS-SLOT; the lap kills the node
+			 * inside it) */
+			if (unlikely(READ_ONCE(mxfs_dbg_prerecheck_delay_ms) > 0)) {
+				int hold = READ_ONCE(mxfs_dbg_prerecheck_delay_ms);
+
+				WRITE_ONCE(mxfs_dbg_prerecheck_delay_ms, 0);
+				xfs_warn(mp,
+	"MXFS: P-DBG-PRERECHECK-DELAY ms=%d slot=%d -- TEST: holding the mount between its slot claim and its superblock recheck",
+					 hold, mp->m_mxfs_node_slot);
+				msleep(hold);
+			}
+			if (READ_ONCE(mxfs_resize_mark_recheck)) {
+				static const struct { size_t off, len; } live[] = {
+					{ offsetof(struct xfs_dsb, sb_icount), 8 },
+					{ offsetof(struct xfs_dsb, sb_ifree), 8 },
+					{ offsetof(struct xfs_dsb, sb_fdblocks), 8 },
+					{ offsetof(struct xfs_dsb, sb_frextents), 8 },
+					{ offsetof(struct xfs_dsb, sb_crc), 4 },
+					{ offsetof(struct xfs_dsb, sb_features_log_incompat), 4 },
+					{ offsetof(struct xfs_dsb, sb_lsn), 8 },
+				};
+				uint32_t	sl = mp->m_sb.sb_sectsize;
+				uint8_t		*sbuf = kmalloc(sl, GFP_KERNEL);
+				uint8_t		*sold = kmalloc(sl, GFP_KERNEL);
+				int		rrc, i, diff = -1, coh;
+				s64		plain0, fua0;
+				const char	*what = NULL;
+				char		who[128] = "", whatbuf[160];
+
+				if (!sbuf || !sold || !mp->m_sb_bp ||
+				    BBTOB(mp->m_sb_bp->b_length) < sl) {
+					kfree(sbuf);
+					kfree(sold);
+					error = -ENOMEM;
+					goto out_filestream_unmount;
+				}
+				/* the look's reads carry FUA whatever fua_disable
+				 * declares (recheck_read_coherent; 0 = the control,
+				 * the declared read as before), plain only where
+				 * the target refuses the bit -- logged below */
+				coh = READ_ONCE(mxfs_recheck_read_coherent);
+				plain0 = atomic64_read(&mxfs_coherent_read_plain);
+				fua0 = atomic64_read(&mxfs_coherent_read_fua);
+				rrc = (coh ? mxfs_pal_scsi_read_coherent_bdev :
+					     mxfs_pal_scsi_read_fua_bdev)(
+					mp->m_ddev_targp->bt_bdev,
+					mp->m_ddev_targp->bt_sector_offset, sbuf, sl);
+				if (rrc || get_unaligned_be32(sbuf) != MXFS_SB_MAGIC) {
+					xfs_alert(mp,
+	"MXFS: P-MOUNT-SB-RECHECK-UNREAD rc=%d -- the primary superblock could not be read again after the slot claim; refusing mount",
+						  rrc);
+					kfree(sbuf);
+					kfree(sold);
+					error = rrc ? rrc : -EIO;
+					goto out_filestream_unmount;
+				}
+				if (sbuf[offsetof(struct xfs_dsb, sb_inprogress)]) {
+					/* the run that marked it, from its owner
+					 * record, not always resize_mxfs */
+					mxfs_offrun_owner_text(sbuf, who, sizeof(who));
+					snprintf(whatbuf, sizeof(whatbuf),
+						 "%s marked the volume", who);
+					what = whatbuf;
+					diff = offsetof(struct xfs_dsb, sb_inprogress);
+				} else {
+					memcpy(sold, mp->m_sb_bp->b_addr, sl);
+					for (i = 0; i < ARRAY_SIZE(live); i++) {
+						memset(sbuf + live[i].off, 0, live[i].len);
+						memset(sold + live[i].off, 0, live[i].len);
+					}
+					for (i = 0; i < sl; i++)
+						if (sbuf[i] != sold[i]) {
+							diff = i;
+							what = "the superblock changed (an offline tool ran)";
+							break;
+						}
+				}
+				if (!what && env_was_read) {
+					struct mxfs_ondisk_super *e =
+						kmalloc(MXFS_SUPER_SIZE, GFP_KERNEL);
+
+					if (!e || (coh ? mxfs_pal_scsi_read_coherent_bdev :
+							 mxfs_pal_scsi_read_fua_bdev)(
+						    mp->m_ddev_targp->bt_bdev, 0, e,
+						    MXFS_SUPER_SIZE))
+						what = "the envelope could not be read again";
+					else if (e->crc != env_crc_read)
+						what = "the envelope changed (an offline tool ran)";
+					kfree(e);
+				}
+				{
+					extern int mxfs_fua_disable;
+
+					s64 nf = atomic64_read(&mxfs_coherent_read_fua) - fua0;
+					s64 np = atomic64_read(&mxfs_coherent_read_plain) - plain0;
+
+					/* counts, not a guess: a concurrent mount's
+					 * forced reads would show as extra counts */
+					xfs_notice(mp,
+	"MXFS: P-MOUNT-SB-RECHECK-READ read=%s fua_disable=%d fua_reads=%lld plain_reads=%lld -- the post-claim look's reads",
+						   !coh ? (mxfs_fua_disable ? "plain(declared)" : "fua(declared)") :
+						   np == 0 && nf > 0 ? "fua" :
+						   nf == 0 ? "plain" : "mixed",
+						   mxfs_fua_disable, (long long)nf, (long long)np);
+				}
+				if (what) {
+					xfs_alert(mp,
+	"MXFS: P-MOUNT-OFFLINE-TOOL-MARK slot=%d sb_inprogress=%u first_diff=%d -- %s after this mount read it, before its slot claim; refusing mount (retry once no offline tool runs)",
+						  mp->m_mxfs_node_slot,
+						  sbuf[offsetof(struct xfs_dsb, sb_inprogress)],
+						  diff, what);
+					errorfc(fc, "Offline file system operation in progress or just finished (%s); retry the mount",
+						who[0] ? who : "an offline tool");
+					kfree(sbuf);
+					kfree(sold);
+					error = -EBUSY;
+					goto out_filestream_unmount;
+				}
+				kfree(sbuf);
+				kfree(sold);
+				/* the recheck passed: no offline run holds the
+				 * volume.  A resize run's short-lived PR key an
+				 * interruption left is retired now, under this
+				 * node's own reservation (dlm/scsipr.h
+				 * MXFS_TOOL_KEY_PREFIX) */
+				(void)mxfs_v5_dlm_retire_tool_keys(mp->m_mxfs_dlm, "mount");
 			}
 			/*
 			 * 0.88.0 (D-SLICE-CLAIM-TIME-INIT-UNTRUSTED-ZERO-531):
@@ -5718,6 +7044,14 @@ xfs_fs_fill_super(
 				lrc = mxfs_v5_dlm_slice_lifecycle_claim(
 						mp->m_mxfs_dlm, slice, poff, plen,
 						&before, &after, &zms);
+				if (!lrc && unlikely(mxfs_dbg_slife_refuse)) {
+					mxfs_dbg_slife_refuse = 0;	/* one shot */
+					xfs_alert(mp,
+	"MXFS: P-DBG-SLIFE-REFUSE-INJECTED slot=%d slice=%u reap_ready=%d -- TEST: the slice lifecycle claim succeeded and is reported as RESERVATION CONFLICT, so this mount takes the unwind a fenced node's claim takes",
+						  mp->m_mxfs_node_slot, slice,
+						  reap_ready ? 1 : 0);
+					lrc = -EBADE;
+				}
 				if (lrc == -ENODEV) {
 					xfs_warn(mp,
 	"MXFS: P-SLIFE-LEGACY slot=%d slice=%u -- this volume carries no slice lifecycle region (formatted before 0.88.0): the slice payload is trusted as mkfs left it, unverified; re-mkfs to get the claim-time zero",
@@ -5771,12 +7105,19 @@ xfs_fs_fill_super(
 				mxfs_v5_dlm_bootstrap_adopted(mp->m_mxfs_dlm);
 			/* ( a864): armed by xfs_do_force_shutdown
 			 * to withdraw this node from the cluster DLM (fence
-			 * acquires + stop heartbeat).  INIT here, immediately
-			 * after the ctx exists, so any shutdown from this
-			 * point on can queue it. */
-			mxfs_defer_reap_init(mp);
-			INIT_WORK(&mp->m_mxfs_withdraw_work,
-				  mxfs_dlm_withdraw_work_fn);
+			 * acquires + stop heartbeat).  Meant to be initialized
+			 * immediately after the ctx exists, so any shutdown
+			 * from that point on can queue it; with
+			 * mount_reap_init_early it is (above), and this is the
+			 * old place, after the slice-lifecycle refusals. */
+			if (!reap_ready) {
+				mxfs_defer_reap_init(mp);
+				INIT_WORK(&mp->m_mxfs_withdraw_work,
+					  mxfs_dlm_withdraw_work_fn);
+				INIT_DELAYED_WORK(&mp->m_mxfs_fpr_deadline_work,
+						  mxfs_fpr_deadline_work_fn);
+				reap_ready = true;
+			}
 			/* the SELECTED transport is known only now;
 			 * refuse an unqualified (non-CAW) domain before
 			 * xfs_mountfs runs any recovery.  out_filestream_unmount
@@ -5859,11 +7200,14 @@ xfs_fs_fill_super(
 	if (mp->m_mxfs_dlm) {
 		void *v5dlm = mp->m_mxfs_dlm;
 
+		mxfs_cplock_unmount(mp);
 		mp->m_mxfs_dlm = NULL;	/* no-op any queued withdraw */
 		synchronize_rcu();	/* and wait out a sysfs reader of it */
 		cancel_work_sync(&mp->m_mxfs_withdraw_work);
+		cancel_delayed_work_sync(&mp->m_mxfs_fpr_deadline_work);
 		mxfs_defer_reap_destroy(mp);
 		mxfs_v5_dlm_shutdown(v5dlm);
+		mxfs_cplock_free(mp);
 	}
 	xfs_filestream_unmount(mp);
  out_free_rtsb:
@@ -5887,18 +7231,31 @@ xfs_fs_fill_super(
 		 * /455 (D3): the unwind's release point, AFTER the sb
 		 * buffers, workqueues and the raw device flush above — the
 		 * gate rejected anything they submitted after the freeze and
-		 * the assertion sees it.  Same predicate as put_super minus
-		 * the late PR phase (this path unregistered inside shutdown).
-		 * The departure mutex is taken here, after the workqueues
-		 * are gone (ruling item 7).
+		 * the assertion sees it.  Same predicate as put_super.  With
+		 * mount_unwind_late_pr the late PR phase follows it, as in
+		 * put_super; without it the key was unregistered inside the
+		 * shutdown.  The departure mutex is taken here, after the
+		 * workqueues are gone (ruling item 7).
 		 */
-		bool q;
+		bool q, released;
 
 		mxfs_v5_dlm_departure_lock();			/* */
 		q = mxfs_departure_quiesced(mp, "mount-unwind") && late_drained;
-		mxfs_v5_dlm_slot_release_commit(&dl_late,
+		released = mxfs_v5_dlm_slot_release_commit(&dl_late,
 					!xfs_is_shutdown(mp) &&
-					late_flush_rc == 0 && q);
+					late_flush_rc == 0 && q &&
+					!unwind_pr_quarantined);
+		if (unwind_late_pr) {
+			/* "released" must mean durably released before the
+			 * key that fences this incarnation is retired: flush
+			 * behind the release CAS, as put_super does */
+			if (released && blkdev_issue_flush(mp->m_ddev_targp->bt_bdev)) {
+				xfs_alert(mp,
+"MXFS: P277-RELEASE-FLUSH-FAILED after slot release (mount unwind) -- the release may or may not be durable; PR key retained as the fence target");
+				released = false;
+			}
+			mxfs_unwind_late_pr(mp, unwind_pr_key, released, &dl_late);
+		}
 		mxfs_v5_dlm_slot_release_finish(&dl_late);	/* */
 		mxfs_v5_dlm_departure_unlock();
 	}
@@ -5911,9 +7268,11 @@ xfs_fs_fill_super(
 		/* the log worker runs from xfs_mountfs on; stop it before the
 		 * context it acquires through is freed, as put_super does */
 		cancel_delayed_work_sync(&mp->m_log->l_work);
+		mxfs_cplock_unmount(mp);
 		mp->m_mxfs_dlm = NULL;	/* no-op any queued withdraw */
 		synchronize_rcu();	/* and wait out a sysfs reader of it */
 		cancel_work_sync(&mp->m_mxfs_withdraw_work);
+		cancel_delayed_work_sync(&mp->m_mxfs_fpr_deadline_work);
 		mxfs_defer_reap_destroy(mp);
 		/*
 		 * (dirty-slice Arm C): same ordering hazard as
@@ -5926,8 +7285,27 @@ xfs_fs_fill_super(
 		 * reservation the release write can bounce — that fails
 		 * CLOSED (slot stays ACTIVE, peers fence and recover),
 		 * which is the required disposition for a failed mount.
+		 *
+		 * mount_unwind_late_pr: that unregister came before
+		 * xfs_unmountfs below, so it bounced the unwind's own log
+		 * writes first, not only the release (lapq_tdw2 laps 4/6).
+		 * The key is detached here instead, as put_super detaches
+		 * it, and retired after the slot release commit.
 		 */
+		unwind_late_pr = READ_ONCE(mxfs_mount_unwind_late_pr) != 0;
+		if (unwind_late_pr) {
+			unwind_pr_key = mxfs_v5_dlm_detach_pr_key(v5dlm,
+							&unwind_pr_quarantined);
+			if (unwind_pr_quarantined)
+				xfs_alert(mp,
+"MXFS: P304-DEPARTURE-QUARANTINED -- a PR probe/settle thread is parked in a SCSI command; the failed mount's departure is treated as DIRTY (slot retained, PR key 0x%llx retained as fence target)",
+					  (unsigned long long)unwind_pr_key);
+		} else {
+			xfs_alert(mp,
+"MXFS: P-UNWIND-LATE-PR switch=0 -- the failed mount's PR key is unregistered inside the lock manager's shutdown, before xfs_unmountfs (the control)");
+		}
 		mxfs_v5_dlm_shutdown_defer_release(v5dlm, &dl_late);
+		mxfs_cplock_free(mp);
 		/* v0.5.0: work INIT'd by mxfs_dlm_cache_init (ran before
 		 * this label is reachable); drain while m_log is valid. */
 		cancel_work_sync(&mp->m_mxfs_foreign_replay_work);
@@ -5972,11 +7350,74 @@ xfs_fs_fill_super(
 	goto out_free_rtsb;
 }
 
+/*
+ * A mount of a device whose superblock is already set up on this node is not
+ * a mount of its own: get_tree_bdev hands it that superblock's root, with no
+ * fill_super and no check but the read-only flag, and the options it was
+ * given are not applied.  The superblock lives, with its exclusive claim on
+ * the device and a module reference, while any mount of it does: a bind
+ * mount of one of its directories, or its mount in another mount namespace (a
+ * Proxmox container's mount point), outlives an unmount of the mount point
+ * everyone can see.  When that superblock has shut down (withdrawn, fenced,
+ * forced down), a mount of the device at the vacated mount point returns 0 on
+ * the dead filesystem, every access through it fails, and a rejoin that
+ * mounted it reports a new incarnation that is the old one
+ * (D-A-WITHDRAWN-MOUNT-LEAVES-ITS-DEVICE-HELD-AFTER-THE-UNMOUNT-REPORTS-
+ * SUCCESS; lapq_shd1, both holder shapes).  A second mount on the mount point
+ * the shut-down superblock still tops cannot happen either way: do_add_mount
+ * refuses the same superblock on the same mount point (lapq_ssb1).
+ *
+ * P-MOUNT-REUSE reports every mount handed an existing superblock, with its
+ * shutdown state.  mount_refuse_shutdown_sb=1, the default, refuses such a
+ * mount (EBUSY, with the reason in the mount's own error log) when the
+ * superblock it would be handed has shut down, so whoever mounts the device
+ * learns that every mount of the old instance has to go first: lapq_shd1's
+ * fix laps, a bind holder and another namespace's, were refused EBUSY where
+ * the controls returned 0 on the dead filesystem, and each rejoin passed once
+ * the holder was gone.  0 hands it over, as before: the same-build control.
+ */
+static int mxfs_mount_refuse_shutdown_sb = 1;
+module_param_named(mount_refuse_shutdown_sb, mxfs_mount_refuse_shutdown_sb, int, 0644);
+MODULE_PARM_DESC(mount_refuse_shutdown_sb,
+	"1 (default): refuse (EBUSY) a mount that would be handed this device's existing superblock when that superblock has shut down, instead of returning the dead filesystem; 0: hand it over, as before");
+
 static int
 xfs_fs_get_tree(
 	struct fs_context	*fc)
 {
-	return get_tree_bdev(fc, xfs_fs_fill_super);
+	struct super_block	*sb;
+	struct dentry		*root;
+	bool			shut;
+	bool			refuse;
+	int			error;
+
+	error = get_tree_bdev(fc, xfs_fs_fill_super);
+	/*
+	 * A new superblock took this context's xfs_mount (sget_fc clears
+	 * fc->s_fs_info when it sets one up); a superblock that was already
+	 * set up was handed over with s_umount held and an active reference
+	 * taken, and the context still holds its unused xfs_mount.
+	 */
+	if (error || !fc->s_fs_info)
+		return error;
+	sb = fc->root->d_sb;
+	shut = xfs_is_shutdown(XFS_M(sb));
+	refuse = shut && READ_ONCE(mxfs_mount_refuse_shutdown_sb);
+	xfs_warn(XFS_M(sb),
+"P-MOUNT-REUSE source=%s shutdown=%d refused=%d -- this mount found the device's superblock already set up on this node and %s",
+		 fc->source ? fc->source : "?", shut ? 1 : 0, refuse ? 1 : 0,
+		 refuse ? "is refused: that superblock has shut down, and every mount of it has to be unmounted before the device can be mounted again" :
+		 shut ? "is handed it: the mount succeeds on a filesystem that has shut down (mount_refuse_shutdown_sb=0)" :
+		 "is handed it, as a second mount of the same filesystem; its own options are not applied");
+	if (!refuse)
+		return 0;
+	root = fc->root;
+	fc->root = NULL;
+	dput(root);
+	deactivate_locked_super(sb);
+	errorfc(fc, "%s is still mounted on this node by a filesystem that has shut down; unmount every mount of it, then mount it again",
+		fc->source ? fc->source : "the device");
+	return -EBUSY;
 }
 
 static int
@@ -6236,6 +7677,94 @@ static const struct fs_context_operations xfs_context_ops = {
 };
 
 /*
+ * The fenced-mount notice.
+ *
+ * When the cluster fences a node that is still alive (a peer declared it dead
+ * while it was stopped: a guest CPU stall, a hypervisor suspend, every storage
+ * path gone for longer than the death window), its mount shuts down for good:
+ * the survivors have replayed its journal and carried on, so nothing this
+ * incarnation holds in memory may reach the disk, and no operation on it can
+ * succeed again.  The node itself may still rejoin, under a new identity,
+ * exactly as it would after a reboot, by unmounting the dead filesystem and
+ * mounting it again.  Without a notice that took an operator: a fenced
+ * fstab-mounted node stayed broken unattended (GitHub issue #4: a 30 s
+ * hypervisor suspend left every write failing EIO until a manual umount and
+ * mount, which was admitted at once on a fresh identity).
+ *
+ * So the first fenced shutdown of a mount sends one change uevent on its
+ * kobject, /sys/fs/mxfs/<dev> (SUBSYSTEM=mxfs), carrying MXFS_EVENT=fenced,
+ * MXFS_DEV=<dev> and MXFS_UUID=<filesystem uuid>.  packaging/61-mxfs-rejoin.rules
+ * starts mxfs-rejoin@<dev>.service on it, and tools/mxfs_rejoin.sh unmounts
+ * the filesystem as soon as nothing holds it and mounts it again.  The policy
+ * (whether to rejoin, how often) lives there; this only reports the fact.
+ *
+ * xfs_do_force_shutdown must not sleep and kobject_uevent_env does, so the
+ * notice is queued.  fenced_rejoin_uevent=0 sends none (the mount then stays
+ * as the shutdown left it, as before): the control for the fix's A/B.
+ */
+static int mxfs_fenced_rejoin_uevent = 1;
+module_param_named(fenced_rejoin_uevent, mxfs_fenced_rejoin_uevent, int, 0644);
+MODULE_PARM_DESC(fenced_rejoin_uevent,
+	"1 (default): when the cluster fences this node off a mounted filesystem, send a change uevent on /sys/fs/mxfs/<dev> (MXFS_EVENT=fenced) so mxfs-rejoin@<dev>.service can mount it again as a new incarnation once nothing holds it; 0: send nothing (the fenced mount stays shut down until an operator unmounts it)");
+
+void
+mxfs_fenced_uevent_work_fn(
+	struct work_struct	*work)
+{
+	struct xfs_mount	*mp = container_of(work, struct xfs_mount,
+						   m_mxfs_fenced_uevent_work);
+	char			event[] = "MXFS_EVENT=fenced";
+	char			dev[48];
+	char			uuid[64];
+	char			*envp[] = { event, dev, uuid, NULL };
+	int			error;
+
+	snprintf(dev, sizeof(dev), "MXFS_DEV=%s", mp->m_super->s_id);
+	snprintf(uuid, sizeof(uuid), "MXFS_UUID=%pU", &mp->m_sb.sb_uuid);
+	error = kobject_uevent_env(&mp->m_kobj.kobject, KOBJ_CHANGE, envp);
+	xfs_warn(mp,
+"P-FENCED-UEVENT rc=%d shutdown=%d -- told userspace the cluster fenced this mount (MXFS_EVENT=fenced on /sys/fs/mxfs/%s): mxfs-rejoin@%s.service mounts it again as a new incarnation once nothing holds it",
+		 error, xfs_is_shutdown(mp), mp->m_super->s_id,
+		 mp->m_super->s_id);
+}
+
+/* any context: called from xfs_do_force_shutdown, which must not sleep */
+void
+mxfs_fenced_uevent_queue(
+	struct xfs_mount	*mp)
+{
+	if (!READ_ONCE(mxfs_fenced_rejoin_uevent)) {
+		if (!test_and_set_bit(XFS_OPSTATE_MXFS_FENCED_UEVENT,
+				      &mp->m_opstate))
+			xfs_warn(mp,
+"P-FENCED-UEVENT-OFF -- fenced_rejoin_uevent=0: userspace is not told this mount was fenced; it stays shut down until an operator unmounts it");
+		return;
+	}
+	/* a mount whose kobject is not (or no longer) in sysfs has nobody to
+	 * tell: it is still in fill_super, whose failure unwinds it, or it is
+	 * already unmounting */
+	if (!mp->m_kobj.kobject.state_in_sysfs)
+		return;
+	if (test_and_set_bit(XFS_OPSTATE_MXFS_FENCED_UEVENT, &mp->m_opstate))
+		return;
+	schedule_work(&mp->m_mxfs_fenced_uevent_work);
+}
+
+/*
+ * xfs_mount_sysfs_del, before the kobject goes: the bit makes every later
+ * mxfs_fenced_uevent_queue a no-op (test_and_set_bit is a full barrier, so a
+ * racing queue either set it first and its work is waited out here, or sees it
+ * set and queues nothing), then the work in flight is waited out.
+ */
+void
+mxfs_fenced_uevent_cancel(
+	struct xfs_mount	*mp)
+{
+	set_bit(XFS_OPSTATE_MXFS_FENCED_UEVENT, &mp->m_opstate);
+	cancel_work_sync(&mp->m_mxfs_fenced_uevent_work);
+}
+
+/*
  * WARNING: do not initialise any parameters in this function that depend on
  * mount option parsing having already been performed as this can be called from
  * fsopen() before any parameters have been set.
@@ -6264,8 +7793,14 @@ xfs_init_fs_context(
 		xa_init(&mp->m_groups[i].xa);
 	mutex_init(&mp->m_growlock);
 	mutex_init(&mp->m_metafile_resv_lock);
+	/* predecessor releases drained in a loop (unlprev_rele_iter): every
+	 * mount, so a free on any of them finds the drain list ready */
+	spin_lock_init(&mp->m_mxfs_unlprev_lock);
+	INIT_LIST_HEAD(&mp->m_mxfs_unlprev_drains);
 	INIT_WORK(&mp->m_flush_inodes_work, xfs_flush_inodes_worker);
 	INIT_DELAYED_WORK(&mp->m_reclaim_work, xfs_reclaim_worker);
+	/* here, at allocation, so every teardown path may cancel it */
+	INIT_WORK(&mp->m_mxfs_fenced_uevent_work, mxfs_fenced_uevent_work_fn);
 	mp->m_kobj.kobject.kset = xfs_kset;
 	/*
 	 * We don't create the finobt per-ag space reservation until after log
@@ -6452,6 +7987,10 @@ xfs_kill_sb(
 {
 	mxfs_close_dshrink_for_umount(XFS_M(sb));
 	mxfs_report_residual_inodes(XFS_M(sb));
+	/* nothing maps the mount any more: its fault records are all closed */
+	mxfs_fault_poll_sb_gone(sb);
+	/* a read stop's deferred last iputs, before the inodes are evicted */
+	mxfs_zap_iput_drain();
 	kill_block_super(sb);
 	xfs_mount_free(XFS_M(sb));
 }
@@ -6850,6 +8389,10 @@ xfs_destroy_workqueues(void)
  * The other caps are exposed for forward compatibility and parity with
  * the mxfs.1 module-param interface.)
  */
+module_param_named(dbg_auth_gate_gap_ms, mxfs_dbg_auth_gate_gap_ms, int, 0644);
+MODULE_PARM_DESC(dbg_auth_gate_gap_ms,
+	"TEST: hold the next direct write at the write gate until the lease's deadline has passed, then, if its first reading of the lease said SUSPENDED, between that reading and the gate's decision until the lease leaves SUSPENDED; each hold at most this many ms (one-shot, 0=off)");
+
 module_param_named(dbg_auth_tail_blind, mxfs_dbg_auth_tail_blind, int, 0644);
 MODULE_PARM_DESC(dbg_auth_tail_blind,
 	"DEBUG: admit a mutating submission on a clustered mount whose DLM is already detached WITHOUT consulting the authority lease -- the pre-fix gate, for measuring the before and the after on one build (0=off)");
@@ -6870,6 +8413,30 @@ module_param_named(dbg_admission_refuse, mxfs_dbg_admission_refuse, int, 0644);
 MODULE_PARM_DESC(dbg_admission_refuse,
 	"DEBUG: discard a successful mount admission commit so the mount takes the unwind that calls xfs_unmountfs with the DLM already detached (one-shot, 0=off)");
 
+module_param_named(mount_unwind_late_pr, mxfs_mount_unwind_late_pr, int, 0644);
+MODULE_PARM_DESC(mount_unwind_late_pr,
+	"A mount refused after xfs_mountfs keeps its PR registration across the unwind's xfs_unmountfs and retires it after the slot release, as an unmount does (1, default); 0 = unregistered inside the lock manager's shutdown, before the unwind's log writes, as before (test control: those writes are refused and the departure is dirty)");
+
+module_param_named(dbg_slife_refuse, mxfs_dbg_slife_refuse, int, 0644);
+MODULE_PARM_DESC(dbg_slife_refuse,
+	"DEBUG: report a successful slice-lifecycle claim as RESERVATION CONFLICT (-EBADE), so the mount takes the P-SLIFE-REFUSED unwind a fenced node's remount takes (one-shot, 0=off)");
+
+module_param_named(mount_reap_init_early, mxfs_mount_reap_init_early, int, 0644);
+module_param_named(resize_mark_recheck, mxfs_resize_mark_recheck, int, 0644);
+module_param_named(recheck_read_coherent, mxfs_recheck_read_coherent, int, 0644);
+MODULE_PARM_DESC(recheck_read_coherent,
+	"The post-claim recheck reads with FUA whatever fua_disable declares, plain only where the target refuses the bit (1 = default; 0 = the control, the declared read)");
+module_param_named(dbg_preclaim_delay_ms, mxfs_dbg_preclaim_delay_ms, int, 0644);
+MODULE_PARM_DESC(dbg_preclaim_delay_ms,
+	"TEST ONLY: one-shot hold of a mount between its superblock read and its heartbeat-slot claim, in ms");
+module_param_named(dbg_prerecheck_delay_ms, mxfs_dbg_prerecheck_delay_ms, int, 0644);
+MODULE_PARM_DESC(dbg_prerecheck_delay_ms,
+	"TEST ONLY: one-shot hold of a mount between its heartbeat-slot claim and its superblock recheck, in ms");
+MODULE_PARM_DESC(resize_mark_recheck,
+	"Read the primary superblock again after the heartbeat-slot claim and refuse a mount an offline tool (resize_mxfs) marked in between (1 = default; 0 = the control)");
+MODULE_PARM_DESC(mount_reap_init_early,
+	"Initialize the deferred-reap state and the withdraw work immediately after the mount's DLM context exists, before any refusal can unwind into their teardown (1, default), or where they were initialized before, after the slice-lifecycle refusals (0, the control: such a refusal walks a zeroed list and panics)");
+
 module_param_named(dbg_admission_delay_ms, mxfs_dbg_admission_delay_ms, int, 0644);
 MODULE_PARM_DESC(dbg_admission_delay_ms,
 	"DEBUG: hold the mount this long before its admission commit, so it is still inactive when the reap worker's mount-settle timer fires (one-shot, 0=off)");
@@ -6877,6 +8444,10 @@ MODULE_PARM_DESC(dbg_admission_delay_ms,
 module_param_named(dbg_mount_unwind_park_ms, mxfs_dbg_mount_unwind_park_ms, int, 0644);
 MODULE_PARM_DESC(dbg_mount_unwind_park_ms,
 	"DEBUG: park the mount unwind for this long after the DLM shutdown joins the heartbeat, so the authority lease expires before xfs_unmountfs writes anything (one-shot, 0=off)");
+
+module_param_named(dbg_post_seal_park_ms, mxfs_dbg_post_seal_park_ms, int, 0644);
+MODULE_PARM_DESC(dbg_post_seal_park_ms,
+	"DEBUG: park put_super for this long right after the SB summary seal, with the DLM still serving peers, so a peer's request for a lock this node still holds is served after the seal (one-shot, 0=off)");
 
 module_param_named(dbg_recov_inject_agino, mxfs_dbg_recov_inject_agino, int, 0644);
 MODULE_PARM_DESC(dbg_recov_inject_agino,
@@ -6970,7 +8541,7 @@ MODULE_PARM_DESC(block_cache_max,
 
 module_param_named(dead_timeout_ms, mxfs_dead_timeout_ms, uint, 0644);
 MODULE_PARM_DESC(dead_timeout_ms,
-	"Dead-node detection window in ms (0 = 12 s on SCSI, 62 s on DRBD or shared). Gates lock "
+	"Dead-node detection window in ms (0 = 12 s on SCSI or shared, 62 s on DRBD). Gates lock "
 	"purge + foreign log-slice replay after a peer dies.  This is the "
 	"DISKLOCK heartbeat threshold; the lease timeout is separate, fixed "
 	"at 600 s, and deliberately does not track it.");
@@ -7142,13 +8713,15 @@ init_xfs_fs(void)
 		       "dead-detection threshold.  Use dead_timeout_ms.  The "
 		       "lease timeout stays 600000 ms by design .\n",
 		       mxfs_lease_timeout_ms);
-	printk(KERN_INFO "mxfs: dead_timeout_ms=%u (0 = 12 s on SCSI, 62 s on DRBD or shared)\n",
+	printk(KERN_INFO "mxfs: dead_timeout_ms=%u (0 = 12 s on SCSI or shared, 62 s on DRBD)\n",
 	       mxfs_resolve_dead_timeout_ms());
-	/* (docs/whole-cluster-restart.md build item 1): read the host
-	 * and boot identities ONCE per module load; the P-HOSTID line is the
-	 * evidence a mount later cites when it replaces its own predecessor's
-	 * PR key.  Incomplete identity is not fatal here — it only keeps the
-	 * fail-closed refusal in force. */
+	/* (docs/whole-cluster-restart.md build item 1): the boot identity
+	 * is read ONCE per module load, the host identity at the first mount
+	 * (dlm/hostid.h says why not here: a module loaded from an initramfs
+	 * has no root filesystem to read it from).  The first mount's P-HOSTID
+	 * line is the evidence a mount later cites when it replaces its own
+	 * predecessor's PR key.  Incomplete identity is not fatal here — it
+	 * only keeps the fail-closed refusal in force. */
 	(void)mxfs_host_identity_init();
 	/* host-wide departure/re-registration lock (v5_mount.h). */
 	if (mxfs_v5_dlm_global_init())
@@ -7273,6 +8846,7 @@ init_xfs_fs(void)
  out_destroy_caches:
 	xfs_destroy_caches();
  out:
+	mxfs_host_identity_exit();
 	return error;
 }
 
@@ -7287,12 +8861,14 @@ exit_xfs_fs(void)
 	/* what the unmounts left behind, before anything here joins a thread */
 	mxfs_pal_thread_report_live("exit-begin");
 	mxfs_v5_dlm_global_exit();	/* after the last put_super */
+	mxfs_host_identity_exit();	/* likewise: the first mount's lock */
 	mxfs_join_sbref_exit();	/* a join freeze's deferred reference drops */
 	mxfs_depart_late_token_exit();	/* D4 injector's delayed work */
 	mxfs_lru_sweep_stop();	/* before teardown — the sweep touches sb inodes */
 	mxfs_net2_selftest_stop();
 	xfs_qm_exit();
 	unregister_filesystem(&xfs_fs_type);
+	mxfs_fault_poll_exit();	/* after every kill_sb */
 	mxfs_pal_sdev_cache_release();
 #ifdef DEBUG
 	xfs_sysfs_del(&xfs_dbg_kobj);

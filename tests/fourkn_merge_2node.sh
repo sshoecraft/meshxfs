@@ -32,7 +32,7 @@
 #
 # THE WINDOW.  Unwidened, the two nodes' writes of a block never overlapped:
 # 0 MISCOMPAREs in ~480 merged writes a lap, on the TCP lock network and on
-# COMPARE AND WRITE alike (tests/evidence/20261022T133714Z_fourkn_merge_2-net-mesh-direct,
+# COMPARE AND WRITE alike (/mxfs/evidence/20261022T133714Z_fourkn_merge_2-net-mesh-direct,
 # 20261022T134001Z_fourkn_merge_2-net-mesh-direct,
 # 20261022T134249Z_fourkn_merge_2-disk-caw-direct).  Holding each node's first
 # HOLD_N merged blocks HOLD_MS between the block's read and its swap
@@ -78,7 +78,7 @@
 # stops itself after the step in hand (WORKER_STOPPED) while the client still
 # waits.  Bounding the client alone left an overrun worker running on the
 # node, holding the mount, and every following lap aborted at its unmount
-# before insmod (tests/evidence/lanes/g2d_a14_merge2node_20261023T204131Z,
+# before insmod (/mxfs/evidence/lanes/g2d_a14_merge2node_20261023T204131Z,
 # laps 30-45 and 47-48).  The forced overlap: the two settling passes 30 s each (32
 # stats of a peer-held inode, ~4 ms each, and an ssh), the changes of fb and
 # fa 15 s each, the poll for the hold 10 s, node 1's unmount 60 s, during which
@@ -110,7 +110,15 @@ RIGARGS=$(mxfs_rig_modargs) || { echo "ABORT the rig's module arguments for $MXF
 FT=$(sed -n 's/.*force_transport=\([01]\).*/\1/p' <<<"$RIGARGS")
 [ -n "$FT" ] || { echo "ABORT no force_transport in the rig's module arguments [$RIGARGS]"; exit 2; }
 MODARGS="$RIGARGS log_repeat_limit=0 dyndbg=+p ${MXFS_EXTRA_MODARGS:-}"
-KOMD5=$(md5sum < "$HERE/mxfs.ko" | cut -d' ' -f1)
+# The module: MXFS_KO when a queue pinned one (its saved build under
+# /mxfs/evidence/modules, read at the same path on the nodes), else the tree's.
+# Deploying the tree's .ko unconditionally let a pinned A/B load whatever build
+# the tree held at that lap: lapq_vrq5's laps 4-5 ran the pinned 819DFA8F, laps
+# 6-9 the tree's 0641D6F4 after another lane rebuilt it, and lap 6 aborted when
+# the .ko changed between this md5 and the node's copy.
+KO=${MXFS_KO:-$HERE/mxfs.ko}
+[ -f "$KO" ] || { echo "ABORT MXFS_KO=$KO is not a file"; exit 2; }
+KOMD5=$(md5sum < "$KO" | cut -d' ' -f1)
 ROUNDS=${ROUNDS:-20}
 NF=${NF:-64}
 FORCE_MS=${FORCE_MS:-5000}
@@ -120,13 +128,14 @@ HOLD_PEER_MS=${HOLD_PEER_MS:-0}
 HOLD_EACH=$HOLD_MS; [ "$HOLD_PEER_MS" -gt 0 ] && HOLD_EACH=$HOLD_PEER_MS
 WBOUND=$(( 16 + (2 * HOLD_N * HOLD_EACH + 999) / 1000 ))
 NREPO=/src/$(basename "$HERE")
+NKO=${MXFS_KO:-$NREPO/mxfs.ko}
 MNT=/mnt/fourkn
 DIR=$MNT/merge
 P=/sys/module/mxfs/parameters
 CTRS="iwr_merge_blocks iwr_merge_miscompares iwr_merge_failed iwr_merge_empty iwr_merge_hold_landed"
-SV=$(modinfo -F srcversion "$HERE/mxfs.ko")
+SV=$(modinfo -F srcversion "$KO")
 MARK="FOURKN-MERGE-$(date -u +%Y%m%dT%H%M%SZ)"
-OUT=$HERE/tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_fourkn_merge_$(tr / - <<<"$MXFS_CONFIG")
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_fourkn_merge_$(tr / - <<<"$MXFS_CONFIG")
 mkdir -p "$OUT"
 exec > >(tee -a "$OUT/lap.log") 2>&1
 fails=0
@@ -135,9 +144,23 @@ step() { echo "$(date -u +%FT%TZ) $*"; }
 ck() { if [ "$2" = "$3" ]; then step "PASS $1 ($2)"; else step "FAIL $1 got=$2 want=$3"; fails=$((fails+1)); fi; }
 abort() { step "ABORT $*"; for n in $mounted; do on "$n" "timeout 55 umount $MNT" 60 >/dev/null; done; exit 2; }
 mounted=""
+# Each mount's own wall is taken on the node, immediately before and after the
+# mount command, and the node writes a mark into its kernel log at both ends
+# ($MARK-MOUNT-<which>-<node>-BEGIN / -END), so the kernel's own span of the
+# mount can be read beside it.  The gap between two of this script's 'OK mount'
+# lines is an upper bound on a mount, not the mount: it also holds the ssh
+# connect and teardown and the mkdir.  The client's wall of the same ssh call is
+# printed too, so that difference is accounted for by name (client_wall_ms -
+# mount_wall_ms).  <which> is 'first' for the mounts right after mkfs and
+# 'remount' for the one after chk_mxfs.
 mount_both() {
+    local which=$1 n r c0 cw w
     for n in "$N1" "$N2"; do
-        r=$(on "$n" "mkdir -p $MNT; timeout 110 mount -t mxfs $DEV $MNT; echo mount_rc=\$?" 120)
+        c0=$(date +%s%N)
+        r=$(on "$n" "mkdir -p $MNT; echo $MARK-MOUNT-$which-$n-BEGIN > /dev/kmsg; a=\$(date +%s%N); timeout 110 mount -t mxfs $DEV $MNT; rc=\$?; b=\$(date +%s%N); echo $MARK-MOUNT-$which-$n-END rc=\$rc > /dev/kmsg; echo mount_rc=\$rc mount_wall_ms=\$(( (b - a) / 1000000 ))" 120)
+        cw=$(( ($(date +%s%N) - c0) / 1000000 ))
+        w=$(sed -n 's/.*mount_wall_ms=\([0-9]*\).*/\1/p' <<<"$r" | tail -1)
+        step "INFO MOUNT-WALL which=$which node=$n mount_wall_ms=${w:-unread} client_wall_ms=$cw"
         case $r in *mount_rc=0*) step "OK mount $n"; mounted="$mounted $n" ;; *) abort "mount $n: $(echo "$r" | tr '\n' '|')" ;; esac
     done
 }
@@ -155,12 +178,14 @@ step "OK host preflight: $(tail -1 "$OUT/preflight.txt")"
 for n in "$N1" "$N2"; do
     on "$n" "echo $MARK > /dev/kmsg" 10 >/dev/null
     on "$n" "mountpoint -q /src || { mkdir -p /src; timeout 30 mount -t nfs 192.168.120.1:/src /src -o rw,vers=4.1,hard,timeo=600,retrans=2,tcp,rsize=1048576,wsize=1048576; }" 40 >/dev/null
-    r=$(on "$n" "grep -q ' $MNT ' /proc/mounts && timeout 55 umount $MNT; if lsmod | grep -q '^mxfs '; then rmmod mxfs; fi; for t in 1 2 3; do cp -f $NREPO/mxfs.ko /root/mxfs.ko.fourkn && [ \"\$(md5sum < /root/mxfs.ko.fourkn | cut -d' ' -f1)\" = $KOMD5 ] && break; echo 3 > /proc/sys/vm/drop_caches; sleep 1; done; md5sum < /root/mxfs.ko.fourkn | cut -d' ' -f1; insmod /root/mxfs.ko.fourkn $MODARGS; cat /sys/module/mxfs/srcversion; blockdev --getss $DEV; cat $P/force_transport $P/target_cache_protected $P/log_repeat_limit" 30 | tr '\n' ' ')
+    r=$(on "$n" "grep -q ' $MNT ' /proc/mounts && timeout 55 umount $MNT; if lsmod | grep -q '^mxfs '; then rmmod mxfs; fi; for t in 1 2 3; do cp -f $NKO /root/mxfs.ko.fourkn && [ \"\$(md5sum < /root/mxfs.ko.fourkn | cut -d' ' -f1)\" = $KOMD5 ] && break; echo 3 > /proc/sys/vm/drop_caches; sleep 1; done; md5sum < /root/mxfs.ko.fourkn | cut -d' ' -f1; insmod /root/mxfs.ko.fourkn $MODARGS; cat /sys/module/mxfs/srcversion; blockdev --getss $DEV; cat $P/force_transport $P/target_cache_protected $P/log_repeat_limit" 30 | tr '\n' ' ')
     case $r in "$KOMD5 $SV 4096 $FT 1 0 ") step "OK insmod $n md5/srcversion/logical/force_transport/target_cache_protected/log_repeat_limit: $r" ;; *) abort "insmod $n: [$r] (want md5 $KOMD5, srcversion $SV on a 4096-byte device, force_transport=$FT target_cache_protected=1 log_repeat_limit=0)" ;; esac
 done
-r=$(on "$N1" "$NREPO/tools/mkfs_mxfs -f $DEV 2>&1 | tail -2; echo mkfs_rc=\${PIPESTATUS[0]}" 300)
-case $r in *mkfs_rc=0*) step "OK mkfs on $N1" ;; *) abort "mkfs on $N1: $(echo "$r" | tr '\n' '|')" ;; esac
-mount_both
+# MXFS_MKFS_OPTS: extra mkfs_mxfs options, as tests/setup/prep_fs.sh passes them (e.g. -C, the clean-table
+# certificate); printed with the OK line so a lap says how its volume was made
+r=$(on "$N1" "$NREPO/tools/mkfs_mxfs -f ${MXFS_MKFS_OPTS:-} $DEV 2>&1 | tail -2; echo mkfs_rc=\${PIPESTATUS[0]}" 300)
+case $r in *mkfs_rc=0*) step "OK mkfs on $N1 opts=[${MXFS_MKFS_OPTS:-}]" ;; *) abort "mkfs on $N1: $(echo "$r" | tr '\n' '|')" ;; esac
+mount_both first
 for n in "$N1" "$N2"; do
     r=$(on "$n" "for c in $CTRS; do echo 0 > $P/\$c; done; echo $HOLD_MS > $P/dbg_iwr_merge_hold_ms; echo $HOLD_PEER_MS > $P/dbg_iwr_merge_hold_peer_ms; echo $HOLD_N > $P/dbg_iwr_merge_hold_n; cat $P/dbg_iwr_merge_hold_n $P/dbg_iwr_merge_hold_ms $P/dbg_iwr_merge_hold_peer_ms" 10 | tr '\n' ' ')
     [ "$r" = "$HOLD_N $HOLD_MS $HOLD_PEER_MS " ] || abort "$n did not arm the hold: [$r] (want $HOLD_N blocks, $HOLD_MS ms fixed, $HOLD_PEER_MS ms waiting for the peer)"
@@ -177,6 +202,48 @@ on "$N1" "mkdir -p $DIR && for i in \$(seq 1 $NF); do : > $DIR/f\$i; done && syn
 shared=$(awk '{b = int($2 / 8); p[b] = p[b] " " ($1 % 2)} END {n = 0; for (b in p) if (p[b] ~ / 0/ && p[b] ~ / 1/) n++; print n}' "$OUT/inodes.txt")
 step "INFO $NF files in $(awk '{print int($2 / 8)}' "$OUT/inodes.txt" | sort -u | wc -l) inode blocks, $shared of them holding both nodes' files"
 [ "$shared" -ge 1 ] || abort "no inode block holds files of both halves; the lap cannot make the nodes share a block"
+# The mode the files were made with: what a file reads after the lap when no
+# worker reached it.  A worker stopped by its bound in its first round leaves
+# most of its half untouched (lapq_mwl1: test30 stopped at round 1 pair 8 and 24
+# of its 32 files kept 644), and the mode check expected the last round's mode
+# of them, so a slow lap read as 24 lost setattrs.
+cmode=$(on "$N1" "stat -c %a $DIR/f1" 10 | grep -E '^[0-7]{3,4}$' | head -1)
+[ -n "$cmode" ] || abort "could not read the files' creation mode on $N1"
+step "INFO the files were made with mode $cmode"
+
+# Each node's own view of the LUN across the workload: reads and writes it
+# completed, their milliseconds, and the time the device had a request of this
+# node's in flight (io_ticks).  A worker's wall is made of its own I/O and of
+# waiting for the peer's, so the two nodes' busy time against the workload's
+# wall says whether the rounds waited on the device or on something else
+# (the '3 of 20 rounds' half of
+# D-FOURKN-MERGE-LAP-REMOUNT-HUNG-68S-AND-WORKERS-RAN-3-OF-20-ROUNDS-UNEXPLAINED).
+lunstat() { on "$1" "cat /sys/class/block/\$(basename \$(readlink -f $DEV))/stat" 10 | tr -s ' ' | sed 's/^ //'; }
+lundelta() {  # <stat before> <stat after>
+    awk -v a="$1" -v b="$2" 'BEGIN { n = split(a, x, " "); m = split(b, y, " ")
+        if (n < 11 || m < 11) { print "unread"; exit }
+        printf "reads=%d writes=%d read_ms=%d write_ms=%d io_ticks_ms=%d", y[1] - x[1], y[5] - x[5], y[4] - x[4], y[8] - x[8], y[10] - x[10] }'
+}
+# That file counts bio I/O only: the block layer leaves every SCSI passthrough
+# out of it (6.8 has no iostats_passthrough), and on a CAW volume the lock
+# traffic (COMPARE AND WRITE) and the FUA coherency reads are passthroughs.
+# The module counts those itself (passthru_stats: per kind, commands, summed
+# and largest wall in us, most in flight); the lap prints each kind's commands
+# and wall across the workload, and the largest wall and in-flight peak since
+# the module's load ('none' on a module without the parameter).
+ptstat() { on "$1" "cat $P/passthru_stats 2>/dev/null || echo none" 10 | tr -s ' ' | sed 's/^ //'; }
+ptdelta() {  # <stat before> <stat after>
+    awk -v a="$1" -v b="$2" 'BEGIN { if (a !~ /pt_caw_n=/ || b !~ /pt_caw_n=/) { print "none"; exit }
+        n = split(a, x, " "); for (i = 1; i <= n; i++) { split(x[i], kv, "="); A[kv[1]] = kv[2] }
+        m = split(b, y, " "); for (i = 1; i <= m; i++) { split(y[i], kv, "="); B[kv[1]] = kv[2] }
+        split("caw rd wr", k, " ")
+        for (j = 1; j <= 3; j++) { c = B["pt_" k[j] "_n"] - A["pt_" k[j] "_n"]; u = B["pt_" k[j] "_us"] - A["pt_" k[j] "_us"]
+            printf "%s%s_n=%d %s_ms=%d %s_mean_ms=%.1f", (j > 1 ? " " : ""), k[j], c, k[j], u / 1000, k[j], (c ? u / 1000 / c : 0) }
+        for (j = 1; j <= 3; j++) printf " %s_max_ms_since_load=%d %s_inflight_max_since_load=%d", k[j], B["pt_" k[j] "_max_us"] / 1000, k[j], B["pt_" k[j] "_inflight_max"]
+        print "" }'
+}
+ls1a=$(lunstat "$N1"); ls2a=$(lunstat "$N2")
+pt1a=$(ptstat "$N1"); pt2a=$(ptstat "$N2")
 
 # both halves at once, each with its own output and exit code
 t0=$(date +%s%N)
@@ -189,6 +256,12 @@ on "$N1" "$NODEBOUND$NREPO/tests/fourkn_merge_worker.sh $DIR 1 $ROUNDS $NF" "$WB
 on "$N2" "$NODEBOUND$NREPO/tests/fourkn_merge_worker.sh $DIR 0 $ROUNDS $NF" "$WBOUND" > "$OUT/w2.txt" & p2=$!
 wait $p1; rc1=$?; wait $p2; rc2=$?
 step "INFO workload wall $(( ($(date +%s%N) - t0) / 1000000 )) ms; $N1: rc=$rc1 $(grep -a WORKER "$OUT/w1.txt" | tail -1); $N2: rc=$rc2 $(grep -a WORKER "$OUT/w2.txt" | tail -1)"
+ls1b=$(lunstat "$N1"); ls2b=$(lunstat "$N2")
+pt1b=$(ptstat "$N1"); pt2b=$(ptstat "$N2")
+step "INFO $N1 LUN during the workload: $(lundelta "$ls1a" "$ls1b")"
+step "INFO $N2 LUN during the workload: $(lundelta "$ls2a" "$ls2b")"
+step "INFO $N1 passthrough during the workload: $(ptdelta "$pt1a" "$pt1b")"
+step "INFO $N2 passthrough during the workload: $(ptdelta "$pt2a" "$pt2b")"
 ck "$N1's half ran to its end with no error" "$(grep -c "^WORKER_DONE rounds=$ROUNDS errors=0 " "$OUT/w1.txt")" 1
 ck "$N2's half ran to its end with no error" "$(grep -c "^WORKER_DONE rounds=$ROUNDS errors=0 " "$OUT/w2.txt")" 1
 m1=6$((ROUNDS % 8))4; m2=6$((ROUNDS % 8))2
@@ -256,21 +329,23 @@ r=$(on "$N1" "$NREPO/tools/chk_mxfs $DEV > /tmp/fourkn_merge_chk.txt 2>&1; echo 
 echo "$r" > "$OUT/chk.txt"
 ck "chk_mxfs finds nothing on the volume both nodes wrote" "$(grep -c '^chk_rc=0$' "$OUT/chk.txt")" 1
 
-mount_both
+mount_both remount
 for n in "$N1" "$N2"; do
     on "$n" "echo 3 > /proc/sys/vm/drop_caches; for i in \$(seq 1 $NF); do echo \$i \$(stat -c %a $DIR/f\$i); done" 30 > "$OUT/modes_$n.txt"
     if [ "$FORCE_MS" -gt 0 ]; then
-        bad=$(awk -v a="$m1" -v b="$m2" -v fa="$fa" -v fb="$fb" -v sf="$OUT/modes_written.txt" \
-                  'BEGIN {while ((getline l < sf) > 0) {split(l, p, " "); set[p[1]] = p[2]}}
-                   {w = ($1 == fa) ? 605 : ($1 == fb) ? 606 : ($1 in set) ? set[$1] : ($1 % 2) ? a : b; if ($2 != w) n++} END {print n + 0}' \
+        # a file no worker set: its creation mode when the workers' MODE lines are
+        # read (a stopped worker never reached it), the last round's mode otherwise
+        bad=$(awk -v a="$m1" -v b="$m2" -v fa="$fa" -v fb="$fb" -v cm="$cmode" -v sf="$OUT/modes_written.txt" \
+                  'BEGIN {while ((getline l < sf) > 0) {split(l, p, " "); set[p[1]] = p[2]; ns++}}
+                   {w = ($1 == fa) ? 605 : ($1 == fb) ? 606 : ($1 in set) ? set[$1] : ns ? cm : ($1 % 2) ? a : b; if ($2 != w) n++} END {print n + 0}' \
                   "$OUT/modes_$n.txt")
-        ck "every file reads its own writer's last mode on $n (as each worker last set it, else $m1 odd, $m2 even; f$fa 605, f$fb 606)" "$(grep -cE '^[0-9]+ [0-9]+$' "$OUT/modes_$n.txt"):$bad" "$NF:0"
+        ck "every file reads its own writer's last mode on $n (as each worker last set it, else $([ -s "$OUT/modes_written.txt" ] && echo "its creation mode $cmode" || echo "$m1 odd, $m2 even"); f$fa 605, f$fb 606)" "$(grep -cE '^[0-9]+ [0-9]+$' "$OUT/modes_$n.txt"):$bad" "$NF:0"
     else
-        bad=$(awk -v a="$m1" -v b="$m2" -v sf="$OUT/modes_written.txt" \
-                  'BEGIN {while ((getline l < sf) > 0) {split(l, p, " "); set[p[1]] = p[2]}}
-                   {w = ($1 in set) ? set[$1] : ($1 % 2) ? a : b; if ($2 != w) n++} END {print n + 0}' \
+        bad=$(awk -v a="$m1" -v b="$m2" -v cm="$cmode" -v sf="$OUT/modes_written.txt" \
+                  'BEGIN {while ((getline l < sf) > 0) {split(l, p, " "); set[p[1]] = p[2]; ns++}}
+                   {w = ($1 in set) ? set[$1] : ns ? cm : ($1 % 2) ? a : b; if ($2 != w) n++} END {print n + 0}' \
                   "$OUT/modes_$n.txt")
-        ck "every file reads its own writer's last mode on $n (as each worker last set it, else $m1 odd, $m2 even)" "$(grep -cE '^[0-9]+ [0-9]+$' "$OUT/modes_$n.txt"):$bad" "$NF:0"
+        ck "every file reads its own writer's last mode on $n (as each worker last set it, else $([ -s "$OUT/modes_written.txt" ] && echo "its creation mode $cmode" || echo "$m1 odd, $m2 even"))" "$(grep -cE '^[0-9]+ [0-9]+$' "$OUT/modes_$n.txt"):$bad" "$NF:0"
     fi
 done
 umount_all

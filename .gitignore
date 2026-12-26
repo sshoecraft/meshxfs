@@ -25,18 +25,12 @@ tests/**/*.txt
 tests/**/*.log
 tests/**/*.log.*
 
-# ---- Rig evidence: kept on the rig host, never published. ----
-# tests/evidence/ is raw rig capture (dmesg, traces, disk images): 22 GB and
-# 107k files by 2026-09, past what a git host accepts in one push. Defect
-# records still cite paths under it; those files exist on the rig host only.
-# On the rig host it is a symlink to /src/mxfs-evidence, a bind mount of
-# /mxfs/evidence (the disk added for rig data, so captures stay off the root
-# filesystem the guests and LUN images share).  The link goes through /src,
-# which the host exports to the nodes with crossmnt, so it resolves to the
-# same directory on a node as on the host: a link straight to /mxfs/evidence
-# resolved to nothing on a node, and every row writing evidence from a node
-# failed.  No trailing slash: the pattern must match the link as well as a
-# directory.
+# ---- Rig evidence: not in the tree. ----
+# Raw rig capture (dmesg, traces, disk images) lives in /mxfs/evidence on the
+# rig host's data disk, which is exported over NFS on its own; every node
+# mounts it at the same path, so harnesses name /mxfs/evidence on both sides.
+# Nothing in the tree should write tests/evidence any more.  The pattern stays
+# so a stale script that recreates it can never get its captures committed.
 tests/evidence
 
 # ---- Rig run state written at the repo root by run.sh and the harnesses ----
@@ -91,6 +85,7 @@ tests/logs/
 
 # ---- Compiled test helpers (rebuilt from the .c beside them) ----
 /tests/caw/caw_align_probe
+/tests/caw/caw_tomb_fill
 /tests/net2/net2_harness
 /tests/suite/tools/fsx
 /tests/suite/tools/fsx.new
@@ -107,6 +102,11 @@ tests/logs/
 /tests/tauth/unowned_page_test
 /tests/tauth/view_format_test
 /tests/tauth/seal_barrier_test
+/tests/tauth/capacity_park_test
+/tests/tauth/local_page_full_test
+/tests/tauth/own_release_resync_test
+/tests/tauth/obj/
+/tests/tauth/*.d
 /tools/.built_for
 
 # ---- ccloop session transcripts: symlinks to full raw session JSONL under
@@ -134,7 +134,7 @@ __pycache__/
 
 # ---- Raw per-node kernel-log dumps (.klog == .dmesg): same class as above,
 # ---- 47 files / 555MB stood untracked on 2026-08-22. Harvested .txt proofs
-# ---- beside them stay tracked via the tests/evidence rules above.
+# ---- beside them stay tracked.
 *.klog
 
 # generated at build time from the target kernel's headers (Kbuild filechk)
@@ -146,3 +146,15 @@ __pycache__/
 .claude/worktrees/
 .claude/checkpoints/
 .claude/mailbox/
+
+# ccdirector's run state: worker logs and session transcripts of this host (same class as .ccloop/runs/)
+.ccdirector/
+
+# ---- Leftovers: patch(1) originals and rejects, kbuild's compiler-probe directories
+*.orig
+*.rej
+/.tmp_*/
+/tests/tauth/base_cache_test
+
+# the defect queue's writer lock (tools/defects.py)
+/data/.defects.json.lock

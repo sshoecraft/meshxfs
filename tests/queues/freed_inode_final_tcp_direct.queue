@@ -59,7 +59,7 @@
 # in place of the generation-0 release's.
 #
 # The run on build 311877C431E1BB444562804 (labels fwdp1..fwdp2, log
-# tests/evidence/lapq_fwd.log) was 6 of 6 PASS.  This run (labels fvd*, written
+# /mxfs/evidence/lapq_fwd.log) was 6 of 6 PASS.  This run (labels fvd*, written
 # before its first lap) is on build 37897D38118AD5E2FAAC4FC (main tree
 # ~/src/mxfs, 0.90.131): that source plus every change made since, each at its
 # module default.  Behaviour: H-3 of

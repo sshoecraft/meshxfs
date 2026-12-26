@@ -5,9 +5,9 @@
 #   per leg: prep ~130 s (300) + cc row 37 s startup + 90 s budget (160) + sweep
 cd /src/mxfs || exit 1
 LABEL=${1:-s436e}
-LOG=tests/evidence/sess436_chain5_cc_private_$LABEL.log
-EV=tests/evidence/sess436_chain5_cc_private_$LABEL
-GATE=tests/evidence/sess436_chain4_intents_laps_s436d.log
+LOG=/mxfs/evidence/sess436_chain5_cc_private_$LABEL.log
+EV=/mxfs/evidence/sess436_chain5_cc_private_$LABEL
+GATE=/mxfs/evidence/sess436_chain4_intents_laps_s436d.log
 mkdir -p "$EV"
 {
   echo "=== sess436 chain5 start $(date -u +%FT%TZ) sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') ==="

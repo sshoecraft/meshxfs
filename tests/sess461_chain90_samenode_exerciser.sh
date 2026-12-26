@@ -14,8 +14,8 @@
 # (harness header); 3 laps test1/test2 + pair test7/test19 ≈ 8 min.
 cd /src/mxfs || exit 1
 LABEL=${1:-s461b}
-GATE=${GATE:-tests/evidence/sess461_chain89_relmark_prekill_s461a.log}
-LOG=tests/evidence/sess461_chain90_samenode_$LABEL.log
+GATE=${GATE:-/mxfs/evidence/sess461_chain89_relmark_prekill_s461a.log}
+LOG=/mxfs/evidence/sess461_chain90_samenode_$LABEL.log
 while ! grep -q "^DONE" "$GATE" 2>/dev/null; do sleep 30; done
 {
   echo "=== sess461 chain90 START $(date -u +%FT%TZ) tree sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') VERSION=$(cat VERSION) p275=$(strings -a mxfs.ko | grep -c 'P275-SAMENODE') lab=$(modinfo mxfs.ko | grep -c mxfs_iclus_relmark_lab) ==="

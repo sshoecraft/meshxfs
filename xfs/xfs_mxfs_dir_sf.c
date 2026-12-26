@@ -31,7 +31,7 @@ int mxfs_sfm_dbg;	/* SF 3-way merge re-add/drop diag (slow path, no µs perturba
  * current EX tenure (declared at i_dlm_dir_sf_own in xfs_inode.h).
  *
  * THE DEFECT, measured on the two-node TCP board (cache_coherency
- * unlink_visibility, dir ino 2246, tests/evidence/run_cache_coherency_
+ * unlink_visibility, dir ino 2246, /mxfs/evidence/run_cache_coherency_
  * 20260912T161757Z): the deleter's fork was stale-gen for its whole removal
  * loop (its re-acquire after the peer's tenure skipped the rebuild because its
  * own inode was pinned), so every removal took the P174-STALEGEN-ADOPT

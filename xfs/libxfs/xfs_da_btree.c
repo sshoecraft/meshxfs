@@ -3297,7 +3297,7 @@ xfs_da_read_buf(
 	    whichfork == XFS_DATA_FORK && nmap == 1 &&
 	    dp->i_dlm_dir_gen == 0 && S_ISDIR(VFS_I(dp)->i_mode) &&
 	    dp->i_mount->m_mxfs_dlm &&
-	    !mxfs_v5_dlm_is_single_node(dp->i_mount->m_mxfs_dlm)) {
+	    !mxfs_v5_dlm_alone_skips(dp->i_mount->m_mxfs_dlm, MXFS_SS_DA_DIRGEN_ENGAGE)) {
 		/* RE-ENABLED (was A/B disabled): ENGAGE the dir-gen
 		 * coherency mechanism on the first multi-node DATA-fork dir read.
 		 * readdir/lookup use lock_flags=0 and bypass mxfs_dlm_ilock_begin,
@@ -3312,7 +3312,10 @@ xfs_da_read_buf(
 		 * own uncommitted work.  The cross_write_read EACCES regression
 		 * that motivated the A/B disable was addressed by
 		 * (node-affine alloc + atime-skip + getattr ILOCK reload). */
+		extern atomic_t mxfs_dir_gen_engage;
+
 		dp->i_dlm_dir_gen = 1;
+		atomic_inc(&mxfs_dir_gen_engage);
 	}
 
 	/*
@@ -3678,7 +3681,7 @@ xfs_da_read_buf(
 			if (cbp->b_addr &&
 			    !(cbp->b_flags & XBF_STALE) &&
 			    mp->m_mxfs_dlm &&
-			    !mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm) &&
+			    !mxfs_v5_dlm_alone_skips(mp->m_mxfs_dlm, MXFS_SS_DA_COLDREAD_SALVAGE) &&
 			    mxfs_dir_buf_is_undestaged(cbp) &&
 			    !mxfs_dir_data_buf_owner_mismatch(cbp, dp->i_ino)) {
 				cbp->b_flags |= XBF_DONE;

@@ -109,7 +109,7 @@
 #    of it (XFS's own message, and the module's withdrawal line), and is
 #    still the boot it was when the cluster formed
 #  - no guest kernel sent a fault to this host's panic channel
-#    (tests/evidence/netconsole.log) during the lap: a node that panics
+#    (/mxfs/evidence/netconsole.log) during the lap: a node that panics
 #    reboots, and the last lines of its followed journal are lost with it
 #  - every survivor's probe wrote again within WRITE_BUDGET_S of the last
 #    kill, and was still writing when the window ended
@@ -152,15 +152,22 @@
 #   configuration  e.g. 8/net/mesh/direct: its node count names the nodes
 #                  (test1..testN)
 #   victims  rig nodes to power-cut; node 1 is the probe host and may not be one
-# Env: MXFS_GROUP=<g> runs on that rig group's nodes and pool LUN beside other
+# Env: MXFS_POOL_NODES (a lap queue's '#@pool <N>', tests/lap_queue.sh) runs on
+#   the VMs the queue took from the pool and holds for its whole life, through
+#   run.sh --pool: their count must be the configuration's, the first is node 1
+#   (the probe host), and the device is read from node 1's live mount after the
+#   prep, as for a group.  The victims are named among those VMs, so a queue
+#   line names them by position, e.g. "$(cut -d, -f3,4 <<<"$MXFS_POOL_NODES")".
+#   Nothing is held here: the queue's own hold outlives the kills and restarts.
+#   MXFS_GROUP=<g> runs on that rig group's nodes and pool LUN beside other
 #   groups' runs: the group's node count must be the configuration's, its first
 #   node is node 1, the device is read from node 1's live mount after the prep
 #   (tests/lib/rig.sh mxfs_dev_resolve), and the group's VMs are held for the
 #   lap (tests/lib/runlock.sh vmhold_take), because the kills and the restarts
 #   happen after run.sh has returned and the pool's idle sweep would shut the
 #   nodes off.  run.sh locks each configuration for one group at a time, so
-#   pick a configuration no other group is running.
-# Evidence: tests/evidence/multi_victim/<UTC>_<N-class-method-attach>_<label>/ (summary.txt
+#   pick a configuration no other group is running.  Both set is refused.
+# Evidence: /mxfs/evidence/multi_victim/<UTC>_<N-class-method-attach>_<label>/ (summary.txt
 #   holds the verdict and one line per survivor; klog_<node>.txt.gz holds
 #   every node's kernel log from the moment the cluster formed, the victims'
 #   up to the power cut, and is what the log counts in the verdict are read
@@ -181,9 +188,19 @@ VCSV="${2:?usage: multi_victim_containment.sh <configuration> <victim>[,<victim>
 LABEL="${3:-mvc}"
 IFS=, read -r -a VICTIMS <<<"$VCSV"
 NV=${#VICTIMS[@]}
-# the nodes: test1..testN on the whole rig, or the group's own
+# the nodes: test1..testN on the whole rig, the queue's pool VMs, or the group's own
 GROUPARG=()
-if [ -n "${MXFS_GROUP:-}" ]; then
+if [ -n "${MXFS_GROUP:-}" ] && [ -n "${MXFS_POOL_NODES:-}" ]; then
+    echo "MXFS_GROUP=$MXFS_GROUP and MXFS_POOL_NODES=$MXFS_POOL_NODES: the pool chooses the nodes, so a group is not named" >&2
+    exit 2
+fi
+if [ -n "${MXFS_POOL_NODES:-}" ]; then
+    IFS=, read -r -a NODES <<<"$MXFS_POOL_NODES"
+    [ "${#NODES[@]}" = "$N" ] || { echo "the pool gave ${#NODES[@]} nodes ($MXFS_POOL_NODES); $CONFIG needs $N" >&2; exit 2; }
+    GROUPARG=(--pool)
+    export MXFS_NODE_LIST
+    MXFS_NODE_LIST=$MXFS_POOL_NODES
+elif [ -n "${MXFS_GROUP:-}" ]; then
     read -r -a NODES <<<"$(tools/mxfs_lab.sh group "$MXFS_GROUP" 2>/dev/null)"
     [ "${#NODES[@]}" = "$N" ] || { echo "group '$MXFS_GROUP' has ${#NODES[@]} nodes; $CONFIG needs $N" >&2; exit 2; }
     GROUPARG=(--group "$MXFS_GROUP")
@@ -219,7 +236,7 @@ WRITE_BUDGET_S="${WRITE_BUDGET_S:-$(( 120 + 60 * NV ))}"
 LOAD_S="${LOAD_S:-$(( WRITE_BUDGET_S + 60 ))}"
 MNT="${MXFS_MNT:-/mnt/shared}"
 DEV="${MXFS_DEV:-$(python3 tools/configuration.py get "$CONFIG" device)}"
-EV="$HERE/tests/evidence/multi_victim/$(date -u +%Y%m%dT%H%M%SZ)_${SLUG}_$LABEL"
+EV="/mxfs/evidence/multi_victim/$(date -u +%Y%m%dT%H%M%SZ)_${SLUG}_$LABEL"
 mkdir -p "$EV"
 S="$EV/summary.txt"
 FAULTS='BUG:|Oops|Kernel panic|general protection|kernel NULL pointer|soft lockup|hard LOCKUP|scheduling while atomic|rcu_preempt self-detected'
@@ -228,7 +245,7 @@ SHUT='Filesystem has been shut down|xfs_do_force_shutdown|P-WITHDRAW'
 # every survivor and what touches it is refused until an operator repairs it
 QUAR='P240-QUAR-IMPORT|P241-RECOV-TERMINAL|P-RBLK-TERMINAL'
 REFUSED='P240-RBLK-EIO-ABORT|P240-QUAR-NSOP-REFUSE'
-NETCON="$HERE/tests/evidence/netconsole.log"
+NETCON="/mxfs/evidence/netconsole.log"
 
 # refusals in a followed log, from epoch $2 on, as "judged stale": the lines
 # whose reason is a quarantine or a blocked recovery, and the namespace
@@ -282,8 +299,8 @@ MXFS_FORCE_PREP=1 ./run.sh "$CONFIG" "${GROUPARG[@]}" prep_cluster > "$EV/prep.l
 prc=$?
 grep -a -E 'PREP FAIL|PREP OK|converge|srcversion' "$EV/prep.log" | tail -n 4 | cut -c1-200 | tee -a "$S"
 [ $prc = 0 ] || { say "ABORT: prep_cluster rc=$prc (see $EV/prep.log); nothing measured"; exit 2; }
-if [ -n "${MXFS_GROUP:-}" ] && [ -z "${MXFS_DEV:-}" ]; then
-    # the pool LUN run.sh borrowed for the group, read from node 1's live mount
+if [ -n "${MXFS_GROUP:-}${MXFS_POOL_NODES:-}" ] && [ -z "${MXFS_DEV:-}" ]; then
+    # the pool LUN run.sh borrowed for the group or the pool's VMs, read from node 1's live mount
     export MXFS_CONFIG=$CONFIG
     OUT=$EV
     . tests/lib/rig.sh

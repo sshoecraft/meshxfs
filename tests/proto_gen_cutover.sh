@@ -66,7 +66,7 @@ A=${MXFS_NODE_LIST%%,*}
 B=${MXFS_NODE_LIST##*,}
 SSH=tools/mxfs_sshpass.sh
 MNT=/mnt/shared
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_protogen_${LABEL}
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_protogen_${LABEL}
 mkdir -p "$OUT"
 fails=0
 . "$(dirname "$0")/lib/rig.sh"

@@ -40,5 +40,5 @@ exposure. Both orderings must be fixed.
    write) to reproduce deterministically under dir_reuse_coherency 8/caw; then verify the fix.
 
 ## Harness note
-run.sh (sess465) now writes the failure artifact to tests/evidence/run_<name>_<RUN_ID>/ with
+run.sh (sess465) now writes the failure artifact to /mxfs/evidence/run_<name>_<RUN_ID>/ with
 gzipped kernlogs and prints THAT path (was: printed a deleted mktemp path, kept a raw copy in /tmp).

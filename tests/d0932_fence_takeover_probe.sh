@@ -73,7 +73,7 @@ JOIN_BOUND=${JOIN_BOUND:-300}
 # SOLO=1 leaves the prover's host DOWN and brings back only the victim, alone.
 #
 # ⚠ SOLO WAS EXPECTED TO REACH THE PLATTER FALLBACK AND IT DOES NOT.  Measured
-# s578h (evidence tests/evidence/20260911T130010Z_d0932_s578h): the setup works
+# s578h (evidence /mxfs/evidence/20260911T130010Z_d0932_s578h): the setup works
 # — a real intent is left standing by a real prover that then dies — and the
 # attempt IS taken over, but verdict=REVOKED=0 against verdict=UNKNOWN=56.  The
 # revocation came from the membership view, i.e. the route that was already
@@ -101,7 +101,7 @@ JOIN_BOUND=${JOIN_BOUND:-300}
 SOLO=${SOLO:-0}
 UPSET="$A $B"
 PARAM=/sys/module/mxfs/parameters/dl_fence_postintent_pause_ms
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0932_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0932_$LABEL
 mkdir -p "$OUT"
 fails=0
 ck()   { if [ "$2" = "$3" ]; then echo "  PASS $1 ($2)"; else echo "  FAIL $1 got=$2 want=$3"; fails=$((fails+1)); fi; }

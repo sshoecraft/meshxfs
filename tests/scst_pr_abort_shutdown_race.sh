@@ -113,17 +113,16 @@
 # the old session before iscsid logs in again and the gap is never reached.
 #
 # Usage: tests/scst_pr_abort_shutdown_race.sh <label> [window|stress|handoff|flap] [X=test1] [Y=test2] [DELAY_MS=4000] [ITERS=20]
-# Env:   SPR_OUT (evidence dir, default tests/evidence/<label>_spr), MXFS_SCST_TGT, FLAP_S (flap arm, 4)
+# Env:   SPR_OUT (evidence dir, default /mxfs/evidence/<label>_spr), MXFS_SCST_TGT, FLAP_S (flap arm, 4)
 set -u
 LABEL=${1:?label}; ARM=${2:-window}; X=${3:-test1}; Y=${4:-test2}; DELAY=${5:-4000}; ITERS=${6:-20}
 case $ARM in window|stress|handoff|flap) ;; *) echo "arm must be window, stress, handoff or flap"; exit 2;; esac
 [ "$X" = "$Y" ] && { echo "X and Y must differ"; exit 2; }
 cd "$(dirname "$0")" || exit 2
-# the tree root holds run.sh and tests/lib/rig.sh both, so a draft of this file run from a copy
-# of tests/ alone finds the tree's own tools
+# the tree root is the directory above this lap that holds run.sh and tests/lib/rig.sh
 while { [ ! -f run.sh ] || [ ! -f tests/lib/rig.sh ]; } && [ "$(pwd)" != / ]; do cd ..; done
 [ -f run.sh ] || { echo "no tree root above $0"; exit 2; }
-OUT=${SPR_OUT:-tests/evidence/${LABEL}_spr}; mkdir -p "$OUT"
+OUT=${SPR_OUT:-/mxfs/evidence/${LABEL}_spr}; mkdir -p "$OUT"
 SSH=tools/mxfs_sshpass.sh
 TGT=${MXFS_SCST_TGT:-iqn.2026-05.local.mxfs:shared}
 KNOB=/sys/module/scst/parameters/pr_abort_shutdown_delay_ms

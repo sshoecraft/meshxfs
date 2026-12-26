@@ -3,7 +3,7 @@
 # board_laps.sh — run a configuration's whole board N times back to back
 #
 # Usage: scripts/board_laps.sh <configuration> <laps> [<log-dir>]
-#   e.g. MXFS_CRIT=$PWD/tests/evidence/vsphere/criteria.json \
+#   e.g. MXFS_CRIT=/mxfs/evidence/vsphere/criteria.json \
 #        MXFS_NODE_LIST=vstest1,vstest2 scripts/board_laps.sh 2/disk/caw/direct 9
 #
 # A platform is only shown to work by boards that keep passing, so this runs a
@@ -35,7 +35,7 @@ if [ "${1:-}" = --group ]; then
     GRP=(--group "${2:?$USAGE}")
     shift 2
 fi
-DIR="${1:-$HERE/tests/evidence/board_laps_$(date -u +%Y%m%dT%H%M%SZ)${GRP[1]:+_${GRP[1]}}}"
+DIR="${1:-/mxfs/evidence/board_laps_$(date -u +%Y%m%dT%H%M%SZ)${GRP[1]:+_${GRP[1]}}}"
 mkdir -p "$DIR"
 cd "$HERE" || exit 2
 

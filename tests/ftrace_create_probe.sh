@@ -29,7 +29,7 @@ PREFILL=${PREFILL:-0}
 cd "$(dirname "$0")/.." || exit 2
 SSH=tools/mxfs_sshpass.sh
 MNT=${MXFS_MNT:-/mnt/shared}
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_ftrace_create_$NODE
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_ftrace_create_$NODE
 mkdir -p "$OUT"
 echo "=== ftrace_create_probe node=$NODE count=$COUNT depth=$DEPTH roots='$ROOTS' out=$OUT $(date -u +%FT%TZ) ==="
 

@@ -32,7 +32,7 @@ GROUP=${2:?usage: rig_pool_default_resolve_lap.sh <node1,node2> <group> <configu
 CONFIG=${3:?usage: rig_pool_default_resolve_lap.sh <node1,node2> <group> <configuration>}
 N=${NODES%%,*}
 . tests/lib/rig.sh
-OUT=tests/evidence/rig_pool_default_resolve/$(date -u +%Y%m%dT%H%M%SZ)_$N
+OUT=/mxfs/evidence/rig_pool_default_resolve/$(date -u +%Y%m%dT%H%M%SZ)_$N
 mkdir -p "$OUT" || exit 2
 LABEL=rig_pool_default_resolve
 echo "INFO MXFS_RIG_POOL_DEFAULT=${MXFS_RIG_POOL_DEFAULT:-(unset)}"

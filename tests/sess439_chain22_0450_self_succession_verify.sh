@@ -17,9 +17,9 @@
 # (bound 840, harness header), prep after nosurv (bound 300).
 cd /src/mxfs || exit 1
 LABEL=${1:-s439d}
-LOG=tests/evidence/sess439_chain22_0450_self_succession_verify_$LABEL.log
-EV=tests/evidence/sess439_chain22_0450_self_succession_verify_$LABEL
-GATE=tests/evidence/sess439_chain21_fln_rerun_0440_s439c.log
+LOG=/mxfs/evidence/sess439_chain22_0450_self_succession_verify_$LABEL.log
+EV=/mxfs/evidence/sess439_chain22_0450_self_succession_verify_$LABEL
+GATE=/mxfs/evidence/sess439_chain21_fln_rerun_0440_s439c.log
 SSH="tools/mxfs_sshpass.sh"
 mkdir -p "$EV"
 {

@@ -10,15 +10,29 @@
 #   2. on every host not already running <kernel>: install it (with its
 #      headers, which DKMS and the tree build need), pin it with
 #      proxmox-boot-tool and reboot into it
-#   3. scripts/pve_tree_install.sh (the tree built and loaded on every host)
-#   4. scripts/pve_mxfs_san_disk.sh join (mount the existing LUN; never `up`,
-#      which reformats it and loses template VM 9000)
+#   3. every MXFS mount on every host recorded and unmounted (one an earlier run
+#      or the boot left), then scripts/pve_tree_install.sh (the tree built and
+#      loaded on every host)
+#   4. scripts/pve_mxfs_san_disk.sh join (mount the existing LUN), or `up`
+#      (format it, then mount it) with FORMAT=1
 #   5. scripts/pve_full_suite.sh <label>, whose last line is SUITE: PASS|FAIL
 #
 # Usage: scripts/pve_suite_on_kernel.sh 7.0.14-24-pve v130k70
 #        scripts/pve_suite_on_kernel.sh 6.17.2-1-pve v130k617
 # Env:   SHUTDOWN=1  power the three VMs off at the end (default 1; 0 leaves
 #                    them up for a second kernel's run)
+#        SUITE=0     steps 1-4 only: the hosts are left on <kernel>, running
+#                    the tree's module and mounted, for a caller that runs its
+#                    own rows on them (a lap queue holding the VMs itself); no
+#                    suite is run and SHUTDOWN does not apply
+#        FORMAT=1    step 4 formats the SAN volume (`up`) instead of joining
+#                    it.  Needed when the tree's module speaks a newer cluster
+#                    protocol generation than the volume was formatted with:
+#                    the mount is then refused by the C7 gate ("fsconfig()
+#                    failed: Protocol not supported"; lapq_pvb2, a 0.90.134
+#                    volume under 0.90.138's generation 23).  Nothing the suite
+#                    needs is lost: the source VM 9000 lives on each host's own
+#                    storage (scripts/pve_guest_src.sh), never on this volume.
 #
 # Bounds, measured on the 0.90.129 runs: the VMs answer ssh ~20 s after a
 # start and a reboot takes ~60 s (bound 240 s each); the kernel install is an
@@ -26,8 +40,8 @@
 # per host (its own BUILD_BUDGET, 960 s here as then); join 400 s as then.  The
 # suite enforces its own per-step budgets and is not wrapped.
 #
-# Output: tests/evidence/pve_suite_on_kernel_<label>.log (this script's steps)
-# and tests/evidence/pve_full_suite_<label>.out (the suite).  Exit status is
+# Output: /mxfs/evidence/pve_suite_on_kernel_<label>.log (this script's steps)
+# and /mxfs/evidence/pve_full_suite_<label>.out (the suite).  Exit status is
 # the suite's.
 
 set -u
@@ -37,11 +51,13 @@ SHUTDOWN=${SHUTDOWN:-1}
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 cd "$REPO" || exit 1
 . tests/lib/runlock.sh
-VMS="pve9-5 pve9-6 pve9-7"
-HOSTS="192.168.120.213 192.168.120.214 192.168.120.215"
+# the three hosts: the pool's VMs, from the lap queue's '#@pool 3 pvesan', with each one's address
+# (tests/lib/pvesan_hosts.sh)
+. tests/lib/pvesan_hosts.sh
+pvesan_hosts pve_suite_on_kernel || exit 2
 SAN_DEV=/dev/disk/by-id/dm-uuid-mpath-23335366365663866
 VIRSH="sudo virsh -c qemu:///system"
-L=tests/evidence/pve_suite_on_kernel_$LABEL.log
+L=/mxfs/evidence/pve_suite_on_kernel_$LABEL.log
 SSH=tools/mxfs_sshpass.sh
 
 say() { echo "$(date -u +%FT%TZ) $*" | tee -a "$L"; }
@@ -85,6 +101,30 @@ for h in $HOSTS; do
     wait_ssh "$h" 240 "$K" || { say "FAIL: $h is not up on $K within 240 s of its reboot"; exit 1; }
     say "$h up on $K"
 done
+# The rows' harness (tests/mpath/lib.sh) writes each node's load output and the copy of its kernel log into
+# /mxfs/evidence FROM the node: the rig nodes mount the store there at prep (tools/node_evidence_mount.sh, called
+# by tests/setup/prep_node.sh), and these hosts were never given it.  Since the evidence store moved out of the
+# tree, every path_fabric row on them failed at stage=load with 'no ops.log after 20s' and no kernel log copied
+# (lapq_pvb8, lapq_pvb9: the load's redirect into /mxfs/evidence/board_*/load_<host>/run.out failed on the host,
+# so pathload.py never started).  The mount goes into the host's fstab as an automount, so it survives the
+# fresh-cluster lines' power cycles; EVIDENCE_OK means the host wrote to the store.  Bound: the tool's own three
+# 30 s steps plus the ssh.
+# They do not mount /src either (lapq_pvd1, 2026-11-10: '/src/mxfs/tools/node_evidence_mount.sh: No such file or
+# directory'), and the rows run their load as python3 /src/mxfs/tests/mpath/pathload.py on the host.  So /src goes
+# first, the same way node_evidence_mount.sh mounts the store: an fstab automount (it survives the power cycles),
+# from 192.168.120.1, the rig host's address on the lab subnet (/src is exported to 192.168.120.0/24).  SRC_OK means
+# the host can read this tree's harness.
+SRCOPTS="rw,vers=4.1,hard,timeo=600,retrans=2,tcp,_netdev,nofail,x-systemd.automount,x-systemd.mount-timeout=30"
+for h in $HOSTS; do
+    r=$(on "$h" 100 "mkdir -p /src; grep -qE '^[^#]*[[:space:]]/src[[:space:]]' /etc/fstab || { echo '192.168.120.1:/src /src nfs $SRCOPTS 0 0' >> /etc/fstab && systemctl daemon-reload; }; timeout 30 systemctl start src.automount; timeout 30 test -r /src/mxfs/tests/mpath/pathload.py && echo SRC_OK || echo SRC_FAIL \$(findmnt -n -o SOURCE,FSTYPE /src)" | tail -1)
+    say "$h ${r:-no answer}"
+    grep -q '^SRC_OK' <<<"$r" || { say "FAIL: $h cannot read this tree at /src (the line above)"; exit 1; }
+done
+for h in $HOSTS; do
+    r=$(on "$h" 100 "/src/mxfs/tools/node_evidence_mount.sh 2>&1 | tail -1")
+    say "$h ${r:-no answer}"
+    grep -q '^EVIDENCE_OK' <<<"$r" || { say "FAIL: $h cannot write the evidence store at /mxfs/evidence (the line above)"; exit 1; }
+done
 # The SAN LUN's SCST target is runtime-only and is gone after the target is
 # reset (0.90.130: pve-caw-02 was missing, the hosts booted with no session and
 # every mount failed "Can't lookup blockdev"); setup reuses the image and the
@@ -101,17 +141,44 @@ IMG=/home/steve/disks/pve/pvecaw02.img SIZE=30G DEV=pvecaw02 TGT=iqn.2026-05.loc
     flock -w 90 "$SCSTLOCK" timeout 900 scripts/pve_caw_lun.sh setup >> "$L" 2>&1
 rc=$?; say "LUN_RC=$rc wall=$((SECONDS - s))s"
 grep -q "PVE_CAW_LUN_OK .* dev=$SAN_DEV" "$L" || { say "FAIL: the SAN LUN is not $SAN_DEV on every host"; exit 1; }
+# A host can reach the install with MXFS mounted: SUITE=0 leaves the hosts mounted by
+# design, and lapq_pvb8 (2026-11-09 23:03Z) found all three mounted after a power-up
+# nothing else had used.  scripts/pve_tree_install.sh then refused every host
+# (STILL_MOUNTED: it may not unload the module under a mount), and every row after it
+# measured nothing.  Each mount is recorded with what could have made it (an fstab line,
+# a systemd mount unit), then unmounted, bounded at 120 s.  One that does not unmount
+# is a defect to report, never forced.
+s=$SECONDS
+for h in $HOSTS; do
+    r=$(on "$h" 400 "grep ' mxfs ' /proc/mounts | sed 's/^/PREMOUNT /'
+        grep -n mxfs /etc/fstab 2>/dev/null | sed 's/^/FSTAB /'
+        systemctl list-units --all --type=mount --no-legend 2>/dev/null | grep -i mxfs | sed 's/^/UNIT /'
+        for m in \$(awk '\$3 == \"mxfs\" {print \$2}' /proc/mounts); do timeout 120 umount \"\$m\"; echo \"UMOUNT \$m rc=\$?\"; done
+        echo REMAINING=\$(grep -c ' mxfs ' /proc/mounts)")
+    printf '%s\n' "$r" | sed "s/^/$(date -u +%FT%TZ) $h: /" | tee -a "$L"
+    grep -q '^REMAINING=0$' <<<"$r" || { say "FAIL: $h still has an MXFS mount after its unmount (the lines above)"; exit 1; }
+done
+say "UNMOUNT_OK wall=$((SECONDS - s))s"
 s=$SECONDS
 timeout 960 env PVE_HOSTS="$HOSTS" scripts/pve_tree_install.sh >> "$L" 2>&1
 rc=$?; say "TREE_RC=$rc wall=$((SECONDS - s))s"
 [ "$rc" = 0 ] || exit 1
 s=$SECONDS
-PVE_PAIR="$HOSTS" SAN_DEV=$SAN_DEV timeout 400 scripts/pve_mxfs_san_disk.sh join >> "$L" 2>&1
-rc=$?; say "JOIN_RC=$rc wall=$((SECONDS - s))s"
+SANOP=join
+[ "${FORMAT:-0}" = 1 ] && SANOP=up
+PVE_PAIR="$HOSTS" SAN_DEV=$SAN_DEV timeout 400 scripts/pve_mxfs_san_disk.sh $SANOP >> "$L" 2>&1
+rc=$?; say "JOIN_RC=$rc op=$SANOP wall=$((SECONDS - s))s"
 [ "$rc" = 0 ] || exit 1
-scripts/pve_full_suite.sh "$LABEL" > "tests/evidence/pve_full_suite_$LABEL.out" 2>&1
+if [ "${SUITE:-1}" = 0 ]; then
+    for h in $HOSTS; do
+        say "$h $(on "$h" 20 'echo kernel=$(uname -r) version=$(cat /sys/module/mxfs/version) srcversion=$(cat /sys/module/mxfs/srcversion) mounted=$(grep -c " /mnt/mxfssan mxfs " /proc/mounts)' | tail -1)"
+    done
+    say "SETUP_DONE kernel=$K label=$LABEL (SUITE=0: no suite run, the VMs left up)"
+    exit 0
+fi
+scripts/pve_full_suite.sh "$LABEL" > "/mxfs/evidence/pve_full_suite_$LABEL.out" 2>&1
 src=$?
-say "SUITE_RC=$src $(grep -a '^SUITE: ' "tests/evidence/pve_full_suite_$LABEL.out" | tail -1)"
+say "SUITE_RC=$src $(grep -a '^SUITE: ' "/mxfs/evidence/pve_full_suite_$LABEL.out" | tail -1)"
 if [ "$SHUTDOWN" = 1 ]; then
     for h in $HOSTS; do on "$h" 10 'shutdown -P now' > /dev/null; done
     say "VMs shut down"

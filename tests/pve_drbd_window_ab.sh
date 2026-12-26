@@ -25,7 +25,7 @@
 # Budget per arm and lap: lone ~LONE_MB / 20 MB/s + 30 s, flood LOAD_S + ~90
 # s of checks; the outer timeout is their sum over arms and laps.
 #
-# Evidence: tests/evidence/pve_drbd_window_ab/<UTC stamp>/
+# Evidence: /mxfs/evidence/pve_drbd_window_ab/<UTC stamp>/
 set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 SSHP="$REPO/tools/mxfs_sshpass.sh"
@@ -37,7 +37,7 @@ LOAD_S=${LOAD_S:-240}
 FILE_MB=${FILE_MB:-128}
 BUF_MB=${BUF_MB:-256}
 BUF_LOOPS=${BUF_LOOPS:-2}
-EVID="$REPO/tests/evidence/pve_drbd_window_ab/$(date -u +%Y%m%dT%H%M%SZ)"
+EVID="/mxfs/evidence/pve_drbd_window_ab/$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$EVID" || exit 2
 say() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$EVID/log"; }
 on() {  # <host> <cmd> [timeout]

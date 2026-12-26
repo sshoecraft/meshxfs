@@ -251,6 +251,7 @@ mxfs_dir_bmbt_release_audit(struct xfs_inode *ip)
 		rhashtable_walk_start(&iter);
 		while ((bp = rhashtable_walk_next(&iter))) {
 			struct xfs_btree_block	*blk;
+			uint16_t		numrecs = 0;
 
 			if (IS_ERR(bp)) {
 				if (PTR_ERR(bp) == -EAGAIN)
@@ -259,12 +260,15 @@ mxfs_dir_bmbt_release_audit(struct xfs_inode *ip)
 			}
 			if (bp->b_ops != &xfs_bmbt_buf_ops || !bp->b_addr)
 				continue;
-			blk = (struct xfs_btree_block *)bp->b_addr;
-			if (be64_to_cpu(blk->bb_u.l.bb_owner) != ip->i_ino)
+			/* the walk holds no reference: read the payload under
+			 * b_lock (mxfs_buf_payload_enter) */
+			if (!MXFS_WALK_PAYLOAD_TEST(bp,
+				(blk = (struct xfs_btree_block *)bp->b_addr,
+				 numrecs = be16_to_cpu(blk->bb_numrecs),
+				 be64_to_cpu(blk->bb_u.l.bb_owner) == ip->i_ino &&
+				 be16_to_cpu(blk->bb_level) == 0)))
 				continue;
-			if (be16_to_cpu(blk->bb_level) != 0)
-				continue;
-			leafsum += be16_to_cpu(blk->bb_numrecs);
+			leafsum += numrecs;
 			nleaves++;
 			if (leaf_daddr < 0)
 				leaf_daddr = (long long)bp->b_maps[0].bm_bn;
@@ -1840,6 +1844,15 @@ mxfs_dir_flush_one_daddr(struct xfs_inode *ip, xfs_daddr_t d,
 						(unsigned long long)ip->i_ino,
 						(long long)d, werr);
 				/*
+				 * The write's completion can retire and free the log
+				 * item read before it (pal/linux/xfs_buf.c's completion
+				 * runs xfs_buf_item_done), so `bip` is re-read here: the
+				 * buffer is still locked, so this read is stable, and a
+				 * retired item reads as NULL (switch_review_1115bli F2:
+				 * the retire test below dereferenced the freed item).
+				 */
+				bip = dbp->b_log_item;
+				/*
 				 * (design review §9.1): AUTHORITATIVELY clear the
 				 * undestaged bookkeeping now that the synchronous bwrite has
 				 * proven this dir block durable on the LUN.  b_mxfs_written_seq
@@ -2378,6 +2391,31 @@ atomic64_t mxfs_verify_stat_skipped_inflight = ATOMIC64_INIT(0);
 atomic64_t mxfs_verify_stat_timeout = ATOMIC64_INIT(0);
 
 /*
+ * The sampler's own counts, readable as one line (verify_stats).  A held-check
+ * refused in mxfs_verify_begin (the breaker is open, or the in-flight cap is
+ * reached) reads nothing and may demote nothing, so a check counted at its site
+ * (p106_check_n, verify_site_*_n, recycle_grant_cached) is not a sample: these
+ * four say how many were.  They were printed only inside P303-VERIFY-BREAKER,
+ * a line no kept 16- or 32-node log holds.  Read only;
+ * tests/suite/dir_reuse_coherency.sh writes the line down at the end of a row.
+ */
+static int mxfs_verify_stats_get(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE,
+			 "verify_sampled=%lld verify_timeout=%lld verify_skip_breaker=%lld verify_skip_inflight=%lld\n",
+			 (long long)atomic64_read(&mxfs_verify_stat_sampled),
+			 (long long)atomic64_read(&mxfs_verify_stat_timeout),
+			 (long long)atomic64_read(&mxfs_verify_stat_skipped_breaker),
+			 (long long)atomic64_read(&mxfs_verify_stat_skipped_inflight));
+}
+static const struct kernel_param_ops mxfs_verify_stats_ops = {
+	.get = mxfs_verify_stats_get,
+};
+module_param_cb(verify_stats, &mxfs_verify_stats_ops, NULL, 0444);
+MODULE_PARM_DESC(verify_stats,
+		 "read-only: the held-check sampler's counts since load, one line: samples completed, samples that ran out their budget, and checks refused unread because the breaker was open or the in-flight cap was reached");
+
+/*
  * Jittered form of the per-inode verify throttle.  Callers used
  * time_after(jiffies, ip->i_dlm_heldchk_j + msecs_to_jiffies(N)) directly;
  * this adds +/-25% so a fleet does not converge on one cadence.
@@ -2510,7 +2548,7 @@ mxfs_dlm_verify_rawmode(struct mxfs_v5_dlm *dlm, uint64_t ino, bool *sampled)
  * reload), and its writes were logged and published for an incarnation the
  * peer had freed and re-created.  Measured on the nested DRBD pair under
  * tests/pve_churn_fairness.sh with the slot record on
- * (tests/evidence/pve_cluster_write_authority/20261007T211159Z): pve9-1
+ * (/mxfs/evidence/pve_cluster_write_authority/20261007T211159Z): pve9-1
  * counted recycle_grant_phantom=9, and for inode 2891 it kept writing
  * logged images of incarnation 3490622912 at dlm=5 for 90 s after pve9-2 had
  * freed that incarnation and allocated 3635184129 in its place, over the
@@ -2721,6 +2759,10 @@ measure:
 			mxfs_recycle_released_note(ip, cached, MXFS_LOCK_NL,
 						   "unsampled", false,
 						   noino_at_start);
+		/* the cached grant is kept with nothing read: counted, so a row
+		 * can say how often the one check that covers a regular file's
+		 * cached grant did not run */
+		atomic_inc(&mxfs_recycle_grant_unsampled);
 		return;
 	}
 	if (waited) {
@@ -3443,6 +3485,9 @@ int mxfs_dir_sf_rebase_merge = 1;	/* default ON. UNION merge (disk ∪ own-unche
 module_param_named(dir_sf_rebase_merge, mxfs_dir_sf_rebase_merge, int, 0644);
 atomic_t mxfs_recycle_grant_cached = ATOMIC_INIT(0);
 atomic_t mxfs_recycle_grant_phantom = ATOMIC_INIT(0);
+/* recycles whose record read was refused or abandoned by the verify sampler and
+ * whose cached grant therefore went back into service unmeasured (counting only) */
+atomic_t mxfs_recycle_grant_unsampled = ATOMIC_INIT(0);
 
 /*
  *  — see P190-MODIFY-BASE-BEHIND

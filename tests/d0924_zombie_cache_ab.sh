@@ -3,7 +3,7 @@
 # report THIS load's leak, or a previous load's leak reported again?
 #
 # THE EVIDENCE THAT ASKED THE QUESTION.  In test1's 2026-09-08 boot, three
-# unloads of three different builds (tests/evidence/20260908T212931Z_unload_s544g,
+# unloads of three different builds (/mxfs/evidence/20260908T212931Z_unload_s544g,
 # 20260908T213600Z_unload_s545b, 20260908T214051Z_unload_s545d) each reported
 # six objects remaining in mxfs_buf — the SAME six hashed addresses at the SAME
 # slab offsets every time.  A fresh module load allocates from a fresh cache and
@@ -57,7 +57,7 @@ MNT=/mnt/shared
 # mxfs_dev_resolve (tests/lib/rig.sh) ABORTs on anything else, never defaults
 . "$(dirname "$0")/lib/rig.sh"
 mxfs_dev_resolve "${MXFS_NODE_LIST%%,*}"; DEV=$MXFS_DEV_RESOLVED
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0924zombie_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0924zombie_$LABEL
 mkdir -p "$OUT"
 filt() { grep -av '^Unauthorized\|^Warning:\|^If you\|^$'; }
 # rs: tests/lib/rig.sh (sourced above) provides the same helper; a local copy would shadow it

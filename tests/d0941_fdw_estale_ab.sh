@@ -36,7 +36,7 @@ export MXFS_NODE_LIST=${MXFS_NODE_LIST:-test1,test2}
 A=${MXFS_NODE_LIST%%,*}
 B=${MXFS_NODE_LIST##*,}
 SSH=tools/mxfs_sshpass.sh
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_fdwestale_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_fdwestale_$LABEL
 mkdir -p "$OUT"
 filt() { grep -av '^Unauthorized\|^Warning:\|^If you\|^$'; }
 rs() { timeout "$1" $SSH "$2" "$3" 2>/dev/null | filt; }
@@ -54,12 +54,12 @@ for ARM in 1 0; do
         # artifacts again, which is how four laps in a row "reproduced" a
         # failure none of them had run.
         # harness-lint: ok - taken only to be compared with the newest directory after the lap
-        before=$(ls -dt tests/evidence/run_fence_during_write_* 2>/dev/null | head -1)
+        before=$(ls -dt /mxfs/evidence/run_fence_during_write_* 2>/dev/null | head -1)
         timeout 60 ./run.sh 2/net/mesh/direct fence_during_write > "$OUT/arm${ARM}_lap$i.log" 2>&1
         rc=$?
         ran=$((ran+1))
         # harness-lint: ok - refused below when it is the directory that was newest before the lap
-        d=$(ls -dt tests/evidence/run_fence_during_write_* 2>/dev/null | head -1)
+        d=$(ls -dt /mxfs/evidence/run_fence_during_write_* 2>/dev/null | head -1)
         if [ "$d" = "$before" ]; then
             echo "  ARM $ARM lap $i rc=$rc NO-NEW-EVIDENCE (run produced nothing; not counted) $(grep -am1 'ERROR' "$OUT/arm${ARM}_lap$i.log" | cut -c1-90)"
             ran=$((ran-1))

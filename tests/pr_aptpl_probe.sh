@@ -39,7 +39,7 @@ cd "$(dirname "$0")/.." || exit 2
 export MXFS_NODE_LIST=${MXFS_NODE_LIST:-test1,test2}
 N=${2:-${MXFS_NODE_LIST%%,*}}
 SSH=tools/mxfs_sshpass.sh
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_aptpl_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_aptpl_$LABEL
 mkdir -p "$OUT"
 fails=0
 . "$(dirname "$0")/lib/rig.sh"

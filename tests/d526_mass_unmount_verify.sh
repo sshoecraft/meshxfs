@@ -34,7 +34,7 @@
 # => ~330s. Caller bound 400s.
 #
 # Usage: tests/d526_mass_unmount_verify.sh <label> [survivor] [nodes]
-# Env: D526_OUT (evidence dir, default tests/evidence/<ts>_d526)
+# Env: D526_OUT (evidence dir, default /mxfs/evidence/<ts>_d526)
 set -u
 LABEL=${1:?label}; SURV=${2:-test1}; NODES=${3:-32}
 cd "$(dirname "$0")/.." || exit 2
@@ -46,7 +46,7 @@ SSH=tools/mxfs_sshpass.sh
 . "$(dirname "$0")/lib/rig.sh"
 mxfs_dev_resolve "$SURV"; DEV=$MXFS_DEV_RESOLVED
 MNT=${MXFS_MNT:-/mnt/shared}
-OUT=${D526_OUT:-tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d526}
+OUT=${D526_OUT:-/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d526}
 mkdir -p "$OUT"
 t0=$(date +%s)
 filt() { grep -av '^Unauthorized\|^Warning:\|^If you'; }

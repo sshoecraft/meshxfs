@@ -10,15 +10,15 @@
 # budget: summed measured walls (tools/criteria.py 32/disk/caw/mpath, 2026-08-29 board) = 1057 s;
 # wrapper = 1057 + 12 s x 29 rows + 15 s = 1420 s.  No rebuild here (chain 72
 # runs on the 0.59.3 build, sv 9727DA882F7381B8CC32ED8); waits for chain 72
-# (tests/evidence/sess452_chain71_retire_pending_s453a.log) to print DONE.
+# (/mxfs/evidence/sess452_chain71_retire_pending_s453a.log) to print DONE.
 cd /src/mxfs || exit 1
-while ! grep -q "^DONE" tests/evidence/sess452_chain71_retire_pending_s453a.log 2>/dev/null; do sleep 30; done
+while ! grep -q "^DONE" /mxfs/evidence/sess452_chain71_retire_pending_s453a.log 2>/dev/null; do sleep 30; done
 LABEL=${1:-s453b}
-LOG=tests/evidence/sess453_chain73_0593_board_$LABEL.log
+LOG=/mxfs/evidence/sess453_chain73_0593_board_$LABEL.log
 {
   echo "=== sess453 chain73 start $(date -u +%FT%TZ) sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') VERSION=$(cat VERSION) ==="
   if [ "$(modinfo mxfs.ko | awk '/srcversion/{print $2}')" != 9727DA882F7381B8CC32ED8 ]; then echo "ABORT: mxfs.ko is not the 0.59.3 build chain 72 ran"; echo "DONE $(date -u +%FT%TZ)"; exit 1; fi
-  if grep -q '^ABORT' tests/evidence/sess452_chain71_retire_pending_s453a.log; then echo "ABORT: chain 72 aborted"; echo "DONE $(date -u +%FT%TZ)"; exit 1; fi
+  if grep -q '^ABORT' /mxfs/evidence/sess452_chain71_retire_pending_s453a.log; then echo "ABORT: chain 72 aborted"; echo "DONE $(date -u +%FT%TZ)"; exit 1; fi
   T0=$(date +%s)
   timeout 1420 ./run.sh 32/disk/caw/mpath; echo "STAGE board rc=$? wall=$(( $(date +%s) - T0 ))s"
   tools/criteria.py 32/disk/caw/mpath 2>/dev/null | tail -34

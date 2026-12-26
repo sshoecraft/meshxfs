@@ -12,8 +12,8 @@
 # what the other reads.
 #
 # What it does:
-#   1. A full clone of SRC_VMID (an installed guest with the QEMU agent, e.g.
-#      a parked build VM) onto storage SHARED as raw, VMID, name mxfs-migr;
+#   1. A full clone of SRC_VMID (the osimager-built source guest,
+#      scripts/pve_guest_src.sh) onto storage SHARED as raw, VMID, name mxfs-migr;
 #      the source VM is only read.
 #      The clone is read back on both hosts and must hash like the source.
 #   2. Starts it and waits for its agent, its address and ssh (the agent
@@ -40,7 +40,7 @@
 #   MNT         the MXFS mount every host must hold (default /mnt/shared)
 #   DRBD_RES    the DRBD resource under it (default mxfs); empty on a shared
 #               LUN, where only the mount is checked
-#   SRC_VMID    installed guest to clone (default 100)
+#   SRC_VMID    the source guest to clone (default 9000, scripts/pve_guest_src.sh)
 #   VMID        the clone's id (default 9100); an existing VM of that id is
 #               reused only if this script created it (its description says so)
 #   SHARED      storage for the clone's disk (default shared)
@@ -58,10 +58,11 @@
 #               source image, written through DRBD at the ~17-35 MB/s a lone
 #               writer gets on this pair, twice that)
 #   BOOT_BUDGET seconds from start to the agent answering (default 240)
-#   EVID        evidence directory (default tests/evidence/pve_live_migrate/<stamp>)
+#   EVID        evidence directory (default /mxfs/evidence/pve_live_migrate/<stamp>)
 set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 SSHP="$REPO/tools/mxfs_sshpass.sh"
+. "$REPO/tests/lib/pve_kmsg_bad.sh"   # kmsg_bad, kmsg_stall
 read -r -a PAIR <<<"${PVE_PAIR:-192.168.1.80 192.168.1.81}"
 [ "${#PAIR[@]}" -ge 2 ] || { echo "pve_live_migrate: PVE_PAIR must name at least two hosts"; exit 2; }
 # The volume each host must hold mounted throughout.  DRBD_RES names the DRBD
@@ -69,7 +70,7 @@ read -r -a PAIR <<<"${PVE_PAIR:-192.168.1.80 192.168.1.81}"
 # empty for a shared LUN, where the mount alone is checked.
 MNT=${MNT:-/mnt/shared}
 DRBD_RES=${DRBD_RES-mxfs}
-SRC_VMID=${SRC_VMID:-100}
+SRC_VMID=${SRC_VMID:-9000}
 VMID=${VMID:-9100}
 SHARED=${SHARED:-shared}
 LAPS=${LAPS:-6}
@@ -87,7 +88,7 @@ BOOT_BUDGET=${BOOT_BUDGET:-240}
 # Proxmox's default x86-64-v2-AES does not start on the W3520 (no AES-NI).
 CPU=${CPU:-x86-64-v2}
 TAG="mxfs live-migrate test clone (tests/pve_live_migrate.sh)"
-EVID=${EVID:-$REPO/tests/evidence/pve_live_migrate/$(date -u +%Y%m%dT%H%M%SZ)}
+EVID=${EVID:-/mxfs/evidence/pve_live_migrate/$(date -u +%Y%m%dT%H%M%SZ)}
 mkdir -p "$EVID"
 LOG=$EVID/log
 bad=0
@@ -175,8 +176,10 @@ clone_s=$(( $(date +%s) - t ))
 grep -q CLONED "$EVID/clone.txt" || { say "FAIL: clone failed or exceeded ${CLONE_BUDGET}s after ${clone_s}s: $(tail -3 "$EVID/clone.txt" | tr '\n' ' ')"; exit 1; }
 say "clone: ${clone_s}s; disk $(on "${ADDR[$src]}" "qm config $VMID | grep -E '^(virtio|scsi|sata|ide)[0-9]+:'" 20)"
 # The clone, read on each host, must equal the source image: what one host
-# wrote through MXFS is what both read.  Both raw files are 16 GiB, mostly
-# holes; ~3.2 GiB allocated reads in under a minute on either host.
+# wrote through MXFS is what both read.  The source is a 16 GiB thin logical
+# volume and the clone a 16 GiB raw file, both mostly unallocated, which reads
+# back as zeros without touching the disk; the few GiB allocated read in under
+# a minute on either host.
 src_path=$(on "${ADDR[$src]}" "pvesm path \$(qm config $SRC_VMID | sed -n 's/^virtio0: \([^,]*\).*/\1/p')" 30)
 dst_path=$(on "${ADDR[$src]}" "pvesm path \$(qm config $VMID | sed -n 's/^virtio0: \([^,]*\).*/\1/p')" 30)
 declare -A SUM
@@ -286,8 +289,8 @@ say "guest dmesg: $(wc -l < "$EVID/guest-dmesg.txt") lines, bad=$(grep -c . <<<"
 for h in "${PAIR[@]}"; do
     since=$(cat "$EVID/t0-$h")
     on "$h" "journalctl -k --since @$since --no-pager -o short-monotonic" 60 > "$EVID/kmsg-$h.txt"
-    hbad=$(grep -aE 'I/O error|blocked for more than|WARNING:|BUG:|Oops|Shutting down filesystem|P-WITHDRAW|RECOVERY_BLOCKED|self-fence|corrupt|Call Trace' "$EVID/kmsg-$h.txt")
-    say "$h kernel log: $(wc -l < "$EVID/kmsg-$h.txt") lines, mxfs $(grep -ac mxfs "$EVID/kmsg-$h.txt"), bad=$(grep -c . <<<"$hbad")"
+    hbad=$(kmsg_bad "$EVID/kmsg-$h.txt")
+    say "$h kernel log: $(wc -l < "$EVID/kmsg-$h.txt") lines, mxfs $(grep -ac mxfs "$EVID/kmsg-$h.txt"), bad=$(grep -c . <<<"$hbad") $(kmsg_stall "$EVID/kmsg-$h.txt")"
     [ -z "$hbad" ] || fail "$h logged: $(head -3 <<<"$hbad" | tr '\n' ' ')"
     whole "$h" || fail "$h is not whole at the end"
 done

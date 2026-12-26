@@ -46,7 +46,7 @@ fair_run() {  # <label>: one probed fairness run, one summary line
         "$REPO/tests/pve_churn_fairness.sh" > "$log" 2>&1
     it=$(grep -a '^iterations' "$log" | head -1)
     master=$(grep -aB30 'this host masters the directory lock' "$log" | grep -aoE '^  [0-9.]+:' | tail -1 | tr -d ' :')
-    echo "$1: master=${master:-unknown} $it evidence=$(grep -ao "$REPO/tests/evidence/pve_churn_fairness/[^ ]*" "$log" | tail -1)"
+    echo "$1: master=${master:-unknown} $it evidence=$(grep -ao "/mxfs/evidence/pve_churn_fairness/[^ ]*" "$log" | tail -1)"
     [ "$master" = "$P1" ]
 }
 

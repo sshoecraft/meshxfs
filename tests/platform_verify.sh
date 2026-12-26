@@ -22,7 +22,7 @@
 # taken down before every step, as full_verify.sh does: the hung-node test
 # ends remounted and the next round's mkfs refuses a mounted LUN.
 #
-# Log: tests/evidence/platform_verify_<version>_<platform>.log, one
+# Log: /mxfs/evidence/platform_verify_<version>_<platform>.log, one
 # "=== rc=N: <step> ===" line per step.  Exit 0 only if every step passed.
 #
 set -u
@@ -41,7 +41,7 @@ export MXFS_LAB="$LAB"
 . "$HERE/tests/lib/runlock.sh"
 SET=$(lab_nodes "$PLAT" | tr ' ' '\n' | awk 'NF' | head -n 2 | tr '\n' ' ')
 [ "$(echo $SET | wc -w)" = 2 ] || { echo "$PLAT: its set in $LAB is [$SET], the steps need 2 nodes" >&2; exit 2; }
-L="$HERE/tests/evidence/platform_verify_${V}_$PLAT.log"
+L="/mxfs/evidence/platform_verify_${V}_$PLAT.log"
 : > "$L"
 
 # shellcheck disable=SC2086  # one argument per node

@@ -7,9 +7,9 @@
 # Budgets: prep ~95 s (bound 300), takeover ~200 s (bound 300), V restart 45 s.
 cd /src/mxfs || exit 1
 LABEL=${1:-s438a}
-LOG=tests/evidence/sess438_chain15_takeover_rerun_$LABEL.log
-EV=tests/evidence/sess438_chain15_takeover_rerun_$LABEL
-GATE=tests/evidence/sess437_chain14_openunlink_deaths_s437c.log
+LOG=/mxfs/evidence/sess438_chain15_takeover_rerun_$LABEL.log
+EV=/mxfs/evidence/sess438_chain15_takeover_rerun_$LABEL
+GATE=/mxfs/evidence/sess437_chain14_openunlink_deaths_s437c.log
 VIRSH="sudo virsh -c qemu:///system"
 mkdir -p "$EV"
 {

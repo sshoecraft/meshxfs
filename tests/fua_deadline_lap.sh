@@ -33,7 +33,7 @@
 #
 # Usage: tests/fua_deadline_lap.sh [H=test1] [W=test2]
 # Env:   MXFS_MNT (default /mnt/shared), DEADLINE_MS, INJECT, FILES (20),
-#        WORK_S (30).  Evidence: tests/evidence/fua_deadline/<stamp>/.
+#        WORK_S (30).  Evidence: /mxfs/evidence/fua_deadline/<stamp>/.
 #        Exit 0 PASS, 1 FAIL, 2 INCONCLUSIVE/INFRA.
 #
 set -u
@@ -47,7 +47,7 @@ FILES="${FILES:-20}"
 WORK_S="${WORK_S:-30}"
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 SSH="$HERE/tools/mxfs_sshpass.sh"
-EV="$HERE/tests/evidence/fua_deadline/$(date +%Y%m%dT%H%M%S)"
+EV="/mxfs/evidence/fua_deadline/$(date +%Y%m%dT%H%M%S)"
 mkdir -p "$EV"
 exec > >(tee -a "$EV/run.log") 2>&1
 say() { echo "[$(date +%T)] $*"; }

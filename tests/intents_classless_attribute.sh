@@ -31,7 +31,7 @@ LABEL=${1:?label}; V=${2:-test1}; NF=${3:-2}
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd); cd "$REPO"
 SSH=tools/mxfs_sshpass.sh
 MNT=${MXFS_MNT:-/mnt/shared}
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_intents_attribute
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_intents_attribute
 mkdir -p "$OUT"
 fails=0
 # rs/rsx/measure/capture_require/value_now_into/window_into (tests/lib/rig.sh):

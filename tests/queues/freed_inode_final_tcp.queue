@@ -40,13 +40,13 @@
 # the unlinked-list fixes, which change the inactivation and unlinked-list
 # paths every lap here exercises, so it does not speak for this build either.
 # The run on build 41D2F9237EBB21CF21E9D57 (labels fzmp1..fzmp2, log
-# tests/evidence/lapq_fzm.log) was 1 of 6 PASS: fzmp1 and fzmd1 audited CORRUPT
+# /mxfs/evidence/lapq_fzm.log) was 1 of 6 PASS: fzmp1 and fzmd1 audited CORRUPT
 # with every audited inode a free deferred at the unlinked-list preflight, the
 # shape recorded as D-INACT-DEFERRED-FREE-LOSES-TRUNCATED-CORE-AND-REAP-AUTHORITY,
 # whose two fixes this build carries.
 #
 # The run on build 311877C431E1BB444562804 (labels fwmp1..fwmp2, log
-# tests/evidence/lapq_fwm.log) was CLEAN by these rules, 6 of 6.  This run
+# /mxfs/evidence/lapq_fwm.log) was CLEAN by these rules, 6 of 6.  This run
 # (labels fum*, on g2e = test17 test18, since g2 is in a three-node group's
 # use) is on the build that adds H-3 of
 # D-INACT-DEFERRED-FREE-LOSES-TRUNCATED-CORE-AND-REAP-AUTHORITY
@@ -68,7 +68,7 @@
 # in place of the generation-0 release's.
 #
 # The run on build F09C3FED2DB371E0D9A8BC5 (labels fump1..fump2, log
-# tests/evidence/lapq_fum.log) was 6 of 6 PASS.  This run (labels fvm*, written
+# /mxfs/evidence/lapq_fum.log) was 6 of 6 PASS.  This run (labels fvm*, written
 # before its first lap) is on build 37897D38118AD5E2FAAC4FC (main tree
 # ~/src/mxfs, 0.90.131): that source plus every change made since, each at its
 # module default.  Behaviour: H-F13's inode-allocation fence with its revision

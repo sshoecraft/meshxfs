@@ -44,8 +44,8 @@
 set -u
 cd /src/mxfs || exit 1
 LABEL=${1:-s480l}
-GATE=${GATE:-tests/evidence/sess480_chain125_iclus_anchored_s480k.log}
-LOG=tests/evidence/sess480_chain126_cc_private_$LABEL.log
+GATE=${GATE:-/mxfs/evidence/sess480_chain125_iclus_anchored_s480k.log}
+LOG=/mxfs/evidence/sess480_chain126_cc_private_$LABEL.log
 PROD_KO=${PROD_KO:?PROD_KO required}
 PROD_SV=${PROD_SV:?PROD_SV required}
 while ! grep -q "^DONE" "$GATE" 2>/dev/null; do sleep 30; done
@@ -67,8 +67,8 @@ while ! grep -q "^DONE" "$GATE" 2>/dev/null; do sleep 30; done
       continue
     fi
     # harness-lint: ok - pinned BEFORE the row and compared with $post below; a row that produced no new directory is refused, not scored
-    pre=$(ls -dt tests/evidence/run_crash_consistency_* 2>/dev/null | head -1)
-    O=tests/evidence/sess480_cc_private_$LABEL; mkdir -p "$O"
+    pre=$(ls -dt /mxfs/evidence/run_crash_consistency_* 2>/dev/null | head -1)
+    O=/mxfs/evidence/sess480_cc_private_$LABEL; mkdir -p "$O"
     if [ "$leg" = private ]; then
       MXFS_TEST_ENV="CC_PRIVATE=1" timeout 160 ./run.sh 32/disk/caw/mpath crash_consistency > "$O/cc_${leg}_$lap.out" 2>&1
     else
@@ -76,12 +76,12 @@ while ! grep -q "^DONE" "$GATE" 2>/dev/null; do sleep 30; done
     fi
     rc=$?
     # harness-lint: ok - compared against the $pre pinned above, which is the freshness check
-    post=$(ls -dt tests/evidence/run_crash_consistency_* 2>/dev/null | head -1)
+    post=$(ls -dt /mxfs/evidence/run_crash_consistency_* 2>/dev/null | head -1)
     echo "STAGE cc_${leg}_$lap rc=$rc"
     #
     # sess483 FIX — THIS GATE USED TO REFUSE TO SCORE A PASS, AND IT THREW AWAY
     # THIS EXPERIMENT'S ANSWER.  It keyed "did the row run?" on a NEW
-    # tests/evidence/run_crash_consistency_* directory.  That directory is
+    # /mxfs/evidence/run_crash_consistency_* directory.  That directory is
     # written when the row FAILS; a passing row writes none.  So both private
     # legs -- the outcome this chain exists to detect -- were reported as
     # "NOT SCORED: the row produced no new evidence directory" while the leg

@@ -16,7 +16,7 @@
 # open_defects (policy) and any known D-401 / D-...-CONVOY-0281 faces;
 # P-D512 fleet marker count = 0.
 cd /src/mxfs || exit 1
-LOG=tests/evidence/sess415_verify_0282.log
+LOG=/mxfs/evidence/sess415_verify_0282.log
 {
   echo "=== sess415 0.28.2 verify start $(date -u +%FT%TZ) build=$(cat VERSION) sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') ==="
   timeout 300 ./run.sh 32/disk/caw/mpath prep_cluster

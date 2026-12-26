@@ -92,7 +92,7 @@ BOOT_BOUND=${BOOT_BOUND:-240}
 MOUNT_BOUND=${MOUNT_BOUND:-150}
 PARM=/sys/module/mxfs/parameters
 CONTRACT_PARM=$PARM/target_retire_contract
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_frb_${LABEL}_$ARM
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_frb_${LABEL}_$ARM
 mkdir -p "$OUT"
 fails=0
 . "$(dirname "$0")/lib/rig.sh"

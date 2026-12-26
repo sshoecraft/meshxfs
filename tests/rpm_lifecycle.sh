@@ -17,7 +17,7 @@
 #
 # Usage: tests/rpm_lifecycle.sh NODE OLD NEW
 #   NODE is an address tools/mxfs_sshpass.sh reaches; OLD and NEW are versions
-#   in dist/.  Evidence: tests/evidence/rpm_lifecycle/<stamp>/.  Exit 0 on PASS.
+#   in dist/.  Evidence: /mxfs/evidence/rpm_lifecycle/<stamp>/.  Exit 0 on PASS.
 #
 set -u
 
@@ -27,7 +27,7 @@ NEW="${3:?usage: rpm_lifecycle.sh NODE OLD NEW}"
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 SSH="$HERE/tools/mxfs_sshpass.sh"
 INSTALL_S=420
-EV="$HERE/tests/evidence/rpm_lifecycle/$(date +%Y%m%dT%H%M%S)"
+EV="/mxfs/evidence/rpm_lifecycle/$(date +%Y%m%dT%H%M%S)"
 mkdir -p "$EV"
 exec > >(tee -a "$EV/run.log") 2>&1
 say() { echo "[$(date +%T)] $*"; }

@@ -1,0 +1,4 @@
+# OCFS2 on the physical pair's DRBD resource for the 0.90.134 comparison (bench/cmpbench/queues/pve-drbd-ocfs2-0.90.134.q).
+# The pair is disjoint from the clyde v-nvme re-run (test11-26, clyde's SCST LUN), so the two run side by side.
+export CMPBENCH_RESULTS=bench/cmpbench/results-0.90.134
+bench/cmpbench/queue.sh bench/cmpbench/queues/pve-drbd-ocfs2-0.90.134.q

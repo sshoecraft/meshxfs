@@ -1,0 +1,9 @@
+# build FAE0805B5BAFABA0C1591DD: the unl_bucket_resolve=0 control of D-POWERCUT-SURVIVOR-IUNLINK-REMOVE-READS-HASH-BUCKET-OF-A-SLOT-BUCKET-ORPHAN
+# (reproduced 2 of 4 power-cut laps on 3404F0D), on g2b at 2/net/mesh/direct4k (g2b's multipath does not assemble).
+sleep 90
+export GROUP=g2b
+export CONFIG=2/net/mesh/direct4k
+export MXFS_CONFIG_LOCK_WAIT_S=600
+export MODE=powercut
+export EXTRA_MODARGS=unl_bucket_resolve=0
+tests/resv_ahead_recovery_lap.sh pcctlunl 4

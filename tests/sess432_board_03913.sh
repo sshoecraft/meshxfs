@@ -9,8 +9,8 @@
 # is a release-drain gap DEFECT to file — never a reason to relax the knobs.
 cd /src/mxfs || exit 1
 LABEL=${1:-s432b}
-LOG=tests/evidence/sess432_board_03913_$LABEL.log
-EV=tests/evidence/sess432_board_03913_$LABEL
+LOG=/mxfs/evidence/sess432_board_03913_$LABEL.log
+EV=/mxfs/evidence/sess432_board_03913_$LABEL
 mkdir -p "$EV"
 {
   echo "=== sess432 armed board start $(date -u +%FT%TZ) build=$(cat VERSION) sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') ==="

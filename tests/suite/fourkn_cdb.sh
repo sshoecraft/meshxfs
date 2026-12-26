@@ -42,7 +42,7 @@ cd /src/mxfs || { echo "RESULT: FAIL src=test | measured=setup | reason=not-on-c
 NODES_CSV=${MXFS_NODE_LIST:-$(seq -f 'test%g' 1 "$N" | paste -sd,)}
 N1=${NODES_CSV%%,*}
 N2=${NODES_CSV##*,}
-OUT=tests/evidence/board_${RUN}_fourkn_cdb
+OUT=/mxfs/evidence/board_${RUN}_fourkn_cdb
 mkdir -p "$OUT"
 T=/src/mxfs/tools
 fails=0

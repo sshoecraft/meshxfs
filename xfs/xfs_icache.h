@@ -132,6 +132,9 @@ struct xfs_ino_drain_state {
 	int		pin;		/* changes in the CIL, not checkpointed */
 	bool		in_ail;
 	uint8_t		dlm_mode;
+	uint16_t	mode;		/* the in-core image the changes belong to */
+	uint32_t	gen;
+	uint32_t	nlink;
 };
 enum xfs_ino_lifecycle xfs_icache_ino_drain_state(struct xfs_mount *mp,
 		xfs_ino_t ino, struct xfs_ino_drain_state *ds);

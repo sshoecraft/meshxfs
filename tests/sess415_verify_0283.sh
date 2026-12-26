@@ -10,7 +10,7 @@
 # own P-D512-RACEWIN (swept in-chain; racewin lines are expected from the
 # race stage only, on its nominated inos).
 cd /src/mxfs || exit 1
-LOG=tests/evidence/sess415_verify_0283.log
+LOG=/mxfs/evidence/sess415_verify_0283.log
 {
   echo "=== sess415 0.28.3 verify start $(date -u +%FT%TZ) build=$(cat VERSION) sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') ==="
   timeout 300 ./run.sh 32/disk/caw/mpath prep_cluster

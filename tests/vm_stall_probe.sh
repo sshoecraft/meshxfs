@@ -18,7 +18,7 @@
 # With DRBD resources connected between the two nodes, every link either side
 # lost during the probe is listed too ("PingAck did not arrive", a peer that
 # shut its meta connection, Connected -> a failure state).
-# Evidence: tests/evidence/vm_stall_probe/<UTC stamp>-<node>/
+# Evidence: /mxfs/evidence/vm_stall_probe/<UTC stamp>-<node>/
 #
 # Budget: each step's native cost (an 88 MB NFS copy over the lab bridge
 # ~1-2 s, md5sum < 1 s, insmod a few s, rmmod < 1 s) twice over, and 3 s of
@@ -31,7 +31,7 @@ SSH="$REPO/tools/mxfs_sshpass.sh"
 NODE=${1:?usage: tests/vm_stall_probe.sh <node> <observer>}
 OBS=${2:?usage: tests/vm_stall_probe.sh <node> <observer>}
 NA=$(lab_addr "$NODE"); OA=$(lab_addr "$OBS")
-OUT=$REPO/tests/evidence/vm_stall_probe/$(date -u +%Y%m%dT%H%M%SZ)-$NODE
+OUT=/mxfs/evidence/vm_stall_probe/$(date -u +%Y%m%dT%H%M%SZ)-$NODE
 mkdir -p "$OUT"
 on() { timeout "$2" "$SSH" "$1" "$3" </dev/null 2>&1 | grep -avE '^Warning:|^Unauthorized|^If you|^$'; }
 

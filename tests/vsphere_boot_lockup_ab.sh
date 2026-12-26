@@ -35,7 +35,7 @@ case "$ARM" in with|without) ;; *) echo "arm must be with or without" >&2; exit 
 
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 SSH="$HERE/tools/mxfs_sshpass.sh"
-EV="$HERE/tests/evidence/vsphere_boot_lockup_ab/$(date +%Y%m%dT%H%M%S)_$ARM"
+EV="/mxfs/evidence/vsphere_boot_lockup_ab/$(date +%Y%m%dT%H%M%S)_$ARM"
 mkdir -p "$EV"
 exec > >(tee -a "$EV/run.log") 2>&1
 say() { echo "[$(date +%T)] $*"; }

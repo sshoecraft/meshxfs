@@ -67,7 +67,7 @@ A=${MXFS_NODE_LIST%%,*}
 B=${MXFS_NODE_LIST##*,}
 MNT=/mnt/shared
 . "$(dirname "$0")/lib/rig.sh"
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_bmbtjw_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_bmbtjw_$LABEL
 mkdir -p "$OUT"
 SV=$(modinfo mxfs.ko | sed -n 's/^srcversion: *//p')
 echo "=== bmbt_join_window label=$LABEL delay_ms=$DELAY mode=$MODE sv=$SV out=$OUT $(date -u +%FT%TZ) ==="
@@ -132,7 +132,7 @@ EOF
 # may be another path to it (/home/steve/src/mxfs), which a node does not have
 # -- launched from $PWD the loop never started and every arm read VACUOUS
 [ "$MODE" = 5 ] && rs 30 "$A" "echo $RINO > /sys/module/mxfs/parameters/dbg_join_window_reclaim_ino" > /dev/null
-rs 30 "$A" "echo $EVICT > /sys/module/mxfs/parameters/tenure_end_evict; echo $DELAY > /sys/module/mxfs/parameters/dbg_join_flip_delay_ms; echo $MK > /dev/kmsg; nohup bash /src/mxfs/$OUT/window_loop.sh > /tmp/bmbtjw_loop.txt 2>&1 &" > /dev/null
+rs 30 "$A" "echo $EVICT > /sys/module/mxfs/parameters/tenure_end_evict; echo $DELAY > /sys/module/mxfs/parameters/dbg_join_flip_delay_ms; echo $MK > /dev/kmsg; nohup bash $OUT/window_loop.sh > /tmp/bmbtjw_loop.txt 2>&1 &" > /dev/null
 
 bmt=$(rs $((180 + DELAY / 1000)) "$B" "mount -t mxfs $DEV $MNT; echo B_JOIN_MOUNT_RC=\$?")
 echo "  JOIN $bmt"

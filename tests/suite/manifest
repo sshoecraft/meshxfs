@@ -202,9 +202,12 @@ P8  dirent_publish_integrity barrier 2   60
 # it -- it misled this session into concluding a stale FAIL cell was unfixable.
 # Keep the two sources in agreement.
 #
-# Also note max_nodes: posix_single/fsx/fio_verify/integrity_filetypes/
-# fault_enospc carry max_nodes=1 in criteria.json and are therefore
-# single-node-only; they do not appear at N>1 and that is intentional.
+# Also note max_nodes, which lives in criteria.json, not here (this file's
+# fourth column is MINNODES): fault_enospc carries max_nodes=1 and is
+# single-node-only.  posix_single/fsx/fio_verify/integrity_filetypes carry
+# max_nodes=0 (any node count) and run at every configuration; this note
+# said they were single-node-only after the spec had changed, and no 8- or
+# 16-node run had ever named them (board-rows-reachable, 2026-11-08).
 #
 # dirent_type_integrity MUST stay after dirent_durability (P6), which stamps the
 # MXFS_DIRENT_WINDOW it scopes to; with no marker it FAILs rather than judging
@@ -212,6 +215,14 @@ P8  dirent_publish_integrity barrier 2   60
 P8  dirent_type_integrity barrier   2   60
 P8  ag_strand_repair      barrier   2   240
 P8  sustained_load        barrier   1   180
+# sustained_io holds every node's queue full (1 MiB O_DIRECT, iodepth 32) for
+# 60 s per phase, write then read (twice 0.90.132's 30 s authority lease; the
+# SCSI lease is 8 s now); no heartbeat may fall behind.  Budget 136 s: both A/B
+# arms on 2/net/mesh/direct (pool lun02, 2026-10-28) took 126 s = the 120 s of
+# fixed phases + 6 s for the 1 GiB/node prepare at 231 MiB/s, fio start-ups and
+# barriers; 120 + 2x6 + the 4 s reporting reserve lib.sh takes off the node's
+# deadline.
+P8  sustained_io          barrier   1   136
 # open_defects was retired 2026-09-10.  It was the defect queue wearing a
 # criterion's clothes: it failed the board while any ledger record was open,
 # whatever configuration that record described, so it could never read green

@@ -31,7 +31,7 @@
 #   teardown   remove the datastore, each host's static target, then the SCST
 #              target and device (image kept)
 # Env: IMG (/home/steve/disks/vsphere/vsphere01.img)  SIZE (100G)  DEV (vsphere01)
-#      TGT (iqn.2026-05.local.mxfs:vsphere-01)  PORTAL (192.168.1.166)
+#      TGT (iqn.2026-05.local.mxfs:vsphere-01)  PORTAL (192.168.0.26)
 #      ESX_HOSTS ("esxhost1 esxhost2")  ESX_PATH (/lab/host/lab)  HBA (vmhba65)
 #      DS (mxfs-shared)
 set -u
@@ -40,7 +40,7 @@ IMG=${IMG:-/home/steve/disks/vsphere/vsphere01.img}
 SIZE=${SIZE:-100G}
 DEV=${DEV:-vsphere01}
 TGT=${TGT:-iqn.2026-05.local.mxfs:vsphere-01}
-PORTAL=${PORTAL:-192.168.1.166}
+PORTAL=${PORTAL:-192.168.0.26}
 read -r -a HOSTS <<<"${ESX_HOSTS:-esxhost1 esxhost2}"
 ESX_PATH=${ESX_PATH:-/lab/host/lab}
 HBA=${HBA:-vmhba65}

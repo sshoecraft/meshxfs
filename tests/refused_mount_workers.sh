@@ -4,7 +4,7 @@
 # context (D-A-REFUSED-MOUNT-FREES-THE-DLM-CONTEXT-UNDER-ITS-FENCE-RETRY-WORKER).
 #
 # THE SHAPE, as s151a produced it by accident (0.89.69 7A0C5DF3088079E22768EB3,
-# 2/net/mesh/direct, tests/evidence/netconsole.log): the prover P unmounts cleanly,
+# 2/net/mesh/direct, /mxfs/evidence/netconsole.log): the prover P unmounts cleanly,
 # rman_inject=1 is armed on its still-loaded module, the victim V is destroyed,
 # and P mounts again alone.  A lone mount is a whole-cluster bootstrap: two
 # 62 s survivor scans, then the fence of V, which arms the fence-retry series
@@ -49,7 +49,7 @@ SSH=tools/mxfs_sshpass.sh
 MNT=/mnt/shared
 MOUNT_MAX=${MOUNT_MAX:-240}
 PARM=/sys/module/mxfs/parameters
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_rmw_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_rmw_$LABEL
 mkdir -p "$OUT"
 fails=0
 . "$(dirname "$0")/lib/rig.sh"

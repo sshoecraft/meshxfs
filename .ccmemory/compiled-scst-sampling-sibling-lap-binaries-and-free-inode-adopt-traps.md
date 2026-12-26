@@ -1,14 +1,14 @@
 ---
 name: compiled-scst-sampling-sibling-lap-binaries-and-free-inode-adopt-traps
-description: Traps: SCST/sd-inflight probes, sibling make clean, free-image adopt, B4, withdrawal/NULL gate/barrier, harness asserts, PF_KEEP_KMSG, tauth laps
+description: Assorted traps: SCST/sd-inflight probes, free-image adopt, B4, withdrawal/NULL gate/barrier, harness asserts, PF_KEEP_KMSG, tauth sim laps, defects.p…
 metadata:
   type: feedback
-tags: [compiled, scst, caw, lap, sampling, sibling-checkout, reload, adopt, icache, nblocks, verifier, chk_mxfs, inactivation, unlinked-list, repro-design, vacuous-lap, B4, fencing, withdrawal, authority-lease, barrier, harness, measurement-integrity, rig, mpath, kernel-log, release-reviewer, tauth, defect-queue]
+tags: [compiled, scst, caw, lap, sampling, reload, adopt, icache, nblocks, verifier, chk_mxfs, inactivation, unlinked-list, repro-design, vacuous-lap, B4, fencing, withdrawal, authority-lease, barrier, harness, measurement-integrity, rig, mpath, kernel-log, tauth, defect-queue, defects.py]
 ---
 
-Traps in MXFS lap/rig work and in the gates, predicates, barriers and assertions those laps exercise. Common thread: the real state sits behind something that looks authoritative and is not. A probe reads idle / `0:0` / CLEAN while a command is held or a block count is corrupt (sections 1 and 3); a sibling-checkout lap depends on the main tree's `tools/` binaries without announcing it (section 2); a repro built around a peer freeing an inode it did not unlink passes structurally vacuous because the peer lacks authority at its last close (section 4); and a predicate, barrier, assertion or verdict is written against the one state, producer, arm or caller its author observed and silently misjudges every other one (sections 5-11). Sections 12-13 cover what evidence a rig-configuration defect record can rest on: how to keep a path row's full kernel log, and why in-process simulation laps are rejected as verify/removal proof. Some are product defects; some are harness attribution errors that look like MXFS defects in the RESULT line.
+Traps in MXFS lap/rig work and in the gates, predicates, barriers and assertions those laps exercise (an assorted article: sections share only that theme, plus section 14 on the defects-queue tool). Common thread: the real state sits behind something that looks authoritative and is not. A probe reads idle / `0:0` / CLEAN while a command is held or a block count is corrupt (sections 1 and 3); a repro built around a peer freeing an inode it did not unlink passes structurally vacuous because the peer lacks authority at its last close (section 4); and a predicate, barrier, assertion or verdict is written against the one state, producer, arm or caller its author observed and silently misjudges every other one (sections 5-11). Sections 12-13 cover what evidence a rig-configuration defect record can rest on: how to keep a path row's full kernel log, and why in-process simulation laps do not exercise a rig-configuration defect. Section 14: a defects.py flag that erases history. Some are product defects; some are harness attribution errors that look like MXFS defects in the RESULT line.
 
-Provenance: sections 1-4 are the original lap/rig article (sessions 37-39 and 86; four notes the clusterer could not fit to one topic, plus `compiled-peer-last-close-b4-no-authority` absorbed as section 4). Sections 5-11 are absorbed in full from `compiled-fencing-withdrawal-gates-barriers-and-harness-assertion-traps`: product-side traps (5-7), harness and measurement traps (8-10), one planning trap (11). Sections 12-13 are absorbed in full from `compiled-rig-evidence-kmsg-capture-and-verify-laps` (an assorted group: two rig-testing notes sharing only that both concern the evidence a defect record observed on a rig configuration, e.g. 8/net/mesh/mpath, can rest on).
+Provenance: sections 1, 3 and 4 are the original lap/rig article (sessions 37-39 and 86; notes the clusterer could not fit to one topic, plus `compiled-peer-last-close-b4-no-authority` absorbed as section 4). Sections 5-11 are absorbed in full from `compiled-fencing-withdrawal-gates-barriers-and-harness-assertion-traps`: product-side traps (5-7), harness and measurement traps (8-10), one planning trap (11). Sections 12-13 are absorbed from `compiled-rig-evidence-kmsg-capture-and-verify-laps` (an assorted group: two rig-testing notes sharing only that both concern the evidence a defect record observed on a rig configuration, e.g. 8/net/mesh/mpath, can rest on). Section 14 is absorbed from [[compiled-defects-update-replace-erases-next-step-history]].
 
 ## 1. SCST target-side and node-side sampling blind spots
 
@@ -20,14 +20,6 @@ Source: `trap-scst-target-sampling-blind-spots`. Facts read from the SCST source
 - **Node side: `/sys/block/sdX/inflight` does not show a COMPARE AND WRITE.** It counts filesystem I/O; a passthrough request (`blk_execute_rq`) is not counted. Lap cus3 read `0:0` on every sd* for the whole 60 s a CAW sat in `blk_execute_rq`. Count `device/iorequest_cnt - device/iodone_cnt` (hex, includes passthrough) and read `device/state`.
 
 `tests/caw_umount_storm.sh` samples all four ways since session 39. `trap-scst-target-sampling-blind-spots`
-
-## 2. `make clean` / rebuild in the main tree aborts sibling-checkout laps in prep
-
-Source: `trap-main-tree-make-clean-aborts-sibling-lap-prep`. A lap started from a sibling checkout (`~/src/mxfs-b`, `-c`, `-e`) loads the sibling's `mxfs.ko`, but its node-side prep formats the LUN with `/src/mxfs/tools/mkfs_mxfs` and its audit runs `/src/mxfs/tools/chk_mxfs` -- the MAIN tree's binaries (`/src/mxfs` is `~/src/mxfs` over NFS).
-
-- `make clean` in the main tree (it runs `make -C tools clean`) deletes the binaries every sibling lap is about to exec.
-- Observed (session 38, 2026-10-17): the main tree was rebuilt at 18:00:16Z between two laps of a sibling queue; the next two laps started their prep inside the ~45 s build and ABORTed at stage=prep with `FS_PREP_FAIL: mkfs_mxfs -f -n 4 /dev/mapper/mpatha returned 127` (command not found). Two A/B laps lost and rerun.
-- **How to apply:** before rebuilding the main tree, read every running queue's log (all checkouts, `tests/evidence/lapq_*.log`). Rebuild only when no lap of ANY checkout is in prep or audit, or build tools elsewhere and install them with an atomic rename. A lap's prep is its first ~20-140 s; its audit is near its end.
 
 ## 3. `xfs_inode_from_disk` on a FREE dinode adopts only `di_gen` and `di_mode`
 
@@ -92,20 +84,26 @@ From `compiled-rig-evidence-kmsg-capture-and-verify-laps`. Goal, from `technique
 - Each path row follows each node's kernel log unfiltered into `/run/mxfs_pf_kmsg.<run>.<row>` on the node (`tests/mpath/lib.sh:177-180`, `tests/lib/rig.sh:301-305`, `dmesg --follow`).
 - The row's own `kern_<node>.txt` is a filtered grep (`tests/mpath/lib.sh:399`), so it misses the takeover phases.
 - The whole log is kept as `kmsg_<node>_fromnode.gz` only when the row's own checks failed (`kmsg_keep`, `:233-243`). A PASS deletes it (`:544-554`), and so does a row that run.sh fails on its stall.
-- `MXFS_TEST_ENV=PF_KEEP_KMSG=1` (run.sh passes MXFS_TEST_ENV to the row, `run.sh:1593-1595`) keeps the gzip on a PASS too. MXFS_TEST_ENV records the run as a variant, so it grades no candidate, but its failures are still incidents.
+- `MXFS_TEST_ENV=PF_KEEP_KMSG=1` (run.sh passes MXFS_TEST_ENV to the row, `run.sh:1593-1595`) keeps the gzip on a PASS too. MXFS_TEST_ENV records the run as a variant, but its failures are still incidents.
 - `MXFS_KEEP_ARTIFACTS` does not reach these rows: it is read only in `run_coord`, and path rows go through `run_host`.
 - Found 2026-10-23 when the silent-peer-death record claimed no unfiltered trace could be kept without editing the harness. `technique-path-rows-keep-the-unfiltered-kernel-log-with-pf-keep-kmsg`
 
-## 13. In-process simulation laps cannot verify or remove a rig-configuration record
+## 13. In-process simulation laps do not exercise a rig-configuration defect
 
-From `compiled-rig-evidence-kmsg-capture-and-verify-laps`, source `trap-in-process-simulation-laps-cannot-verify-a-rig-configuration-record`: a verification or removal batch for a defect observed on a rig configuration (e.g. 8/net/mesh/mpath) is rejected when its laps run the in-process tauth simulation (`tests/tauth/*_test.sh`: four simulated nodes in one process on the lab host, `VMs held for the lap: none`), however clean the statistics.
+From `compiled-rig-evidence-kmsg-capture-and-verify-laps`, source `trap-in-process-simulation-laps-cannot-verify-a-rig-configuration-record`: laps that run the in-process tauth simulation (`tests/tauth/*_test.sh`: four simulated nodes in one process on the lab host, `VMs held for the lap: none`) do not show a defect observed on a rig configuration (e.g. 8/net/mesh/mpath) fixed, however clean the statistics. Records seen 2026-10-23: D-8NETMESH-SURVIVOR-SHUTDOWN-FALSE-FRESH-AG-GRANT-AFTER-TAKEOVER and D-SELF-FENCED-NODE-LEDGER-PUBLISHER-RETRIES-FOREVER-ON-RESERVATION-CONFLICT.
 
-Seen 2026-10-23 on candidate 0.90.134: verifies P20261023-867053 and P20261023-6664ba and removals P20261023-778a6d and P20261023-6c4c99 (records D-8NETMESH-SURVIVOR-SHUTDOWN-FALSE-FRESH-AG-GRANT-AFTER-TAKEOVER and D-SELF-FENCED-NODE-LEDGER-PUBLISHER-RETRIES-FOREVER-ON-RESERVATION-CONFLICT) were all rejected although controls were 10/10 and fix-on batches 6/6 with exposure.
-
-Why the reviewer refuses:
-- the configuration the verify would clear never ran, and no lap loaded the candidate's module (the ledger's build field comes from `modinfo` of a module nobody loaded);
+Why:
+- the configuration never ran, and no lap loaded the module (the ledger's build field comes from `modinfo` of a module nobody loaded);
 - a simulation whose store never refuses a write cannot produce a RESERVATION CONFLICT loop, so the recorded failure was neither reproduced nor shown gone;
-- `tests/tauth/Makefile` omits included headers from some object rules, so the linked binary is not shown to be built from the frozen tree;
+- `tests/tauth/Makefile` omits included headers from some object rules, so the linked binary is not shown to be built from the tree;
 - a removal settles every run the record names, so failures in that run the cause does not explain must first be named by another open record.
 
-What passes instead: board-row laps (`harness_batch.py --board`, `MXFS_CANDIDATE` set) at the record's configuration on the candidate's module, a kernel-log probe of the trigger on the node that hits it, and N sized from a control measured there (knob off through `MXFS_EXTRA_MODARGS`, or the fix reverted in a scratch copy of the frozen file list), or an explicit `--transfer` the reviewer can check. Plan the rig laps before spending a lane on simulation laps.
+What exercises it instead: board-row laps at the record's configuration on the module under test, and a kernel-log probe of the trigger on the node that hits it.
+
+## 14. `defects.py update --replace` erases a record's next-step history
+
+From [[compiled-defects-update-replace-erases-next-step-history]] (source note `trap-defects-update-next-replace-erases-the-records-step-history`; worker-1, item drbd-live-node-silent-under-fio, 2026-11-14).
+- A defect record's `next` field in data/defects.json is not just "the next step": sessions append each verdict and placement to it with `-a` (joined by ' ===== '), so it carries the record's step history (e.g. DSIL1-VERDICT, every lap placed). `--replace` applies to BOTH `-w` and `-n` in the same call.
+- What happened: one call `defects.py update <id> -W "<verdict>" -n "<new step>" --replace`, meant to append evidence and set the next step, let `-n` overwrite 9289 chars of history in `next`. `show` afterwards had no DSIL1-VERDICT.
+- Recovery that worked: a miner agent searched ~/.claude/projects/-src-mxfs/*.jsonl for the last replace-write of that field. A previous session had written the full text with the Write tool to /tmp before running `-n "$(cat file)" --replace`. The agent checked that text against a printed `show` tail rewrapped with defects.py's own wrap(), and `-n "$(cat recovered)" --replace` then `-a "<new step>"` put it back. A `show ... | tail -c N` print is truncated and cannot restore a field by itself.
+- Apply: add a step or verdict with `-a` (next) and `-W` (evidence). Never use `-n`/`-w` with `--replace` on a record that already has history, unless the whole field is meant to go. Before any `--replace`, print the full field (`show <id>`, no tail) so the old text is in the transcript.

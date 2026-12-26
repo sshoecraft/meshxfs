@@ -19,6 +19,10 @@
 #                            have a NIC on each storage network) and native XFS
 #                            runs on the multipath map, as every MXFS board of
 #                            an mpath configuration does.
+#                            pass measures the pass configurations' yardsticks
+#                            (512-byte blocks): the pool passes the LUN into
+#                            node's VM (tools/lun_pool.sh --paths pass) and
+#                            native XFS runs on the passed disk, /dev/sda.
 #                            drbd measures 2/net/mesh/drbd's yardstick instead:
 #                            scripts/drbd_rig.sh up brings the pair of MXFS_GROUP
 #                            (default g2; node must be its first node) up
@@ -55,15 +59,20 @@ case "$ATTACH:$BLOCK_SIZE" in
     lun:512)  CONFIGS="net-mesh-direct disk-caw-direct" ;;
     lun:4096) CONFIGS="net-mesh-direct4k disk-caw-direct4k" ;;
     mpath:512) CONFIGS="net-mesh-mpath disk-caw-mpath" ;;
+    pass:512) CONFIGS="net-mesh-pass disk-caw-pass" ;;
     drbd:512) CONFIGS="net-mesh-drbd" ;;
-    *)    echo "ATTACH must be lun (BLOCK_SIZE 512 or 4096), mpath (512) or drbd (512) (got '$ATTACH', '$BLOCK_SIZE')"; exit 2 ;;
+    *)    echo "ATTACH must be lun (BLOCK_SIZE 512 or 4096), mpath (512), pass (512) or drbd (512) (got '$ATTACH', '$BLOCK_SIZE')"; exit 2 ;;
 esac
 PATHS=1
 [ "$ATTACH" = mpath ] && PATHS=2
+# pass: the pool passes the LUN into node's VM through a target of its own that this host logs in to
+# (tools/lun_pool.sh --paths pass), and native XFS runs on the passed disk, as every MXFS board of a pass
+# configuration does
+[ "$ATTACH" = pass ] && PATHS=pass
 # the pool's SCST LUNs; a DRBD pair's tag is resolved once its device is up
 RIGTAG=scst-fio
-E="tests/evidence/xfs_baseline_$TAG.log"
-RD="tests/evidence/xfs_baseline_${TAG}_runs"
+E="/mxfs/evidence/xfs_baseline_$TAG.log"
+RD="/mxfs/evidence/xfs_baseline_${TAG}_runs"
 mkdir -p "$RD"
 SSH=tools/mxfs_sshpass.sh
 
@@ -91,7 +100,7 @@ for s in $CONFIGS; do
         mv ".xfs_fio_baseline.$s.$RIGTAG.json" ".xfs_fio_baseline.$s.$RIGTAG.json.backup"
 done
 {
-    if [ "$ATTACH" = lun ] || [ "$ATTACH" = mpath ]; then
+    if [ "$ATTACH" = lun ] || [ "$ATTACH" = mpath ] || [ "$ATTACH" = pass ]; then
         line=$(tools/lun_pool.sh alloc --owner $$ --what "yardstick capture $TAG" --size 20G \
             --block-size "$BLOCK_SIZE" --paths "$PATHS" "$NODE")
         echo "$line"
@@ -108,10 +117,10 @@ done
     for s in $CONFIGS; do
         for ((i = 1; i <= RUNS; i++)); do
             # The node writes its run to its own /tmp and the host fetches it:
-            # tests/evidence is a link to /mxfs/evidence, a directory only the
-            # host has, so a node writing through /src/mxfs/tests/evidence wrote
-            # nothing (fio_perf's write of it is silent), and a capture of 10
-            # runs that all passed kept 0 of them.
+            # when /mxfs/evidence was a link to /mxfs/evidence, a directory only
+            # the host has, a node writing through /mxfs/evidence
+            # wrote nothing (fio_perf's write of it is silent), and a capture of
+            # 10 runs that all passed kept 0 of them.
             nodefile=/tmp/xfs_baseline_${TAG}_$s.run$i.json
             MXFS_NODE_LIST=$NODE MXFS_DEV=$dev MXFS_TEST_ENV="XFS_BASELINE=$nodefile" \
                 env -u MXFS_GROUP -u MXFS_MARKER ./run.sh 1/xfs fio_perf

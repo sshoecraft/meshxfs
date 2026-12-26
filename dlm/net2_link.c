@@ -986,7 +986,9 @@ static void net2_link_accept_fn(void *arg)
 			mxfs_pal_tcp_close(newsock);
 			break;
 		}
-		mxfs_pal_tcp_set_opts(newsock);
+		/* the wider liveness profile: NET2 links keep the timers this
+		 * code always set (the two-node profile is dlm/peer.c's) */
+		mxfs_pal_tcp_set_opts(newsock, false);
 
 		/* Publish so shutdown can wake a blocked handshake read
 		 * (peer.c pending_sock discipline). */
@@ -1109,7 +1111,8 @@ static void net2_link_conn_fn(void *arg)
 	sock = mxfs_pal_tcp_connect(host, port);
 	if (!sock)
 		goto fail;
-	mxfs_pal_tcp_set_opts(sock);
+	/* the wider liveness profile, as the accept side above */
+	mxfs_pal_tcp_set_opts(sock, false);
 
 	/* Register before the blocking handshake so stop/reset paths can
 	 * wake us via tcp_shutdown. */

@@ -1250,6 +1250,25 @@ xlog_recover_buf_commit_pass2(
 				(unsigned long long)current_lsn,
 				log->l_mxfs_cancel_put_miss);
 		}
+		/*
+		 * Pass 2 reaches a CANCEL only for a transaction the untrusted
+		 * replay admitted (a refused one returns before its items), so
+		 * this names the frees the survivor accepted on the victim's
+		 * authority: the evidence that a CANCEL a victim captured with a
+		 * type it supplied at the free was replayed, not merely absent.
+		 */
+		if (xlog_is_mxfs_untrusted_replay(log)) {
+			static atomic_t adm_n = ATOMIC_INIT(0);
+
+			if (atomic_inc_return(&adm_n) <= 1024)
+				xfs_notice(log->l_mp,
+	"MXFS %s replay: P-FR-CANCEL-ADMITTED blkno=%lld len=%u lsn=0x%llx -- the CANCEL record of an admitted transaction",
+					   xlog_is_mxfs_foreign_replay(log) ?
+					   "foreign" : "adopted",
+					   (long long)buf_f->blf_blkno,
+					   (unsigned)buf_f->blf_len,
+					   (unsigned long long)current_lsn);
+		}
 		goto cancelled;
 	} else {
 

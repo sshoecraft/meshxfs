@@ -11,7 +11,7 @@
 # three logs is a driver that mis-attributes one.  So this runs the laps in
 # order — `ensure` before each (both nodes up, prep_cluster once if either is
 # not mounted-and-writable), then the lap — and appends to
-# tests/evidence/gate_<label>/chain.log one line per lap:
+# /mxfs/evidence/gate_<label>/chain.log one line per lap:
 #     CHAIN <harness> rc=<gate rc> wall=<s>s <the lap's RESULT line, or none>
 # and a final line `CHAIN DONE laps=<n> ok=<n> wall=<s>s`.  A lap's own bound
 # is the manifest's; nothing here widens or retries anything, and a lap that
@@ -19,12 +19,12 @@
 # restores the fleet it may have left unmounted).
 #
 # Usage: nohup setsid tests/capture_gate_chain.sh <label> <harness>... \
-#            > tests/evidence/gate_<label>/chain.out 2>&1 &
+#            > /mxfs/evidence/gate_<label>/chain.out 2>&1 &
 set -u
 LABEL=${1:?label}; shift
 [ $# -ge 1 ] || { echo "usage: $0 <label> <harness>..."; exit 2; }
 cd "$(dirname "$0")/.." || exit 2
-OUT=tests/evidence/gate_$LABEL; mkdir -p "$OUT"
+OUT=/mxfs/evidence/gate_$LABEL; mkdir -p "$OUT"
 LOG=$OUT/chain.log
 s0=$(date +%s); n=0; ok=0
 echo "CHAIN START label=$LABEL laps=$# $(date -u +%FT%TZ)" >> "$LOG"

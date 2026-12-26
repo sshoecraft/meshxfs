@@ -52,7 +52,7 @@ MNT=${MXFS_MNT:-/mnt/shared}
 DEV=${MXFS_DEV:-/dev/mapper/mpatha}
 CFG=${MXFS_CONFIG:-}
 TS=$(date -u +%Y%m%dT%H%M%SZ)
-OUT=tests/evidence/pathload_hang_watch_$TS
+OUT=/mxfs/evidence/pathload_hang_watch_$TS
 LABEL="hw_$TS"
 mkdir -p "$OUT"
 MARK="HW-MARK-$TS"
@@ -70,7 +70,7 @@ start_loads() {
     local n pids=()
     for n in $NODES; do
         mkdir -p "$OUT/load_$n"
-        rs 20 "$n" "rm -f $STOP; nohup setsid python3 /src/mxfs/tests/mpath/pathload.py run $n $MNT /src/mxfs/$OUT/load_$n $STOP > /src/mxfs/$OUT/load_$n/run.out 2>&1 < /dev/null &" >/dev/null &
+        rs 20 "$n" "rm -f $STOP; nohup setsid python3 /src/mxfs/tests/mpath/pathload.py run $n $MNT $OUT/load_$n $STOP > $OUT/load_$n/run.out 2>&1 < /dev/null &" >/dev/null &
         pids+=($!)
     done
     wait "${pids[@]}"
@@ -128,7 +128,7 @@ capture() {  # <tag>
     local tag=$1 n
     for n in $NODES; do
         (
-            rsx 60 "$n" "${STACKS//PIDFILE//src/mxfs/$OUT/load_$n/pid}" > "$OUT/${tag}_stacks_$n.txt"
+            rsx 60 "$n" "${STACKS//PIDFILE/$OUT/load_$n/pid}" > "$OUT/${tag}_stacks_$n.txt"
             rsx 60 "$n" "sed -n '/$MARK/,\$p' $KFILE | grep -a 'P-LKWAIT\|P-CAWEXH\|P139-LOCKTOTAL\|EDEADLK\|P109\|P221\|P204\|P203\|STANDBACK\|P912\|P958\|inode lock\|LKTIMEOUT\|P-CAW-ANSWER\|hutting down\|P-WITHDRAW\|blocked for more' | tail -300; echo LOG_END" > "$OUT/${tag}_kmsg_$n.txt"
         ) &
     done

@@ -10,16 +10,16 @@
 # arms sweep-umount, so a prep is queued at the end for the next board).
 cd /src/mxfs || exit 1
 LABEL=${1:-s433d}
-LOG=tests/evidence/sess433_chain3_0401_$LABEL.log
+LOG=/mxfs/evidence/sess433_chain3_0401_$LABEL.log
 {
   echo "=== sess433 chain3 start $(date -u +%FT%TZ) ==="
   OLD=$(modinfo mxfs.ko | awk '/srcversion/{print $2}')
-  timeout 500 make modules > tests/evidence/sess433_build3_$LABEL.txt 2>&1; brc=$?
-  timeout 120 make tools >> tests/evidence/sess433_build3_$LABEL.txt 2>&1; trc=$?
+  timeout 500 make modules > /mxfs/evidence/sess433_build3_$LABEL.txt 2>&1; brc=$?
+  timeout 120 make tools >> /mxfs/evidence/sess433_build3_$LABEL.txt 2>&1; trc=$?
   NEW=$(modinfo mxfs.ko | awk '/srcversion/{print $2}')
   echo "BUILD_RC=$brc TOOLS_RC=$trc VERSION=$(cat VERSION) sv_old=$OLD sv_new=$NEW"
-  grep -c 'error:' tests/evidence/sess433_build3_$LABEL.txt | sed 's/^/build errors=/'
-  grep -n 'warning:' tests/evidence/sess433_build3_$LABEL.txt | grep -v 'BTF' | head -5
+  grep -c 'error:' /mxfs/evidence/sess433_build3_$LABEL.txt | sed 's/^/build errors=/'
+  grep -n 'warning:' /mxfs/evidence/sess433_build3_$LABEL.txt | grep -v 'BTF' | head -5
   if [ "$brc" -ne 0 ] || [ "$NEW" = "$OLD" ]; then echo "ABORT: build failed or srcversion unchanged"; echo "DONE $(date -u +%FT%TZ)"; exit 1; fi
   timeout 300 ./run.sh 32/disk/caw/mpath prep_cluster; echo "STAGE prep rc=$?"
   timeout 60  tests/lone_mount_create.sh ${LABEL}_fixed test1 32 fixed;               echo "STAGE fixed rc=$?"

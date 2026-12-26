@@ -7,7 +7,9 @@
 #   1. the multipath fault rows (tests/mpath/path_*.sh), each under the
 #      budget the earlier passes ran it with; path_answer_lost (a swap the
 #      target applied whose answer the host never heard) at its own derived
-#      190 s at 2 nodes, ~200 s at 3, twice that
+#      190 s at 2 nodes, ~200 s at 3, twice that; after a row that failed,
+#      tests/pve_san_rejoin.sh puts the cluster back to whole (the failure
+#      still counts)
 #   2. live migration (tests/pve_live_migrate.sh, six laps)
 #   3. storage operations (tests/pve_storage_ops.sh)
 #   4. HA power-cut failover (tests/pve_ha_failover.sh)
@@ -19,12 +21,14 @@
 #
 # The hosts must already run the build under test, mounted
 # (scripts/pve_tree_install.sh, scripts/pve_mxfs_san_disk.sh join), with
-# template VM 9000 on the mxfssan storage.  Never runs
-# pve_mxfs_san_disk.sh up, which reformats the LUN and loses the template.
+# source VM 9000 on one host's local storage (scripts/pve_guest_src.sh, with
+# PVE_HOST and OSI_LOCATION naming that host).  Never runs
+# pve_mxfs_san_disk.sh up, which reformats the LUN.
 #
 # Each stage writes its own output file under the evidence directory and a
 # one-line verdict to stdout; the final line is SUITE: PASS only when every
-# stage passed and the kernel logs are clean.
+# stage passed and the kernel logs are clean.  It names, as noblock=[...], a
+# stage whose one failure an open noblock record accounts for (known_lost_path).
 set -u
 LABEL=${1:?run label}
 cd "$(dirname "$0")/.." || exit 2
@@ -33,7 +37,9 @@ HOSTS="$H1 $H2 $H3"
 # the multipath map, the device every host mounts (a rejoin mount in the HA
 # test fails on a single path's by-path link)
 export SAN_DEV=/dev/disk/by-id/dm-uuid-mpath-23335366365663866
-OUT=tests/evidence/pve_full_suite/$(date -u +%Y%m%dT%H%M%SZ)-$LABEL
+STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+OUT=/mxfs/evidence/pve_full_suite/$STAMP-$LABEL
+RUNID=$LABEL-$STAMP
 mkdir -p "$OUT"
 # Everything this prints is also the run's summary, suite.txt, which
 # tools/release_status.py reads: its VERSION line is the release the hosts
@@ -49,11 +55,41 @@ versions=$(awk '{print $2}' "$OUT/hosts.txt" | sort -u)
 [ "$(wc -w <<<"$versions")" = 1 ] || { echo "the hosts run different MeshXFS versions: $versions"; exit 1; }
 echo "VERSION $versions"
 
+# One failure of path_all_lost is a known defect's, named by an open record that
+# does not hold a release: the fence took one path offline, the filesystem shut
+# down before the links came back, and only the next mount returns that path.
+# The release boards grade such a row NOBLOCK (tools/criteria.py); this does the
+# same, and only when that is the row's one failed check, the host mounted again,
+# and the record is still open, rated noblock and reaching these hosts.  Any
+# other failed check, or the record gone from the queue, fails the suite.
+LOST_PATH_RECORD=D-MPATH-LOST-PATH-STAYS-OFFLINE-AFTER-ITS-MOUNT-SHUTS-DOWN-UNTIL-THE-NEXT-MOUNT
+NOBLOCK=""
+known_lost_path() {	# <row> <file>
+    [ "$1" = path_all_lost ] || return 1
+    [ "$(grep -ac '^  FAIL ' "$2")" = 1 ] || return 1
+    grep -aqE "^  FAIL multipathd reinstated both of [^ ]+'s paths, seconds got=999 " "$2" || return 1
+    grep -aqE '^  PASS rejoin: .* unmounted and mounted again \(rc 0, 0\)' "$2" || return 1
+    python3 - "$PWD" "$LOST_PATH_RECORD" <<'PYEOF'
+import sys
+sys.path.insert(0, sys.argv[1] + "/tools")
+import defects
+rec = next((e for e in defects.load()["defects"] if e.get("id") == sys.argv[2]), None)
+if rec is None or str(rec.get("impact") or "").lower() != "noblock":
+    sys.exit(1)
+sys.exit(0 if defects.blocks(rec, *defects.parse_at("3/disk/caw/mpath@pve9")) else 1)
+PYEOF
+}
+
 verdict() {	# name rc file
     local r
     # the pve_* tests print "[hh:mm:ss] RESULT: ...", the rows "RESULT: ..."
     r=$(grep -aE '^(\[[0-9:]+\] )?RESULT' "$3" | tail -1 | cut -c1-300)
     echo "$1 rc=$2 $r"
+    if known_lost_path "${1%% *}" "$3"; then
+        echo "${1%% *}: NOBLOCK $LOST_PATH_RECORD (its one failed check; every other passed)"
+        NOBLOCK="$NOBLOCK ${1%% *}"
+        return
+    fi
     case "$r" in
     *PASS*) [ "$2" = 0 ] || FAIL=1 ;;
     *) FAIL=1 ;;
@@ -67,9 +103,23 @@ for rb in path_fabric:420 path_flap:360 path_mount_degraded:420 \
           path_fence_degraded:560 path_fenced_return:540 path_all_lost:500 \
           path_peer_withdrawn:540 path_answer_lost:400; do
     r=${rb%%:*}; b=${rb##*:}; s=$(date +%s)
-    MXFS_RUN_ID=$LABEL timeout "$b" tests/mpath/$r.sh > "$OUT/$r.out" 2>&1
+    # A run id of this run's own, not the label alone: the row appends its
+    # manifest in board_<run id>_<row>, and a second suite under one label then
+    # read back the first one's files from a volume formatted in between
+    # (34 to 460 files "missing" a row, none of them acknowledged by that run:
+    # tests/mpath/manifest_runs.py, the two v138 reruns of 2026-12-20).
+    MXFS_RUN_ID=$RUNID timeout "$b" tests/mpath/$r.sh > "$OUT/$r.out" 2>&1
     rc=$?
     verdict "$r wall=$(( $(date +%s) - s ))s budget=$b" $rc "$OUT/$r.out"
+    # A row that failed may leave a host shut down or short of a path, and the
+    # rows after it then fail their start gate having measured nothing (one
+    # path_flap failure read as seven, v138k70b).  Its failure stands; the
+    # cluster is put back to whole for the next row.
+    if [ "$rc" != 0 ] || ! grep -aqE '^RESULT.*PASS' "$OUT/$r.out"; then
+        s=$(date +%s)
+        tests/pve_san_rejoin.sh pve9-5 pve9-6 pve9-7 > "$OUT/rejoin_after_$r.out" 2>&1
+        echo "rejoin after $r rc=$? wall=$(( $(date +%s) - s ))s $(tail -1 "$OUT/rejoin_after_$r.out" | cut -c1-200)"
+    fi
 done
 unset MXFS_NODES MXFS_NODE_LIST MXFS_MNT MXFS_DEV MXFS_MOUNT_OPTS MXFS_CONFIG
 
@@ -103,7 +153,11 @@ for h in $HOSTS; do
         </dev/null > "$OUT/kern_$h.txt" 2>/dev/null
     grep -q "PVE-FULL-SUITE-START-$LABEL" "$OUT/kern_$h.txt" \
         || { echo "kernlog $h: start mark missing"; FAIL=1; }
-    n=$(grep -acE 'Call Trace|BUG:|WARNING:|Oops|blocked for more than|hung_task|general protection' \
+    # The kernel's own fault reports, each by its header.  Not 'Call Trace' on its own: a trace the
+    # kernel prints for a fault always comes under one of these headers, while MXFS's instruments
+    # print a stack beside their own P-* line on purpose (P9-RMC-REINIT0-STILL-ACCT,
+    # P-SB-SEAL-LOGWRITE: 15 such stacks and no fault in 0.90.138's kernel 6.17 run).
+    n=$(grep -acE 'BUG:|WARNING:|Oops|blocked for more than|hung_task|general protection|soft lockup|hard LOCKUP|detected stalls|Kernel panic' \
         "$OUT/kern_$h.txt")
     echo "kernlog $h lines=$(wc -l < "$OUT/kern_$h.txt") bad=$n"
     bad=$((bad + n))
@@ -111,8 +165,8 @@ done
 [ "$bad" = 0 ] || FAIL=1
 
 if [ "$FAIL" = 0 ]; then
-    echo "SUITE: PASS label=$LABEL evidence=$OUT"
+    echo "SUITE: PASS label=$LABEL noblock=[${NOBLOCK# }] evidence=$OUT"
 else
-    echo "SUITE: FAIL label=$LABEL evidence=$OUT"
+    echo "SUITE: FAIL label=$LABEL noblock=[${NOBLOCK# }] evidence=$OUT"
 fi
 exit $FAIL

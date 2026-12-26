@@ -46,7 +46,7 @@ KX=0x5a5a0f01     # never registered anywhere
 TYPE=7            # Write Exclusive - All Registrants, what the module reserves
 cd "$(dirname "$0")/.." || exit 2
 SSH=tools/mxfs_sshpass.sh
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_prabs_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_prabs_$LABEL
 mkdir -p "$OUT"
 # rs/rsx/measure/capture_require (tests/lib/rig.sh): every capture a verdict is
 # taken from crosses the boundary in the parent shell first; a failed

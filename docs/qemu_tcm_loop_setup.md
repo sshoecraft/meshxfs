@@ -243,7 +243,7 @@ mkdir -p /mnt/shared/$(hostname)
 
 Verify MQTT broker connectivity:
 ```
-mosquitto_pub -h 192.168.1.149 -t bench/test -m ping
+mosquitto_pub -h 192.168.1.166 -t bench/test -m ping
 ```
 
 If the broker is unreachable, report a warning but do not fail — MQTT is only needed for

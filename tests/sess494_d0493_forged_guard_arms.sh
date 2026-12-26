@@ -44,15 +44,15 @@
 set -u
 cd /src/mxfs || exit 1
 LABEL=${1:-s494f}
-GATE=${GATE:-tests/evidence/sess488_ailpin_fleet_umount_s494z.log}
+GATE=${GATE:-/mxfs/evidence/sess488_ailpin_fleet_umount_s494z.log}
 ARMS=${ARMS:-term-valid term-fswide legacy term-badcrc term-slotmismatch live-noident desc-crc mixed}
 SLOT=${SLOT:-40}                 # unused on a 32-node rig
 M=${M:-test2}                    # the mounting node
 P=${P:-test3}                    # runs recov_forge against the LUN
 X=${X:-test5}                    # the dead ACTIVE record of the mixed arm
 EXPECT_SV=${EXPECT_SV:-B58E6B1C1DB941A1B3E59EE}   # 0.70.12
-LOG=tests/evidence/sess494_d0493_forged_guard_arms_$LABEL.log
-O=tests/evidence/sess494_d0493_forged_guard_arms_$LABEL
+LOG=/mxfs/evidence/sess494_d0493_forged_guard_arms_$LABEL.log
+O=/mxfs/evidence/sess494_d0493_forged_guard_arms_$LABEL
 SSH=tools/mxfs_sshpass.sh
 FORGE=/src/mxfs/tools/recov_forge
 # the device under test by identity, not by path: the LUN this rig declares

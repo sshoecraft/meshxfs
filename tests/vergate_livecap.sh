@@ -16,7 +16,7 @@ set -u
 LABEL=${1:?label}; PN=${2:-test32}; ARM=${3:-mixed_build}
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd); cd "$REPO"
 SSH=tools/mxfs_sshpass.sh
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_vergate_livecap_$ARM
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_vergate_livecap_$ARM
 mkdir -p "$OUT"
 MARK="VGLIVE-$LABEL-$$"
 echo "=== vergate_livecap label=$LABEL probe=$PN arm=$ARM out=$OUT $(date -u +%FT%TZ) ==="

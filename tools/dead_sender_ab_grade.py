@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Grade path_fenced_return laps for a retired identity's lock traffic.
 
-For each row evidence directory (tests/evidence/board_<run>_path_fenced_return,
-on the host under /src/mxfs/tests/evidence) this reads the row's kept kernel
+For each row evidence directory (/mxfs/evidence/board_<run>_path_fenced_return,
+on the host under /mxfs/evidence) this reads the row's kept kernel
 logs (kmsg_<node>_fromnode.gz), scoped to the lines after the row's own
 PF-MARK, and prints one line per lap with the counts
 tests/queues/dead_sender_drop_ab_netmesh_mpath.queue grades:

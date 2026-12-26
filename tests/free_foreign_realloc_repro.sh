@@ -37,7 +37,7 @@ LABEL=${1:?label}; NODE=${2:-test1}; NFILES=${3:-100}; PEER=${4:-test2}
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd); cd "$REPO"
 SSH=tools/mxfs_sshpass.sh
 MNT=${MXFS_MNT:-/mnt/shared}
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_ffr_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_ffr_$LABEL
 mkdir -p "$OUT"
 fails=0
 filt() { grep -av '^Unauthorized\|^Warning:\|^If you'; }

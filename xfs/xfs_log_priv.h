@@ -536,7 +536,20 @@ struct xlog {
 	 */
 	uint32_t		l_mxfs_adopted_prior_skips;
 	/*
-	 * (#94 D-IDLE-SLICE-WSKIP-REFUSAL-AG-QUARANTINE-0130):
+	 * Head/tail discovery's reads (D-2TCP-REMOUNT-ROOT-INODE-EIO-AT-25S-
+	 * DEADLINE: 4.5-5.4 s between 'Mounting V5' and P309-LOGTAIL on a
+	 * joiner's adopted slice under a host write storm, unexplained by any
+	 * line).  Every xlog_do_io READ counts here; P309-LOGTAIL prints them
+	 * with the head search's and the whole discovery's wall, so the time
+	 * splits into reads (how many, how long) and the rest.  Measurement
+	 * only: nothing reads them to decide anything.
+	 */
+	uint32_t		l_mxfs_rd_n;
+	uint32_t		l_mxfs_rd_ms;
+	uint32_t		l_mxfs_rd_max_ms;
+	uint64_t		l_mxfs_rd_bytes;
+	/*
+	 * (#94D-IDLE-SLICE-WSKIP-REFUSAL-AG-QUARANTINE-0130):
 	 * counter-only SB transactions the blanket ATOMIC-SKIP classified
 	 * CLEAN and skipped without refusal.  Lazy SB counters are
 	 * reconstructible from AGF/AGI (and mxfs mounts recompute them

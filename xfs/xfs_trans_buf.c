@@ -261,7 +261,9 @@ xfs_trans_read_buf_map(
 		 * We never locked this buf ourselves, so we shouldn't
 		 * brelse it either. Just get out.
 		 */
-		if (xfs_is_shutdown(mp)) {
+		/* MXFS: a closed authority's cache is refused as a shut-down
+		 * mount's is, before the withdrawal's shutdown lands */
+		if (xfs_is_shutdown(mp) || mxfs_mount_auth_closed(mp)) {
 			trace_xfs_trans_read_buf_shut(bp, _RET_IP_);
 			return -EIO;
 		}
@@ -338,7 +340,7 @@ xfs_trans_read_buf_map(
 		return error;
 	}
 
-	if (xfs_is_shutdown(mp)) {
+	if (xfs_is_shutdown(mp) || mxfs_mount_auth_closed(mp)) {
 		xfs_buf_relse(bp);
 		trace_xfs_trans_read_buf_shut(bp, _RET_IP_);
 		return -EIO;
@@ -537,6 +539,9 @@ xfs_trans_dirty_buf(
 	 * to disk.
 	 */
 	bp->b_flags |= XBF_DONE;
+	/* content the platter does not have yet (logged or ordered): see
+	 * b_mxfs_dirty_gen in xfs_buf.h */
+	WRITE_ONCE(bp->b_mxfs_dirty_gen, bp->b_mxfs_dirty_gen + 1);
 
 	ASSERT(atomic_read(&bip->bli_refcount) > 0);
 

@@ -48,7 +48,7 @@ export MXFS_CONFIG=${MXFS_CONFIG:-2/net/mesh/direct}
 NFILES=${SR_NFILES:-32}
 MODARGS=${SR_MODARGS:-force_transport=1 target_cache_protected=1}
 KO=/src/mxfs/mxfs.ko
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_slot_reuse_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_slot_reuse_$LABEL
 mkdir -p "$OUT"
 fails=0
 ck() { if [ "$2" = "$3" ]; then echo "  PASS $1 ($2)"; else echo "  FAIL $1 got=$2 want=$3"; fails=$((fails+1)); fi; }

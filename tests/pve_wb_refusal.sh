@@ -25,7 +25,7 @@
 #
 # Usage: tests/pve_wb_refusal.sh <host> [regions]   (default regions 8)
 # Env:   MNT (default /mnt/shared)
-# Evidence: tests/evidence/pve_wb_refusal/<UTC stamp>-<host>/
+# Evidence: /mxfs/evidence/pve_wb_refusal/<UTC stamp>-<host>/
 #
 # DESTRUCTIVE only to its own file, which it removes when nothing is stuck.  A
 # build that hands an ended ioend back ends it again, which can corrupt that
@@ -38,7 +38,7 @@ HOST=${1:?usage: tests/pve_wb_refusal.sh <host> [regions]}
 REGIONS=${2:-8}
 MNT=${MNT:-/mnt/shared}
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-EVID="$REPO/tests/evidence/pve_wb_refusal/$STAMP-$HOST"
+EVID="/mxfs/evidence/pve_wb_refusal/$STAMP-$HOST"
 mkdir -p "$EVID" || exit 1
 
 say() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$EVID/log"; }

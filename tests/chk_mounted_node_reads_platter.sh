@@ -60,7 +60,7 @@ B=${MXFS_NODE_LIST##*,}          # the checker runs here
 MNT=/mnt/shared
 NFILES=${NFILES:-200}
 CHK=/src/mxfs/tools/chk_mxfs
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_chkmounted_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_chkmounted_$LABEL
 mkdir -p "$OUT"
 fails=0
 echo "=== chk_mounted_node_reads_platter label=$LABEL A(creates,unmounts)=$A B(checker)=$B dev=$MXFS_DEV nfiles=$NFILES $(date -u +%FT%TZ) ==="

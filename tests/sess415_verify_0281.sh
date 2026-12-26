@@ -10,7 +10,7 @@
 # pace face (D-401, symptom of D-32NODE-SHARED-DIR-CREATE-PACE).
 # PASS criteria for the arms: zero P34J / P34K fires fleet-wide (swept after).
 cd /src/mxfs || exit 1
-LOG=tests/evidence/sess415_verify_0281.log
+LOG=/mxfs/evidence/sess415_verify_0281.log
 {
   echo "=== sess415 0.28.1 verify start $(date -u +%FT%TZ) build=$(cat VERSION) sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') ==="
   timeout 300 ./run.sh 32/disk/caw/mpath prep_cluster

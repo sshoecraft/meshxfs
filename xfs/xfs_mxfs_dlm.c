@@ -157,18 +157,18 @@ mxfs_pag_dlm_lock(struct xfs_perag *pag, int site)
 	char		ocomm[16] = "";
 
 	if (!mutex_trylock(&pag->pag_dlm_lock)) {
-		struct task_struct *own;
-
 		t0 = ktime_get_ns();
-		/* owner word: task pointer with the low 3 flag bits set. */
-		rcu_read_lock();
-		own = (struct task_struct *)
-			(atomic_long_read(&pag->pag_dlm_lock.owner) & ~0x07UL);
-		if (own) {
-			opid = own->pid;
-			strscpy(ocomm, own->comm, sizeof(ocomm));
-		}
-		rcu_read_unlock();
+		/*
+		 * Who holds it: the pid/comm the holder copied into the perag
+		 * when it took the lock (below), never the mutex owner word's
+		 * task pointer, which the owner can release and exit under
+		 * (D-ILOCK-DIAG-PRINTS-DEREFERENCE-A-STALE-RWSEM-OWNER-TASK).
+		 * Racy copies of a value, at worst a just-finished holder's.
+		 */
+		opid = READ_ONCE(pag->pag_dlm_lock_pid);
+		memcpy(ocomm, pag->pag_dlm_lock_comm,
+		       min(sizeof(ocomm), sizeof(pag->pag_dlm_lock_comm)));
+		ocomm[sizeof(ocomm) - 1] = '\0';
 		osite = READ_ONCE(pag->pag_dlm_lock_site);
 		mutex_lock(&pag->pag_dlm_lock);
 		if (mxfs_agmutex_warn_ms > 0) {
@@ -1014,6 +1014,138 @@ int mxfs_demoter_punt_grace_ms = 5000;
 module_param_named(demoter_punt_grace_ms, mxfs_demoter_punt_grace_ms, int, 0644);
 MODULE_PARM_DESC(demoter_punt_grace_ms,
 	"minimum age of a trans-free-retained demoter claim before the SWEEP may reclaim it (ms); safety margin against clearing a live owner mid-unlock, not a tuning knob");
+/*
+ * WHO HOLDS THE ILOCK EXCLUSIVE, read from the rwsem's owner field
+ * (D-2TCP-SOAK-UNLINK-OF-A-SHARED-NAME-STALLED-31S-NO-PEER-DEATH).
+ *
+ * The field names a writer while one holds the lock and is cleared at its
+ * up_write; but a reader's acquisition leaves that reader's task pointer in it,
+ * tagged RWSEM_READER_OWNED (bit 0), and nothing clears it at up_read unless the
+ * kernel has CONFIG_DEBUG_RWSEMS or CONFIG_DETECT_HUNG_TASK_BLOCKER
+ * (/src/linux/kernel/locking/rwsem.c: "The task_struct pointer of the last
+ * owning reader will be left in the owner field").  Masking the flag bits off
+ * and comparing, as the trans-free punt and its reclaim sweep did, reads a task
+ * that once took the ILOCK SHARED as holding it EXCL: measured lapq_irs2 line 5
+ * (2026-11-08), a rename refused in its set acquire took no ILOCK at all, yet
+ * the punt retained its demoter claim as if its post-commit iunlock were due,
+ * and the sweep never released it because the same thread's lookups kept
+ * re-stamping the field; the claim blocked the relmark wait's give-back for
+ * 30 s while a peer's unlink of the name waited.
+ *
+ * A reader's stamp is stale for certain only while the rwsem is not held at
+ * all: while it is read-held, the stamped task is the latest reader to take it
+ * and may hold it still -- and a task holding the ILOCK shared at trans-free is
+ * the same self-deadlock the punt exists for (the drain's nowait ILOCK_SHARED in
+ * xfs_iflush_cluster fails once a writer queues behind that reader).  So only a
+ * reader's stamp on an unheld rwsem is reported as stale (*reader).
+ *
+ * ilock_owner_writer_only=1 (default since lapq_sssc9: control 17 of 17 held
+ * rounds stalled 46.3-46.8 s, fix 0 of 17 at 2.0-2.9 s): a stale reader's stamp
+ * names nobody.  0 (the same-build control): the stamp is taken as before.  Each
+ * decision site counts how often a stale reader's stamp decided it, at both
+ * settings.
+ */
+int mxfs_ilock_owner_writer_only = 1;
+module_param_named(ilock_owner_writer_only, mxfs_ilock_owner_writer_only, int, 0644);
+MODULE_PARM_DESC(ilock_owner_writer_only,
+	"the trans-free punt and its reclaim sweep do not take a reader's stamp left in the ILOCK's rwsem owner field while nobody holds the rwsem as a holder (1, default); 0 = that stale stamp counts as the holder, as before (the control)");
+atomic_t mxfs_ilock_owner_punt_reader_n;	/* punts a reader's stamp decided */
+atomic_t mxfs_ilock_owner_reclaim_reader_n;	/* sweep skips a reader's stamp decided */
+module_param_named(ilock_owner_punt_reader_n, mxfs_ilock_owner_punt_reader_n.counter,
+		   int, 0444);
+MODULE_PARM_DESC(ilock_owner_punt_reader_n,
+	"read-only: trans-free punts whose 'current task owns the ILOCK' came from a reader's stale owner stamp");
+module_param_named(ilock_owner_reclaim_reader_n,
+		   mxfs_ilock_owner_reclaim_reader_n.counter, int, 0444);
+MODULE_PARM_DESC(ilock_owner_reclaim_reader_n,
+	"read-only: reclaim-sweep skips of a retained claim whose 'window still open' came from a reader's stale owner stamp");
+
+/*
+ * D-ILOCK-PUNT-OVERLAPPING-READER-CLAIM-NEVER-CLEARED.  A reader's stamp on an
+ * rwsem that IS read-held names the latest task to take it shared, which is not
+ * the same as a task that holds it: task T takes the ILOCK shared while reader
+ * R already holds it (the stamp now names T), T releases, R still holds.  The
+ * stamp still names T and the rwsem is locked, so the test above reads T as the
+ * holder for as long as R holds on, and the trans-free punt keeps T's demoter
+ * claim for an unlock T already made: nothing ends that claim but the reclaim
+ * sweep, which nothing guarantees to run, and the relmark wait cannot give the
+ * grant back behind it.
+ *
+ * The shared-holder record i_mxfs_ilk_rd_self (xfs_inode.c) names a task only
+ * while it holds the lock shared through xfs_ilock; it can lose a holder (a
+ * later reader's take overwrites it) but never invents one.  Read BEFORE the
+ * stamp, it settles the stamp: a reader that overwrote the record took the
+ * rwsem first, so its stamp is already in place when the stamp is read, and a
+ * stamp naming T read after a record not naming T means T took no share since
+ * that record was written -- T holds none.  The same order closes the window
+ * between the two reads of the stamp test (a reader arriving after the owner
+ * field was read makes the rwsem locked, but it cannot make the record name T).
+ * Exclusive holds are unaffected: up_write clears the owner field, so a writer
+ * stamp is exact.
+ *
+ * ilock_owner_holder_record=1 (default): such a stamp names nobody, at the punt
+ * and in the reclaim sweep.  0: it names T as before (the same-build control).
+ * Each site counts the decisions the record changed, at both settings.
+ */
+int mxfs_ilock_owner_holder_record = 1;
+module_param_named(ilock_owner_holder_record, mxfs_ilock_owner_holder_record,
+		   int, 0644);
+MODULE_PARM_DESC(ilock_owner_holder_record,
+	"the trans-free punt and its reclaim sweep do not take a reader's stamp on an ILOCK another reader holds as the stamped task's hold when the shared-holder record does not name that task (1, default); 0 = the stamp counts as that task's hold, as before (the control)");
+atomic_t mxfs_ilock_owner_punt_overlap_n;	/* punts the record overruled */
+atomic_t mxfs_ilock_owner_reclaim_overlap_n;	/* sweep skips it overruled */
+module_param_named(ilock_owner_punt_overlap_n,
+		   mxfs_ilock_owner_punt_overlap_n.counter, int, 0444);
+MODULE_PARM_DESC(ilock_owner_punt_overlap_n,
+	"read-only: trans-free decisions whose 'current task owns the ILOCK' came from its reader stamp on an ILOCK another reader held, with no shared hold of its own in the holder record");
+module_param_named(ilock_owner_reclaim_overlap_n,
+		   mxfs_ilock_owner_reclaim_overlap_n.counter, int, 0444);
+MODULE_PARM_DESC(ilock_owner_reclaim_overlap_n,
+	"read-only: reclaim-sweep decisions whose 'window still open' came from the claimant's reader stamp on an ILOCK another reader held, with no shared hold of its own in the holder record");
+
+/*
+ * the task the owner field names, and whether that is a reader's stamp left on
+ * an rwsem nobody holds now (*reader: the stamp is stale).  *seen (optional)
+ * gets the holder record, read first, and the owner field and count read after
+ * it, for mxfs_ilock_seen_released_reader and the decision lines.
+ */
+struct task_struct *
+mxfs_ilock_owner_stamp(struct xfs_inode *ip, bool *reader,
+		       struct mxfs_ilock_seen *seen)
+{
+	s64		rec = atomic64_read(&ip->i_mxfs_ilk_rd_self);
+	unsigned long	v;
+	long		count;
+
+	smp_rmb();	/* the record before the stamp (see above) */
+	v = atomic_long_read(&ip->i_lock.owner);
+	count = atomic_long_read(&ip->i_lock.count);
+	*reader = (v & 1UL) != 0 &&	/* RWSEM_READER_OWNED */
+		  count == 0;		/* !rwsem_is_locked */
+	if (seen) {
+		seen->rec = rec;
+		seen->stamp = v;
+		seen->count = count;
+	}
+	return (struct task_struct *)(v & ~0x7UL);
+}
+
+/*
+ * The stamp names t as a reader on an rwsem somebody holds, and the holder
+ * record read before it does not name t: t released its share and another
+ * reader holds the lock.
+ */
+bool
+mxfs_ilock_seen_released_reader(const struct mxfs_ilock_seen *seen,
+				struct task_struct *t)
+{
+	if (!t || !(seen->stamp & 1UL) || seen->count == 0 ||
+	    (struct task_struct *)(seen->stamp & ~0x7UL) != t)
+		return false;
+	return !((u32)seen->rec == (u32)t->pid &&
+		 ((u64)seen->rec >> 32) > 0);
+}
+
 atomic64_t mxfs_dem_punt_reclaim_n;	/* retained claims released again */
 atomic64_t mxfs_dem_punt_selfclear;	/* retained claim cleared normally */
 atomic64_t mxfs_dem_punt_ctx_end;	/* retention ended by its owner at the end of its completion batch or writeback pass */
@@ -1102,8 +1234,42 @@ mxfs_demoter_punt_reclaim_check(struct xfs_inode *ip, int site)
 	    age_ms < (u64)mxfs_demoter_punt_grace_ms)
 		return;			/* still inside a plausible unlock window */
 
-	owner = (struct task_struct *)
-		(atomic_long_read(&ip->i_lock.owner) & ~0x7UL);
+	{
+		struct mxfs_ilock_seen	seen;
+		bool			reader;
+
+		owner = mxfs_ilock_owner_stamp(ip, &reader, &seen);
+		/* a reader's stamp is not an exclusive holder (see
+		 * mxfs_ilock_owner_stamp); counted where it would decide */
+		if (reader && owner &&
+		    (owner == READ_ONCE(ip->i_dlm_demoter) ||
+		     owner == READ_ONCE(ip->i_dlm_demoter2))) {
+			atomic_inc(&mxfs_ilock_owner_reclaim_reader_n);
+			if (READ_ONCE(mxfs_ilock_owner_writer_only))
+				owner = NULL;
+		}
+		/* nor is a released reader's stamp on an ILOCK another
+		 * reader holds (D-ILOCK-PUNT-OVERLAPPING-READER-CLAIM-...) */
+		if (owner &&
+		    (owner == READ_ONCE(ip->i_dlm_demoter) ||
+		     owner == READ_ONCE(ip->i_dlm_demoter2)) &&
+		    mxfs_ilock_seen_released_reader(&seen, owner)) {
+			static atomic_t	rp_n = ATOMIC_INIT(0);
+
+			atomic_inc(&mxfs_ilock_owner_reclaim_overlap_n);
+			if (atomic_inc_return(&rp_n) <= 2000)
+				mxfs_probe("mxfs: P-PUNT-RECLAIM-OVERLAP ino=%llu claim_pid=%d stamp=0x%lx count=0x%lx rec_pid=%u rec_n=%u age_ms=%llu record=%d site=%d -- the retained claimant's reader stamp is on an ILOCK another reader holds and the holder record does not name it\n",
+					   (unsigned long long)ip->i_ino,
+					   owner->pid, seen.stamp,
+					   (unsigned long)seen.count,
+					   (u32)seen.rec,
+					   (u32)((u64)seen.rec >> 32), age_ms,
+					   READ_ONCE(mxfs_ilock_owner_holder_record),
+					   site);
+			if (READ_ONCE(mxfs_ilock_owner_holder_record))
+				owner = NULL;
+		}
+	}
 
 	reap_lock = mxfs_demoter_reap_lock(ip);
 	for (slot = 0; slot < 2; slot++) {
@@ -1400,6 +1566,75 @@ atomic64_t mxfs_auth_backstop_n = ATOMIC64_INIT(0);
 atomic64_t mxfs_auth_relclean_n = ATOMIC64_INIT(0);
 
 /*
+ * D-2NETMESH-MPATH-PATH-FENCE-DEGRADED-READBACK-OF-ACKED-FILES-FAILED-73C1E8:
+ * with the owed-reload gate routed through every admission beside a pending
+ * release, a directory lookup still ran on a base its node knew was stale once
+ * in each of two laps (P-STALE-DIR-OP op=lookup state=2 owed=0x3), and that
+ * line names no admission arm.  Every admit arm of mxfs_dlm_ilock_begin ends in
+ * MXFS_DLMTR_H at its holder++ (the open_protect forensics below rely on it),
+ * so with dbg_stale_dir_op_log=1 the last holder event of each task on a
+ * directory is kept here: its source line, what the directory carried at that
+ * moment, and when.  P-STALE-DIR-OP prints its own task's entry
+ * (mxfs_stale_admit_fmt).  256 slots by pid: a slot another task or another
+ * inode took since prints as none, never as a wrong arm.  Measurement only.
+ */
+struct mxfs_stale_admit {
+	u64	ino;
+	u64	ns;
+	u32	pid;
+	u32	line;
+	u32	exh;
+	u32	prh;
+	u8	stale;
+	u8	owed;
+	u8	state;
+	u8	mode;
+};
+static struct mxfs_stale_admit mxfs_stale_admit_tab[256];
+
+static void
+mxfs_stale_admit_note(
+	struct xfs_inode	*ip,
+	u32			line)
+{
+	struct mxfs_stale_admit	*sa = &mxfs_stale_admit_tab[current->pid & 255];
+
+	WRITE_ONCE(sa->pid, 0);
+	smp_wmb();
+	sa->ino = ip->i_ino;
+	sa->ns = ktime_get_ns();
+	sa->line = line;
+	sa->exh = ip->i_dlm_ex_holders;
+	sa->prh = ip->i_dlm_pr_holders;
+	sa->stale = READ_ONCE(ip->i_dlm_stale) ? 1 : 0;
+	sa->owed = READ_ONCE(ip->i_mxfs_reload_owed);
+	sa->state = ip->i_dlm_state;
+	sa->mode = ip->i_dlm_mode;
+	smp_wmb();
+	WRITE_ONCE(sa->pid, current->pid);
+}
+
+void
+mxfs_stale_admit_fmt(
+	struct xfs_inode	*ip,
+	char			*buf,
+	size_t			len)
+{
+	struct mxfs_stale_admit	*sa = &mxfs_stale_admit_tab[current->pid & 255];
+
+	if (READ_ONCE(sa->pid) != current->pid || sa->ino != ip->i_ino) {
+		scnprintf(buf, len, "admit=none");
+		return;
+	}
+	smp_rmb();
+	scnprintf(buf, len,
+		  "admit=L%u:%u admit_age_us=%llu admit_stale=%u admit_owed=0x%x admit_state=%u admit_mode=%u admit_ex=%u admit_pr=%u",
+		  MXFS_SITE_ARGS(sa->line),
+		  (unsigned long long)((ktime_get_ns() - sa->ns) / NSEC_PER_USEC),
+		  sa->stale, sa->owed, sa->state, sa->mode, sa->exh, sa->prh);
+}
+
+/*
  * THE mode-transition chokepoint.
  *
  * PROVEN by exhaustive grep: all 19 real `ip->i_dlm_mode = ...`
@@ -1443,6 +1678,12 @@ mxfs_dlmtr_rec(struct xfs_inode *ip, u8 om, u8 os, u32 line)
 		mxfs_inode_authority_revoke_locked(ip, line);
 	}
 
+	/* a request nested in a hold of this node sleeps until this moves
+	 * (mxfs_ilock_wait_for_transition); the store's own wake-up follows */
+	if (ip->i_dlm_state == MXFS_DLM_ISTATE_BAST &&
+	    os != MXFS_DLM_ISTATE_BAST)
+		WRITE_ONCE(ip->i_dlm_bast_seq, ip->i_dlm_bast_seq + 1);
+
 	/* #18 forensics: stamp the last granted->NL lowering on EVERY
 	 * inode (the ring below is watch_ino-gated and useless for an
 	 * unpredictable ino).  P95-OPEN-PROTECT-FAIL prints these to name the
@@ -1479,6 +1720,13 @@ mxfs_dlmtr_rec(struct xfs_inode *ip, u8 om, u8 os, u32 line)
 	if (unlikely(ip->i_mxfs_openprot_pid == current->pid &&
 		     ip->i_mxfs_openprot_pid != 0))
 		ip->i_mxfs_openprot_arm = line;
+
+	/* a holder event (mode and state unchanged) on a directory, kept per
+	 * task for P-STALE-DIR-OP's admission arm (dbg_stale_dir_op_log only) */
+	if (unlikely(READ_ONCE(mxfs_dbg_stale_dir_op_log)) &&
+	    om == ip->i_dlm_mode && os == ip->i_dlm_state &&
+	    S_ISDIR(VFS_I(ip)->i_mode))
+		mxfs_stale_admit_note(ip, line);
 
 	if (likely(!mxfs_watch_ino) || ip->i_ino != mxfs_watch_ino)
 		return;
@@ -1693,6 +1941,106 @@ module_param_cb(dialloc_pubpend_allowed, &mxfs_dbg_atomic_param_ops,
 		&mxfs_dialloc_pubpend_allowed, 0644);
 MODULE_PARM_DESC(dialloc_pubpend_allowed,
 		 "count of such candidates ALLOWED under dialloc_pubpend_refuse=0, the A/B control arm (write resets)");
+/*
+ * The two-phase allocator's restart storms (more than 64 rejected candidates
+ * in one allocation), counted by cause; P-DIALLOC-DISKLIVE-STORM and
+ * P-DIALLOC-RACE-STORM are print-budgeted, these are not.  `live` is a storm
+ * with a fresh live-image verdict, which fails the create -EUCLEAN on either
+ * setting of dialloc_storm_live_only; the other two are storms with no
+ * live-image verdict and no unpublished free of this node's: backed off under
+ * dialloc_storm_live_only=1, failed -EUCLEAN under 0 (the control arm).
+ */
+atomic_t mxfs_dialloc_live_storms = ATOMIC_INIT(0);
+module_param_cb(dialloc_live_storms, &mxfs_dbg_atomic_param_ops,
+		&mxfs_dialloc_live_storms, 0644);
+MODULE_PARM_DESC(dialloc_live_storms,
+		 "count of allocation restart storms with a fresh live-image verdict, each failing its create -EUCLEAN (write resets)");
+atomic_t mxfs_dialloc_race_storm_backoffs = ATOMIC_INIT(0);
+module_param_cb(dialloc_race_storm_backoffs, &mxfs_dbg_atomic_param_ops,
+		&mxfs_dialloc_race_storm_backoffs, 0644);
+MODULE_PARM_DESC(dialloc_race_storm_backoffs,
+		 "count of restart storms with no live-image verdict and no unpublished free that handed the AG back as swept, dialloc_storm_live_only=1 (write resets)");
+atomic_t mxfs_dialloc_race_storm_eucleans = ATOMIC_INIT(0);
+module_param_cb(dialloc_race_storm_eucleans, &mxfs_dbg_atomic_param_ops,
+		&mxfs_dialloc_race_storm_eucleans, 0644);
+MODULE_PARM_DESC(dialloc_race_storm_eucleans,
+		 "count of such storms that failed the create -EUCLEAN under dialloc_storm_live_only=0, the A/B control arm (write resets)");
+/*
+ * D-CONCURRENT-LOCAL-CREATES-IN-ONE-AG-LOSE-VALIDATED-PICKS-AND-CRAWL: the
+ * two-phase allocator's local claims (xfs/libxfs/xfs_ialloc.c
+ * mxfs_dialloc_claim_*).  With dialloc_local_claim=1 a phase-1 pick is
+ * recorded in its AG's claim table while the AGI is still held, and this
+ * node's other allocations skip it while its owner reads its platter image;
+ * 0 is the allocator without it, the A/B control.  validated_lost counts
+ * every validated pick phase 2 could not take (P-DIALLOC-VALIDATED-LOST is
+ * print-budgeted, this is not); local_claim_skips the candidates a local
+ * phase-1 walk skipped as another allocation's claim; local_claim_full the
+ * picks a full table could not record, which went on unclaimed.
+ */
+/*
+ * D-2TCP-NOINO-SOAK-OPS-STALL-OVER-30S-WITH-LOCK-TIMEOUTS-ON-THE-SHARED-DIR:
+ * the allocator's candidate probe (xfs/libxfs/xfs_ialloc.c
+ * mxfs_dialloc_try_reserve) counted a would-block its master never decided --
+ * no answer inside the request's one attempt -- as a peer holding the number.
+ * Under a saturated host disk the master answers a free number's probe in
+ * 2-4.5 s (granted), so the first create of a soak handed its AG back after one
+ * probe (the visit budget is 4 ms), walked every other AG under the directory
+ * grant and stalled ~40 s.  dialloc_unanswered_retries=N re-asks the same
+ * number up to N more times while the would-block is "no answer" (the DLM
+ * keeps the request's record, so a late grant is claimed by the re-ask); a
+ * master's refusal, a grant or an error is handled as before.  It waits for an
+ * answer, never for a holder: a master that finds the number held answers at
+ * once.  0 = the same-build control.  Default 4 since lapq_dfc1 (with
+ * preacq_hold_ms=6000 and tauth_base_cache=1; see xfs_mxfs_ag_unlock.c).
+ */
+int mxfs_dialloc_unanswered_retries = 4;
+module_param_named(dialloc_unanswered_retries, mxfs_dialloc_unanswered_retries, int, 0644);
+MODULE_PARM_DESC(dialloc_unanswered_retries,
+		 "inode allocation: re-ask a candidate number up to N more times while its probe went unanswered (not refused) within one attempt (default 4); 0 = treat no answer as a refusal, the A/B control");
+atomic_t mxfs_dialloc_unanswered_n = ATOMIC_INIT(0);
+module_param_cb(dialloc_unanswered_n, &mxfs_dbg_atomic_param_ops,
+		&mxfs_dialloc_unanswered_n, 0644);
+MODULE_PARM_DESC(dialloc_unanswered_n,
+		 "count of inode-allocation probes whose would-block was no answer from the master within one attempt (write resets)");
+atomic_t mxfs_dialloc_unanswered_retry_ok_n = ATOMIC_INIT(0);
+module_param_cb(dialloc_unanswered_retry_ok_n, &mxfs_dbg_atomic_param_ops,
+		&mxfs_dialloc_unanswered_retry_ok_n, 0644);
+MODULE_PARM_DESC(dialloc_unanswered_retry_ok_n,
+		 "count of candidate numbers reserved by a re-ask after an unanswered probe, dialloc_unanswered_retries > 0 (write resets)");
+/*
+ * Same record: the inode allocator's TRYLOCK walk asked every AG of a master
+ * that had just left one try unanswered, 1 s each (lapq_ua1 f1, the first
+ * create of the soak: AGs 5, 9, 13, 17 of one master in a row, 4 s under the
+ * directory grant).  The block allocator's walk stops asking such a master
+ * (mute_master, dlm/v5_mount.c ag_nb_mute_unanswered_master); 1 gives the
+ * inode allocator's TRYLOCK passes the same memory for one xfs_dialloc call.
+ * A muted AG answers would-block, exactly what its unanswered try answered;
+ * the blocking pass is untouched.  0 = ask every AG, the same-build control
+ * (default).
+ */
+int mxfs_dialloc_ag_mute;
+module_param_named(dialloc_ag_mute, mxfs_dialloc_ag_mute, int, 0644);
+MODULE_PARM_DESC(dialloc_ag_mute,
+		 "inode allocation: once a master leaves one TRYLOCK AG try unanswered, the rest of the allocation's TRYLOCK passes do not ask it again; 0 = ask every AG, the A/B control (default 0)");
+int mxfs_dialloc_local_claim;
+module_param_named(dialloc_local_claim, mxfs_dialloc_local_claim, int, 0644);
+MODULE_PARM_DESC(dialloc_local_claim,
+		 "1: a two-phase inode pick is claimed against this node's other allocations while its platter image is read; 0: not claimed, the A/B control (default 0)");
+atomic_t mxfs_dialloc_validated_lost = ATOMIC_INIT(0);
+module_param_cb(dialloc_validated_lost, &mxfs_dbg_atomic_param_ops,
+		&mxfs_dialloc_validated_lost, 0644);
+MODULE_PARM_DESC(dialloc_validated_lost,
+		 "count of validated inode picks phase 2 could not take, P-DIALLOC-VALIDATED-LOST without its print budget (write resets)");
+atomic_t mxfs_dialloc_local_claim_skips = ATOMIC_INIT(0);
+module_param_cb(dialloc_local_claim_skips, &mxfs_dbg_atomic_param_ops,
+		&mxfs_dialloc_local_claim_skips, 0644);
+MODULE_PARM_DESC(dialloc_local_claim_skips,
+		 "count of phase-1 candidates skipped because another allocation of this node had claimed them, dialloc_local_claim=1 (write resets)");
+atomic_t mxfs_dialloc_local_claim_full = ATOMIC_INIT(0);
+module_param_cb(dialloc_local_claim_full, &mxfs_dbg_atomic_param_ops,
+		&mxfs_dialloc_local_claim_full, 0644);
+MODULE_PARM_DESC(dialloc_local_claim_full,
+		 "count of phase-1 picks the AG's full claim table could not record, which went on unclaimed (write resets)");
 module_param_cb(p71_underflows, &mxfs_dbg_atomic_param_ops,
 		&mxfs_p71_underflows, 0644);
 MODULE_PARM_DESC(p71_underflows,
@@ -1750,6 +2098,195 @@ module_param_cb(inact_local_peerfreed, &mxfs_dbg_atomic_param_ops,
 		&mxfs_inact_local_peerfreed, 0644);
 MODULE_PARM_DESC(inact_local_peerfreed,
 		 "count of those whose platter read found the life already freed or the number reused by a peer (P-INACT-LOCAL-EPOCH) (write resets)");
+/*
+ * D-2CAW-SOAK-FREE-FROM-A-STALE-EXTENT-MAP-SKIPPED-ONLY-BECAUSE-STILL-FREE,
+ * cause candidate C2: the guard above reads a grant loss from i_dlm_epoch, and
+ * only the in-core release moves it.  A no-inode release (xfs/xfs_mxfs_noino.c)
+ * unlocks the grant of an inode it could not grab -- one queued for or in
+ * inactivation once the BAST's lifecycle park has run out
+ * (noino_lifecycle_max_ms) -- and leaves the epoch where it was, marking the
+ * inode MXFS_IF_NOINO_RELEASED instead.  The inactivation's fresh EX then comes
+ * back after a peer held the number, the epoch reads unbroken, and the truncate
+ * frees the in-core extent map with no platter read: blocks the peer may have
+ * freed, or freed and reallocated.  1 counts the mark as the grant loss it is,
+ * so the inactivation is judged on the platter like any other; 0 (default) is
+ * the code as it was.
+ */
+int mxfs_inact_noino_moved = 0;
+module_param_named(inact_noino_moved, mxfs_inact_noino_moved, int, 0644);
+MODULE_PARM_DESC(inact_noino_moved,
+		 "a local-unlink inactivation whose cached grant a no-inode release unlocked (MXFS_IF_NOINO_RELEASED) counts as one whose grant was lost since the unlink, and is judged on the platter (1); 0 = the epoch alone decides (default, the control)");
+atomic_t mxfs_inact_noino_marked = ATOMIC_INIT(0);
+module_param_cb(inact_noino_marked, &mxfs_dbg_atomic_param_ops,
+		&mxfs_inact_noino_marked, 0644);
+MODULE_PARM_DESC(inact_noino_marked,
+		 "count of local-unlink inactivations under a fresh EX that found MXFS_IF_NOINO_RELEASED with i_dlm_epoch unmoved, in either setting (P-INACT-NOINO-RELEASED) (write resets)");
+/*
+ * The same record, cause candidate C3: a free from an extent map the node
+ * should not have used releases a block a live file still owns, and the
+ * P3-SKIP-DBLFREE that follows is the VICTIM's later legitimate free -- the
+ * stale free itself found its blocks allocated and printed nothing.  Measured
+ * on lapq_ice1's two TCP laps: every skipped block the queue-time probe covered
+ * had been freed earlier by an inodegc worker from an inode at dlm_mode=0
+ * stale=1, i.e. an in-core map marked for reload and never reloaded.  A
+ * completed EX grant authorizes a reload; it does not make an extent map read
+ * before the grant current.
+ *
+ * mxfs_free_owner_check() names such a free at the moment it is queued,
+ * whatever free_stalemap_refuse is set to.  The freeing inode fails the check
+ * when it holds no EX (neither a cached EX grant nor an installed EX authority:
+ * inactivation's raw grant shows only as the authority), when its map is marked
+ * stale, when its incarnation is poisoned dead, or when a no-inode release
+ * unlocked its grant.  Counted in free_owner_suspect (free_owner_stalemap for
+ * the stale-map reason), logged P-FREE-OWNER-SUSPECT with the queue stack.
+ *
+ * free_stalemap_refuse (default 0, the code as it was) refuses such a free at
+ * the only point it can be refused without damage: xfs_inactive, before the
+ * CoW cancel, the post-EOF trim and the truncate dirty anything.  Dropping an
+ * extent-free item after the fork has changed would strand the blocks whenever
+ * the stale map happened to match the platter, so the refusal is made before
+ * the first dirty instead.  An unlinked inode is deferred to the reaper, whose
+ * ilock ride reloads the map before it re-drives the inactivation (the same
+ * deferral P87's open check uses); a linked one keeps its post-EOF blocks.
+ * inact_stalemap_seen counts the stale-map inactivations in either setting,
+ * inact_stalemap_refused the refusals (P-INACT-STALEMAP).
+ */
+int mxfs_free_stalemap_refuse = 0;
+module_param_named(free_stalemap_refuse, mxfs_free_stalemap_refuse, int, 0644);
+MODULE_PARM_DESC(free_stalemap_refuse,
+		 "an inactivation whose in-core extent map is marked stale (i_dlm_stale) frees nothing from it: an unlinked inode is deferred to the reaper, which reloads first; a linked one keeps its post-EOF blocks (1); 0 = it frees from the in-core map (default, the control)");
+atomic_t mxfs_free_owner_suspect = ATOMIC_INIT(0);
+module_param_cb(free_owner_suspect, &mxfs_dbg_atomic_param_ops,
+		&mxfs_free_owner_suspect, 0644);
+MODULE_PARM_DESC(free_owner_suspect,
+		 "count of inode-attributed extent frees queued by an inode without an EX grant or authority, with a stale map, a dead incarnation or a no-inode-released grant, in either setting (P-FREE-OWNER-SUSPECT) (write resets)");
+atomic_t mxfs_free_owner_stalemap = ATOMIC_INIT(0);
+module_param_cb(free_owner_stalemap, &mxfs_dbg_atomic_param_ops,
+		&mxfs_free_owner_stalemap, 0644);
+MODULE_PARM_DESC(free_owner_stalemap,
+		 "count of the free_owner_suspect frees whose inode's map was marked stale (i_dlm_stale) (write resets)");
+atomic_t mxfs_inact_stalemap_seen = ATOMIC_INIT(0);
+module_param_cb(inact_stalemap_seen, &mxfs_dbg_atomic_param_ops,
+		&mxfs_inact_stalemap_seen, 0644);
+MODULE_PARM_DESC(inact_stalemap_seen,
+		 "count of inactivations that reached the CoW cancel/post-EOF trim/truncate with the in-core map marked stale, in either setting (P-INACT-STALEMAP) (write resets)");
+atomic_t mxfs_inact_stalemap_refused = ATOMIC_INIT(0);
+module_param_cb(inact_stalemap_refused, &mxfs_dbg_atomic_param_ops,
+		&mxfs_inact_stalemap_refused, 0644);
+MODULE_PARM_DESC(inact_stalemap_refused,
+		 "count of those inactivations free_stalemap_refuse refused before any dirty (P-INACT-STALEMAP refuse=1) (write resets)");
+
+#define MXFS_FOWN_NOAUTH	0x1	/* no cached EX, no installed EX authority */
+#define MXFS_FOWN_STALEMAP	0x2	/* i_dlm_stale: the map awaits a reload */
+#define MXFS_FOWN_INCARN	0x4	/* MXFS_IF_INCARN_STALE: dead incarnation */
+#define MXFS_FOWN_NOINO		0x8	/* MXFS_IF_NOINO_RELEASED */
+#define MXFS_FOWN_KEPT		0x10	/* MXFS_IF_RECYCLE_KEPT: a dead life's map kept */
+
+/*
+ * free_owner_kept counts the free_owner_suspect frees queued from a life whose
+ * recycle kept a poisoned shell without the platter re-read (P-RECYCLE-POISONED
+ * outcome=kept, recycle_poisoned_reread=0).  The reset cleared the poison, so
+ * without this reason such a free -- the dead life's map, H-LC1 -- passes the
+ * check unnamed whenever the inode's grant and map read as current.
+ */
+atomic_t mxfs_free_owner_kept = ATOMIC_INIT(0);
+module_param_cb(free_owner_kept, &mxfs_dbg_atomic_param_ops,
+		&mxfs_free_owner_kept, 0644);
+MODULE_PARM_DESC(free_owner_kept,
+		 "count of the free_owner_suspect frees queued from a life whose recycle kept a poisoned shell unread (MXFS_IF_RECYCLE_KEPT) (write resets)");
+
+/*
+ * Called by xfs_defer_extent_free for every free queued from an inode's map,
+ * after mxfs_free_origin_fill.  Log and count only: it decides nothing.  Not
+ * during log recovery, where the inodes carry no cluster state to judge.
+ */
+void
+mxfs_free_owner_check(
+	struct xfs_trans		*tp,
+	struct xfs_inode		*ip,
+	int				whichfork,
+	xfs_fsblock_t			bno,
+	xfs_filblks_t			len,
+	const struct mxfs_free_origin	*fo)
+{
+	static atomic_t			pfos_n = ATOMIC_INIT(0);
+	struct xfs_mount		*mp = ip->i_mount;
+	uint8_t				auth;
+	unsigned int			why = 0;
+	int				n;
+
+	if (!mp->m_mxfs_dlm || mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm))
+		return;
+	if (mp->m_log && xlog_recovery_needed(mp->m_log))
+		return;
+	auth = READ_ONCE(ip->i_mxfs_auth_state);
+	if (READ_ONCE(ip->i_dlm_mode) != MXFS_LOCK_EX &&
+	    auth != MXFS_AUTH_UNPUBLISHED_EX && auth != MXFS_AUTH_DURABLE_EX)
+		why |= MXFS_FOWN_NOAUTH;
+	if (READ_ONCE(ip->i_dlm_stale))
+		why |= MXFS_FOWN_STALEMAP;
+	if (xfs_iflags_test(ip, MXFS_IF_INCARN_STALE))
+		why |= MXFS_FOWN_INCARN;
+	if (xfs_iflags_test(ip, MXFS_IF_NOINO_RELEASED))
+		why |= MXFS_FOWN_NOINO;
+	if (xfs_iflags_test(ip, MXFS_IF_RECYCLE_KEPT))
+		why |= MXFS_FOWN_KEPT;
+	if (!why)
+		return;
+	n = atomic_inc_return(&mxfs_free_owner_suspect);
+	if (why & MXFS_FOWN_STALEMAP)
+		atomic_inc(&mxfs_free_owner_stalemap);
+	if (why & MXFS_FOWN_KEPT)
+		atomic_inc(&mxfs_free_owner_kept);
+	if (atomic_inc_return(&pfos_n) > 4000)
+		return;
+	pr_warn("mxfs: P-FREE-OWNER-SUSPECT n=%d why=0x%x node_slot=%d ino=%llu gen=%u fork=%d agno=%u agbno=%u len=%llu dlm_mode=%u dlm_state=%u auth_state=%u auth_epoch=%llu epoch=%lu unlink_epoch=%lu stale_src=%u local_unlink=%d adopted_unlink=%d nlink=%u inactivating=%d rl_src=%u rl_gen=%u comm=%s pid=%d -- extent free queued by an inode that fails the owner check (noauth=0x1 stalemap=0x2 incarn=0x4 noino=0x8 kept=0x10); %s\n",
+		n, why, (int)mp->m_mxfs_node_slot,
+		(unsigned long long)ip->i_ino, VFS_I(ip)->i_generation,
+		whichfork, (unsigned)XFS_FSB_TO_AGNO(mp, bno),
+		(unsigned)XFS_FSB_TO_AGBNO(mp, bno), (unsigned long long)len,
+		(unsigned)READ_ONCE(ip->i_dlm_mode),
+		(unsigned)READ_ONCE(ip->i_dlm_state), (unsigned)auth,
+		(unsigned long long)READ_ONCE(ip->i_mxfs_auth_epoch),
+		READ_ONCE(ip->i_dlm_epoch), ip->i_mxfs_unlink_epoch,
+		(unsigned)ip->i_dlm_stale_src,
+		xfs_iflags_test(ip, MXFS_IF_LOCAL_UNLINK) ? 1 : 0,
+		xfs_iflags_test(ip, MXFS_IF_ADOPTED_UNLINK) ? 1 : 0,
+		VFS_I(ip)->i_nlink,
+		xfs_iflags_test(ip, XFS_INACTIVATING) ? 1 : 0,
+		(unsigned)ip->i_mxfs_rl_src, ip->i_mxfs_rl_gen,
+		current->comm, current->pid,
+		READ_ONCE(mxfs_free_stalemap_refuse) ?
+		"refusal armed at the inactivation's pre-dirty check only" :
+		"control: freed as queued");
+	if (fo && fo->fo_nframes)
+		pr_warn("mxfs: P-FREE-OWNER-SUSPECT-QSTACK n=%d ino=%llu frames=%u %pS %pS %pS %pS %pS %pS %pS %pS %pS %pS\n",
+			n, (unsigned long long)ip->i_ino,
+			(unsigned)fo->fo_nframes,
+			(void *)fo->fo_frames[0], (void *)fo->fo_frames[1],
+			(void *)fo->fo_frames[2], (void *)fo->fo_frames[3],
+			(void *)fo->fo_frames[4], (void *)fo->fo_frames[5],
+			(void *)fo->fo_frames[6], (void *)fo->fo_frames[7],
+			(void *)fo->fo_frames[8], (void *)fo->fo_frames[9]);
+}
+/*
+ * The same record, cause candidate C1: fallocate's punch, zero and collapse
+ * gate the poisoned shell before any lock (xfs_file_fallocate), and
+ * xfs_unmap_extent's own acquire, inside xfs_trans_alloc_inode's ILOCK, may
+ * reload the shell and find another incarnation on the platter.  xfs_bunmapi
+ * then frees the dead incarnation's extent map.  1 refuses there with
+ * mxfs_incarn_refused_locked, as truncate and the post-EOF trim do; 0
+ * (default) is the code as it was.
+ */
+int mxfs_unmap_incarn_refuse = 0;
+module_param_named(unmap_incarn_refuse, mxfs_unmap_incarn_refuse, int, 0644);
+MODULE_PARM_DESC(unmap_incarn_refuse,
+		 "xfs_unmap_extent (punch, zero, collapse) refuses -ESTALE after its lock when the shell is a poisoned dead incarnation (1); 0 = it frees from the shell's extent map as before (default, the control)");
+atomic_t mxfs_unmap_incarn_seen = ATOMIC_INIT(0);
+module_param_cb(unmap_incarn_seen, &mxfs_dbg_atomic_param_ops,
+		&mxfs_unmap_incarn_seen, 0644);
+MODULE_PARM_DESC(unmap_incarn_seen,
+		 "count of xfs_unmap_extent calls that found the shell poisoned after their lock, in either setting (P-UNMAP-INCARN-STALE) (write resets)");
 /*
  * D-LOCAL-UNLINK-INACT-AFTER-GRANT-LOSS-WRITES-STALE-CORE-OVER-PEER-CHANGE: the
  * guard above sends the inactivation to the platter, but it compared only the
@@ -1912,12 +2449,34 @@ mxfs_dbg_bast_lastref_wait(
  * of the inobt record a create just reserved in, concurrently and outside
  * every XFS lock (xfs_ialloc.c mxfs_resv_ahead_queue), so the commits overlap
  * and the creates that follow find their grant already held.  0 is off, the
- * same-build control.
+ * same-build control.  32 by default from 0.90.135: the ruling's first K, and
+ * the setting every 0.90.135 create measurement and its power-cut and
+ * partition laps with reserves outstanding at the cut ran on.
  */
-int mxfs_resv_ahead;
+int mxfs_resv_ahead = 32;
 module_param_named(resv_ahead, mxfs_resv_ahead, int, 0644);
 MODULE_PARM_DESC(resv_ahead,
-		 "free inode numbers of the allocator's current inobt record to reserve ahead of the creates (0=off, the same-build control; at most 64)");
+		 "free inode numbers of the allocator's current inobt record to reserve ahead of the creates (default 32; 0=off, the same-build control; at most 64)");
+/*
+ * D-2TCP-NOINO-SOAK-OPS-STALL-OVER-30S-WITH-LOCK-TIMEOUTS-ON-THE-SHARED-DIR:
+ * on a volume whose TCP authority ledger pages are still unowned (every fresh
+ * format, and every page no grant has touched since), each number reserve-ahead
+ * asks for lands on its own unready page, and its master bootstraps that page
+ * (the bootstrap node's PREPARE write, then the master's ACTIVATE write) before
+ * it can answer.  Under a saturated host disk (lapq_cah3, lapq_rah1) a fresh
+ * chunk's burst of reserve-ahead requests queued ~14 bootstraps one behind
+ * another, 1.7 to 11.5 s each, ahead of the creates' own pages, for numbers the
+ * soak mostly never used.  1 = a reserve-ahead request carries
+ * MXFS_LKF_PAGEREADY: a number whose page is not ready on its master is refused
+ * like a busy number and its page is left alone; the create that does use the
+ * number prepares the page then, as without reserve-ahead.  Numbers whose pages
+ * are ready are reserved ahead exactly as before.  0 = as before (default, the
+ * A/B control).
+ */
+int mxfs_resv_ahead_page_ready;
+module_param_named(resv_ahead_page_ready, mxfs_resv_ahead_page_ready, int, 0644);
+MODULE_PARM_DESC(resv_ahead_page_ready,
+		 "reserve-ahead asks only for numbers whose ledger page is already ready on its master; an unready page is skipped, not bootstrapped (1); 0 = as before (default, the A/B control)");
 atomic_t mxfs_resv_ahead_queued = ATOMIC_INIT(0);
 module_param_cb(resv_ahead_queued, &mxfs_dbg_atomic_param_ops,
 		&mxfs_resv_ahead_queued, 0644);
@@ -1948,6 +2507,85 @@ module_param_cb(resv_ahead_capped, &mxfs_dbg_atomic_param_ops,
 		&mxfs_resv_ahead_capped, 0644);
 MODULE_PARM_DESC(resv_ahead_capped,
 		 "count of reserve-ahead requests not queued because the mount already had its limit in flight (write resets)");
+/*
+ * dir_force_evict_tenure's exposure: how many lookup and modify refreshes
+ * skipped the whole-directory clean-block evict because the directory's
+ * exclusive grant id was the one recorded at the last complete evict, how
+ * many ran it, and how many complete evicts recorded an EX grant id.  A lap
+ * that claims the switch did something must show skips; a lap that claims it
+ * did nothing must show it was on.
+ */
+atomic_t mxfs_dfet_skip_lookup = ATOMIC_INIT(0);
+module_param_cb(dfet_skip_lookup, &mxfs_dbg_atomic_param_ops,
+		&mxfs_dfet_skip_lookup, 0644);
+MODULE_PARM_DESC(dfet_skip_lookup,
+		 "count of lookup refreshes whose whole-directory evict dir_force_evict_tenure skipped (write resets)");
+atomic_t mxfs_dfet_skip_modify = ATOMIC_INIT(0);
+module_param_cb(dfet_skip_modify, &mxfs_dbg_atomic_param_ops,
+		&mxfs_dfet_skip_modify, 0644);
+MODULE_PARM_DESC(dfet_skip_modify,
+		 "count of modify refreshes whose whole-directory evict dir_force_evict_tenure skipped (write resets)");
+atomic_t mxfs_dfet_evict_run = ATOMIC_INIT(0);
+module_param_cb(dfet_evict_run, &mxfs_dbg_atomic_param_ops,
+		&mxfs_dfet_evict_run, 0644);
+MODULE_PARM_DESC(dfet_evict_run,
+		 "count of lookup and modify refreshes that ran the whole-directory evict on a multinode mount (write resets)");
+atomic_t mxfs_dfet_recorded = ATOMIC_INIT(0);
+module_param_cb(dfet_recorded, &mxfs_dbg_atomic_param_ops,
+		&mxfs_dfet_recorded, 0644);
+MODULE_PARM_DESC(dfet_recorded,
+		 "count of complete whole-directory evicts that recorded the directory's EX grant id (write resets)");
+/*
+ * D-SINGLE-WRITER-CREATE-PACE-6-TO-18MS-ON-2CAW-SO-THE-LMU-LAP-OVERRAN-360S,
+ * H-CCW1: where a directory's gen leaves 0, and what the per-modify durable
+ * flush (mxfs_dlm_dir_durable_signal) costs because of it.  dsig_flush counts
+ * the flushes run; dsig_gen0 the calls on a block, leaf or node directory that
+ * did not flush because its gen was 0, so an arm with no flushes still shows it
+ * reached the signal.  dir_gen_slowraise counts the slow path's directory gen
+ * raises (mxfs_ilock_reload_storm_gate), dir_gen_pubraise those whose acquire
+ * was the directory's own publish, dir_gen_engage the first-read 0 -> 1 raises
+ * (xfs_da_read_buf).  dir_selfpub_kept and dir_selfpub_refused count the
+ * publishes dir_selfpub_keep kept, and the eligible ones it left to today's
+ * path because a peer had held the grant or no creator baseline was stamped.
+ */
+atomic_t mxfs_dsig_flush = ATOMIC_INIT(0);
+module_param_cb(dsig_flush, &mxfs_dbg_atomic_param_ops, &mxfs_dsig_flush, 0644);
+MODULE_PARM_DESC(dsig_flush,
+		 "count of per-modify directory flushes (log force + block writes) run by the durable signal (write resets)");
+atomic_t mxfs_dsig_gen0 = ATOMIC_INIT(0);
+module_param_cb(dsig_gen0, &mxfs_dbg_atomic_param_ops, &mxfs_dsig_gen0, 0644);
+MODULE_PARM_DESC(dsig_gen0,
+		 "count of durable-signal calls on a block/leaf/node directory that did not flush because its gen was 0 (write resets)");
+atomic_t mxfs_dir_gen_slowraise = ATOMIC_INIT(0);
+module_param_cb(dir_gen_slowraise, &mxfs_dbg_atomic_param_ops,
+		&mxfs_dir_gen_slowraise, 0644);
+MODULE_PARM_DESC(dir_gen_slowraise,
+		 "count of directory gen raises by the slow-path acquire's reload gate (write resets)");
+atomic_t mxfs_dir_gen_pubraise = ATOMIC_INIT(0);
+module_param_cb(dir_gen_pubraise, &mxfs_dbg_atomic_param_ops,
+		&mxfs_dir_gen_pubraise, 0644);
+MODULE_PARM_DESC(dir_gen_pubraise,
+		 "count of those raises whose acquire was the directory's own publish (write resets)");
+atomic_t mxfs_dir_selfpub_kept = ATOMIC_INIT(0);
+module_param_cb(dir_selfpub_kept, &mxfs_dbg_atomic_param_ops,
+		&mxfs_dir_selfpub_kept, 0644);
+MODULE_PARM_DESC(dir_selfpub_kept,
+		 "count of self-created directory publishes dir_selfpub_keep kept cached: no stale mark, reload or gen raise (write resets)");
+atomic_t mxfs_dir_selfpub_refused = ATOMIC_INIT(0);
+module_param_cb(dir_selfpub_refused, &mxfs_dbg_atomic_param_ops,
+		&mxfs_dir_selfpub_refused, 0644);
+MODULE_PARM_DESC(dir_selfpub_refused,
+		 "count of eligible publishes dir_selfpub_keep left to the reload: a peer had held the grant, or no creator baseline (write resets)");
+atomic_t mxfs_dir_gen_engage = ATOMIC_INIT(0);
+module_param_cb(dir_gen_engage, &mxfs_dbg_atomic_param_ops,
+		&mxfs_dir_gen_engage, 0644);
+MODULE_PARM_DESC(dir_gen_engage,
+		 "count of directory gen 0 -> 1 raises at a first multinode data-fork read without EX ownership (write resets)");
+atomic_t mxfs_dir_gen_fastraise = ATOMIC_INIT(0);
+module_param_cb(dir_gen_fastraise, &mxfs_dbg_atomic_param_ops,
+		&mxfs_dir_gen_fastraise, 0644);
+MODULE_PARM_DESC(dir_gen_fastraise,
+		 "count of directory gen raises by the cached-EX fast path's tenure checks: handoff, grant gen, epoch, adopt gate (write resets)");
 module_param_cb(recycle_grant_cached, &mxfs_dbg_atomic_param_ops,
 		&mxfs_recycle_grant_cached, 0644);
 MODULE_PARM_DESC(recycle_grant_cached,
@@ -1956,6 +2594,24 @@ module_param_cb(recycle_grant_phantom, &mxfs_dbg_atomic_param_ops,
 		&mxfs_recycle_grant_phantom, 0644);
 MODULE_PARM_DESC(recycle_grant_phantom,
 		 "count of those recycles where the DLM mirror no longer held the cached mode (P-RECYCLE-PHANTOM) (write resets)");
+module_param_cb(recycle_grant_unsampled, &mxfs_dbg_atomic_param_ops,
+		&mxfs_recycle_grant_unsampled, 0644);
+MODULE_PARM_DESC(recycle_grant_unsampled,
+		 "count of those recycles whose record read the verify sampler refused or abandoned, the cached grant kept unmeasured (write resets)");
+/* what the directory held-checks found (xfs_mxfs_ilock.c), beside their
+ * denominators p106_check_n and verify_site_*_n */
+module_param_cb(p106_stale_n, &mxfs_dbg_atomic_param_ops, &mxfs_p106_stale_n, 0644);
+MODULE_PARM_DESC(p106_stale_n,
+		 "count of served cached directory EX grants whose backing record a real sample found gone (P106-STALE-EX) (write resets)");
+module_param_cb(p106_bail_n, &mxfs_dbg_atomic_param_ops, &mxfs_p106_bail_n, 0644);
+MODULE_PARM_DESC(p106_bail_n,
+		 "count of those serves undone, the phantom grant demoted to NL (P106-STALE-EX-BAIL) (write resets)");
+module_param_cb(direx_reacq_n, &mxfs_dbg_atomic_param_ops, &mxfs_direx_reacq_n, 0644);
+MODULE_PARM_DESC(direx_reacq_n,
+		 "count of idle cached directory EX grants demoted because the wire no longer held them (P-TCPEX-REACQ) (write resets)");
+module_param_cb(p108_reacq_n, &mxfs_dbg_atomic_param_ops, &mxfs_p108_reacq_n, 0644);
+MODULE_PARM_DESC(p108_reacq_n,
+		 "count of idle cached directory grants demoted because the wire held less than the cached mode (P108-REACQUIRE) (write resets)");
 /*
  * D-FREED-INODE-HOME-NEVER-PUBLISHED-LIVE-CORE-AFTER-CLEAN-UNMOUNT, H-F7: the
  * no-inode release decides its unlock from a live check that cannot see a
@@ -2157,6 +2813,29 @@ MODULE_PARM_DESC(kept_next_stale,
  * before it starts, with no AG lock held, so a cache drop can reclaim the
  * predecessor first; 0 = off.
  */
+/*
+ * unl_bucket_resolve 1 (default): a free whose in-core chain state looks
+ * complete (i_prev_unlinked set) but whose bucket is unknown
+ * (i_unlinked_bucket < 0) runs the preflight, which finds the bucket on the
+ * platter and walks it to the inode, before the remove.  Without it the remove
+ * computes the hash bucket (agino % 64), and a member of a slot-partitioned
+ * bucket is not on that list: a survivor that adopted a dead peer's unlinked
+ * incarnation (the head of the peer's slot bucket, prev = NULLAGINO) shut down
+ * in xfs_iunlink_remove_inode reading an empty hash bucket
+ * (D-POWERCUT-SURVIVOR-IUNLINK-REMOVE-READS-HASH-BUCKET-OF-A-SLOT-BUCKET-ORPHAN).
+ * 0 is the same-build control.  unl_bucket_resolved counts the frees it sent
+ * through the preflight (P-UNLPRE-BUCKET-UNKNOWN).
+ */
+int mxfs_unl_bucket_resolve = 1;
+module_param_named(unl_bucket_resolve, mxfs_unl_bucket_resolve, int, 0644);
+MODULE_PARM_DESC(unl_bucket_resolve,
+		 "an inode free whose unlinked bucket is unknown finds it on the platter before the remove (1=default; 0=the same-build control: the hash bucket)");
+atomic_t mxfs_unl_bucket_resolved = ATOMIC_INIT(0);
+module_param_cb(unl_bucket_resolved, &mxfs_dbg_atomic_param_ops,
+		&mxfs_unl_bucket_resolved, 0644);
+MODULE_PARM_DESC(unl_bucket_resolved,
+		 "count of inode frees sent through the preflight because their unlinked bucket was unknown (P-UNLPRE-BUCKET-UNKNOWN) (write resets)");
+
 int mxfs_unlprev_pin = 1;
 module_param_named(unlprev_pin, mxfs_unlprev_pin, int, 0644);
 MODULE_PARM_DESC(unlprev_pin,
@@ -2649,6 +3328,32 @@ module_param_cb(typeflip_estale, &mxfs_dbg_atomic_param_ops,
 		&mxfs_typeflip_estale, 0644);
 MODULE_PARM_DESC(typeflip_estale,
 		 "count of lookups the type-flip resolver failed -ESTALE (write resets)");
+/*
+ * The dir epoch flush fence (P32E, xfs_iflush) assumes a flush after this node
+ * let go of the directory.  An inactivation's flush under MXFS_IF_DLM_RELFLUSH
+ * is made while it holds the cluster-wide exclusion, of changes it committed in
+ * that tenure, so P119 and P17B already let it through; this fence did not, and
+ * skipped a freed directory's unlinked-list change unwritten, so the
+ * publication it owed stayed open and its eviction shut the node down
+ * (D-2CAWMPATH-LIVE-NODE-SHUTS-DOWN-ON-UNLINKED-DIR-EVICT-OBLIGATION).
+ * 0 = the sanctioned flush is fenced too, as before: the same-build control.
+ * dir_epoch_fence_relflush_seen counts the fence matching a sanctioned flush
+ * whatever the switch says (the exposure); _skipped counts the ones it skipped.
+ */
+int mxfs_dir_epoch_fence_relflush = 1;
+module_param_named(dir_epoch_fence_relflush, mxfs_dir_epoch_fence_relflush, int, 0644);
+MODULE_PARM_DESC(dir_epoch_fence_relflush,
+		 "the dir epoch flush fence lets an inactivation's sanctioned release flush (MXFS_IF_DLM_RELFLUSH) through (1, default); 0 = fence it as before (test control)");
+atomic_t mxfs_dir_epoch_relflush_seen = ATOMIC_INIT(0);
+module_param_cb(dir_epoch_fence_relflush_seen, &mxfs_dbg_atomic_param_ops,
+		&mxfs_dir_epoch_relflush_seen, 0644);
+MODULE_PARM_DESC(dir_epoch_fence_relflush_seen,
+		 "count of dir epoch fence matches on a sanctioned release flush, skipped or not (write resets)");
+atomic_t mxfs_dir_epoch_relflush_skipped = ATOMIC_INIT(0);
+module_param_cb(dir_epoch_fence_relflush_skipped, &mxfs_dbg_atomic_param_ops,
+		&mxfs_dir_epoch_relflush_skipped, 0644);
+MODULE_PARM_DESC(dir_epoch_fence_relflush_skipped,
+		 "count of sanctioned release flushes the dir epoch fence skipped (write resets)");
 atomic_t mxfs_iwr_merge_empty = ATOMIC_INIT(0);
 module_param_cb(iwr_merge_empty, &mxfs_dbg_atomic_param_ops,
 		&mxfs_iwr_merge_empty, 0644);
@@ -2777,6 +3482,44 @@ module_param_cb(unlprev_rele_deferred_last, &mxfs_dbg_atomic_param_ops,
 MODULE_PARM_DESC(unlprev_rele_deferred_last,
 		 "count of workqueue releases of a committed free's reference that were an unlinked predecessor's last (write resets)");
 /*
+ * D-PHYSICAL-PAIR-HOST-LOST-SECONDS-INTO-A-CLEAN-MXFS-UNMOUNT, H-HL1: a release
+ * the workqueue cannot take (put_super's arm gate closed, no memory, no queue)
+ * runs in the freeing task, and an unlinked predecessor's last reference then
+ * inactivates it nested inside the free; its own free releases its predecessor
+ * the same way, once per member of the bucket's unlinked chain.  pve1 panicked
+ * on a double fault at the bottom of that recursion (pstore Oops#1, the cycle
+ * xfs_irele < mxfs_unlprev_rele < xfs_inactive_ifree < xfs_inactive <
+ * xfs_inode_mark_reclaimable < ... < xfs_irele repeated dozens of times).
+ * unlprev_rele_iter 1 puts a release nested inside a task's outermost inline
+ * release on that task's own drain, which the outermost frame releases in a
+ * loop, so no inactivation runs more than one deep and no task runs another's
+ * (the default); 0 releases inline, as before, the same-build control, which
+ * overflows a 16 KiB kernel stack about ten nested frees deep.  Both arms
+ * record the stack left at each inline release:
+ * unlprev_inline_stack_min the least seen (bytes), unlprev_inline_deep the
+ * releases made with under 8 KiB left (P-UNLPREV-INLINE-DEEP), and
+ * unlprev_rele_iter_queued the releases put on the list for a drainer.
+ */
+int mxfs_unlprev_rele_iter = 1;
+module_param_named(unlprev_rele_iter, mxfs_unlprev_rele_iter, int, 0644);
+MODULE_PARM_DESC(unlprev_rele_iter,
+		 "a free's predecessor reference the workqueue cannot take, released inside another such release in the same task, is released afterwards from that task's own drain in a loop, never nested (1, default); 0 = inline, the same-build control");
+atomic_t mxfs_unlprev_inline_stack_min = ATOMIC_INIT(INT_MAX);
+module_param_cb(unlprev_inline_stack_min, &mxfs_dbg_atomic_param_ops,
+		&mxfs_unlprev_inline_stack_min, 0644);
+MODULE_PARM_DESC(unlprev_inline_stack_min,
+		 "least kernel stack left (bytes) at an inline predecessor release since load or the last write (write resets; 2147483647 = none seen)");
+atomic_t mxfs_unlprev_inline_deep = ATOMIC_INIT(0);
+module_param_cb(unlprev_inline_deep, &mxfs_dbg_atomic_param_ops,
+		&mxfs_unlprev_inline_deep, 0644);
+MODULE_PARM_DESC(unlprev_inline_deep,
+		 "count of inline predecessor releases made with under 8 KiB of kernel stack left (write resets)");
+atomic_t mxfs_unlprev_rele_iter_queued = ATOMIC_INIT(0);
+module_param_cb(unlprev_rele_iter_queued, &mxfs_dbg_atomic_param_ops,
+		&mxfs_unlprev_rele_iter_queued, 0644);
+MODULE_PARM_DESC(unlprev_rele_iter_queued,
+		 "count of predecessor releases put on the mount's list for a drainer instead of released nested (write resets)");
+/*
  * The same defect, H-U7: a reload that keeps the in-core inode (judged
  * identical to the platter, or kept ahead of it) skips xfs_inode_from_disk, the
  * only reload path that imports di_next_unlinked.  A peer's removal of this
@@ -2805,6 +3548,33 @@ module_param_cb(reload_next_refreshed, &mxfs_dbg_atomic_param_ops,
 		&mxfs_reload_next_refreshed, 0644);
 MODULE_PARM_DESC(reload_next_refreshed,
 		 "count of those reloads that imported the dinode's di_next_unlinked (P-RELOAD-NEXT-STALE refreshed=1) (write resets)");
+/*
+ * D-POWERCUT-SURVIVOR-UNLINKED-NEXT-NAMES-A-FREED-INODE-SHUTDOWN: the refresh
+ * above trusts the reload's image to carry this node's own committed, unlanded
+ * next pointer (the store overlay).  An image read without that overlay
+ * carries the platter's older one: a reaper free stitched an inode's next to
+ * NULL, a kept reload 25 us later imported the platter's next (the inode just
+ * freed), the overlay then refused as an unexplained skew, and the next remove
+ * walked to the freed inode and shut the survivor down.  While this node holds
+ * a live iunlink-store record for the inode whose committed next pointer the
+ * platter has not taken (a covering write that did not carry it leaves the
+ * record live: P-IUNLSTORE-FOSSILWR), or a pending-transition certificate
+ * naming the in-core next (the iunlink item's window before precommit writes
+ * the record), no peer can have changed the field: the lock leaves this node
+ * only after the record lands (mxfs_iunl_store_land).
+ * reload_next_keep_owed 1 (default) keeps the in-core next of such an inode;
+ * 0 refreshes it as before, the same-build control.  reload_next_kept_owed
+ * counts the refreshes it declined (P-RELOAD-NEXT-KEPT-OWED).
+ */
+int mxfs_reload_next_keep_owed = 1;
+module_param_named(reload_next_keep_owed, mxfs_reload_next_keep_owed, int, 0644);
+MODULE_PARM_DESC(reload_next_keep_owed,
+		 "a kept reload does not import di_next_unlinked into an inode whose next pointer this node committed or is committing and the platter has not taken (1=default; 0=imports it, the same-build control)");
+atomic_t mxfs_reload_next_kept_owed = ATOMIC_INIT(0);
+module_param_cb(reload_next_kept_owed, &mxfs_dbg_atomic_param_ops,
+		&mxfs_reload_next_kept_owed, 0644);
+MODULE_PARM_DESC(reload_next_kept_owed,
+		 "count of kept reloads that left an owed in-core next pointer instead of importing the dinode's (P-RELOAD-NEXT-KEPT-OWED) (write resets)");
 /*
  * H-F8b, the same rule at the reload's P116 self-clobber guard
  * (xfs/xfs_mxfs_reload.c mxfs_reload_self_clobber_guard): its grant term kept a
@@ -3020,6 +3790,91 @@ module_param_cb(pub_claim_write_masked, &mxfs_dbg_atomic_param_ops,
 		&mxfs_pub_claim_write_masked, 0644);
 MODULE_PARM_DESC(pub_claim_write_masked,
 		 "count of live slots pub_claim_write_guard masked from a cluster write because the inode's publish claim was in flight (P-PUB-CLAIM-WRITE-MASKED) (write resets)");
+/*
+ * D-A-REGULAR-FILE-S-EX-RELEASE-CAN-FINISH-WITH: a regular file's EX release must not reach
+ * the unlock with its inode core not home.  Two holes, one bit each:
+ *   1  the release drain's core flush (mxfs_bast_write_inode_core_home) stops after 8 tries
+ *      and the release goes on with the core still in the AIL (P-REG-DURABLE-FAIL was a
+ *      print only).  The obligation gates ran before the drain, so a change the drain's own
+ *      page writeback logged (the ioend's di_size) is checked by nothing.  With this bit the
+ *      drain keeps landing it for up to 30 s, and past that the inode is wedged (grant pinned
+ *      on disk, mount shut down), as the extent-tree and attr drains do.
+ *   2  a cluster flush the release pipeline runs at mode NL outside the RELFLUSH window copies
+ *      the core in, the merge restores the platter's older image over the slot, and the
+ *      completion discharges the obligation for bytes that never left (P239 then P241 CLEAN
+ *      DETACH): the core is clean, so the drain's clean early-out releases with the platter
+ *      one change behind.  With this bit the merge's ledger rollback also covers a regular
+ *      file's own same-incarnation newer image while its release is still in progress
+ *      (state BAST or DEMOTING, the grant still this node's), so the item stays dirty and
+ *      the drain lands it under RELFLUSH.
+ * 0 is the same-build control.  The counters below count in either setting.
+ * Default 3 (both bits) since lapq_rrc3: on 32/disk/caw/mpath the 0 arm released 62 regular
+ * files with the core not home and discharged 2 clean over a merged-away image, the 3 arm landed
+ * all 71 drains that needed it, discharged none, wedged none.  Bit 1 alone does not close the
+ * release barrier's in-place overlay, so the bits ship together.
+ */
+int mxfs_reg_release_land = 3;
+module_param_named(reg_release_land, mxfs_reg_release_land, int, 0644);
+MODULE_PARM_DESC(reg_release_land,
+		 "regular-file EX release lands its inode core before the unlock: bit 1 = the drain retries past 8 tries up to a 30 s wedge, bit 2 = the cluster merge keeps an own newer image of a file in release dirty instead of discharging it (3=both, default; 0=the same-build control)");
+atomic_t mxfs_reg_rel_undurable = ATOMIC_INIT(0);
+module_param_cb(reg_rel_undurable, &mxfs_dbg_atomic_param_ops,
+		&mxfs_reg_rel_undurable, 0644);
+MODULE_PARM_DESC(reg_rel_undurable,
+		 "count of regular-file EX release drains whose core flush gave up with the item still in the AIL (P-REG-DURABLE-FAIL) (write resets)");
+atomic_t mxfs_reg_rel_land_retried = ATOMIC_INIT(0);
+module_param_cb(reg_rel_land_retried, &mxfs_dbg_atomic_param_ops,
+		&mxfs_reg_rel_land_retried, 0644);
+MODULE_PARM_DESC(reg_rel_land_retried,
+		 "count of regular-file EX release drains that reg_release_land bit 1 kept landing past the first 8 tries and that then landed (write resets)");
+atomic_t mxfs_reg_rel_land_wedge = ATOMIC_INIT(0);
+module_param_cb(reg_rel_land_wedge, &mxfs_dbg_atomic_param_ops,
+		&mxfs_reg_rel_land_wedge, 0644);
+MODULE_PARM_DESC(reg_rel_land_wedge,
+		 "count of regular-file EX releases whose core could not be landed within 30 s; the inode was wedged instead of unlocked (write resets)");
+atomic_t mxfs_reg_merge_own_seen = ATOMIC_INIT(0);
+module_param_cb(reg_merge_own_seen, &mxfs_dbg_atomic_param_ops,
+		&mxfs_reg_merge_own_seen, 0644);
+MODULE_PARM_DESC(reg_merge_own_seen,
+		 "count of cluster-merge overlays of a regular file's own same-incarnation newer staged image while its release was in progress (P-REG-MERGE-OWN) (write resets)");
+atomic_t mxfs_reg_blind_discharge = ATOMIC_INIT(0);
+module_param_cb(reg_blind_discharge, &mxfs_dbg_atomic_param_ops,
+		&mxfs_reg_blind_discharge, 0644);
+MODULE_PARM_DESC(reg_blind_discharge,
+		 "count of regular-file inode items a write completion discharged clean over a merged-away image while the file's release was in progress (DLM state BAST or DEMOTING; P241 CLEAN DETACH reg=1 dlm_state=2|3) (write resets)");
+/*
+ * A deferred inode release drained while a transaction is current -- the
+ * clean-transaction pre-wait in mxfs_ag_dlm_lock_once, where
+ * current->journal_info still names the transaction being drained, or the free
+ * of a rolled transaction, where it already names the new one -- cannot
+ * write the inode's data pages: xfs_vm_writepages refuses any writeback with
+ * journal_info set (WARN_ON_ONCE, return 0), because writeback that allocates
+ * needs a transaction of its own while this task holds a log reservation.  The
+ * drain's flush then writes nothing, the invalidate meets the still-dirty folio
+ * (-EBUSY), and the release aborts into the dwork re-arm after a wasted
+ * settle -- with a kernel WARNING on a live node.
+ *
+ * trans_ctx_dirty_punt=1 (default): such a release, on an inode whose page cache
+ * is tagged dirty or under writeback, is handed to the inode's BAST dwork, which
+ * runs it in a kworker with no transaction, where the data can be written.
+ * 0 (the control): it is drained inline, as before.  Each decision is counted
+ * at both settings (trans_ctx_dirty_punt_n / trans_ctx_dirty_inline_n) and
+ * logged, capped (P-TRANSCTX-DIRTY-PUNT / P-TRANSCTX-DIRTY-INLINE).
+ */
+int mxfs_trans_ctx_dirty_punt = 1;
+module_param_named(trans_ctx_dirty_punt, mxfs_trans_ctx_dirty_punt, int, 0644);
+MODULE_PARM_DESC(trans_ctx_dirty_punt,
+	"a deferred inode release drained while a transaction is current, on an inode with dirty or writeback page cache, is handed to the BAST dwork (1, default); 0 = drained inline, where its data writeback is refused (the control)");
+atomic_t mxfs_trans_ctx_dirty_punt_n = ATOMIC_INIT(0);
+module_param_cb(trans_ctx_dirty_punt_n, &mxfs_dbg_atomic_param_ops,
+		&mxfs_trans_ctx_dirty_punt_n, 0644);
+MODULE_PARM_DESC(trans_ctx_dirty_punt_n,
+		 "count of deferred inode releases drained while a transaction is current, on an inode with dirty or writeback page cache, that were handed to the BAST dwork (trans_ctx_dirty_punt=1) (write resets)");
+atomic_t mxfs_trans_ctx_dirty_inline_n = ATOMIC_INIT(0);
+module_param_cb(trans_ctx_dirty_inline_n, &mxfs_dbg_atomic_param_ops,
+		&mxfs_trans_ctx_dirty_inline_n, 0644);
+MODULE_PARM_DESC(trans_ctx_dirty_inline_n,
+		 "count of deferred inode releases drained while a transaction is current, on an inode with dirty or writeback page cache, that were drained inline (trans_ctx_dirty_punt=0, the control) (write resets)");
 /*
  * D-CREATE-ON-ZOMBIE-SHELL-INHERITS-DEAD-LIFE-NBLOCKS: a reload that adopts a
  * peer's free image (P116-ZOMBIE-ADOPT) takes only its generation and mode
@@ -3258,6 +4113,51 @@ module_param_cb(recycle_sideread_disagree, &mxfs_dbg_atomic_param_ops,
 		&mxfs_recycle_sideread_disagree, 0644);
 MODULE_PARM_DESC(recycle_sideread_disagree,
 		 "count of stale recycles whose P91-protected cluster buffer and platter side-read disagree on the dinode's mode or generation (P-RECYCLE-SIDEREAD) (write resets)");
+/*
+ * A non-create recycle of a poisoned shell (MXFS_IF_INCARN_STALE).  The poison
+ * records that a reload's own platter read found another incarnation under
+ * this clean shell.  The recycle's reset clears it on the belief that the
+ * recycled shell is the new incarnation, which holds only when the recycle
+ * re-reads the platter, and it re-reads only a shell marked i_dlm_stale.  The
+ * lookup-side retirement marks the shell before letting it go; a shell whose
+ * last reference went elsewhere (the revocation worker's, after a refused
+ * namespace operation) is not marked, and was handed out as the dead life,
+ * core and extent map, under the grant this node still caches, so no
+ * grant-time reload ran either
+ * (D-2TCP-SOAK-FREED-INODES-LIVE-CORE-AFTER-CLEAN-UNMOUNT-ON-HONOR-0-DEFAULT).
+ * On (the default): such a recycle re-reads the platter, adopts a live
+ * incarnation of another generation, keeps a shell whose own generation is the
+ * platter's live one ('current'), and otherwise fails -ESTALE with the poison
+ * kept; on a mount that is single-node again after a peer left it re-reads too.
+ * Off is the control: on two TCP nodes it freed live inode numbers and live
+ * data blocks (lapq_ice1, lapq_prr1), and on it neither did (lapq_prr3,
+ * lapq_prr4).  The outcome counts and P-RECYCLE-POISONED run in both settings.
+ */
+int mxfs_recycle_poisoned_reread = 1;
+module_param_named(recycle_poisoned_reread, mxfs_recycle_poisoned_reread,
+		   int, 0644);
+MODULE_PARM_DESC(recycle_poisoned_reread,
+		 "xfs_iget_recycle re-reads the platter for a non-create recycle of a poisoned shell (MXFS_IF_INCARN_STALE), adopting a live incarnation of another generation and otherwise failing -ESTALE with the poison kept; 1=on (default), 0=off (the control)");
+atomic_t mxfs_recycle_poisoned_kept = ATOMIC_INIT(0);
+module_param_cb(recycle_poisoned_kept, &mxfs_dbg_atomic_param_ops,
+		&mxfs_recycle_poisoned_kept, 0644);
+MODULE_PARM_DESC(recycle_poisoned_kept,
+		 "count of non-create recycles of a poisoned shell handed out with the shell's own image, the dead incarnation (P-RECYCLE-POISONED outcome=kept) (write resets)");
+atomic_t mxfs_recycle_poisoned_adopted = ATOMIC_INIT(0);
+module_param_cb(recycle_poisoned_adopted, &mxfs_dbg_atomic_param_ops,
+		&mxfs_recycle_poisoned_adopted, 0644);
+MODULE_PARM_DESC(recycle_poisoned_adopted,
+		 "count of non-create recycles of a poisoned shell that adopted the platter's live incarnation of another generation (P-RECYCLE-POISONED outcome=adopted) (write resets)");
+atomic_t mxfs_recycle_poisoned_current = ATOMIC_INIT(0);
+module_param_cb(recycle_poisoned_current, &mxfs_dbg_atomic_param_ops,
+		&mxfs_recycle_poisoned_current, 0644);
+MODULE_PARM_DESC(recycle_poisoned_current,
+		 "count of non-create recycles of a poisoned shell whose platter re-read found the shell's own generation live, i.e. a reload had already adopted the new incarnation in place over the poison: kept, the poison cleared (P-RECYCLE-POISONED outcome=current) (write resets)");
+atomic_t mxfs_recycle_poisoned_refused = ATOMIC_INIT(0);
+module_param_cb(recycle_poisoned_refused, &mxfs_dbg_atomic_param_ops,
+		&mxfs_recycle_poisoned_refused, 0644);
+MODULE_PARM_DESC(recycle_poisoned_refused,
+		 "count of non-create recycles of a poisoned shell failed -ESTALE, the platter holding no live incarnation of another generation (P-RECYCLE-POISONED outcome=refused, recycle_poisoned_reread=1 only) (write resets)");
 int mxfs_recycle_bast_keep = 1;
 module_param_named(recycle_bast_keep, mxfs_recycle_bast_keep, int, 0644);
 MODULE_PARM_DESC(recycle_bast_keep,
@@ -3889,10 +4789,20 @@ mxfs_dlm_inode_init(
 	ip->i_dlm_bast_during_acq = false;	/* deferred-during-ACQUIRING BAST */ ip->i_dlm_stale_src = 0; ip->i_dlm_bastq_src = 0;
 	ip->i_mxfs_noino_waited = 0;
 	ip->i_dlm_self_demote = false;		/* EDEADLK self-demote tag */
+	ip->i_dlm_self_demote_gen = 0;		/* the grant that self-demote names */
+	ip->i_dlm_self_demote_mode = 0;		/* and the mode it held then */
 	ip->i_dlm_upg_pid = 0;
 	ip->i_dlm_upg_until_ns = 0;
+	ip->i_dlm_rel_open = 0;			/* no committed release unfinished */
+	ip->i_dlm_reload_task = NULL;
+	ip->i_dlm_rel_seq = 0;
+	ip->i_dlm_rel_task = NULL;
+	ip->i_dlm_bast_seq = 0;
 	ip->i_dlm_bastq_qns = 0;		/* P296-BASTQLAT arm stamp */
+	ip->i_dlm_stale_rq_ns = 0;		/* no stale-work hand-off yet */
 	ip->i_dlm_ex_acquire_ns = 0;
+	ip->i_dlm_tenure_acq_ns = 0;		/* contended_tenure_x: no measured acquire */
+	ip->i_dlm_tenure_floored = false;
 	{ u8 dtr_om = ip->i_dlm_mode, dtr_os = ip->i_dlm_state;
 	ip->i_dlm_mode = MXFS_LOCK_NL;
 	mxfs_dlmtr_rec(ip, dtr_om, dtr_os, MXFS_SITE); }
@@ -3917,6 +4827,13 @@ mxfs_dlm_inode_init(
 	ip->i_dlm_acq_pid = 0;		/* ACQUIRING-setter forensics */
 	ip->i_dlm_acq_comm[0] = '\0';
 	ip->i_dlm_acq_set_ns = 0;
+	ip->i_dlm_grant_ns = 0;		/* last-acquire forensics (P138-BAST gpid/gsys/gage_ms) */
+	ip->i_dlm_acq_xrecall_us = 0;	/* recalls during an acquire (mxfs_ilock_recall_spent) */
+	ip->i_dlm_grant_img_us = 0;
+	ip->i_dlm_grant_contested = false;
+	ip->i_dlm_acq_mode = MXFS_LOCK_NL;
+	ip->i_dlm_grant_pid = 0;
+	ip->i_dlm_grant_sys = -1;
 	ip->i_dlm_exh_pid = 0;		/* EX-admission holder forensics */
 	ip->i_dlm_exh_comm[0] = '\0';
 	ip->i_dlm_exh_since_ns = 0;
@@ -3972,9 +4889,15 @@ mxfs_dlm_inode_init(
 	ip->i_dlm_dir_evicted_gen = 0;	/* consumer eager-evict gen */
 	ip->i_dlm_dir_evicted_incarn = 0;	/* ABA incarnation evict-key (0 != any real i_generation => first access force-evicts) */
 	ip->i_dlm_dir_evict_mep = 0;	/* new-tenure evict baseline (0 => first multinode modify is a new tenure) */
+	ip->i_dlm_dir_clean_auth_epoch = 0;	/* no complete evict recorded under an EX grant yet */
+	ip->i_dlm_dir_clean_grant_seq = 0;
+	ip->i_dlm_dir_clean_epoch = 0;
 	ip->i_dlm_adopt_ok_epoch = 0;	/* no clean adopt check under EX yet -> first modify reads */
 	ip->i_dlm_adopt_ok_incarn = 0;
 	ip->i_dlm_adopt_ok_dir_gen = 0;
+	ip->i_dlm_dscan_ok_epoch = 0;	/* no clean datascan under EX yet -> first hash miss scans */
+	ip->i_dlm_dscan_ok_incarn = 0;
+	ip->i_dlm_gg_seen_epoch = 0;	/* first cached-EX fast-path serve refreshes once */
 	ip->i_dlm_leaf_scan_epoch = 0;	/* 0.75.61: first modify under EX scans the leaf range */
 	ip->i_dlm_leaf_scan_incarn = 0;
 	ip->i_mxfs_dir_hole_known = false;	/* 0.75.63: no legitimate data-region hole known for this incarnation */
@@ -4044,6 +4967,9 @@ mxfs_dlm_inode_init(
 	ip->i_mxfs_dead_incarn_gen = 0;	/* no dead-incarnation verdict */
 	ip->i_mxfs_forkreset_src = 0;	/* no MXFS fork rebuild yet */
 	ip->i_mxfs_fork_rejected = false;	/* no platter image rejected */
+	ip->i_mxfs_reload_owed = 0;		/* no bailed directory reload outstanding */
+	ip->i_mxfs_reload_owed_src = 0;
+	ip->i_mxfs_owed_gate_pid = 0;
 	ip->i_mxfs_freeob = 0;		/* no FREE obligation */
 	ip->i_mxfs_freeob_strikes = 0;
 	ip->i_mxfs_freepub_epoch = 0;	/* no FREE-publication claim */
@@ -4102,6 +5028,14 @@ mxfs_dlm_inode_init(
 	ip->i_mxfs_ilk_un_ret = 0;
 	ip->i_mxfs_ilk_wr_pid = 0;
 	ip->i_mxfs_ilk_rd_pid = 0;
+	atomic64_set(&ip->i_mxfs_ilk_rd_self, 0);
+	{
+		int	s;
+
+		for (s = 0; s < MXFS_ILK_RD_SLOTS; s++)
+			atomic64_set(&ip->i_mxfs_ilk_rd_slot[s], 0);
+		atomic_set(&ip->i_mxfs_ilk_rd_overflow, 0);
+	}
 	ip->i_mxfs_ilk_wr_comm[0] = '\0';
 	ip->i_mxfs_ilk_rd_comm[0] = '\0';
 	/*
@@ -4137,30 +5071,118 @@ EXPORT_SYMBOL(mxfs_watch_ino);
  * node's counters (mxfs_pag_agf_reinit).  ~2 reads per AG through the normal
  * DLM-aware verified paths, once per mount.  Errors are non-fatal: the AG
  * just stays uninitialized until first use, exactly as before.
+ *
+ * A single-node mount skips it, so only a joining mount pays, and there one
+ * AG after another was ~40 platter reads at 0.1-0.2 s under the host write
+ * storm on the 2-node TCP rig: 6.0 s with no other line between 'DLM lock
+ * caching enabled' and mount(8) returning, of a joiner's 21.3 s remount
+ * (lapq_vfm2 vfm2_s6, D-2TCP-REMOUNT-ROOT-INODE-EIO-AT-25S-DEADLINE).  1 = each
+ * AG's reads run as their own work item on the unbound workqueue, all at once,
+ * the same calls as before; the mount waits for all of them.  Each item touches
+ * only its own AG's buffers and per-AG summary, as the parallel recount's do
+ * (mount_recount_parallel).  0 = one AG after another, as before (the
+ * same-build control).  P-MOUNT-PERAG-BASELINE names the pass's wall in both
+ * settings.  Default 1 since lapq_mpb1 (six storm checks, ABBA): the joiner's
+ * pass 510 ms mean against 6183 ms one AG at a time, its remount 17.1 s mean
+ * against 22.9 s (one serial check ran 30.9 s), every check clean.
  */
+static int mxfs_mount_perag_baseline_parallel = 1;
+module_param_named(mount_perag_baseline_parallel, mxfs_mount_perag_baseline_parallel, int, 0644);
+MODULE_PARM_DESC(mount_perag_baseline_parallel,
+	"a joining mount's statfs per-AG baseline reads every AG's AGF and AGI at once (1, default); 0 = one AG after another, as before (the control)");
+
+struct mxfs_perag_baseline_item {
+	struct work_struct	work;
+	struct xfs_perag	*pag;
+	atomic_t		*left;
+	struct completion	*done;
+};
+
+static void
+mxfs_perag_baseline_one(
+	struct xfs_perag	*pag)
+{
+	struct xfs_buf		*bp;
+
+	if (!xfs_perag_initialised_agf(pag)) {
+		if (!xfs_alloc_read_agf(pag, NULL, 0, &bp))
+			xfs_buf_relse(bp);
+	}
+	if (!xfs_perag_initialised_agi(pag)) {
+		if (!xfs_ialloc_read_agi(pag, NULL, 0, &bp))
+			xfs_buf_relse(bp);
+	}
+}
+
+static void
+mxfs_perag_baseline_fn(
+	struct work_struct	*work)
+{
+	struct mxfs_perag_baseline_item *it =
+		container_of(work, struct mxfs_perag_baseline_item, work);
+	unsigned int		nofs = memalloc_nofs_save();
+
+	mxfs_perag_baseline_one(it->pag);
+	memalloc_nofs_restore(nofs);
+	if (atomic_dec_and_test(it->left))
+		complete(it->done);
+}
+
 void
 mxfs_init_all_perag_data(
 	struct xfs_mount	*mp)
 {
 	struct xfs_perag	*pag = NULL;
+	struct mxfs_perag_baseline_item *items = NULL;
+	xfs_agnumber_t		agcount = mp->m_sb.sb_agcount;
+	unsigned long		t0 = jiffies;
 	int			inited = 0;
+	bool			parallel = false;
 
 	if (!mp->m_mxfs_dlm || mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm))
 		return;
-	while ((pag = xfs_perag_next(mp, pag))) {
-		struct xfs_buf	*bp;
+	if (READ_ONCE(mxfs_mount_perag_baseline_parallel) && agcount)
+		items = kcalloc(agcount, sizeof(*items), GFP_NOFS);
+	if (items) {
+		DECLARE_COMPLETION_ONSTACK(done);
+		atomic_t	left;
+		xfs_agnumber_t	i;
 
-		if (!xfs_perag_initialised_agf(pag)) {
-			if (!xfs_alloc_read_agf(pag, NULL, 0, &bp))
-				xfs_buf_relse(bp);
+		/* one reference per AG, held until its item has run */
+		atomic_set(&left, agcount);
+		for (i = 0; i < agcount; i++) {
+			items[i].pag = xfs_perag_get(mp, i);
+			if (!items[i].pag) {
+				/* cannot happen for i < sb_agcount; count it done */
+				if (atomic_dec_and_test(&left))
+					complete(&done);
+				continue;
+			}
+			INIT_WORK(&items[i].work, mxfs_perag_baseline_fn);
+			items[i].left = &left;
+			items[i].done = &done;
+			queue_work(system_unbound_wq, &items[i].work);
 		}
-		if (!xfs_perag_initialised_agi(pag)) {
-			if (!xfs_ialloc_read_agi(pag, NULL, 0, &bp))
-				xfs_buf_relse(bp);
+		wait_for_completion(&done);
+		for (i = 0; i < agcount; i++) {
+			if (items[i].pag) {
+				xfs_perag_put(items[i].pag);
+				inited++;
+			}
 		}
-		inited++;
+		kfree(items);
+		parallel = true;
+	} else {
+		while ((pag = xfs_perag_next(mp, pag))) {
+			mxfs_perag_baseline_one(pag);
+			inited++;
+		}
 	}
 	pr_info("mxfs: statfs perag baseline initialized (%d AGs)\n", inited);
+	mxfs_pal_log(MXFS_LOG_DEBUG,
+		     "mxfs: P-MOUNT-PERAG-BASELINE agcount=%d parallel=%d ms=%u",
+		     inited, parallel ? 1 : 0,
+		     jiffies_to_msecs(jiffies - t0));
 }
 EXPORT_SYMBOL(mxfs_init_all_perag_data);
 /*
@@ -4467,6 +5489,18 @@ module_param_cb(recycle_released_kept, &mxfs_dbg_atomic_param_ops,
 		&mxfs_recycle_released_kept, 0644);
 MODULE_PARM_DESC(recycle_released_kept,
 		 "count of recycles that found a no-inode release's mark and kept the cached tenure (noino_release_mark_honor 0, P-RECYCLE-RELEASED-KEEP) (write resets)");
+/*
+ * D-2CAW-SOAK-FREE-FROM-A-STALE-EXTENT-MAP-SKIPPED-ONLY-BECAUSE-STILL-FREE:
+ * every free xfs_free_ag_extent's stale-map guard skipped because the blocks
+ * were already free (P3-SKIP-DBLFREE), counted even when the log ring or a
+ * capped kernel-log capture loses the line.  Any nonzero value is a free from
+ * an extent map the node should not have held.
+ */
+atomic_t mxfs_skip_dblfree_count = ATOMIC_INIT(0);
+module_param_cb(skip_dblfree_count, &mxfs_dbg_atomic_param_ops,
+		&mxfs_skip_dblfree_count, 0644);
+MODULE_PARM_DESC(skip_dblfree_count,
+		 "count of frees the stale-map guard skipped because the blocks were already free (P3-SKIP-DBLFREE) (write resets)");
 atomic_t mxfs_logwr_relmark_written = ATOMIC_INIT(0);
 module_param_cb(logwr_relmark_written, &mxfs_dbg_atomic_param_ops,
 		&mxfs_logwr_relmark_written, 0644);
@@ -4477,6 +5511,77 @@ module_param_cb(logwr_relmark_regressed, &mxfs_dbg_atomic_param_ops,
 		&mxfs_logwr_relmark_regressed, 0644);
 MODULE_PARM_DESC(logwr_relmark_regressed,
 		 "count of those slots written while the platter held a newer image (dino_clobber_check) (write resets)");
+
+/*
+ * D-CAW-SOAK-INACT-CERT-EVICT-CLS2-SHUTS-DOWN-BOTH-NODES-AFTER-NOINO-RELEASE-REUSE,
+ * H-IC1: H-NR1's mark reaches inode reclaim as well as the recycle.  An inode
+ * whose grant a no-inode release unlocked can be reclaimed before anything
+ * recycles it: a reuse reload adopts the incarnation a peer created on the
+ * number into it and returns -EAGAIN, and the reclaim worker takes it before
+ * the iget's retry.  mxfs_dlm_evict then acted on the cached grant as if it
+ * were held, and the deferred inactivation certificate it carries, the freed
+ * incarnation's, against the adopted generation, classed 2
+ * (P-INACT-CERT-EVICT-CORRUPT): four shutdowns in three 2-node CAW integ-soaks.
+ * 1 makes the eviction end that tenure in core and act on nothing the dead
+ * grant authorised, the wire release included (mxfs_dlm_evict); a
+ * cluster-routed inode, whose grant is the inode cluster's and was never the
+ * release's, is released as before; 1 is the default.  0 is the same-build
+ * control, which acts on the cached grant as before: it shut a node down on
+ * CAW with the reproducer's hold (lapq_ice1 lines 5 and 7) and on TCP with no
+ * hold at all (lapq_prr1 line 7), and 1 shut nothing down (lapq_ice1 lines 6,
+ * 8 and 9 on CAW, every honor-1 lap on TCP since).
+ * evict_noino_released counts the marked inodes reclaim reached with a cached
+ * grant, in both settings (P-EVICT-NOINO-RELEASED); evict_noino_honored those
+ * whose tenure the eviction ended in core; evict_noino_wire_held those for
+ * which the DLM still recorded a grant of this node at that moment, which the
+ * control's unanchored release clears whoever's tenure it is.
+ */
+int mxfs_evict_noino_honor = 1;
+module_param_named(evict_noino_honor, mxfs_evict_noino_honor, int, 0644);
+MODULE_PARM_DESC(evict_noino_honor,
+		 "reclaim of an inode whose grant a no-inode release unlocked ends that tenure in core and releases nothing on the wire (1, default); 0 = acts on the cached grant as if held, the control");
+atomic_t mxfs_evict_noino_released = ATOMIC_INIT(0);
+module_param_cb(evict_noino_released, &mxfs_dbg_atomic_param_ops,
+		&mxfs_evict_noino_released, 0644);
+MODULE_PARM_DESC(evict_noino_released,
+		 "count of inodes reclaim reached with a cached grant a no-inode release had unlocked, both settings (P-EVICT-NOINO-RELEASED) (write resets)");
+atomic_t mxfs_evict_noino_honored = ATOMIC_INIT(0);
+module_param_cb(evict_noino_honored, &mxfs_dbg_atomic_param_ops,
+		&mxfs_evict_noino_honored, 0644);
+MODULE_PARM_DESC(evict_noino_honored,
+		 "count of those whose tenure the eviction ended in core, releasing nothing (evict_noino_honor 1) (write resets)");
+atomic_t mxfs_evict_noino_wire_held = ATOMIC_INIT(0);
+module_param_cb(evict_noino_wire_held, &mxfs_dbg_atomic_param_ops,
+		&mxfs_evict_noino_wire_held, 0644);
+MODULE_PARM_DESC(evict_noino_wire_held,
+		 "count of those for which the DLM still recorded a grant of this node when reclaim reached them (write resets)");
+atomic_t mxfs_evict_noino_cls2 = ATOMIC_INIT(0);
+module_param_cb(evict_noino_cls2, &mxfs_dbg_atomic_param_ops,
+		&mxfs_evict_noino_cls2, 0644);
+MODULE_PARM_DESC(evict_noino_cls2,
+		 "count of honored evictions whose deferred inactivation certificate the check classes 2 without the honor: the shape that shut the soaks down (P-INACT-CERT-EVICT orig=2) (write resets)");
+
+/*
+ * TEST ONLY, H-IC1's reproducer: the window above is one iget retry
+ * (delay(1)) between a reuse reload of a no-inode-released inode and its
+ * recycle, and in the soaks the reclaim worker met it about once in two
+ * hundred such reloads.  Each of the next dbg_reuse_reclaim_hold_n of those
+ * reloads that adopted a live dinode lets reclaim at the inode and then waits
+ * one reclaim period and a second (xfs_syncd_centisecs / 6 * 10 + 1000 ms)
+ * before the retry, so the worker's next pass meets the window.  Write N to arm
+ * N holds; it reads the holds left.  dbg_reuse_reclaim_held counts the holds
+ * taken (P-DBG-REUSE-RECLAIM-HOLD).
+ */
+atomic_t mxfs_dbg_reuse_reclaim_hold_n = ATOMIC_INIT(0);
+module_param_cb(dbg_reuse_reclaim_hold_n, &mxfs_dbg_atomic_param_ops,
+		&mxfs_dbg_reuse_reclaim_hold_n, 0644);
+MODULE_PARM_DESC(dbg_reuse_reclaim_hold_n,
+		 "TEST ONLY: the next N reuse reloads of a no-inode-released inode that adopted a live dinode wait one reclaim period after letting reclaim at it; reads the holds left (default 0)");
+atomic_t mxfs_dbg_reuse_reclaim_held = ATOMIC_INIT(0);
+module_param_cb(dbg_reuse_reclaim_held, &mxfs_dbg_atomic_param_ops,
+		&mxfs_dbg_reuse_reclaim_held, 0644);
+MODULE_PARM_DESC(dbg_reuse_reclaim_held,
+		 "count of those holds taken (P-DBG-REUSE-RECLAIM-HOLD) (write resets)");
 
 /*
  * D-FREED-IMAGE-ADOPT-KEEPS-DEAD-LIFE-CORE-FIELDS-REGRESSES-FREE-DINODE, H-FA1:
@@ -4571,6 +5676,27 @@ MODULE_PARM_DESC(obl_complete_enable,
                  "transport (1=default, 0=terminal refusal -- A/B control only)");
 
 /*
+ * D-CAW-FOREIGN-REPLAY-REFUSES-AN-OPEN-EFI-AND-QUARANTINES-THE-AG: the same
+ * verdict flip on the COMPARE AND WRITE transport.  CAW was held back until a
+ * completion could be re-run safely (docs/rulings/caw-open-efi-completion-
+ * sole-writer-and-reuse.md); the sole-permitted-writer gate and the per-extent
+ * durable progress of D-OBLIGATION-COMPLETION-RERUN-CAN-FREE-A-REUSED-EXTENT-
+ * A-SECOND-TIME are what it waited for, and the ladder's CAW branch
+ * (v5_caw_obl_retire, the manifest check at publication) was already in place.
+ * 1 (default) = a CAW survivor completes a dead peer's open EFIs as on TCP;
+ * 0 = CAW keeps the terminal refusal and the AG quarantine (the same-build
+ * control).  obl_complete_enable=0 still refuses on both transports.  Read
+ * at the census verdict only.
+ */
+int mxfs_obl_caw_complete = 1;
+EXPORT_SYMBOL(mxfs_obl_caw_complete);
+module_param_named(obl_caw_complete, mxfs_obl_caw_complete, int, 0644);
+MODULE_PARM_DESC(obl_caw_complete,
+                 "complete a dead peer's open EFI obligations on the CAW "
+                 "transport too (1=default, 0=CAW keeps the terminal refusal "
+                 "-- A/B control only)");
+
+/*
  * (#1 D-FOREIGN-REPLAY-UNGATED-IMAGES, ruling): recovery-
  * time foreign-replay token enforcement.  Turns the shadow evaluator's
  * whole-transaction verdict into an APPLY decision for fully-tokenized
@@ -4616,6 +5742,12 @@ static const struct file_operations mxfs_caw_samenode_selftest_fops = {
 	.owner	= THIS_MODULE,
 	.open	= simple_open,
 	.write	= mxfs_caw_samenode_selftest_write,
+};
+
+static const struct file_operations mxfs_caw_upgrade_probe_fops = {
+	.owner	= THIS_MODULE,
+	.open	= simple_open,
+	.write	= mxfs_caw_upgrade_probe_write,
 };
 
 static const struct file_operations mxfs_inject_unheld_agmeta_dirty_fops = {
@@ -4688,6 +5820,8 @@ mxfs_dlm_cache_init(
 
 	mxfs_v5_dlm_set_fence_notify(mp->m_mxfs_dlm,
 				     mxfs_dlm_fence_notify, mp);
+	mxfs_v5_dlm_set_readstop_notify(mp->m_mxfs_dlm,
+					mxfs_suspend_stop_mappings, mp);
 
 	if (mp->m_debugfs) {
 		debugfs_create_file("recovery_blocked", 0400, mp->m_debugfs, mp,
@@ -4702,6 +5836,9 @@ mxfs_dlm_cache_init(
 		mp->m_mxfs_samenode_dentry = debugfs_create_file(
 				    "caw_samenode_selftest", 0200, mp->m_debugfs,
 				    mp, &mxfs_caw_samenode_selftest_fops);
+		mp->m_mxfs_upgprobe_dentry = debugfs_create_file(
+				    "caw_upgrade_probe", 0200, mp->m_debugfs,
+				    mp, &mxfs_caw_upgrade_probe_fops);
 		/* D-0487 verification injector (see the write handler) */
 		debugfs_create_file("inject_unheld_agmeta_dirty", 0200,
 				    mp->m_debugfs, mp,
@@ -4743,7 +5880,7 @@ mxfs_dlm_cache_init(
 	 * already written them: an OPEN obligation case met in the barrier
 	 * (P-OBL-BARRIER-OPEN) leaves its dead bit set and the REAPF_FREPLAY
 	 * duty armed so the post-mount worker completes it.  Measured s614b
-	 * (tests/evidence/20260913T042107Z_intents2tcp_s614b, dmesg_test1.txt):
+	 * (/mxfs/evidence/20260913T042107Z_intents2tcp_s614b, dmesg_test1.txt):
 	 * the zeroing here emptied the set, the reap worker's replay duty saw
 	 * nothing outstanding and cleared itself, the orphan sweep ran with
 	 * dead_slots=0x0 into the case's frozen AG and timed out twice
@@ -4752,6 +5889,9 @@ mxfs_dlm_cache_init(
 	 */
 	mxfs_v5_dlm_set_dead_node_notify(mp->m_mxfs_dlm,
 					 mxfs_dlm_dead_node_notify, mp);
+	/* fr_stab_cert_arm: the slice proof can start at certification */
+	mxfs_v5_dlm_set_excl_proven_notify(mp->m_mxfs_dlm,
+					   mxfs_dlm_excl_proven_notify, mp);
 	/* (#92): clean-release latch unwind — see the notify body. */
 	mxfs_v5_dlm_set_clean_depart_notify(mp->m_mxfs_dlm,
 					    mxfs_dlm_clean_depart_notify, mp);
@@ -4778,6 +5918,9 @@ mxfs_dlm_cache_init(
 
 	mxfs_v5_dlm_set_ag_bast_notify(mp->m_mxfs_dlm,
 					 mxfs_dlm_ag_bast_notify, mp);
+
+	/* cplock_cache: the POSIX-lock bucket flags and BAST handler */
+	mxfs_cplock_mount_init(mp);
 
 	/* ICLUSTER (Phase 1 core): callback registered but no ICLUSTER
 	 * resource is ever acquired until the call-site routing lands

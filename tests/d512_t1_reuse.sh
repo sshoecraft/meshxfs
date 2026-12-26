@@ -38,7 +38,7 @@ LABEL=${1:?label}; A=${2:-test1}; B=${3:-test2}
 cd "$(dirname "$0")/.." || exit 2
 SSH=tools/mxfs_sshpass.sh
 MNT=${MXFS_MNT:-/mnt/shared}
-OUT=${D512_OUT:-tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d512t1}
+OUT=${D512_OUT:-/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d512t1}
 mkdir -p "$OUT"
 fails=0
 ck() { if [ "$2" = "$3" ]; then echo "  PASS $1 ($2)"; else echo "  FAIL $1 got=$2 want=$3"; fails=$((fails+1)); fi; }

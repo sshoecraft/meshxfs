@@ -26,7 +26,7 @@ REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 SSH=$REPO/tools/mxfs_sshpass.sh
 PY=/src/mxfs/tests/dirshard_ioctl.py
 TS=$(date -u +%Y%m%dT%H%M%SZ)
-OUT=$REPO/tests/evidence/${TS}_dirshard_stage1
+OUT=/mxfs/evidence/${TS}_dirshard_stage1
 mkdir -p "$OUT"
 fails=0
 say() { echo "[dirshard_s1] $*"; }

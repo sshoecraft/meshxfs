@@ -31,7 +31,7 @@
 #               kernel cannot run both)
 #   INTERVAL_S  seconds between profile snapshots (default 300)
 #   STOP_FILE   default $EVID/stop
-#   EVID        default tests/evidence/pve_pair_profile/<UTC stamp>
+#   EVID        default /mxfs/evidence/pve_pair_profile/<UTC stamp>
 #
 # Output: $EVID/<host>.profile.<n> (each snapshot, every CPU's table), the
 # summed table per host in $EVID/summary.txt, and $EVID/<host>.slow (the calls
@@ -52,7 +52,7 @@ SLOW_MS=${SLOW_MS:-1000}
 SLOW_TRACE=${SLOW_TRACE:-1}
 INTERVAL_S=${INTERVAL_S:-300}
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-EVID=${EVID:-$REPO/tests/evidence/pve_pair_profile/$STAMP}
+EVID=${EVID:-/mxfs/evidence/pve_pair_profile/$STAMP}
 STOP_FILE=${STOP_FILE:-$EVID/stop}
 mkdir -p "$EVID" || exit 1
 SUM="$EVID/summary.txt"

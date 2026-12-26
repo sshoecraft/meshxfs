@@ -44,7 +44,7 @@ HERE="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 . "$HERE/tools/mxfs_lab.sh"
 SSH="$HERE/tools/mxfs_sshpass.sh"
 MNT=/mnt/shared
-OUT=$HERE/tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_retireoverlap_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_retireoverlap_$LABEL
 mkdir -p "$OUT"
 exec > >(tee -a "$OUT/lap.log") 2>&1
 cd "$HERE" || exit 2

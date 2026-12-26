@@ -72,7 +72,7 @@ floor=$(( ${MXFS_PREFLIGHT_MIN_FREE_GB:-10} * 1073741824 ))
 runlock_take "$RUNLOCK" shared "caw_host_storm_probe $LABEL" || { echo "RESULT: ABORT label=$LABEL -- the rig is held exclusively: $(runlock_holder "$RUNLOCK")"; exit 2; }
 runlock_nodes "caw_host_storm_probe $LABEL" "$NODE" || { echo "RESULT: ABORT label=$LABEL -- $NODE is held by another run"; exit 2; }
 vmhold_take "caw_host_storm_probe $LABEL" "$NODE" || { echo "RESULT: ABORT label=$LABEL -- could not hold $NODE"; exit 2; }
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_caw_host_storm_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_caw_host_storm_$LABEL
 mkdir -p "$OUT"
 rs() { timeout "$1" "$SSH" "$2" "$3" < /dev/null 2>/dev/null | grep -av '^Warning\|^Unauthorized\|^If you'; }
 echo "=== caw_host_storm_probe label=$LABEL node=$NODE storm_dir=$STORM_DIR ($(df -PT "$STORM_DIR" | awk 'NR==2{print $1, $2}')) secs=$SECS pre=$PRE img_a=$IMG_A img_b=$IMG_B out=$OUT $(date -u +%FT%TZ) ==="

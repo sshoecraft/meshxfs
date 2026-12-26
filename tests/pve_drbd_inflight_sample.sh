@@ -28,7 +28,7 @@ DUR=${1:?seconds}; IV=${2:-0.25}
 RES=${RES:-mxfs}
 SLOW_MS=${SLOW_MS:-1000}
 read -r -a HOSTS <<<"${PVE_PAIR:-192.168.1.80 192.168.1.81}"
-EVID=${EVID:-$REPO/tests/evidence/pve_drbd_inflight/$(date -u +%Y%m%dT%H%M%SZ)}
+EVID=${EVID:-/mxfs/evidence/pve_drbd_inflight/$(date -u +%Y%m%dT%H%M%SZ)}
 mkdir -p "$EVID" || exit 1
 F=/sys/kernel/debug/drbd/resources/$RES/in_flight_summary
 pids=()

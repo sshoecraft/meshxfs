@@ -32,7 +32,7 @@ VIRSH="virsh -c qemu:///system"
 MNT=${MXFS_MNT:-/mnt/shared}
 RECOVERY_BOUND=${RECOVERY_BOUND:-240}; REUSE_BOUND=${REUSE_BOUND:-90}
 BOOT_BOUND=${BOOT_BOUND:-180}
-OUT=${D0977_OUT:-tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0977death}
+OUT=${D0977_OUT:-/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0977death}
 mkdir -p "$OUT"
 fails=0
 . "$(dirname "$0")/lib/rig.sh"

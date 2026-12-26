@@ -104,8 +104,7 @@ long xfs_file_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	return -ENOTTY;
 }
 long xfs_file_compat_ioctl(struct file *f, unsigned int cmd, unsigned long arg) { return -ENOTTY; }
-int xfs_fileattr_get(struct dentry *d, struct file_kattr *fa) { return -EOPNOTSUPP; }
-int xfs_fileattr_set(struct mnt_idmap *idmap, struct dentry *d, struct file_kattr *fa) { return -EOPNOTSUPP; }
+/* xfs_fileattr_get/xfs_fileattr_set are real: pal/linux/xfs_iops.c */
 
 /* ── ACL stubs ── */
 #ifdef CONFIG_XFS_POSIX_ACL

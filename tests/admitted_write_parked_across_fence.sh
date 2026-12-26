@@ -154,7 +154,7 @@ PAUSE_MS=${PAUSE_MS:-1710000}
 HEALTH_PAUSE_MS=${HEALTH_PAUSE_MS:-1710000}
 AUTHPUMP=${AUTHPUMP:-1710000}
 RECOV_BOUND=${RECOV_BOUND:-180}
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_admpark_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_admpark_$LABEL
 mkdir -p "$OUT"
 fails=0
 . "$(dirname "$0")/lib/rig.sh"

@@ -42,7 +42,7 @@ echo "sleep 4; echo held ./run.sh $CFG" > "$Q/a"
 echo "echo ran ./run.sh $CFG" > "$Q/b"
 cp "$Q/b" "$Q/c"
 lane_dir() {  # newest lane directory of a lane name
-    ls -d tests/evidence/lanes/"$1"_* 2>/dev/null | tail -1
+    ls -d /mxfs/evidence/lanes/"$1"_* 2>/dev/null | tail -1
 }
 # Each lap measures only its own lanes: a hold an earlier lap's lane left (the defect, when the
 # release is off) is waited out first, for at most three of the holder's 1 s polls.

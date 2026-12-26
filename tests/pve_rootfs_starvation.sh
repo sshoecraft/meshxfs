@@ -41,7 +41,7 @@ ARMS_EACH=${ARMS_EACH:-2}
 FS_BUDGET=${FSYNC_BUDGET_MS:-100}
 SSH_BUDGET=${SSH_BUDGET_MS:-3000}
 MNT=/mnt/shared
-EVID="$REPO/tests/evidence/pve_rootfs_starvation/$(date -u +%Y%m%dT%H%M%SZ)"
+EVID="/mxfs/evidence/pve_rootfs_starvation/$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$EVID" || exit 1
 bad=0
 

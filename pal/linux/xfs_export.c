@@ -253,7 +253,9 @@ const struct export_operations xfs_export_operations = {
 	.fh_to_parent		= xfs_fs_fh_to_parent,
 	.get_parent		= xfs_fs_get_parent,
 	.commit_metadata	= xfs_fs_nfs_commit_metadata,
-#ifdef CONFIG_EXPORTFS_BLOCK_OPS
+	/* stubs that refuse (xfs/xfs_stubs.c): a kernel that keeps these calls
+	 * outside export_operations is given none, and offers no block layout */
+#if defined(CONFIG_EXPORTFS_BLOCK_OPS) && defined(MXFS_HAVE_EXPORT_OP_MAP_BLOCKS)
 	.get_uuid		= xfs_fs_get_uuid,
 	.map_blocks		= xfs_fs_map_blocks,
 	.commit_blocks		= xfs_fs_commit_blocks,

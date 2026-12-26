@@ -369,6 +369,13 @@ struct xfs_perag {
 	 * tenure — we never yielded the slot, our work must stay authoritative).
 	 */
 	u64			ag_dlm_tenure_id;
+	/* a fresh grant's holders are visible and its invalidation walk has
+	 * not finished (xfs_mxfs_ag_lock.c): local siblings nested in this
+	 * window read AG metadata the walk has not reached, so an AG-metadata
+	 * read drops an earlier tenure's clean copy while it is set
+	 * (mxfs_ag_meta_window_drop, ag_window_drop) and the AGFL witnesses
+	 * count against it */
+	bool			pag_mxfs_walk_pending;
 	/*
 	 * (design review lineage-certificate design): true while
 	 * this node holds an OPEN grant lineage for this AG — set at every
@@ -384,15 +391,16 @@ struct xfs_perag {
 	bool			pag_dlm_lineage_open;
 	/*
 	 * last on-disk CAW slot generation observed
-	 * for this AG at a fresh acquire.  The slot.generation is a SHARED
-	 * cross-node ABA counter bumped on every acquire+release of this AG's
-	 * lock by ANY node, so a change since we last looked reliably means a
-	 * peer (or our own prior tenure) modified the AG.  When it changes we
-	 * advance the (strictly monotonic) pag_dlm_meta_gen and reset the
-	 * in-core PAG summary so the read-time invalidation cold-reads the
-	 * peer's durable {AGF,AGFL,bnobt,cntbt,AGI,inobt} as a consistent set.
-	 * Replaces the frozen local-only ++ scheme (/116 measured stuck
-	 * at 1 -> all invalidation was dead code).
+	 * for this AG at a fresh acquire.  The slot.generation is the slot's
+	 * ABA counter, and a slot claim writes it as 1, so an unchanged value
+	 * does NOT mean no peer held the AG (lapq_ggs1: 34-42 fresh grants a
+	 * node a lap read it unchanged after a peer's tenure).  A fresh grant
+	 * advances the (strictly monotonic) pag_dlm_meta_gen and resets the
+	 * in-core PAG summary whatever it reads (ag_fresh_gen_bump, default 1),
+	 * so the read-time invalidation cold-reads the peer's durable
+	 * {AGF,AGFL,bnobt,cntbt,AGI,inobt} as a consistent set; this field now
+	 * feeds the moved/unchanged instrument and the ag_fresh_gen_bump=0
+	 * control only.
 	 */
 	u64			pag_dlm_disk_gen_seen;
 	bool			pag_dlm_bast_pending;
@@ -464,6 +472,12 @@ struct xfs_perag {
 	u64			pag_dlm_latch_ns;
 	u64			pag_dlm_bast_rx_ns;	/* first rx of this generation */
 	/*
+	 * A notification of this generation said a waiter for this AG holds
+	 * other locks (MXFS_BAST_MODE_LOCKED_WAITER).  Reset with the generation;
+	 * read with pag_dlm_bast_pending by the pre-grant hold's timer.
+	 */
+	bool			pag_dlm_bast_lockwaiter;
+	/*
 	 * 0.22.2: BAST->COMMIT latency split for the handoff tail.
 	 * work_enter_ns = first worker entry for this generation (rx->enter is
 	 * workqueue/scheduling latency), armed_ns = prepass_done (enter->armed
@@ -503,6 +517,27 @@ struct xfs_perag {
 	unsigned int		pag_resv_cool_next;
 	xfs_agino_t		pag_resv_cursor;
 	/*
+	 * D-CONCURRENT-LOCAL-CREATES-IN-ONE-AG-LOSE-VALIDATED-PICKS-AND-CRAWL:
+	 * the two-phase allocator's picks in flight (xfs_ialloc.c
+	 * mxfs_dialloc_claim_*, switch dialloc_local_claim).  Phase 1 records
+	 * the number it picked here while it still holds the AGI, and the same
+	 * allocation removes it the moment it re-takes the AGI after the
+	 * platter read; meanwhile another of this node's allocations walking
+	 * the AG in phase 1 skips it.  The DLM reservation the pick holds keeps
+	 * peers out, not this node's own tasks: the DLM answers every local
+	 * probe of a number this node holds.  `owner` is the allocation (its
+	 * struct mxfs_dialloc_resv), NULL = a free entry; `until` ends an
+	 * entry nothing removed.  Search advice only, like the cooldown ring: a
+	 * full table records nothing and that pick goes on unclaimed, as before.
+	 * All under pag_resv_lock.
+	 */
+#define MXFS_DIALLOC_CLAIM_N	64
+	struct {
+		xfs_agino_t	agino;
+		unsigned long	until;
+		const void	*owner;
+	}			pag_dialloc_claim[MXFS_DIALLOC_CLAIM_N];
+	/*
 	 * D-TCP-LEDGER-SMALLFILE-WORKLOAD-PACE-RULE0-0349: reserve-ahead
 	 * (xfs_ialloc.c mxfs_resv_ahead_queue).  pag_resv_ahead_rec is the
 	 * inobt record whose free numbers were last requested ahead of the
@@ -514,6 +549,18 @@ struct xfs_perag {
 	 */
 	xfs_agino_t		pag_resv_ahead_rec;
 	uint64_t		pag_resv_ahead_mask;
+	/*
+	 * The full inode chunk this node last carved in this AG
+	 * (pag_virgin_rec, NULLAGINO = none), the AG grant tenure
+	 * (ag_dlm_tenure_id) it was carved under, and its offsets this node has
+	 * not allocated since (a set bit = never allocated since the carve).
+	 * mxfs_dialloc_validate_candidate answers such a number free without its
+	 * platter read while the tenure is unchanged (xfs_ialloc.c
+	 * mxfs_dialloc_virgin).  All under pag_resv_lock.
+	 */
+	xfs_agino_t		pag_virgin_rec;
+	uint64_t		pag_virgin_mask;
+	u64			pag_virgin_tenure;
 	/*
 	 * (D-0351 containment, design-consult ruling
 	 * d0351-dialloc-containment-two-phase): DISK-LIVE quarantine.

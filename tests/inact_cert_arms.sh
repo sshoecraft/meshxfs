@@ -66,7 +66,7 @@
 #   then acquires a real EX and installs.  finish() fails the arm if any
 #   try=7 refusal is still seen.
 # Prints "RESULT <arm> PASS|FAIL fails=N" and leaves the node's dmesg for the
-# arm in tests/evidence/<stamp>_inactcert_<arm>/dmesg_<node>.txt.
+# arm in /mxfs/evidence/<stamp>_inactcert_<arm>/dmesg_<node>.txt.
 # derived time budgets: refuse 120 s (reap cadence 5 s + 30 s), escalate 330 s
 # (8 x 30 s + margin), every other arm 60 s.
 set -u
@@ -74,7 +74,7 @@ cd /src/mxfs || exit 1
 ARM=${1:?arm}; V=${2:?node}; LABEL=${3:-a}; PEER=${4:-${INACT_PEER:-test2}}
 SSH=tools/mxfs_sshpass.sh
 MNT=${MXFS_MNT:-/mnt/shared}
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_inactcert_$ARM
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_inactcert_$ARM
 mkdir -p "$OUT"
 fails=0
 ck() { if [ "$2" = "$3" ]; then echo "  PASS $1 ($2)"; else echo "  FAIL $1 got=$2 want=$3"; fails=$((fails+1)); fi; }

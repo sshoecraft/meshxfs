@@ -7,7 +7,7 @@
 # again so the fleet is left healthy.  The budget rule bounds = each harness's own.
 cd /src/mxfs || exit 1
 LABEL=${1:-s433b}
-LOG=tests/evidence/sess433_chain2_0400_$LABEL.log
+LOG=/mxfs/evidence/sess433_chain2_0400_$LABEL.log
 {
   echo "=== sess433 chain2 start $(date -u +%FT%TZ) sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') ==="
   for t in $(seq 1 20); do timeout 10 tools/mxfs_sshpass.sh test1 "uptime" >/dev/null 2>&1 && break; sleep 10; done

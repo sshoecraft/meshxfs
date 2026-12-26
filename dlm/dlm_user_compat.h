@@ -32,6 +32,21 @@ static inline void atomic_set(atomic_t *v, int i)
     v->counter = i;
 }
 
+static inline void atomic_add(int i, atomic_t *v)
+{
+    (void)__sync_add_and_fetch(&v->counter, i);
+}
+
+static inline int atomic_add_return(int i, atomic_t *v)
+{
+    return __sync_add_and_fetch(&v->counter, i);
+}
+
+static inline void atomic_inc(atomic_t *v)
+{
+    (void)__sync_add_and_fetch(&v->counter, 1);
+}
+
 /* the kernel's: decrement unless that would go below zero; returns the
  * decremented value, negative when nothing was taken */
 static inline int atomic_dec_if_positive(atomic_t *v)
@@ -93,6 +108,9 @@ static inline int param_get_int(char *buffer, const struct kernel_param *kp)
 #endif
 #ifndef pr_err
 #define pr_err(fmt, ...)                mxfs_pal_log(MXFS_LOG_ERR, fmt, ##__VA_ARGS__)
+#endif
+#ifndef pr_err_ratelimited
+#define pr_err_ratelimited(fmt, ...)    mxfs_pal_log(MXFS_LOG_ERR, fmt, ##__VA_ARGS__)
 #endif
 #ifndef READ_ONCE
 #define READ_ONCE(x)                    (*(volatile __typeof__(x) *)&(x))

@@ -20,7 +20,7 @@
 #                   script's tree (default /src/mxfs)
 #   anything tests/pve_pair_write_bound.sh takes (LOAD_S, DIO_JOBS, BUF_JOBS,
 #   BUF_MB, BUF_LOOPS, SAMPLE_MS ...), passed through
-# Evidence: tests/evidence/drbd_write_bound_arm/<UTC stamp>-<label>/: the
+# Evidence: /mxfs/evidence/drbd_write_bound_arm/<UTC stamp>-<label>/: the
 # module's identity, the mount step's log, the dyndbg state, the harness's
 # summary (its own evidence directory is named in it) and both nodes'
 # P-DRBD-IOQ-DONE lines.
@@ -59,7 +59,7 @@ if [ "${DRBD_ARM_PRINT_NODES:-0}" = 1 ]; then
     echo "DRBD_ARM_NODES ${NODES[*]}"
     exit 0
 fi
-EVID="$REPO/tests/evidence/drbd_write_bound_arm/$(date -u +%Y%m%dT%H%M%SZ)-$LABEL"
+EVID="/mxfs/evidence/drbd_write_bound_arm/$(date -u +%Y%m%dT%H%M%SZ)-$LABEL"
 mkdir -p "$EVID" || exit 1
 say() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$EVID/arm.log"; }
 on() {  # <node> <cmd> [timeout]

@@ -36,6 +36,16 @@ enum mxfs_lock_mode {
 };
 
 /*
+ * A blocking notification's requested mode carries this flag when no peer
+ * asked for anything: the on-disk lock manager is giving back a lock this node
+ * only caches, to stay inside its share of the shared lock table
+ * (dlm/dlm_caw.c caw_held_share).  The filesystem serves it as an EX request
+ * on an inode nobody is using, and declines it on one in use.  Merged with a
+ * real request, the real request wins and the flag is gone.
+ */
+#define MXFS_BAST_TRIM	0x40
+
+/*
  * THE single test for "this mode authorizes a durable write image".
  *
  * design-consult ruling: one helper everywhere.  The tree previously mixed
@@ -62,7 +72,35 @@ enum mxfs_lock_type {
 	 * stay on MXFS_LTYPE_INODE.  Namespaced separately so a cluster
 	 * base ino can never collide with a directory's per-inode slot. */
 	MXFS_LTYPE_ICLUSTER,
+	/*
+	 * flock(2) across the cluster (pal/linux/xfs_file.c, cluster_flock): one
+	 * resource per inode (res.ino = the inode number), held by a node PR
+	 * while any of its open files holds LOCK_SH and EX while one holds
+	 * LOCK_EX, taken only by no-queue attempts.  It guards no metadata: it
+	 * never enters a fence-time manifest (the replay authority list), and a
+	 * dead holder's grant is purged with the rest of its recovery.
+	 */
+	MXFS_LTYPE_FLOCK,
+	/*
+	 * POSIX and OFD byte-range locks across the cluster (dlm/plock.c): the
+	 * mutex of one bucket of the on-disk lock-record table (res.ino = the
+	 * bucket's index), held by a node EX while it checks and rewrites its own
+	 * records and PR while it only reads, for a few I/Os, and taken only by
+	 * no-queue attempts.  Like MXFS_LTYPE_FLOCK it guards no metadata.
+	 */
+	MXFS_LTYPE_PLOCK,
 };
+
+/*
+ * A resource that serves an application's lock call (flock, a POSIX lock
+ * table's mutex) rather than filesystem metadata: its grant authorizes no
+ * write image, so it is no replay authority and never enters a fence-time
+ * manifest, whose validator refuses any type past MXFS_LTYPE_ICLUSTER.
+ */
+static inline bool mxfs_ltype_app_lock(uint8_t type)
+{
+	return type == MXFS_LTYPE_FLOCK || type == MXFS_LTYPE_PLOCK;
+}
 
 /*
  * step 5.3(b) — immutable provenance of ONE successful durable grant.
@@ -151,6 +189,17 @@ struct mxfs_grant_result {
 	 * tighten the policy without losing the measurement.
 	 */
 	uint8_t		reaffirm;
+	/*
+	 * What the granting image says of the requests this grant has to give
+	 * way to (on-disk lock manager only).  contested: another node waits for
+	 * the lock exclusively in it, or its sticky revoke is set.  image_us:
+	 * mxfs_pal_time_us() just before the read the image came from, 0 = not
+	 * recorded.  A node registers before it sends its recall, so a recall that
+	 * arrived before image_us came from a node that image shows waiting, or
+	 * that has been served or has given up since.
+	 */
+	uint8_t		contested;
+	uint64_t	image_us;
 };
 
 static inline void mxfs_grant_result_init(struct mxfs_grant_result *g)
@@ -164,6 +213,8 @@ static inline void mxfs_grant_result_init(struct mxfs_grant_result *g)
 		g->mode = 0;
 		g->status = MXFS_GAUTH_UNSET;
 		g->reaffirm = 0;
+		g->contested = 0;
+		g->image_us = 0;
 	}
 }
 
@@ -292,6 +343,38 @@ enum mxfs_lock_state {
  * Local to the requester: never sent on the wire.
  */
 #define MXFS_LKF_RESERVE    (1 << 7)
+/*
+ * The requester holds no other cluster lock while this blocking request waits:
+ * the remove/rename pre-acquire hand-off's AG wait (mxfs_ag_dlm_lock_resfree),
+ * which has handed off every inode lock first.  Carried on the wire; the TCP
+ * master reads it only to tell a holder whether an AG's waiters could be
+ * waiting on it in turn (MXFS_BAST_MODE_LOCKED_WAITER below).
+ */
+#define MXFS_LKF_HOLDSNONE  (1 << 8)
+/*
+ * D-2TCP-NOINO-SOAK-OPS-STALL-OVER-30S-WITH-LOCK-TIMEOUTS-ON-THE-SHARED-DIR:
+ * a no-queue request that is decided only on a ledger page already ready on
+ * its master.  An unready page answers would-block at once and is neither
+ * prepared nor marked for preparation, so the request never sets off a page
+ * bootstrap (the bootstrap node's PREPARE write and the master's ACTIVATE
+ * write).  For the allocator's reserve-ahead (resv_ahead_page_ready): its
+ * numbers are only guesses at what a create will use.  Carried on the wire;
+ * TCP transport only.
+ */
+#define MXFS_LKF_PAGEREADY  (1 << 9)
+
+/*
+ * D-2TCP-NOINO-SOAK-OPS-STALL-OVER-30S-WITH-LOCK-TIMEOUTS-ON-THE-SHARED-DIR.
+ * OR-ed into the requested mode of an AG blocking notification (AG resources
+ * only; the AG handler, mxfs_dlm_ag_bast_notify, reads no other part of the
+ * mode) when the TCP master's queue for that AG holds a waiter that is neither
+ * a no-queue probe nor MXFS_LKF_HOLDSNONE: a waiter that may hold the very locks
+ * the holder's own operation is waiting for.  The pre-grant hold of the
+ * pre-acquire hand-off releases at once for such a waiter instead of at its
+ * bound (preacq_hold_yield_ms, xfs/xfs_mxfs_ag_unlock.c).  Set only with the
+ * master's dl_ag_bast_locked_waiter on (dlm/dlm.c).
+ */
+#define MXFS_BAST_MODE_LOCKED_WAITER 0x80
 
 /* ─── Peer-to-peer DLM messages (daemon <-> daemon over TCP) ─── */
 
@@ -356,6 +439,16 @@ enum mxfs_dlm_msg_type {
 	 */
 	MXFS_MSG_OWNER_SEAL,
 	MXFS_MSG_OWNER_SEAL_ACK,
+	/*
+	 * Survivor -> every live member, after a recovery milestone is DURABLE
+	 * (the fence-time manifest sealed, stage FENCED; or the slice replayed and
+	 * the dead slot zeroed): look at that slot now.  Scheduling only: the
+	 * receiver wakes its disklock monitor, whose normal authoritative read and
+	 * checks decide everything, and no grant, claim or purge is ever taken on
+	 * the hint (docs/rulings/replayer-recovery-under-slow-storage.md).  A
+	 * build that does not know the type ignores it.  Carried in a recov_hint.
+	 */
+	MXFS_MSG_RECOV_HINT,
 
 	/*
 	 * ASYMMETRIC MDS (Phase 1, see ASYMMETRIC_MDS_PLAN.md).
@@ -472,6 +565,7 @@ struct mxfs_dlm_lock_resp {
 	 * too permissive.  Zero on DENY.
 	 */
 	uint64_t                open_holders;
+	uint64_t                acq_seq;    /* the acquisition the master's entry answers */
 };
 
 /* Lock release */
@@ -510,6 +604,27 @@ struct mxfs_dlm_lock_release {
 	 */
 	int8_t                  open_op;
 	uint8_t                 pad2[3];
+	/*
+	 * The acquisition floor of an UNANCHORED release (grant_gen 0, no grant
+	 * id: the orphan NAK, mxfs_dlm_send_unconditional_release), 0 in every
+	 * other release.  Every acquisition the sender begins after sending it
+	 * carries an acq_seq at or above the floor, so the master retires only an
+	 * entry whose acquisition began before the NAK (D-2TCP-RENAME-OF-OWN-
+	 * JUST-CREATED-FILE-RETURNS-ENOENT: the transport neither orders nor
+	 * de-duplicates messages, and a NAK decided after its sender's next
+	 * grant retired that live grant and promoted a second EX holder).
+	 */
+	uint64_t                acq_floor;
+	/*
+	 * What the sender states about the resource: it holds nothing and waits
+	 * for nothing under an acquisition name up to acq_upto.  Names only rise,
+	 * so this stays true however late or often the message arrives; the
+	 * master ends the sender's entry iff the entry's name is not above it.
+	 * acq_view: the value the master's MXFS_ERR_REMASTER answer carried
+	 * (mxfs_dlm_release_ack.view), for an entry it knows from the ledger only.
+	 */
+	uint64_t                acq_upto;
+	uint64_t                acq_view;
 };
 
 /* (step 3e): master -> releaser once the release transition is
@@ -525,6 +640,7 @@ struct mxfs_dlm_release_ack {
 	uint64_t                grant_seq64;
 	uint8_t                 status;     /* mxfs_error */
 	uint8_t                 pad[7];
+	uint64_t                view;       /* state it again and echo this (0 = no) */
 };
 
 /*
@@ -542,6 +658,7 @@ struct mxfs_dlm_lock_cancel {
 	uint32_t                cancel_id;
 	uint8_t                 mode;
 	uint8_t                 pad[3];
+	uint64_t                acq_upto;   /* as in mxfs_dlm_lock_release */
 };
 
 /* OWNER_SEAL and OWNER_SEAL_ACK: the victim to seal and the barrier it
@@ -552,6 +669,21 @@ struct mxfs_dlm_owner_seal {
 	mxfs_node_id_t          victim;
 	uint32_t                seal_id;
 	int32_t                 rc;
+	uint32_t                pad;
+};
+
+/* RECOV_HINT: which slot's recovery moved, for which victim incarnation, to
+ * which durable milestone. */
+enum mxfs_recov_hint_phase {
+	MXFS_RECOV_HINT_SEALED = 1,     /* fence-time manifest sealed: FENCED */
+	MXFS_RECOV_HINT_COMPLETE = 2,   /* slice replayed, dead slot zeroed */
+};
+struct mxfs_dlm_recov_hint {
+	struct mxfs_dlm_msg_hdr hdr;
+	uint64_t                victim_inc;
+	mxfs_node_id_t          victim;
+	uint32_t                slot;
+	uint32_t                phase;
 	uint32_t                pad;
 };
 
@@ -591,12 +723,20 @@ struct mxfs_dlm_cancel_ack {
  *               authorises anything)
  *   NOT_OWNER   sender is not the page's authority; auth_* name whom the
  *               platter shows so the requester re-routes
+ *   DEPARTING   a node beginning a clean departure -> every peer: "route
+ *               requests and hand-offs over the view without me, and ask me
+ *               for the pages I hold" (auth_inc = the departing incarnation;
+ *               page unused).  Bookkeeping only: it authorises nothing, and a
+ *               page still moves only by its durable PREPARED -> ACTIVE pair.
+ *               Sent only with dl_depart_route_around=1; a peer that does not
+ *               know the kind ignores it and waits for the GOODBYE as before.
  */
 enum mxfs_dlm_handoff_kind {
 	MXFS_HANDOFF_FREEZE_REQ = 1,
 	MXFS_HANDOFF_FROZEN,
 	MXFS_HANDOFF_DEFER,
 	MXFS_HANDOFF_NOT_OWNER,
+	MXFS_HANDOFF_DEPARTING,
 };
 
 /* FROZEN flag: the sender is leaving the cluster and this hand-off is its

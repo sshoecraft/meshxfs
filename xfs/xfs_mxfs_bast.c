@@ -270,6 +270,61 @@ module_param_named(dir_ex_tenure_floor, mxfs_dir_ex_tenure_floor, int, 0644);
 MODULE_PARM_DESC(dir_ex_tenure_floor,
 	"floor a contended dir-EX tenure to the MHT window before honoring BASTs (op batching); 1=on");
 
+/* dir_ex_min_ops: the count floor (see mxfs_dlm_dir_tenure_keep_delay) */
+static int mxfs_dir_ex_min_ops;
+module_param_named(dir_ex_min_ops, mxfs_dir_ex_min_ops, int, 0644);
+MODULE_PARM_DESC(dir_ex_min_ops,
+	"keep a contended directory EX tenure for the batch grace at an operation's end until it has served this many of this node's operations, never past dir_ex_min_ops_cap_ms; 0=time window only (default, the A/B control)");
+static int mxfs_dir_ex_min_ops_cap_ms = 10000;
+module_param_named(dir_ex_min_ops_cap_ms, mxfs_dir_ex_min_ops_cap_ms, int, 0644);
+MODULE_PARM_DESC(dir_ex_min_ops_cap_ms,
+	"dir_ex_min_ops: no keep once the tenure is older than this (ms; default 10000, a third of the 30 s stall bar)");
+static atomic_t mxfs_dir_ex_min_ops_kept = ATOMIC_INIT(0);
+module_param_named(dir_ex_min_ops_kept, mxfs_dir_ex_min_ops_kept.counter, int, 0444);
+MODULE_PARM_DESC(dir_ex_min_ops_kept, "read-only: directory EX tenures kept past an operation's end by the count floor");
+
+/*
+ * contended_tenure_x (D-2TCP-NOINO-SOAK-OPS-STALL-OVER-30S-WITH-LOCK-TIMEOUTS-
+ * ON-THE-SHARED-DIR, design review round 2's first build, shape (d)): a TIME
+ * floor scaled to what this EX tenure cost to obtain.  Under a saturated host
+ * disk a contended hand-off of a directory or a regular file costs seconds
+ * (the holder's drain, the master's ledger commit, the next holder's re-read),
+ * while the holder's next operation on it follows after an fsync of hundreds of
+ * ms, so the millisecond windows (dir_ex_min_ops' 10 ms grace included) let
+ * every operation pay a full hand-off each way.  With x > 0, an EX tenure whose
+ * slow-path acquire took at least 50 ms is kept at an operation's end until it
+ * is x times that acquire old, never past contended_tenure_cap_ms; the parked
+ * BAST is honoured by the armed dwork when the floor ends.  It changes only
+ * WHEN a parked BAST is honoured, never what is made durable before a grant:
+ * the release pipeline and the ledger are untouched.  Consulted only with no
+ * local holder left (mxfs_dlm_ilock_end), so it never covers a holder blocked
+ * inside an operation.  A peer waits at most the cap plus one hand-off; two
+ * nodes each holding a floored grant the other wants wait out the floors
+ * (bounded by the cap).  0 = off (default, the A/B control).
+ */
+static int mxfs_contended_tenure_x;
+module_param_named(contended_tenure_x, mxfs_contended_tenure_x, int, 0644);
+MODULE_PARM_DESC(contended_tenure_x,
+	"keep a contended EX tenure (acquire >= 50 ms) until it is this many times its acquire old, capped by contended_tenure_cap_ms; 0=off (default, the A/B control)");
+/* 3000 ms: under two-way contention the measured acquire includes the wait for
+ * the peer's own floor, so floors latch at the cap (the fresh-context review,
+ * /mxfs/evidence/review_contended_tenure_20261124.txt); 3 s keeps an operation
+ * touching three contended resources near 3 x (3 s + a hand-off), under the
+ * 30 s bar.  A directory's floor is further clamped to dir_ex_tenure_cap_ms. */
+static int mxfs_contended_tenure_cap_ms = 3000;
+module_param_named(contended_tenure_cap_ms, mxfs_contended_tenure_cap_ms, int, 0644);
+MODULE_PARM_DESC(contended_tenure_cap_ms,
+	"contended_tenure_x: the floor never keeps a tenure older than this (ms; default 3000; directories also clamped to dir_ex_tenure_cap_ms)");
+static atomic_t mxfs_contended_tenure_kept = ATOMIC_INIT(0);
+module_param_named(contended_tenure_kept, mxfs_contended_tenure_kept.counter, int, 0444);
+MODULE_PARM_DESC(contended_tenure_kept, "read-only: operation ends at which contended_tenure_x kept the tenure");
+static atomic_t mxfs_contended_tenure_ended = ATOMIC_INIT(0);
+module_param_named(contended_tenure_ended, mxfs_contended_tenure_ended.counter, int, 0444);
+MODULE_PARM_DESC(contended_tenure_ended, "read-only: floored tenures whose floor ended at an operation's end (released there)");
+static atomic_t mxfs_contended_tenure_ops = ATOMIC_INIT(0);
+module_param_named(contended_tenure_ops, mxfs_contended_tenure_ops.counter, int, 0444);
+MODULE_PARM_DESC(contended_tenure_ops, "read-only: operations served by those floored tenures (ops per floored tenure = this / contended_tenure_ended)");
+
 /* SLIDING batch grace: the first floor cut (full
  * 300ms window per keep) let 31 waiters pile onto the hot slot during one
  * tenure — the resulting grant/abort churn tripped the pre-existing
@@ -402,6 +457,26 @@ MODULE_PARM_DESC(rel_abort_keeps_acquiring,
 atomic_t mxfs_rel_abort_under_acq = ATOMIC_INIT(0);
 
 /*
+ * The release marks the inode stale (stale_src 5: what this node holds may be outdated when it
+ * takes the lock again) before it knows whether it will commit.  When it aborts and keeps the
+ * grant it started with, nothing was given up and no peer can have changed the inode, yet the
+ * mark stayed: every lookup served from that grant counted as a stale-directory operation (492
+ * of 628 in one lap, D-RELEASE-THAT-ABORTS-LEAVES-THE-DIR-STALE-MARK-ON-THE-GRANT-IT-KEPT) and
+ * the next slow-path acquire reloaded a current directory.  1 puts back the mark the release
+ * found when the abort keeps that tenure (no generation moved, not an orphaned grant, no wedge)
+ * and the mark is still the release's own; 0 leaves it set, as before (the control).
+ * P15-REL-ABORT-STALE-KEPT names each restore and rel_abort_stale_restored_n counts them.
+ */
+int mxfs_rel_abort_restores_stale = 1;
+module_param_named(rel_abort_restores_stale, mxfs_rel_abort_restores_stale, int, 0644);
+MODULE_PARM_DESC(rel_abort_restores_stale,
+		 "a release that aborts and keeps its tenure puts back the stale mark it found; 0=off (control: the release's own mark stays on the kept grant), 1=on (default)");
+static atomic_t mxfs_rel_abort_stale_restored_n = ATOMIC_INIT(0);
+module_param_named(rel_abort_stale_restored_n, mxfs_rel_abort_stale_restored_n.counter, int, 0444);
+MODULE_PARM_DESC(rel_abort_stale_restored_n,
+		 "aborted releases that put back the stale mark they found, since load");
+
+/*
  * Releases that did not commit because a slow-path acquire of this node was
  * in flight on the inode (P15-REL-ACQ-INFLIGHT), and EX acquires that
  * returned to their caller on a published inode with no proving certificate
@@ -420,6 +495,216 @@ atomic_t mxfs_rel_abort_under_acq = ATOMIC_INIT(0);
 #endif
 atomic_t mxfs_rel_acq_inflight_abort = ATOMIC_INIT(0);
 atomic_t mxfs_rel_commit_under_acq = ATOMIC_INIT(0);
+
+/*
+ * A RELEASE RUN THAT COMES LATE GIVES AWAY A GRANT IT NEVER HELD.
+ *
+ * Two release runs of one inode can overlap: the first gives the grant up,
+ * this node asks for a new one, and the second is still on its way.  It must
+ * not unlock the new grant while the acquirer has not installed its mode: the
+ * acquirer puts the mode over the release, notices nothing, and the node uses
+ * the inode under a grant the cluster has given to a peer.  The grant
+ * generation read at entry and again at the decision tells the two grants
+ * apart, and an acquire in flight on a grant that is held stops the release.
+ * Two shapes passed both tests:
+ *
+ *   bit 1  The run read the mode it found first and the generation after it.
+ *          The other run's whole release and a new grant fit between the two
+ *          reads.  The run then pairs the old mode with the new generation:
+ *          nothing moves after that, the mode says it did not enter on a
+ *          grant nobody installed, and it unlocks that grant.  (Entered at PR
+ *          over a new EX, it would also skip the drain an EX tenure needs.)
+ *          Set, the mode is read again after the generation, so the run finds
+ *          what any run entering at that moment finds.
+ *   bit 2  An upgrade in flight on the shared grant this node holds.  Once
+ *          the lock manager has granted it, the generation names the new
+ *          exclusive grant while the mode still reads shared.  A run that
+ *          entered after that saw no acquire it had to respect, and unlocked
+ *          EX.  Set, an acquire in flight keeps a shared grant as it keeps an
+ *          exclusive one.  Nobody waits for the release meanwhile: both lock
+ *          managers refuse a blocked upgrade at once (-EDEADLK), and the
+ *          release its acquirer then asks for is exempt.
+ *   bit 4  The retry of a refused upgrade is no acquire in flight while it
+ *          pauses.  When another task of the node held the shared grant as the
+ *          exempt release ran, the release that ends the wait is that task's
+ *          own, at its unlock.  Clear, the pause keeps the count up, bit 2
+ *          refuses that release, and the retry is refused again; the mount
+ *          shuts down after 64 of them.  Set, the count is dropped first.
+ *
+ * A release commits (the mode goes to NL) before its unlock, with a last drain
+ * between the two.  Until the unlock returns the lock manager answers this node
+ * "already granted", with the generation the unlock names, so an acquirer let in
+ * there is served the grant that is on its way out: the unlock then takes it
+ * from under the acquirer, a peer is given EX, and two nodes write one inode.
+ * The inode's state (DEMOTING) keeps acquirers out only as long as nobody
+ * overwrites it.  i_dlm_rel_open counts the releases in that stretch, and
+ * i_dlm_rel_seq moves at each commit:
+ *
+ *   bit 8  A second run that comes to its decision in that stretch has nothing
+ *          to give up: the first is doing it.  It leaves the state, the pending
+ *          recall and the flush authorization alone.  Clear, a second run that
+ *          entered at NL took the unlock still owed for a grant no acquirer had
+ *          picked up yet, and stored NONE under the first run, which let the
+ *          acquirers in.  Nor is a release in that stretch a dead one, however
+ *          long its drain takes (P72-ORPHAN-FORCEREL, P-DEMWAIT-REDRIVE).
+ *   bit 16 At the decision, a mode above the one the run entered with is a new
+ *          grant like a moved generation: an upgrade granted before the run
+ *          entered and used up during its drain was released with the drain of
+ *          a shared grant.  And a self-demote that entered on another grant
+ *          than the one it was asked to drop is no longer exempt from the test
+ *          for a grant whose acquirer has not installed it.
+ *   bit 32 A release that entered at NL ends the certificate it began to
+ *          release (mxfs_inode_authority_end_release_locked).
+ *   bit 64 No acquire of this node asks the lock manager in that stretch; one
+ *          whose answer came while a release committed asks again; and none
+ *          puts its mode in place after a commit it has not seen
+ *          (mxfs_dlm_inode_lock_routed, mxfs_dlm_ilock_begin,
+ *          mxfs_dlm_ilock_try).  The tasks the release itself waits for go on:
+ *          the inode's own writeback and direct-I/O completions are admitted
+ *          under the grant that is still held, whatever the state says
+ *          (mxfs_ilock_admit_ioend).
+ *   bit 128 In that stretch a kernel thread is let in only as one of those
+ *          completions (writeback submission, the ioend worker, a direct
+ *          write's end).  Clear, any kernel thread is, so a loop device or an
+ *          NFS server starts a new write under the outgoing grant.  And a mode
+ *          a completion put back on the inode after the unlock's last look at
+ *          it goes when the release ends (none is known to come that late).
+ *
+ * Found by review, not in a run: at least 5614 releases committed with an
+ * acquire in flight in 62 integrity runs (P-REL-COMMIT-UNDER-ACQ), 208 of
+ * them entered holding EX and decided at NL, none met an upgrade.
+ * tests/late_release_lap.sh makes the first two shapes and shows the grant lost
+ * with the bit clear; tests/dio_upgrade_lap.sh runs upgrades against readers of
+ * both nodes; tests/release_window_lap.sh opens the stretch between the commit
+ * and the unlock and shows the grant lost with bits 8 and 64 clear.  0 is the
+ * release as it was.
+ */
+int mxfs_rel_late_run = 255;
+module_param_named(rel_late_run, mxfs_rel_late_run, int, 0644);
+MODULE_PARM_DESC(rel_late_run,
+		 "a release and this node's own acquires do not cross: bit 1 = the entry mode is read again after the grant generation, bit 2 = an upgrade in flight keeps the shared grant, bit 4 = a refused upgrade is not in flight while its retry pauses, bit 8 = a second run leaves a committed release alone, bit 16 = a mode raised during the drain keeps the grant, bit 32 = a release that entered at NL ends its certificate, bit 64 = no acquire uses a grant whose release has committed, bit 128 = only the release's own completions work under that grant and the mode they put on ends with it; 0=off (control), 255=all (default)");
+static atomic_t mxfs_rel_mode_left_n = ATOMIC_INIT(0);
+module_param_named(rel_mode_left_n, mxfs_rel_mode_left_n.counter, int, 0444);
+MODULE_PARM_DESC(rel_mode_left_n,
+		 "releases that ended with a mode one of their own completions had put back on the inode, and took it off (rel_late_run bit 128), since load");
+static atomic_t mxfs_rel_ident_kept_n = ATOMIC_INIT(0);
+module_param_named(rel_ident_kept_n, mxfs_rel_ident_kept_n.counter, int, 0444);
+MODULE_PARM_DESC(rel_ident_kept_n,
+		 "releases that put their unlock off before their clean-release marker was written and kept its identity for the retry (rel_late_run bit 32), since load");
+static atomic_t mxfs_rel_overlap_n = ATOMIC_INIT(0);
+module_param_named(rel_overlap_n, mxfs_rel_overlap_n.counter, int, 0444);
+MODULE_PARM_DESC(rel_overlap_n,
+		 "release runs that found another run's release of the same inode committed and unfinished, and left (rel_late_run bit 8), since load");
+static atomic_t mxfs_rel_mode_raised_n = ATOMIC_INIT(0);
+module_param_named(rel_mode_raised_n, mxfs_rel_mode_raised_n.counter, int, 0444);
+MODULE_PARM_DESC(rel_mode_raised_n,
+		 "releases that kept the grant because the inode's mode had risen above the one they entered with (rel_late_run bit 16), since load");
+static atomic_t mxfs_rel_lost_grant_n = ATOMIC_INIT(0);
+module_param_named(rel_lost_grant_n, mxfs_rel_lost_grant_n.counter, int, 0444);
+MODULE_PARM_DESC(rel_lost_grant_n,
+		 "releases that finished with a mode installed on the inode that the lock manager does not hold for this node, since load");
+static atomic_t mxfs_rel_entry_mode_moved_n = ATOMIC_INIT(0);
+module_param_named(rel_entry_mode_moved_n, mxfs_rel_entry_mode_moved_n.counter, int, 0444);
+MODULE_PARM_DESC(rel_entry_mode_moved_n,
+		 "release runs whose inode mode changed between their two reads at entry (rel_late_run bit 1), since load");
+
+/*
+ * The EDEADLK recovery (xfs/xfs_mxfs_ilock.c P109) asks for a self-demote to
+ * drop the shared grant its upgrade conflicted with, and that release is
+ * exempt from the acquire-in-flight abort: the acquirer waits for it.  When
+ * the work runs late, the acquirer's retry may already have converted that
+ * grant into the exclusive one it asked for; the self-demote then released
+ * the NEW grant under the acquire, the acquirer installed its mode over the
+ * release, and this node served the directory as an EX holder while the
+ * master had given EX to the peer
+ * (D-ACQUIRE-IN-FLIGHT-COMPLETES-ON-THE-EX-ITS-OWN-NODE-RELEASED).  The
+ * request names the grant generation it was asked to drop
+ * (i_dlm_self_demote_gen); a self-demote that enters on another generation
+ * is stale, and P-SELFDEMOTE-STALE names it in either setting.  1 lets the
+ * acquire-in-flight abort keep such a grant as it does for any other release
+ * (the stranded-grant self-demote of FIX-H3 enters at NL; rel_late_run bit 16
+ * judges that one);
+ * 0 keeps the exemption, as before (the control).  A transport with no grant
+ * generation (CAW reports 0) never marks one stale.  There a self-demote that
+ * enters holding a mode ABOVE the one its recovery held (i_dlm_self_demote_mode:
+ * EX over the PR it was asked to drop) has met the acquirer's newer grant just
+ * the same; P-SELFDEMOTE-STALE by=mode names it and selfdemote_stale_mode_n
+ * counts it, and it arms the two test-only levers below, but it decides
+ * nothing: whether CAW reaches the failure at all is measured before the
+ * decision is given it.
+ */
+static int mxfs_selfdemote_gen_check = 1;
+module_param_named(selfdemote_gen_check, mxfs_selfdemote_gen_check, int, 0644);
+MODULE_PARM_DESC(selfdemote_gen_check,
+		 "a self-demote that enters on another grant generation than the one its EDEADLK recovery named loses its acquire-in-flight exemption; 0=off (control: exempt as before), 1=on (default)");
+static atomic_t mxfs_selfdemote_stale_n = ATOMIC_INIT(0);
+module_param_named(selfdemote_stale_n, mxfs_selfdemote_stale_n.counter, int, 0444);
+MODULE_PARM_DESC(selfdemote_stale_n,
+		 "self-demotes that entered on another grant generation than the one asked for, since load");
+static atomic_t mxfs_selfdemote_stale_mode_n = ATOMIC_INIT(0);
+module_param_named(selfdemote_stale_mode_n, mxfs_selfdemote_stale_mode_n.counter, int, 0444);
+MODULE_PARM_DESC(selfdemote_stale_mode_n,
+		 "self-demotes on a transport with no grant generation that entered holding a higher mode than the one asked for, since load");
+
+/*
+ * TEST-ONLY EXPOSURE LEVER for the above (dbg_selfdemote_late_ms, 0 = off, the
+ * default).  The failure needs the EDEADLK self-demote to run after the
+ * acquirer's retry has been granted: in the lap that first showed it the work
+ * ran 368 ms late (P296-BASTQLAT src=6), and in about thirty laps on later
+ * builds one self-demote ran that late.  Armed, a directory's self-demote waits
+ * at the top of mxfs_dlm_bast_process, before it reads its tag and with its
+ * demoter claim held, as a late work item would, until the inode's grant
+ * generation moves past the one the recovery named or this many ms pass.  The
+ * acquirer's retry is not held by it (P79-STALEBAST-CLEAR lets that retry run
+ * beside the drain), and its reload then waits for this demoter, as in the
+ * recorded failures.  It changes when the self-demote runs, never what it
+ * decides, and both arms of selfdemote_gen_check set it alike.  On a transport
+ * with no grant generation it waits instead until the inode's in-core mode
+ * rises above the mode the recovery held (i_dlm_self_demote_mode), the same
+ * event seen through the mode.
+ */
+static int mxfs_dbg_selfdemote_late_ms;
+module_param_named(dbg_selfdemote_late_ms, mxfs_dbg_selfdemote_late_ms, int, 0644);
+MODULE_PARM_DESC(dbg_selfdemote_late_ms,
+		 "test only: a directory's EDEADLK self-demote waits up to this many ms for its grant generation to move past the one it was asked to drop (0 = off, the default)");
+static atomic_t mxfs_dbg_selfdemote_late_n = ATOMIC_INIT(0);
+module_param_named(dbg_selfdemote_late_n, mxfs_dbg_selfdemote_late_n.counter, int, 0444);
+MODULE_PARM_DESC(dbg_selfdemote_late_n,
+		 "directory self-demotes held by dbg_selfdemote_late_ms, since load");
+static atomic_t mxfs_dbg_selfdemote_late_moved_n = ATOMIC_INIT(0);
+module_param_named(dbg_selfdemote_late_moved_n, mxfs_dbg_selfdemote_late_moved_n.counter, int, 0444);
+MODULE_PARM_DESC(dbg_selfdemote_late_moved_n,
+		 "of those, the ones whose grant generation moved before the self-demote ran, since load");
+
+/*
+ * TEST-ONLY EXPOSURE LEVER, the second one for the record above
+ * (dbg_selfdemote_quiesce_ms, 0 = off, the default).  With the late-run lever
+ * on one node a stale self-demote comes in nearly every lap, yet the release
+ * decision sees this node's readers still holding the directory in most of
+ * them (pr=1-10), and a held grant aborts the release in both arms before the
+ * acquire-in-flight rule decides anything; only a stale entry that meets no
+ * holder shows what selfdemote_gen_check does.  Armed, a directory
+ * self-demote that entered on another grant than the one it was asked to drop
+ * waits, after its drain and before it marks the inode stale, captures the
+ * generation and takes i_dlm_lock for the decision, until the inode's EX, PR
+ * and pin counts read zero or this many ms pass.  No lock is held while it
+ * waits.  It changes when the decision runs, never what it decides, and both
+ * arms of selfdemote_gen_check set it alike.  P-SELFDEMOTE-QUIESCE names each.
+ * On a transport with no grant generation it arms on the mode test instead
+ * (P-SELFDEMOTE-STALE by=mode).
+ */
+static int mxfs_dbg_selfdemote_quiesce_ms;
+module_param_named(dbg_selfdemote_quiesce_ms, mxfs_dbg_selfdemote_quiesce_ms, int, 0644);
+MODULE_PARM_DESC(dbg_selfdemote_quiesce_ms,
+		 "test only: a directory self-demote that entered on another grant generation than the one it was asked to drop waits up to this many ms before its release decision for the inode's holders to read zero (0 = off, the default)");
+static atomic_t mxfs_dbg_selfdemote_quiesce_n = ATOMIC_INIT(0);
+module_param_named(dbg_selfdemote_quiesce_n, mxfs_dbg_selfdemote_quiesce_n.counter, int, 0444);
+MODULE_PARM_DESC(dbg_selfdemote_quiesce_n,
+		 "stale directory self-demotes held by dbg_selfdemote_quiesce_ms, since load");
+static atomic_t mxfs_dbg_selfdemote_quiesce_zero_n = ATOMIC_INIT(0);
+module_param_named(dbg_selfdemote_quiesce_zero_n, mxfs_dbg_selfdemote_quiesce_zero_n.counter, int, 0444);
+MODULE_PARM_DESC(dbg_selfdemote_quiesce_zero_n,
+		 "of those, the ones whose holders read zero before the bound, since load");
 
 /*
  * D-RELEASE-BARRIER-OPEN enforcement lever (see the P228 block in the
@@ -456,6 +741,106 @@ MODULE_PARM_DESC(relbar_enforce,
                  "close the publication ledger before the wire unlock "
                  "(1=enforce default: durable re-pass + defer-on-open, "
                  "0=measure-only pre-fix control)");
+
+/*
+ * This run's committed release has finished: its unlock has returned, or was put
+ * off with the delayed work armed.  Under i_dlm_lock, in the critical section
+ * that leaves the state behind; the caller wakes the waiters after it.  given_up:
+ * the grant is gone.  A put-off unlock keeps the grant, and with it a mode that a
+ * completion put back (the unlock was put off because of it): the retry enters at
+ * that mode and drains for it.
+ */
+static void mxfs_rel_open_end_locked(struct xfs_inode *ip, bool given_up)
+{
+	if (WARN_ON_ONCE(!ip->i_dlm_rel_open))
+		return;
+	if (--ip->i_dlm_rel_open)
+		return;
+	WRITE_ONCE(ip->i_dlm_rel_task, NULL);
+	/* No acquirer installs a mode in the stretch that ends here (bit 64), so
+	 * one found now was put on by a completion this release waited for
+	 * (mxfs_ilock_admit_ioend), for the grant that is given up.  Left on, the
+	 * cached path would serve this node from it beside the peer.  A
+	 * cluster-routed acquire has no such rule and its grant may stay. */
+	if (given_up && ip->i_dlm_mode != MXFS_LOCK_NL && !ip->i_dlm_routed_iclus &&
+	    (READ_ONCE(mxfs_rel_late_run) & MXFS_RLR_BRACKET) &&
+	    (READ_ONCE(mxfs_rel_late_run) & MXFS_RLR_OWN)) {
+		static atomic_t left_n = ATOMIC_INIT(0);
+		u8 dtr_om = ip->i_dlm_mode, dtr_os = ip->i_dlm_state;
+
+		atomic_inc(&mxfs_rel_mode_left_n);
+		if (atomic_inc_return(&left_n) <= 400)
+			mxfs_probe("mxfs: P-REL-MODE-LEFT ino=%llu mode=%u state=%u ex=%u pr=%u acq=%u n=%d comm=%s -- a completion of this release had put the mode back; it is taken off with the grant\n",
+				(unsigned long long)ip->i_ino, dtr_om, dtr_os,
+				ip->i_dlm_ex_holders, ip->i_dlm_pr_holders,
+				ip->i_dlm_acq_inflight,
+				atomic_read(&mxfs_rel_mode_left_n), current->comm);
+		ip->i_dlm_mode = MXFS_LOCK_NL;
+		mxfs_dlmtr_rec(ip, dtr_om, dtr_os, MXFS_SITE);
+	}
+	/* a run that left because of this one may have authorized the release
+	 * flush after this one had cleared it */
+	if (READ_ONCE(mxfs_rel_late_run) & MXFS_RLR_OVERLAP)
+		xfs_iflags_clear(ip, MXFS_IF_DLM_RELFLUSH);
+}
+
+/*
+ * A run that did not release ends the flush authorization it had set; not while
+ * another run's release is committed, which drains under it and clears it at its
+ * end (rel_late_run bit 8).
+ */
+static void mxfs_rel_relflush_end(struct xfs_inode *ip)
+{
+	spin_lock(&ip->i_dlm_lock);
+	if (!ip->i_dlm_rel_open ||
+	    !(READ_ONCE(mxfs_rel_late_run) & MXFS_RLR_OVERLAP))
+		xfs_iflags_clear(ip, MXFS_IF_DLM_RELFLUSH);
+	spin_unlock(&ip->i_dlm_lock);
+}
+
+/*
+ * Instrument, no behaviour: a release has finished and the inode carries a mode
+ * again.  Does the lock manager hold it for this node?  If not, a task of this
+ * node installed the grant the release was giving away, and works on the inode
+ * beside the peer that has it now.  Asked only in that rare case.
+ */
+static void mxfs_rel_lost_grant_check(struct xfs_inode *ip, uint32_t rel_gen)
+{
+	struct mxfs_v5_dlm	*dlm = ip->i_mount->m_mxfs_dlm;
+	static atomic_t		lost_n = ATOMIC_INIT(0);
+	uint32_t		seq;
+	uint8_t			mode, raw;
+	bool			ask;
+
+	if (!dlm || xfs_is_shutdown(ip->i_mount))
+		return;
+	spin_lock(&ip->i_dlm_lock);
+	mode = ip->i_dlm_mode;
+	seq = ip->i_dlm_rel_seq;
+	ask = mode != MXFS_LOCK_NL && !ip->i_dlm_rel_open &&
+	      !ip->i_dlm_unpublished && !ip->i_dlm_routed_iclus;
+	spin_unlock(&ip->i_dlm_lock);
+	if (!ask)
+		return;
+	raw = mxfs_v5_dlm_inode_held_rawmode(dlm, ip->i_ino);
+	spin_lock(&ip->i_dlm_lock);
+	ask = raw < mode && ip->i_dlm_mode == mode &&
+	      ip->i_dlm_rel_seq == seq && !ip->i_dlm_rel_open;
+	spin_unlock(&ip->i_dlm_lock);
+	if (!ask)
+		return;
+	atomic_inc(&mxfs_rel_lost_grant_n);
+	if (atomic_inc_return(&lost_n) <= 400)
+		pr_err("mxfs: P-REL-LOST-GRANT ino=%llu isdir=%d mode=%u raw_mode=%u state=%u ex=%u pr=%u acq=%u rel_gen=%u now_gen=%u master_self=%d n=%d comm=%s realns=%llu -- a release of this node finished and a mode installed meanwhile is not held at the lock manager: this node uses the inode without a grant\n",
+			(unsigned long long)ip->i_ino,
+			S_ISDIR(VFS_I(ip)->i_mode) ? 1 : 0, mode, raw,
+			ip->i_dlm_state, ip->i_dlm_ex_holders,
+			ip->i_dlm_pr_holders, ip->i_dlm_acq_inflight, rel_gen,
+			mxfs_v5_dlm_inode_grant_gen(dlm, ip->i_ino),
+			mxfs_v5_dlm_inode_master_self(dlm, ip->i_ino),
+			atomic_read(&mxfs_rel_lost_grant_n), current->comm,
+			(unsigned long long)ktime_get_real_ns());
+}
 
 /*
  * gen-aware release: only release the tenure
@@ -505,6 +890,9 @@ static int mxfs_bast_release_queued_tenure(uint32_t p_rel_gen,
 	bool p_iclus_declined = *p_iclus_declined_io;
 	u64 p2s_e = *p2s_e_io;
 	u64 p2s_f = *p2s_f_io;
+	/* P-REL-SX-SPLIT: the wire-unlock stage's two durable steps, the clean-
+	 * release marker's log force and the ledger unlock, timed apart */
+	u64 sx_rm0 = 0, sx_rm1 = 0;
 
 	{
 		bool stranded = false;
@@ -722,6 +1110,7 @@ static int mxfs_bast_release_queued_tenure(uint32_t p_rel_gen,
 					/* clean-release marker, durable
 					 * BEFORE the unlock CAS (see the
 					 * anchored arm for the full note). */
+					mxfs_dbg_rel_pause(ip, 6);
 					mxfs_inode_relmark_before_unlock(ip,
 						p_rel_res, p_rel_epoch,
 						p_rel_lineage, &(*p_rel_marked_ref),
@@ -731,6 +1120,7 @@ static int mxfs_bast_release_queued_tenure(uint32_t p_rel_gen,
 						mxfs_v5_dlm_inode_unlock_open(
 						mp->m_mxfs_dlm, ip->i_ino, 0,
 						p_open_op);
+					mxfs_relcore_unlock_note(ip, p282_rc);
 					mxfs_inode_relcert_finish(ip, &p282c,
 								  p282_rc,
 								  p282_t0);
@@ -1036,19 +1426,37 @@ static int mxfs_bast_release_queued_tenure(uint32_t p_rel_gen,
 					 * after the CAS finds the marker
 					 * (REDUNDANT_CLEAN, no quarantine).
 					 */
+					mxfs_dbg_rel_pause(ip, 6);
+					sx_rm0 = ktime_get_ns();
 					mxfs_inode_relmark_before_unlock(ip,
 						p_rel_res, p_rel_epoch,
 						p_rel_lineage, &(*p_rel_marked_ref),
 						"ino-anchored");
+					sx_rm1 = ktime_get_ns();
 					mxfs_dbg_rel_pause(ip, 5);
 					p6u_rc = mxfs_v5_dlm_inode_unlock_open(
 						mp->m_mxfs_dlm, ip->i_ino,
 						p_rel_gen, p_open_op);
+					mxfs_relcore_unlock_note(ip, p6u_rc);
 					mxfs_inode_relcert_finish(ip, &p282c,
 								  p6u_rc,
 								  p282_t0);
 				}
 				p2s_f = ktime_get_ns();	/* su split */
+				/* the replayer-recovery item's handoff decomposition: a
+				 * contended dir's EX handoff under a busy drive took 3.6 s
+				 * in this stage (lapq_rrc4w1 lap 7) */
+				if (sx_rm1 && p2s_f - p2s_e > 500 * NSEC_PER_MSEC)
+					mxfs_probe_ratelimited(
+					    "mxfs: P-REL-SX-SPLIT ino=%llu dir=%d mode=%u sx_ms=%llu pre_ms=%llu relmark_ms=%llu unlock_ms=%llu rc=%d\n",
+					    (unsigned long long)ip->i_ino,
+					    S_ISDIR(vip->i_mode) ? 1 : 0,
+					    (unsigned)p_held_mode,
+					    (unsigned long long)((p2s_f - p2s_e) / NSEC_PER_MSEC),
+					    (unsigned long long)((sx_rm0 - p2s_e) / NSEC_PER_MSEC),
+					    (unsigned long long)((sx_rm1 - sx_rm0) / NSEC_PER_MSEC),
+					    (unsigned long long)((p2s_f - sx_rm1) / NSEC_PER_MSEC),
+					    p6u_rc);
 			}
 			}	/* rb_defer scope */
 			if (p15h_reap)
@@ -1088,6 +1496,18 @@ static int mxfs_bast_release_queued_tenure(uint32_t p_rel_gen,
 				{ u8 dtr_om = ip->i_dlm_mode, dtr_os = ip->i_dlm_state;
 				ip->i_dlm_state = MXFS_DLM_ISTATE_NONE;
 				mxfs_dlmtr_rec(ip, dtr_om, dtr_os, MXFS_SITE); }
+			/* the retry enters at NL and finds the certificate ended:
+			 * leave it the identity its marker must name (the arm for
+			 * a kept identity at the commit; the eviction reads the
+			 * same fields) */
+			if (p_rel_epoch && !*p_rel_marked_ref &&
+			    (READ_ONCE(mxfs_rel_late_run) & MXFS_RLR_CERT)) {
+				ip->i_mxfs_rearm_res = p_rel_res;
+				ip->i_mxfs_rearm_epoch = p_rel_epoch;
+				ip->i_mxfs_rearm_lineage = p_rel_lineage;
+				atomic_inc(&mxfs_rel_ident_kept_n);
+			}
+			mxfs_rel_open_end_locked(ip, false);
 			spin_unlock(&ip->i_dlm_lock);
 			mxfs_probe("mxfs: P6G-REL-STALE ino=%llu rel_gen=%u -- newer grant owns the resource; release deferred to bast dwork\n",
 				(unsigned long long)ip->i_ino, p_rel_gen);
@@ -1335,6 +1755,114 @@ static void mxfs_bast_dir_late_dirent_audit(struct inode *vip,
 }
 
 /*
+ * A1Q1 instrument (item round7-release-core-write-error-grant): the landing
+ * loop below writes the core home with a synchronous xfs_bwrite whose return it
+ * used to drop.  A failed write stales the buffer and its completion takes the
+ * inode item out of the AIL, so the loop reads the core as flushed.  These
+ * count every failed core-home write in a release and what that node did next:
+ * wedged (mxfs_inode_wedge, grant pinned), or the release reached an
+ * unlock_open of the grant (counted with that unlock's return: given up, or
+ * refused).  Only the two mxfs_v5_dlm_inode_unlock_open sites are counted; the
+ * routed cluster unlocks and the unconditional releases are not, so a failed
+ * write with neither count is not proof the grant was kept: the peer's side
+ * and the logs decide that.  Always on: a failed write is
+ * rare and each costs one line.  Read-only, 0 at module load.
+ */
+static atomic_t mxfs_relcore_fail_n = ATOMIC_INIT(0);
+module_param_named(relcore_fail_n, mxfs_relcore_fail_n.counter, int, 0444);
+MODULE_PARM_DESC(relcore_fail_n, "release landing-loop core-home writes that failed (any file type)");
+static atomic_t mxfs_relcore_fail_reg_n = ATOMIC_INIT(0);
+module_param_named(relcore_fail_reg_n, mxfs_relcore_fail_reg_n.counter, int, 0444);
+MODULE_PARM_DESC(relcore_fail_reg_n, "of those, a regular file's");
+atomic_t mxfs_relcore_fail_wedged_n = ATOMIC_INIT(0);
+module_param_named(relcore_fail_wedged_n, mxfs_relcore_fail_wedged_n.counter, int, 0444);
+MODULE_PARM_DESC(relcore_fail_wedged_n, "of those, inodes then wedged (grant pinned on disk)");
+static atomic_t mxfs_relcore_fail_unlocked_n = ATOMIC_INIT(0);
+module_param_named(relcore_fail_unlocked_n, mxfs_relcore_fail_unlocked_n.counter, int, 0444);
+MODULE_PARM_DESC(relcore_fail_unlocked_n, "of those, releases whose unlock then gave up the grant (rc 0)");
+static atomic_t mxfs_relcore_fail_unlock_refused_n = ATOMIC_INIT(0);
+module_param_named(relcore_fail_unlock_refused_n, mxfs_relcore_fail_unlock_refused_n.counter, int, 0444);
+MODULE_PARM_DESC(relcore_fail_unlock_refused_n, "of those, releases whose unlock was refused (e.g. -ESHUTDOWN on a poisoned session)");
+static atomic_t mxfs_relcore_inject_missed_n = ATOMIC_INIT(0);
+module_param_named(relcore_inject_missed_n, mxfs_relcore_inject_missed_n.counter, int, 0444);
+MODULE_PARM_DESC(relcore_inject_missed_n, "dbg_relcore_eio_ino shots taken whose write still succeeded (the injection did not reach submit)");
+
+/* TEST ONLY: the shot was taken at this core's copy-in (xfs_iflush); show
+ * which flusher, that a release of the file is under way, and that the
+ * platter slot is behind the image being written */
+noinline void
+mxfs_relcore_inject_note(struct xfs_inode *ip, struct xfs_buf *bp)
+{
+	struct xfs_dinode	pd;
+	int			prc = mxfs_r7_platter_dinode(ip, &pd);
+	bool			pok = !prc &&
+				      pd.di_magic == cpu_to_be16(MXFS_DINODE_MAGIC);
+
+	pr_warn("mxfs: P-RELCORE-INJECT-REL ino=%llu bast_pending=%d relflush=%d async=%d comm=%s\n",
+		(unsigned long long)ip->i_ino, ip->i_dlm_bast_pending ? 1 : 0,
+		(READ_ONCE(ip->i_flags) & MXFS_IF_DLM_RELFLUSH) ? 1 : 0,
+		(bp->b_flags & XBF_ASYNC) ? 1 : 0, current->comm);
+	pr_warn("mxfs: P-RELCORE-INJECT ino=%llu daddr=%lld dlm_mode=%u state=%u ex_h=%u in_ail=%d incore_gen=%u incore_cc=%llu incore_size=%lld incore_next=%llu platter_rc=%d platter_gen=%u platter_cc=%llu platter_size=%llu platter_next=%u behind=%d comm=%s -- release core-home write armed to fail (test injection)\n",
+		(unsigned long long)ip->i_ino, (long long)bp->b_maps[0].bm_bn,
+		ip->i_dlm_mode, ip->i_dlm_state, ip->i_dlm_ex_holders,
+		(ip->i_itemp && test_bit(XFS_LI_IN_AIL,
+					 &ip->i_itemp->ili_item.li_flags)) ? 1 : 0,
+		VFS_I(ip)->i_generation,
+		(unsigned long long)inode_peek_iversion(VFS_I(ip)),
+		(long long)ip->i_disk_size,
+		(unsigned long long)ip->i_df.if_nextents, prc,
+		pok ? be32_to_cpu(pd.di_gen) : 0,
+		pok ? (unsigned long long)be64_to_cpu(pd.di_changecount) : 0ULL,
+		pok ? (unsigned long long)be64_to_cpu(pd.di_size) : 0ULL,
+		pok ? be32_to_cpu(pd.di_nextents) : 0,
+		pok && (be32_to_cpu(pd.di_gen) != VFS_I(ip)->i_generation ||
+			be64_to_cpu(pd.di_changecount) <
+				inode_peek_iversion(VFS_I(ip)) ||
+			be64_to_cpu(pd.di_size) != (u64)ip->i_disk_size) ? 1 : 0,
+		current->comm);
+}
+
+static noinline void
+mxfs_relcore_write_note(struct xfs_inode *ip, int werr, bool inj)
+{
+	if (!werr) {
+		atomic_inc(&mxfs_relcore_inject_missed_n);
+		pr_warn("mxfs: P-RELCORE-INJECT-MISSED ino=%llu -- the armed release core write succeeded (injection never reached submit)\n",
+			(unsigned long long)ip->i_ino);
+		return;
+	}
+	atomic_inc(&mxfs_relcore_fail_n);
+	if (S_ISREG(VFS_I(ip)->i_mode))
+		atomic_inc(&mxfs_relcore_fail_reg_n);
+	xfs_iflags_set(ip, MXFS_IF_RELCORE_FAILED);
+	pr_err("mxfs: P-RELCORE-WRITE-FAIL ino=%llu mode=0%o err=%d injected=%d shutdown=%d in_ail=%d pend=%llu dur=%llu flush=%llu dlm_mode=%u -- a release's core-home write failed; the landing loop will read the core as flushed\n",
+	       (unsigned long long)ip->i_ino, VFS_I(ip)->i_mode, werr,
+	       inj ? 1 : 0, xfs_is_shutdown(ip->i_mount) ? 1 : 0,
+	       (ip->i_itemp && test_bit(XFS_LI_IN_AIL,
+					&ip->i_itemp->ili_item.li_flags)) ? 1 : 0,
+	       (unsigned long long)ip->i_mxfs_pub_pending_seq,
+	       (unsigned long long)ip->i_mxfs_pub_durable_seq,
+	       (unsigned long long)ip->i_mxfs_pub_flush_seq, ip->i_dlm_mode);
+}
+
+/* A1Q1: called just after the release's unlock of an inode grant, with the
+ * unlock's return: 0 is a grant given up on disk / at the master */
+void
+mxfs_relcore_unlock_note(struct xfs_inode *ip, int rc)
+{
+	if (likely(!(READ_ONCE(ip->i_flags) & MXFS_IF_RELCORE_FAILED)) ||
+	    !xfs_iflags_test_and_clear(ip, MXFS_IF_RELCORE_FAILED))
+		return;
+	if (rc == 0)
+		atomic_inc(&mxfs_relcore_fail_unlocked_n);
+	else
+		atomic_inc(&mxfs_relcore_fail_unlock_refused_n);
+	pr_err("mxfs: P-RELCORE-FAIL-UNLOCK ino=%llu rc=%d shutdown=%d dlm_mode=%u -- a release whose core-home write failed reached its unlock (rc 0 = the grant was given up)\n",
+	       (unsigned long long)ip->i_ino, rc,
+	       xfs_is_shutdown(ip->i_mount) ? 1 : 0, ip->i_dlm_mode);
+}
+
+/*
  * Write this inode's core to its home location on disk: up to eight rounds of
  * forcing the log, waiting for the inode to unpin, flushing its cluster into
  * the cluster buffer and writing that buffer synchronously.
@@ -1364,9 +1892,17 @@ static void mxfs_bast_write_inode_core_home(int *rtry_io, struct xfs_mount *mp,
 		}
 		rerr = xfs_iflush_cluster((*r_bp_ref));
 		if (rerr == 0) {
+			/* the TEST ONLY arm marks the buffer at the core's
+			 * copy-in (xfs_iflush); an armed write fails at submit */
+			bool	inj = (*r_bp_ref)->b_mxfs_inject_eio;
+			int	werr;
+
 			/* >=1 inode flushed into the buffer; write it
 			 * out synchronously to the in-place dinode. */
-			xfs_bwrite((*r_bp_ref));
+			werr = xfs_bwrite((*r_bp_ref));
+			(*r_bp_ref)->b_mxfs_inject_eio = false;
+			if (unlikely(werr || inj))
+				mxfs_relcore_write_note(ip, werr, inj);
 			p2_loop_wrote = true;
 			/*
 			 * (D3 residual) wiring step 2 CORRECTED.
@@ -1960,6 +2496,9 @@ static void mxfs_bast_drain_site_abba(struct inode *vip, struct xfs_inode *ip,
 				rel_drain_wb_err);
 			mxfs_inode_wedge(ip, NULL, false);
 		}
+		/* the pages are home, the flush authorization still stands: a
+		 * page dirtied from here on goes home under no grant */
+		mxfs_dbg_rel_pause(ip, 7);
 	}
 
 	*rel_drain_wb_err_io = rel_drain_wb_err;
@@ -1986,6 +2525,57 @@ static void mxfs_bast_drain_site_abba(struct inode *vip, struct xfs_inode *ip,
  * dinode (di_size / extent map) durable too, complementing the
  * data-block drain.
  */
+/*
+ * Round-7 reachability census (D-32CAWMPATH-DIR-REUSE-ROUND7, counting only):
+ * the regular-file EX releases that reach the core flush below, the population
+ * reg_rel_undurable's non-durable releases are drawn from, so a lap reads the
+ * EX-release route's entry as a rate and not a bare count.
+ */
+static atomic_t mxfs_census_ex_rel_reg = ATOMIC_INIT(0);
+module_param_named(census_ex_rel_reg, mxfs_census_ex_rel_reg.counter, int, 0444);
+MODULE_PARM_DESC(census_ex_rel_reg,
+	"Regular-file EX releases that reached the release's inode-core flush, since load (read-only)");
+
+/*
+ * r7_census A1Q2 (xfs/xfs_mxfs_dir_evict.c): an EX release of a regular file
+ * took the early-out that declares its core flushed because the item is not
+ * IN_AIL and the inode is unpinned.  Count it; if a P119/P17B flush skip
+ * retired the file since the last early-out (MXFS_IF_R7_RETIRED), count the
+ * join and side-read the platter core: a platter change count below the
+ * in-core one is a core this release hands over without having landed.
+ * Count-only; the release proceeds exactly as before.
+ */
+static noinline void mxfs_r7_reg_earlyout_note(struct xfs_inode *ip)
+{
+	struct xfs_dinode	pd;
+	u64			icc, pcc;
+	int			rc;
+
+	atomic_inc(&mxfs_r7_reg_earlyout_n);
+	if (!xfs_iflags_test_and_clear(ip, MXFS_IF_R7_RETIRED))
+		return;
+	atomic_inc(&mxfs_r7_reg_earlyout_joined_n);
+	rc = mxfs_r7_platter_dinode(ip, &pd);
+	if (rc || pd.di_magic != cpu_to_be16(MXFS_DINODE_MAGIC)) {
+		atomic_inc(&mxfs_r7_reg_earlyout_readfail_n);
+		return;
+	}
+	icc = inode_peek_iversion(VFS_I(ip));
+	pcc = be64_to_cpu(pd.di_changecount);
+	if (be32_to_cpu(pd.di_gen) == VFS_I(ip)->i_generation && pcc < icc) {
+		int n = atomic_inc_return(&mxfs_r7_reg_earlyout_behind_n);
+
+		if (n <= 200)
+			pr_warn("mxfs: P-R7-EARLYOUT-BEHIND ino=%llu incore_cc=%llu platter_cc=%llu incore_size=%lld platter_size=%llu gen=%u n=%d -- EX release early-out over a core the platter does not have (r7_census)\n",
+				(unsigned long long)ip->i_ino,
+				(unsigned long long)icc,
+				(unsigned long long)pcc,
+				(long long)ip->i_disk_size,
+				(unsigned long long)be64_to_cpu(pd.di_size),
+				VFS_I(ip)->i_generation, n);
+	}
+}
+
 static void mxfs_bast_flush_inode_core_for_release(struct inode *vip,
 						   struct xfs_inode *ip,
 						   struct mxfs_drain_watch *p2_drain_watch_ref,
@@ -2009,8 +2599,25 @@ static void mxfs_bast_flush_inode_core_for_release(struct inode *vip,
 	u64 p196_dr_durable = *p196_dr_durable_io;
 	u64 p196_dr_flush = *p196_dr_flush_io;
 
+	if (S_ISREG(vip->i_mode) && p_held_mode == MXFS_LOCK_EX)
+		atomic_inc(&mxfs_census_ex_rel_reg);
 	if ((S_ISREG(vip->i_mode) && mxfs_reg_release_durable) ||
 	    S_ISDIR(vip->i_mode) ||
+	    /*
+	     * D-SYMLINK-*-NOT-LANDED-BEFORE-THE-EX-RELEASE: a symlink EX
+	     * release that may owe blocks outside the inode (a remote target,
+	     * an attr fork past the literal area).  It skips the core flush
+	     * (its core stays the inode-item AIL wait's) and goes to the
+	     * pre-count and drains after reg_durable_done.  Only with
+	     * symlink_release_drain or symlink_release_count set: with both 0
+	     * (the defaults) a symlink never enters here, as before.
+	     */
+	    (S_ISLNK(vip->i_mode) && p_held_mode == MXFS_LOCK_EX &&
+	     (READ_ONCE(mxfs_symlink_release_drain) ||
+	      READ_ONCE(mxfs_symlink_release_count)) &&
+	     (ip->i_df.if_format == XFS_DINODE_FMT_EXTENTS ||
+	      (xfs_inode_has_attr_fork(ip) &&
+	       ip->i_af.if_format != XFS_DINODE_FMT_LOCAL))) ||
 	    /*
 	     *  FIX-1: FREED inodes (mode=0) whose ifree
 	     * is still CIL/AIL-only.  The inactivation unlock now DEFERS for
@@ -2031,6 +2638,15 @@ static void mxfs_bast_flush_inode_core_for_release(struct inode *vip,
 		int		rerr = 0;
 		int		rtry;
 		bool		flushed = false;
+
+		/* a symlink has no page cache to drain and its core is the
+		 * inode-item AIL wait's: only the block drains after
+		 * reg_durable_done are its */
+		if (S_ISLNK(vip->i_mode)) {
+			atomic_inc(&mxfs_symlink_rel_admitted);
+			flushed = true;
+			goto reg_durable_done;
+		}
 
 		/*
 		 * FIX — cross_write_read empty-content
@@ -2124,6 +2740,9 @@ static void mxfs_bast_flush_inode_core_for_release(struct inode *vip,
 		    atomic_read(&ip->i_pincount) == 0 &&
 		    !mxfs_dbg_relog_force_armed(ip)) {
 			flushed = true;
+			if (unlikely(READ_ONCE(mxfs_r7_census)) &&
+			    p_held_mode == MXFS_LOCK_EX)
+				mxfs_r7_reg_earlyout_note(ip);
 			goto reg_durable_done;
 		}
 
@@ -2227,14 +2846,113 @@ static void mxfs_bast_flush_inode_core_for_release(struct inode *vip,
 		}
 
 		mxfs_dbg_bast_pause(ip);	/* D-0532 arm (no-op unless armed) */
+		/*
+		 * TEST ONLY (dbg_reg_land_pause_ms, xfs_mxfs_debug.c, default 0): let
+		 * xfsaild take this file's core before the landing loop, as it does
+		 * under log-space pressure -- force the log so the core is in the AIL,
+		 * push the AIL, wait.  With dbg_ail_reg_hold_ms the copied-in core then
+		 * stays IFLUSHING, the round-7 record's forced EX-release A/B state.
+		 */
+		if (unlikely(mxfs_dbg_reg_land_pause_ms_get()) &&
+		    S_ISREG(vip->i_mode) && p_held_mode == MXFS_LOCK_EX &&
+		    !xfs_is_shutdown(mp)) {
+			xfs_log_force(mp, XFS_LOG_SYNC);
+			xfs_ail_push_all(mp->m_ail);
+			mxfs_dbg_reg_land_pause_count();
+			msleep(mxfs_dbg_reg_land_pause_ms_get());
+		}
 		mxfs_bast_write_inode_core_home(&rtry, mp, ip, &r_bp, &rerr,
 						&p2_loop_wrote, &flushed);
+		/*
+		 * D-A-REGULAR-FILE-S-EX-RELEASE-CAN-FINISH-WITH: the 8 tries above end with the
+		 * core still in the AIL when another flusher holds it IFLUSHING (mxfsaild copied
+		 * it in under this window and its buffer is still queued: every try's cluster
+		 * flush skips it, rerr=-EAGAIN), or a publish claim masks the slot from each
+		 * write.  The obligation gates ran before this drain, and the drain's own page
+		 * writeback logged a change after them (the ioend's di_size), so nothing after
+		 * this point would stop the unlock: measured, the release went on and the peer
+		 * read di_size=0.  With reg_release_land bit 1 keep landing it -- nudge the AIL
+		 * so the queued buffer goes out, then the same 8-try flush again -- until it is
+		 * home, and past 30 s wedge the inode (grant pinned, mount shut down) as the
+		 * extent-tree drain below does: a release that cannot land its core is never
+		 * unlocked.  RELFLUSH stays set the whole time, so the merge protects the slot.
+		 */
+		if (!flushed && S_ISREG(vip->i_mode) &&
+		    p_held_mode == MXFS_LOCK_EX && ip->i_itemp &&
+		    test_bit(XFS_LI_IN_AIL, &ip->i_itemp->ili_item.li_flags) &&
+		    !xfs_is_shutdown(mp)) {
+			atomic_inc(&mxfs_reg_rel_undurable);
+			if (READ_ONCE(mxfs_reg_release_land) & 1) {
+				u64	ldeadline = ktime_get_ns() + 30ULL * NSEC_PER_SEC;
+				int	lw;
+
+				for (lw = 1; !flushed; lw++) {
+					if (xfs_is_shutdown(mp) || xfs_is_unmounting(mp))
+						break;
+					if (ktime_get_ns() > ldeadline) {
+						atomic_inc(&mxfs_reg_rel_land_wedge);
+						pr_err("mxfs: P-REG-REL-LAND-WEDGE ino=%llu rounds=%d rerr=%d pend=%llu dur=%llu flush=%llu in_ail=%d iflushing=%d pin=%d -- inode core not home within 30 s; release wedged, not unlocked\n",
+							(unsigned long long)ip->i_ino, lw, rerr,
+							(unsigned long long)ip->i_mxfs_pub_pending_seq,
+							(unsigned long long)ip->i_mxfs_pub_durable_seq,
+							(unsigned long long)ip->i_mxfs_pub_flush_seq,
+							(ip->i_itemp && test_bit(XFS_LI_IN_AIL,
+								&ip->i_itemp->ili_item.li_flags)) ? 1 : 0,
+							xfs_iflags_test(ip, XFS_IFLUSHING) ? 1 : 0,
+							atomic_read(&ip->i_pincount));
+						mxfs_inode_wedge(ip, NULL, false);
+						break;
+					}
+					xfs_ail_push_all(mp->m_ail);
+					msleep(2);
+					mxfs_bast_write_inode_core_home(&rtry, mp, ip,
+									&r_bp, &rerr,
+									&p2_loop_wrote,
+									&flushed);
+				}
+				if (flushed) {
+					atomic_inc(&mxfs_reg_rel_land_retried);
+					mxfs_probe_ratelimited("mxfs: P-REG-REL-LANDED ino=%llu rounds=%d pend=%llu dur=%llu flush=%llu -- core landed after the first 8 tries failed; release proceeds durable\n",
+						(unsigned long long)ip->i_ino, lw - 1,
+						(unsigned long long)ip->i_mxfs_pub_pending_seq,
+						(unsigned long long)ip->i_mxfs_pub_durable_seq,
+						(unsigned long long)ip->i_mxfs_pub_flush_seq);
+				}
+			}
+		}
 reg_durable_done:
 		/* close the release-flush authorization
 		 * window opened before the flush loop.  dirs too. */
 		if (S_ISREG(vip->i_mode) || S_ISDIR(vip->i_mode) ||
 		    (vip->i_mode & S_IFMT) == 0)
 			xfs_iflags_clear(ip, MXFS_IF_DLM_RELFLUSH);
+		/*
+		 * D-SYMLINK-REMOTE-TARGET-BLOCK-NOT-LANDED-BEFORE-THE-EX-RELEASE,
+		 * D-SYMLINK-ATTR-FORK-BLOCKS-NOT-LANDED-BEFORE-THE-EX-RELEASE: count, in either
+		 * setting of symlink_release_drain, a symlink EX release that finds its target, attr
+		 * or attr-fork bmbt blocks still unwritten; the drains below land them only with 1.
+		 */
+		if (S_ISLNK(vip->i_mode) && p_held_mode == MXFS_LOCK_EX &&
+		    !xfs_is_shutdown(mp)) {
+			int	ltn = 0, lan = 0;
+			bool	ltg, lbm, lat = true;
+
+			ltg = mxfs_symlink_target_scan(ip, false, &ltn);
+			lbm = mxfs_dir_bmbt_scan(ip, false);
+			if (xfs_inode_has_attr_fork(ip) &&
+			    ip->i_af.if_format != XFS_DINODE_FMT_LOCAL)
+				lat = mxfs_attr_dabtree_scan(ip, false, &lan);
+			if (!ltg || !lbm || !lat) {
+				atomic_inc(&mxfs_symlink_rel_undrained);
+				mxfs_probe_ratelimited("mxfs: P-SYMLINK-REL-UNDRAINED ino=%llu target_need=%d attr_need=%d bmbt_undurable=%d drain=%d df_fmt=%d af_fmt=%d -- symlink blocks unwritten at the EX release\n",
+					(unsigned long long)ip->i_ino, ltn, lan,
+					lbm ? 0 : 1,
+					READ_ONCE(mxfs_symlink_release_drain),
+					ip->i_df.if_format,
+					xfs_inode_has_attr_fork(ip) ?
+						ip->i_af.if_format : -1);
+			}
+		}
 		/*
 		 * D-0974: a regular file's extent tree must be home before the
 		 * unlock, as a directory's is.  Nothing above guarantees it: the
@@ -2258,7 +2976,9 @@ reg_durable_done:
 		 * unlock.  Only an EX release can owe this: the release path has
 		 * no EX-to-PR downgrade, and a PR holder logs no extent changes.
 		 */
-		if (S_ISREG(vip->i_mode) && p_held_mode == MXFS_LOCK_EX &&
+		/* a symlink's attr fork can be a btree too (its data fork never is) */
+		if ((S_ISREG(vip->i_mode) || (S_ISLNK(vip->i_mode) && READ_ONCE(mxfs_symlink_release_drain))) &&
+		    p_held_mode == MXFS_LOCK_EX &&
 		    (ip->i_df.if_format == XFS_DINODE_FMT_BTREE ||
 		     (xfs_inode_has_attr_fork(ip) &&
 		      ip->i_af.if_format == XFS_DINODE_FMT_BTREE)) &&
@@ -2287,12 +3007,97 @@ reg_durable_done:
 			if (bw)
 				atomic_inc(&mxfs_reg_bmbt_rel_flushed);
 		}
+		/*
+		 * D-2CAW-PEER-XATTR-READS-FAIL-UNTIL-THE-WRITER-FLUSHES: the attr tree's own blocks
+		 * (leaf, node and remote value blocks) must be home before the unlock too.  Nothing
+		 * above lands them: the AIL wait is the inode item's, skipped on a clean core, and the
+		 * bmbt scan takes only extent-tree blocks, so a peer granted this inode read an attr
+		 * node block the platter did not hold yet and failed EUCLEAN on every getxattr.  Any
+		 * EX release of an inode with an attr fork outside the inode core owes it; the same
+		 * check-and-flush loop and 30 s wedge as the bmbt drain above.  attr_release_drain=0
+		 * only counts (the control).  A symlink's attr fork owes the same, and comes here
+		 * only with symlink_release_drain=1 (its control count is the symlink pre-count
+		 * above).
+		 */
+		if (p_held_mode == MXFS_LOCK_EX &&
+		    (S_ISREG(vip->i_mode) || S_ISDIR(vip->i_mode) ||
+		     (S_ISLNK(vip->i_mode) && READ_ONCE(mxfs_symlink_release_drain))) &&
+		    xfs_inode_has_attr_fork(ip) &&
+		    ip->i_af.if_format != XFS_DINODE_FMT_LOCAL &&
+		    !xfs_is_shutdown(mp)) {
+			int	an = 0;
+
+			if (!mxfs_attr_dabtree_scan(ip, false, &an)) {
+				atomic_inc(&mxfs_attr_rel_undrained);
+				mxfs_probe_ratelimited("mxfs: P-ATTR-REL-UNDRAINED ino=%llu need=%d drain=%d af_fmt=%d af_nextents=%llu -- attr blocks unwritten at the EX release\n",
+					(unsigned long long)ip->i_ino, an,
+					READ_ONCE(mxfs_attr_release_drain),
+					ip->i_af.if_format,
+					(unsigned long long)ip->i_af.if_nextents);
+				if (READ_ONCE(mxfs_attr_release_drain)) {
+					u64	adeadline = ktime_get_ns() + 30ULL * NSEC_PER_SEC;
+					int	aw, awn;
+
+					for (aw = 0; !mxfs_attr_dabtree_scan(ip, false, NULL); aw++) {
+						if (xfs_is_shutdown(mp) || xfs_is_unmounting(mp))
+							break;
+						if (ktime_get_ns() > adeadline) {
+							pr_err("mxfs: P-ATTR-REL-WEDGE ino=%llu rounds=%d -- attr blocks not durable within 30 s; release wedged, not unlocked\n",
+								(unsigned long long)ip->i_ino, aw);
+							mxfs_inode_wedge(ip, NULL, false);
+							break;
+						}
+						xfs_log_force(mp, XFS_LOG_SYNC);
+						awn = 0;
+						mxfs_attr_dabtree_scan(ip, true, &awn);
+						if (S_ISLNK(vip->i_mode))
+							atomic_add(awn, &mxfs_symlink_rel_written);
+						p2_loop_wrote = true;	/* the device flush below */
+						if (aw)
+							msleep(2);
+					}
+				}
+			}
+		}
+		/*
+		 * D-SYMLINK-REMOTE-TARGET-BLOCK-NOT-LANDED-BEFORE-THE-EX-RELEASE: a symlink's remote
+		 * target blocks, logged by its create and left in the AIL, are the path a peer
+		 * resolves; land them before the unlock with the same check-and-flush loop and 30 s
+		 * wedge.  symlink_release_drain=0 only counts them (the pre-count above).
+		 */
+		if (S_ISLNK(vip->i_mode) && p_held_mode == MXFS_LOCK_EX &&
+		    READ_ONCE(mxfs_symlink_release_drain) &&
+		    ip->i_df.if_format == XFS_DINODE_FMT_EXTENTS &&
+		    !xfs_is_shutdown(mp)) {
+			u64	tdeadline = ktime_get_ns() + 30ULL * NSEC_PER_SEC;
+			int	tw, twn;
+
+			for (tw = 0; !mxfs_symlink_target_scan(ip, false, NULL); tw++) {
+				if (xfs_is_shutdown(mp) || xfs_is_unmounting(mp))
+					break;
+				if (ktime_get_ns() > tdeadline) {
+					pr_err("mxfs: P-SYMLINK-REL-WEDGE ino=%llu rounds=%d -- symlink target blocks not durable within 30 s; release wedged, not unlocked\n",
+						(unsigned long long)ip->i_ino, tw);
+					mxfs_inode_wedge(ip, NULL, false);
+					break;
+				}
+				xfs_log_force(mp, XFS_LOG_SYNC);
+				twn = 0;
+				mxfs_symlink_target_scan(ip, true, &twn);
+				atomic_add(twn, &mxfs_symlink_rel_written);
+				p2_loop_wrote = true;	/* the device flush below */
+				if (tw)
+					msleep(2);
+			}
+		}
 		/* Push the device write cache to the platter so the peer's FUA
 		 * read of the backing store sees our di_size.
 		 * skipped for a provably-clean REG release that wrote
 		 * nothing in the loop above (2.8ms of the 13.3ms clean pull,
-		 * P138 stage d); any loop bwrite forces the flush. */
-		if (!p2_reg_clean || p2_loop_wrote)
+		 * P138 stage d); any loop bwrite forces the flush.  A symlink
+		 * flushes only when a drain above wrote something: its core is
+		 * the inode-item AIL wait's, as before it came here. */
+		if ((!p2_reg_clean && !S_ISLNK(vip->i_mode)) || p2_loop_wrote)
 			mxfs_blkdev_flush_epoch(mp);
 
 		/* Always-on, rate-limited: a release that proceeds with the
@@ -2303,10 +3108,16 @@ reg_durable_done:
 		    ip->i_itemp &&
 		    test_bit(XFS_LI_IN_AIL, &ip->i_itemp->ili_item.li_flags))
 			mxfs_probe_ratelimited(
-				"mxfs: P-REG-DURABLE-FAIL ino=%llu rerr=%d pin=%d size=%lld -- released NOT durable\n",
+				"mxfs: P-REG-DURABLE-FAIL ino=%llu rerr=%d pin=%d size=%lld reg=%d held_mode=%u pend=%llu dur=%llu flush=%llu iflushing=%d land=%d -- released NOT durable\n",
 				(unsigned long long)ip->i_ino, rerr,
 				atomic_read(&ip->i_pincount),
-				(long long)ip->i_disk_size);
+				(long long)ip->i_disk_size,
+				S_ISREG(vip->i_mode) ? 1 : 0, p_held_mode,
+				(unsigned long long)ip->i_mxfs_pub_pending_seq,
+				(unsigned long long)ip->i_mxfs_pub_durable_seq,
+				(unsigned long long)ip->i_mxfs_pub_flush_seq,
+				xfs_iflags_test(ip, XFS_IFLUSHING) ? 1 : 0,
+				READ_ONCE(mxfs_reg_release_land));
 		/*
 		 * P146 — iter_13 lost-final-shrink probe.
 		 * The uv dir's nx 4->3 shrink (chg=1922) vanished: the durable
@@ -2486,7 +3297,10 @@ static void mxfs_bast_close_dir_cil_ail_race(struct inode *vip,
 				    (unsigned long long)ip->i_ino, w,
 				    in_ail, pinned);
 
-			if (!in_ail && !pinned && data_durable) {
+			/* TEST ONLY (dbg_dialloc_fail_held_n): the armed
+			 * release takes the residue path's push once */
+			if (!in_ail && !pinned && data_durable &&
+			    !(w == 0 && mxfs_dbg_dirpush_take(ip))) {
 				if (mxfs_dir_relverify &&
 				    mxfs_drain_ilock_read(ip)) {
 					mxfs_dir_data_release_verify(ip);
@@ -3226,12 +4040,13 @@ mxfs_bast_release_obligation_last_gate_exit:
  * CAW unaffected (grant_gen is 0 on CAW).
  */
 static int mxfs_bast_nl_entry_cleanup(uint8_t p_held_mode, uint32_t p_rel_gen,
-				      bool p_self_demote,
+				      bool p_self_demote, bool p_sd_stale,
 				      struct xfs_inode **ip_io,
 				      bool *p15h_reap_io, struct xfs_mount *mp,
 				      uint32_t p_entry_gen, struct inode *vip,
 				      int *rel_drain_wb_err_ref,
-				      int rel_drain_inv_err)
+				      int rel_drain_inv_err,
+				      bool p_prev_stale, uint8_t p_prev_stale_src)
 {
 	int mxfs_bast_nl_entry_cleanup_outcome = MXFS_BLOCK_NEXT;
 	struct xfs_inode *ip = *ip_io;
@@ -3251,7 +4066,14 @@ static int mxfs_bast_nl_entry_cleanup(uint8_t p_held_mode, uint32_t p_rel_gen,
 	 * i_dlm_self_demote and stays blocked.
 	 */
 	bool orphan_live = (p_held_mode == MXFS_LOCK_NL && p_rel_gen != 0 &&
-			    !p_self_demote);
+			    (!p_self_demote ||
+			     (p_sd_stale && (READ_ONCE(mxfs_rel_late_run) &
+					     MXFS_RLR_DECISION))));
+	/* a grant above the one this run entered with, whose acquirer has
+	 * installed it and may be done with it: the drain behind this decision
+	 * was not one for that mode (rel_late_run bit 16) */
+	bool mode_raised = ip->i_dlm_mode > p_held_mode &&
+			   (READ_ONCE(mxfs_rel_late_run) & MXFS_RLR_DECISION);
 
 	/*
 	 * FIX-H2 strike escalation (r12 instrumented lesson): the abort-only
@@ -3600,12 +4422,30 @@ static int mxfs_bast_nl_entry_cleanup(uint8_t p_held_mode, uint32_t p_rel_gen,
 	 * It is a holder about to arrive: keep the grant as the abort for a
 	 * holder does, and run again when it has finished.  The release an
 	 * acquirer asked for itself (self-demote) is exempt, as it is from the
-	 * orphan test above: that acquirer waits for this release.
+	 * orphan test above: that acquirer waits for this release.  Not one
+	 * that enters on another grant than the one it was asked to drop
+	 * (p_sd_stale, mxfs_selfdemote_gen_check): the acquirer's retry has
+	 * already been granted, and the grant here is the one it is installing.
+	 *
+	 * The same for a shared acquire that has its grant and has not counted
+	 * its hold yet (it is reloading the inode).  A second run of the release
+	 * work, queued while the first was giving up the grant before, starts
+	 * that late: it would hand the new grant to a peer, the acquirer would
+	 * put the shared mode back over it (P-ACQ-MODE-LOWERED), and the node
+	 * would go on serving the inode from its caches with no bit on the slot,
+	 * so that no writer would ever recall it.  And for an upgrade in flight
+	 * on the shared grant (rel_late_run bit 2): the lock manager may have
+	 * granted it already, and it never waits for a peer while it holds.
 	 */
+	bool acq_shared = ip->i_dlm_acq_inflight > 0 &&
+			  ip->i_dlm_mode == MXFS_LOCK_PR &&
+			  ((READ_ONCE(mxfs_rel_late_run) & 2) ||
+			   (ip->i_dlm_acq_inflight == 1 &&
+			    ip->i_dlm_acq_mode == MXFS_LOCK_PR));
 	bool acq_live = MXFS_REL_HONORS_ACQ &&
 			ip->i_dlm_acq_inflight > 0 &&
-			ip->i_dlm_mode == MXFS_LOCK_EX &&
-			!p_self_demote && !xfs_is_shutdown(mp);
+			(ip->i_dlm_mode == MXFS_LOCK_EX || acq_shared) &&
+			(!p_self_demote || p_sd_stale) && !xfs_is_shutdown(mp);
 
 	if (!MXFS_REL_HONORS_ACQ && ip->i_dlm_acq_inflight > 0 &&
 	    ip->i_dlm_mode == MXFS_LOCK_EX && !p_self_demote) {
@@ -3621,9 +4461,10 @@ static int mxfs_bast_nl_entry_cleanup(uint8_t p_held_mode, uint32_t p_rel_gen,
 	if (ip->i_dlm_ex_holders > 0 || ip->i_dlm_pr_holders > 0 ||
 	    ip->i_dlm_pin_count > 0 ||
 	    (!p15h_reap && p_rel_gen != 0 && p_rel_gen != p_entry_gen) ||
-	    orphan_live || p236_gate || acq_live ||
+	    mode_raised || orphan_live || p236_gate || acq_live ||
 	    (*rel_drain_wb_err_ref) || rel_drain_inv_err) {
-		bool gen_moved = (p_rel_gen != 0 && p_rel_gen != p_entry_gen);
+		bool gen_moved = (p_rel_gen != 0 && p_rel_gen != p_entry_gen) ||
+				 mode_raised;
 		/* nothing but the acquire in flight holds this release back */
 		bool acq_only = acq_live && !gen_moved && !orphan_live &&
 				!p236_gate &&
@@ -3729,6 +4570,32 @@ static int mxfs_bast_nl_entry_cleanup(uint8_t p_held_mode, uint32_t p_rel_gen,
 		ip->i_dlm_state = next;
 		mxfs_dlmtr_rec(ip, dtr_om, dtr_os, MXFS_SITE); }
 		/*
+		 * The tenure this release started from is kept (no generation
+		 * moved, not an orphaned grant, no wedge): nothing was given up,
+		 * so the stale mark the release set before deciding is false.
+		 * Put back the one it found, unless another site has marked or
+		 * reloaded the inode since (mxfs_rel_abort_restores_stale).
+		 */
+		if (READ_ONCE(mxfs_rel_abort_restores_stale) &&
+		    (!gen_moved || (mode_raised && p_held_mode != MXFS_LOCK_NL &&
+				    (p_rel_gen == 0 || p_rel_gen == p_entry_gen))) &&
+		    !orphan_live && !drain_hard && ip->i_dlm_stale &&
+		    ip->i_dlm_stale_src == 5) {
+			static atomic_t p15s_n = ATOMIC_INIT(0);
+
+			ip->i_dlm_stale = p_prev_stale;
+			ip->i_dlm_stale_src = p_prev_stale_src;
+			atomic_inc(&mxfs_rel_abort_stale_restored_n);
+			if (atomic_inc_return(&p15s_n) <= 400)
+				mxfs_probe("mxfs: P15-REL-ABORT-STALE-KEPT ino=%llu held_mode=%u ex=%u pr=%u pin=%u acq=%u prev_stale=%d prev_src=%u gen=%u comm=%s realns=%llu -- the aborted release kept its tenure; the stale mark it set is taken back\n",
+					(unsigned long long)ip->i_ino, p_held_mode,
+					ip->i_dlm_ex_holders, ip->i_dlm_pr_holders,
+					ip->i_dlm_pin_count, ip->i_dlm_acq_inflight,
+					p_prev_stale ? 1 : 0, p_prev_stale_src,
+					p_rel_gen, current->comm,
+					(unsigned long long)ktime_get_real_ns());
+		}
+		/*
 		 * v3 (tds pace: node1 18/150 rounds, ~3.3s/handoff):
 		 * CACHED alone left the requesting PEER waiting for its 6s
 		 * ACQUIRE_WAIT retry — nothing on this node re-fired the
@@ -3760,14 +4627,28 @@ static int mxfs_bast_nl_entry_cleanup(uint8_t p_held_mode, uint32_t p_rel_gen,
 					atomic_read(&mxfs_rel_acq_inflight_abort),
 					current->comm);
 		}
+		if (mode_raised) {
+			static atomic_t raised_n = ATOMIC_INIT(0);
+
+			atomic_inc(&mxfs_rel_mode_raised_n);
+			if (atomic_inc_return(&raised_n) <= 400)
+				mxfs_probe("mxfs: P15-REL-MODE-RAISED ino=%llu held_mode=%u mode=%u acq=%u ex=%u pr=%u pin=%u entry_gen=%u now_gen=%u n=%d comm=%s -- the grant this release entered with has been raised since; it is kept, and the release runs again with the drain it needs\n",
+					(unsigned long long)ip->i_ino, p_held_mode,
+					ip->i_dlm_mode, ip->i_dlm_acq_inflight,
+					ip->i_dlm_ex_holders, ip->i_dlm_pr_holders,
+					ip->i_dlm_pin_count, p_entry_gen, p_rel_gen,
+					atomic_read(&mxfs_rel_mode_raised_n),
+					current->comm);
+		}
 		spin_unlock(&ip->i_dlm_lock);
 		/*
 		 * The acquirer's last ilock_end runs the release again.  An
 		 * acquire that ends with no hold (refused, timed out) has no
 		 * ilock_end, so the delayed work is armed as well; while the
-		 * acquirer lives its busy check re-arms without running.
+		 * acquirer lives its busy check re-arms without running.  The
+		 * same for a raised mode: the acquirer may have finished.
 		 */
-		if (acq_only) {
+		if (acq_only || mode_raised) {
 			if (igrab(vip)) {
 				ip->i_dlm_bastq_src = 25;	/* acq_inflight_rearm */
 				if (!mxfs_bast_arm_queue_delayed(ip,
@@ -3833,7 +4714,7 @@ static int mxfs_bast_nl_entry_cleanup(uint8_t p_held_mode, uint32_t p_rel_gen,
 				frc = mxfs_iflush_agino_target(fpag,
 					XFS_INO_TO_AGINO(mp, ip->i_ino),
 					jiffies + msecs_to_jiffies(500));
-				xfs_iflags_clear(ip, MXFS_IF_DLM_RELFLUSH);
+				mxfs_rel_relflush_end(ip);
 				mxfs_probe_ratelimited("mxfs: P245-REL-OBLIGATION-CONVERT ino=%llu rc=%d pend=%llu dur=%llu flush=%llu\n",
 					(unsigned long long)ip->i_ino, frc,
 					(unsigned long long)ip->i_mxfs_pub_pending_seq,
@@ -3903,7 +4784,7 @@ static int mxfs_bast_nl_entry_cleanup(uint8_t p_held_mode, uint32_t p_rel_gen,
 		 * modifies on a phantom cached EX (the dir_reuse same-aoff
 		 * concurrent-add loss).  Keep the new tenure; the waiter's
 		 * ilock_end re-fires this bast once it finishes. */
-		xfs_iflags_clear(ip, MXFS_IF_DLM_RELFLUSH);
+		mxfs_rel_relflush_end(ip);
 		/* capped, NOT ratelimited — run68's wedge
 		 * post-mortem was blinded exactly here (the abort print was
 		 * ratelimit-suppressed during the rm/create storm). */
@@ -4345,6 +5226,30 @@ static void mxfs_bast_probe_sf_release(struct inode *vip,
 }
 
 /*
+ * THE SETTLE REPEATS ITS LOG FORCE WHILE THE INODE STAYS PINNED.
+ *
+ * The settle polls until the inode's last commit is in the journal, and only a
+ * log force takes it there.  One was made, before the first poll.  A task of
+ * this node that still held the lock when the release came in (a direct write,
+ * which this drain admits) can commit after it, and then nothing writes that
+ * commit out, because the node's other writers wait for this very release.  The
+ * loop ran to its end, 8000 polls or 4.2 s, with the file unusable on every
+ * node, and forced the log again only then.  Found by tests/dio_upgrade_lap.sh
+ * on both lock managers: one node writes a file that both nodes read.
+ *
+ * So the force is made again every so many polls of 250-500 us.  With nothing
+ * to write it takes a spinlock and returns.  0 = once, as it was (control).
+ */
+static int mxfs_relsettle_rekick = 8;
+module_param_named(relsettle_rekick, mxfs_relsettle_rekick, int, 0644);
+MODULE_PARM_DESC(relsettle_rekick,
+		 "polls of 250-500 us between two log forces while a release waits for the inode's last commit to reach the journal; 0=one force before the first poll only (control), default 8");
+static atomic_t mxfs_relsettle_rekick_n = ATOMIC_INIT(0);
+module_param_named(relsettle_rekick_n, mxfs_relsettle_rekick_n.counter, int, 0444);
+MODULE_PARM_DESC(relsettle_rekick_n,
+		 "log forces releases repeated because the inode was still pinned (relsettle_rekick), since load");
+
+/*
  * With the settle and log force done, wait for this inode's own log item to
  * leave the AIL: a targeted wait that replaces the deadlock-prone whole-AG AIL
  * push.
@@ -4445,7 +5350,10 @@ static void mxfs_bast_wait_own_log_item_off_ail(uint8_t p_held_mode,
 		 * is NOT achieving "no in_ail dir buffer survives EX release"
 		 * (design review invariant) — and p_held_mode/p_self_demote/clean_release
 		 * say on which path.  Gated mxfs.dirwr so the keeper pays nothing. */
-		if (unlikely(mxfs_dirwr_enabled) && S_ISDIR(vip->i_mode) &&
+		if (unlikely(mxfs_dirwr_enabled ||
+			     (READ_ONCE(mxfs_r7_census) &&
+			      p_held_mode == MXFS_LOCK_EX)) &&
+		    S_ISDIR(vip->i_mode) &&
 		    ((*ip_ref)->i_df.if_format == XFS_DINODE_FMT_EXTENTS ||
 		     (*ip_ref)->i_df.if_format == XFS_DINODE_FMT_BTREE) &&
 		    !xfs_need_iread_extents(&(*ip_ref)->i_df) &&
@@ -4504,6 +5412,23 @@ static void mxfs_bast_wait_own_log_item_off_ail(uint8_t p_held_mode,
 				}
 			}
 			up_read(&(*ip_ref)->i_lock);
+			/* r7_census A6a: counted for EX releases (the handoff
+			 * a peer's cold read follows) */
+			if (READ_ONCE(mxfs_r7_census) &&
+			    p_held_mode == MXFS_LOCK_EX) {
+				atomic_inc(&mxfs_r7_zombie_rel_n);
+				if (zinail > 0) {
+					int n = atomic_inc_return(&mxfs_r7_zombie_rel_hit_n);
+
+					atomic_add(zinail, &mxfs_r7_zombie_buf_n);
+					if (n <= 200)
+						pr_warn("mxfs: P-R7-ZOMBIE ino=%llu inail=%d first_daddr=%d self_demote=%d clean_rel=%d n=%d -- directory buffers still IN_AIL after the EX release's data-block flush (r7_census)\n",
+							(unsigned long long)(*ip_ref)->i_ino,
+							zinail, zfirst,
+							p_self_demote ? 1 : 0,
+							clean_release ? 1 : 0, n);
+				}
+			}
 			if (zinail > 0)
 				mxfs_probe_ratelimited("mxfs: P38-POSTREL-ZOMBIE ino=%llu inail=%d first_daddr=%d held_mode=%u self_demote=%d clean_rel=%d skip_pr=%d -- dir buffers STILL in_ail after release flush\n",
 					(unsigned long long)(*ip_ref)->i_ino, zinail,
@@ -4607,6 +5532,13 @@ mxfs_dlm_bast_process(
 	 * coalesced-flush, c=pagecache flush+invalidate, d=durable sections,
 	 * u=DLM unlock+wire. */
 	u64			p2s_a = 0, p2s_b = 0, p2s_c = 0, p2s_d = 0;
+	/* P138D: stage d split (D-2TCP-NOINO-SOAK-OPS-STALL-OVER-30S-WITH-LOCK-
+	 * TIMEOUTS-ON-THE-SHARED-DIR, storm handoffs of seconds): the stale-dir
+	 * walk, the dir CIL/AIL race close, the inode-core flush, the pre-unlock
+	 * device flush + dir invalidate, the publish drain. */
+	u64			p138d_stale = 0, p138d_race0 = 0, p138d_race1 = 0;
+	u64			p138d_core0 = 0, p138d_core1 = 0, p138d_h26 = 0;
+	u64			p138d_pub = 0;
 	u64			p2s_e = 0, p2s_f = 0;	/* su split — pre-unlock tail / wire unlock */
 	u64			p2s_c1 = 0;	/* 0.75.51: stage c split — after filemap_write_and_wait */
 	struct mxfs_drain_watch	p2_drain_watch;	/* 0.75.52: stage-c stall stack watchdog */
@@ -4632,11 +5564,25 @@ mxfs_dlm_bast_process(
 	bool			p_clean_release = false;	/* set just before the durable flush */
 	bool			p_shortform = false;
 	bool			p_self_demote;
+	/* the grant generation that self-demote was asked to drop, and whether
+	 * this release entered on another one (mxfs_selfdemote_gen_check) */
+	uint32_t		p_sd_gen = 0;
+	/* and the mode the recovery held, for a transport with no generation */
+	uint8_t			p_sd_mode = 0;
+	bool			p_sd_stale = false;
+	/* the same test whatever selfdemote_gen_check says, for
+	 * dbg_selfdemote_quiesce_ms (both arms) */
+	bool			p_sd_raw_stale = false;
 	uint32_t		p_rel_gen = 0;	/* tenure gen this release belongs to */
+	uint8_t			p_mode_left;	/* the inode's mode as this release ends */
 	bool			p_iclus_declined = false; /* routed release_check declined (covered active / busy) — the iclus fan_out protocol owns the retry; pipeline completes normally but must NOT clear the starvation-rescue clocks (that lie disarmed the ABBA escape; -ESTALE-stranding it instead retry-stormed 1000+/node) */
 	int			p_open_op = 0; /* C1: open-holder bit op riding the release CAS (+1 publish, -1 clear, 0 none) */
 	bool			p15h_reap = false;	/* this instance is a strand-reap — log wire state + unlock outcome */
 	uint32_t		p_entry_gen = 0; /* tenure gen at bast ENTRY (pre-drain) */
+	/* the stale mark this release found, put back if it aborts keeping the
+	 * tenure (mxfs_rel_abort_restores_stale) */
+	bool			p_prev_stale = false;
+	uint8_t			p_prev_stale_src = 0;
 	/* D-512 cycle-2 (ruling): drain site 1 return codes.  A failed
 	 * drain must refuse the on-disk unlock — see the drain site and the
 	 * abort gate. */
@@ -4744,9 +5690,71 @@ mxfs_dlm_bast_process(
 		}
 	}
 
+	/* dbg_selfdemote_late_ms: see its declaration.  No lock is held here. */
+	{
+		int late_ms = READ_ONCE(mxfs_dbg_selfdemote_late_ms);
+
+		if (unlikely(late_ms > 0) && mp->m_mxfs_dlm &&
+		    S_ISDIR(VFS_I(ip)->i_mode) &&
+		    READ_ONCE(ip->i_dlm_self_demote)) {
+			uint32_t asked = READ_ONCE(ip->i_dlm_self_demote_gen);
+			uint8_t asked_mode = READ_ONCE(ip->i_dlm_self_demote_mode);
+			uint32_t now_gen = asked;
+			int waited = 0;
+
+			if (asked == 0 && asked_mode != 0) {
+				/* no grant generation: wait on the mode */
+				uint8_t now_mode = asked_mode;
+
+				atomic_inc(&mxfs_dbg_selfdemote_late_n);
+				while (!xfs_is_shutdown(mp)) {
+					now_mode = READ_ONCE(ip->i_dlm_mode);
+					if (now_mode > asked_mode || waited >= late_ms)
+						break;
+					mxfs_pal_sleep_ms_interruptible(5);
+					waited += 5;
+				}
+				if (now_mode > asked_mode)
+					atomic_inc(&mxfs_dbg_selfdemote_late_moved_n);
+				mxfs_probe_ratelimited(
+				    "mxfs: P-SELFDEMOTE-LATE ino=%llu by=mode asked_mode=%u now_mode=%u waited_ms=%d moved=%d acq=%u ex=%u pr=%u comm=%s -- INJECTED: the self-demote held until its in-core mode rose above the one asked for\n",
+					(unsigned long long)ip->i_ino, asked_mode,
+					now_mode, waited,
+					now_mode > asked_mode ? 1 : 0,
+					ip->i_dlm_acq_inflight, ip->i_dlm_ex_holders,
+					ip->i_dlm_pr_holders, current->comm);
+			} else if (asked != 0) {
+				atomic_inc(&mxfs_dbg_selfdemote_late_n);
+				while (!xfs_is_shutdown(mp)) {
+					now_gen = mxfs_v5_dlm_inode_grant_gen(
+							mp->m_mxfs_dlm, ip->i_ino);
+					if (now_gen != asked || waited >= late_ms)
+						break;
+					mxfs_pal_sleep_ms_interruptible(5);
+					waited += 5;
+				}
+				if (now_gen != asked)
+					atomic_inc(&mxfs_dbg_selfdemote_late_moved_n);
+				mxfs_probe_ratelimited(
+				    "mxfs: P-SELFDEMOTE-LATE ino=%llu asked_gen=%u now_gen=%u waited_ms=%d moved=%d acq=%u ex=%u pr=%u comm=%s -- INJECTED: the self-demote held until its grant moved\n",
+					(unsigned long long)ip->i_ino, asked, now_gen,
+					waited, now_gen != asked ? 1 : 0,
+					ip->i_dlm_acq_inflight, ip->i_dlm_ex_holders,
+					ip->i_dlm_pr_holders, current->comm);
+			}
+		}
+	}
+
+	/* dbg_rel_entry_hold_ino: see its declaration.  No lock is held here. */
+	mxfs_dbg_rel_entry_hold(ip, p_held_mode);
+
 	spin_lock(&ip->i_dlm_lock);
 	p_self_demote = ip->i_dlm_self_demote;
 	ip->i_dlm_self_demote = false;
+	p_sd_gen = ip->i_dlm_self_demote_gen;
+	ip->i_dlm_self_demote_gen = 0;
+	p_sd_mode = ip->i_dlm_self_demote_mode;
+	ip->i_dlm_self_demote_mode = 0;
 	p_entry_holders = ip->i_dlm_ex_holders + ip->i_dlm_pr_holders;
 	spin_unlock(&ip->i_dlm_lock);
 
@@ -4835,6 +5843,71 @@ mxfs_dlm_bast_process(
 	 */
 	p_entry_gen = mp->m_mxfs_dlm ?
 		mxfs_v5_dlm_inode_grant_gen(mp->m_mxfs_dlm, ip->i_ino) : 0;
+
+	/*
+	 * The mode, again: the one read first may belong to a grant another run
+	 * of this release has given up since, and the generation above to the
+	 * one that followed it (mxfs_rel_late_run bit 1).  In this order the
+	 * two cannot be of different grants without the generation moving
+	 * before the decision, or the mode reading NL here.
+	 */
+	if (READ_ONCE(mxfs_rel_late_run) & 1) {
+		uint8_t found;
+
+		smp_rmb();	/* the generation first, then the mode */
+		found = READ_ONCE(ip->i_dlm_mode);
+		if (unlikely(found != p_held_mode)) {
+			atomic_inc(&mxfs_rel_entry_mode_moved_n);
+			p_held_mode = found;
+			mxfs_dirdrain_set_mode(found);
+		}
+	}
+
+	/* a self-demote entering on another grant than the one it was asked to
+	 * drop (mxfs_selfdemote_gen_check); named in either setting */
+	if (p_self_demote && p_sd_gen != 0 && p_entry_gen != 0 &&
+	    p_entry_gen != p_sd_gen) {
+		static atomic_t sds_n = ATOMIC_INIT(0);
+		int check = READ_ONCE(mxfs_selfdemote_gen_check);
+
+		p_sd_stale = check != 0;
+		p_sd_raw_stale = true;
+		atomic_inc(&mxfs_selfdemote_stale_n);
+		if (atomic_inc_return(&sds_n) <= 400)
+			pr_warn("mxfs: P-SELFDEMOTE-STALE ino=%llu isdir=%d held_mode=%u mode=%u state=%u acq=%u ex=%u pr=%u pin=%u asked_gen=%u entry_gen=%u check=%d n=%d comm=%s realns=%llu -- the self-demote the EDEADLK recovery asked for entered on another grant than the one it named\n",
+				(unsigned long long)ip->i_ino,
+				S_ISDIR(VFS_I(ip)->i_mode) ? 1 : 0,
+				p_held_mode, ip->i_dlm_mode, ip->i_dlm_state,
+				ip->i_dlm_acq_inflight, ip->i_dlm_ex_holders,
+				ip->i_dlm_pr_holders, ip->i_dlm_pin_count,
+				p_sd_gen, p_entry_gen, check,
+				atomic_read(&mxfs_selfdemote_stale_n),
+				current->comm,
+				(unsigned long long)ktime_get_real_ns());
+	}
+
+	/* the same staleness on a transport with no grant generation, seen
+	 * through the mode (see i_dlm_self_demote_mode): named and counted in
+	 * either setting and arming dbg_selfdemote_quiesce_ms (p_sd_raw_stale);
+	 * the decision (p_sd_stale) is left as it was */
+	if (p_self_demote && p_sd_gen == 0 && p_entry_gen == 0 &&
+	    p_sd_mode != 0 && READ_ONCE(ip->i_dlm_mode) > p_sd_mode) {
+		static atomic_t sdm_n = ATOMIC_INIT(0);
+
+		p_sd_raw_stale = true;
+		atomic_inc(&mxfs_selfdemote_stale_mode_n);
+		if (atomic_inc_return(&sdm_n) <= 400)
+			pr_warn("mxfs: P-SELFDEMOTE-STALE ino=%llu isdir=%d held_mode=%u mode=%u state=%u acq=%u ex=%u pr=%u pin=%u asked_gen=0 entry_gen=0 asked_mode=%u by=mode check=0 n=%d comm=%s realns=%llu -- the self-demote the EDEADLK recovery asked for entered holding a higher mode than the one it was asked to drop (this transport has no grant generation)\n",
+				(unsigned long long)ip->i_ino,
+				S_ISDIR(VFS_I(ip)->i_mode) ? 1 : 0,
+				p_held_mode, ip->i_dlm_mode, ip->i_dlm_state,
+				ip->i_dlm_acq_inflight, ip->i_dlm_ex_holders,
+				ip->i_dlm_pr_holders, ip->i_dlm_pin_count,
+				p_sd_mode,
+				atomic_read(&mxfs_selfdemote_stale_mode_n),
+				current->comm,
+				(unsigned long long)ktime_get_real_ns());
+	}
 
 	/*
 	 * UNMOUNT-TEARDOWN guard.  PROVEN crash —
@@ -5154,6 +6227,7 @@ mxfs_dlm_bast_process(
 	 */
 	{
 		int p138_settle = 0;
+		int p138_rekick = READ_ONCE(mxfs_relsettle_rekick);
 		extern int mxfs_relsettle_skip;	/* diagnostic A/B */
 
 		/*
@@ -5166,13 +6240,20 @@ mxfs_dlm_bast_process(
 		 * when the loop is skipped).  A non-blocking xfs_log_force(0) starts
 		 * the checkpoint immediately so the unpin happens ASAP; the loop then
 		 * exits after far fewer iterations.  Correctness UNCHANGED: we still
-		 * wait for pincount==0 (the AIL-insertion guarantee, /).
+		 * wait for pincount==0 (the AIL-insertion guarantee, /).  A commit
+		 * that lands after this force needs another (mxfs_relsettle_rekick).
 		 */
 		if (!mxfs_relsettle_skip && xfs_ipincount(ip) > 0)
 			xfs_log_force(mp, 0);
 		while (!mxfs_relsettle_skip &&
-		       xfs_ipincount(ip) > 0 && p138_settle++ < 8000)
+		       xfs_ipincount(ip) > 0 && p138_settle++ < 8000) {
 			usleep_range(250, 500);
+			if (p138_rekick > 0 && p138_settle % p138_rekick == 0 &&
+			    xfs_ipincount(ip) > 0) {
+				atomic_inc(&mxfs_relsettle_rekick_n);
+				xfs_log_force(mp, 0);
+			}
+		}
 		if (xfs_ipincount(ip) > 0)
 			xfs_log_force(mp, XFS_LOG_SYNC);
 	}
@@ -5278,6 +6359,7 @@ skip_bast_cluster_stale:
 	}
 
 	mxfs_bast_stale_cached_dir_blocks(vip, &ip, mp);
+	p138d_stale = ktime_get_ns();
 
 	/*
 	 * 0.75.54: the page flush and invalidate (stage c) now run BEFORE
@@ -5285,12 +6367,46 @@ skip_bast_cluster_stale:
 	 * settle.  Nothing of the data drain remains here.
 	 */
 
+	/* dbg_selfdemote_quiesce_ms: see its declaration.  No lock is held here. */
+	{
+		int q_ms = READ_ONCE(mxfs_dbg_selfdemote_quiesce_ms);
+
+		if (unlikely(q_ms > 0) && p_sd_raw_stale &&
+		    S_ISDIR(vip->i_mode)) {
+			ktime_t q_t0 = ktime_get();
+			s64 q_us = 0;
+			bool q_zero = false;
+
+			atomic_inc(&mxfs_dbg_selfdemote_quiesce_n);
+			while (!xfs_is_shutdown(mp)) {
+				q_zero = READ_ONCE(ip->i_dlm_ex_holders) == 0 &&
+					 READ_ONCE(ip->i_dlm_pr_holders) == 0 &&
+					 READ_ONCE(ip->i_dlm_pin_count) == 0;
+				q_us = ktime_us_delta(ktime_get(), q_t0);
+				if (q_zero || q_us >= (s64)q_ms * 1000)
+					break;
+				usleep_range(200, 400);
+			}
+			if (q_zero)
+				atomic_inc(&mxfs_dbg_selfdemote_quiesce_zero_n);
+			mxfs_probe_ratelimited(
+			    "mxfs: P-SELFDEMOTE-QUIESCE ino=%llu waited_us=%lld zero=%d acq=%u mode=%u ex=%u pr=%u pin=%u asked_gen=%u entry_gen=%u check=%d comm=%s -- INJECTED: the stale self-demote waited for its holders before deciding\n",
+				(unsigned long long)ip->i_ino, (long long)q_us,
+				q_zero ? 1 : 0, ip->i_dlm_acq_inflight,
+				ip->i_dlm_mode, ip->i_dlm_ex_holders,
+				ip->i_dlm_pr_holders, ip->i_dlm_pin_count,
+				p_sd_gen, p_entry_gen, p_sd_stale ? 1 : 0,
+				current->comm);
+		}
+	}
+
 	/*
 	 * Mark inode as stale — in-memory fork data (inline directory
 	 * content, extent list) may be outdated when we re-acquire
 	 * this lock.  mxfs_dlm_ilock_begin will reload from disk on
 	 * the next cache miss.
 	 */
+	p_prev_stale = ip->i_dlm_stale; p_prev_stale_src = ip->i_dlm_stale_src;
 	ip->i_dlm_stale = true; ip->i_dlm_stale_src = 5;
 	mxfs_idbg(
 		"mxfs: BAST set stale ino=%llu",
@@ -5318,7 +6434,11 @@ skip_bast_cluster_stale:
 	 * the on-disk unlock at the end of this function.  Cleared at
 	 * reg_durable_done as before.
 	 */
-	if (S_ISREG(vip->i_mode) || S_ISDIR(vip->i_mode))
+	/* not beside another run's committed release, which sets and clears its
+	 * own (rel_late_run bit 8); what slips in here is cleared at its end */
+	if ((S_ISREG(vip->i_mode) || S_ISDIR(vip->i_mode)) &&
+	    !(READ_ONCE(ip->i_dlm_rel_open) &&
+	      (READ_ONCE(mxfs_rel_late_run) & MXFS_RLR_OVERLAP)))
 		xfs_iflags_set(ip, MXFS_IF_DLM_RELFLUSH);
 
 	/*
@@ -5379,19 +6499,47 @@ skip_bast_cluster_stale:
 	 * the same way: abort + state=BAST; the unpin's quiescent transition
 	 * re-fires bast_process (proven arm in mxfs_inode_unpin).
 	 */
+	/*
+	 * Another run's release of this inode is committed and its unlock has not
+	 * returned (rel_late_run bit 8).  That run gives the grant up, answers
+	 * the recall this one was started for, leaves the state behind and wakes
+	 * the waiters; if it has to put its unlock off, it arms the delayed work
+	 * itself.
+	 */
+	if (unlikely(ip->i_dlm_rel_open) &&
+	    (READ_ONCE(mxfs_rel_late_run) & MXFS_RLR_OVERLAP)) {
+		static atomic_t ovl_n = ATOMIC_INIT(0);
+
+		atomic_inc(&mxfs_rel_overlap_n);
+		if (atomic_inc_return(&ovl_n) <= 400)
+			mxfs_probe("mxfs: P-REL-OVERLAP ino=%llu isdir=%d held_mode=%u mode=%u state=%u open=%u acq=%u self_demote=%d entry_gen=%u rel_gen=%u qsrc=%u n=%d comm=%s realns=%llu -- another run's release of this inode is committed and unfinished; this one has nothing to give up\n",
+				(unsigned long long)ip->i_ino,
+				S_ISDIR(vip->i_mode) ? 1 : 0, p_held_mode,
+				ip->i_dlm_mode, ip->i_dlm_state,
+				ip->i_dlm_rel_open, ip->i_dlm_acq_inflight,
+				p_self_demote ? 1 : 0, p_entry_gen, p_rel_gen,
+				ip->i_dlm_bastq_src,
+				atomic_read(&mxfs_rel_overlap_n), current->comm,
+				(unsigned long long)ktime_get_real_ns());
+		spin_unlock(&ip->i_dlm_lock);
+		return;
+	}
 	{
 		int mxfs_bast_nl_entry_cleanup_outcome;
 
 		mxfs_bast_nl_entry_cleanup_outcome = mxfs_bast_nl_entry_cleanup(p_held_mode,
 										p_rel_gen,
 										p_self_demote,
+										p_sd_stale,
 										&ip,
 										&p15h_reap,
 										mp,
 										p_entry_gen,
 										vip,
 										&rel_drain_wb_err,
-										rel_drain_inv_err);
+										rel_drain_inv_err,
+										p_prev_stale,
+										p_prev_stale_src);
 		if (mxfs_bast_nl_entry_cleanup_outcome == MXFS_BLOCK_RETURN)
 			return;
 	}
@@ -5518,7 +6666,7 @@ skip_bast_cluster_stale:
 
 		atomic_inc(&mxfs_rel_commit_under_acq);
 		if (atomic_inc_return(&rcua_n) <= 400)
-			pr_warn("mxfs: P-REL-COMMIT-UNDER-ACQ ino=%llu isdir=%d held_mode=%u mode=%u state=%u self_demote=%d acq=%u ex=%u pr=%u pin=%u acq_pid=%d acq_comm=%s auth_state=%u gen=%llu unpub=%d n=%d comm=%s -- a release commits with an acquire of this node in flight\n",
+			pr_warn("mxfs: P-REL-COMMIT-UNDER-ACQ ino=%llu isdir=%d held_mode=%u mode=%u state=%u self_demote=%d acq=%u ex=%u pr=%u pin=%u acq_pid=%d acq_comm=%s auth_state=%u gen=%llu unpub=%d acq_mode=%u entry_gen=%u rel_gen=%u n=%d comm=%s -- a release commits with an acquire of this node in flight\n",
 				(unsigned long long)ip->i_ino,
 				S_ISDIR(vip->i_mode) ? 1 : 0,
 				p_held_mode, ip->i_dlm_mode, ip->i_dlm_state,
@@ -5530,6 +6678,7 @@ skip_bast_cluster_stale:
 				(unsigned)ip->i_mxfs_auth_state,
 				(unsigned long long)ip->i_mxfs_auth_gen,
 				ip->i_dlm_unpublished ? 1 : 0,
+				ip->i_dlm_acq_mode, p_entry_gen, p_rel_gen,
 				atomic_read(&mxfs_rel_commit_under_acq),
 				current->comm);
 	}
@@ -5561,34 +6710,59 @@ skip_bast_cluster_stale:
 				ip->i_mxfs_rearm_epoch &&
 		   READ_ONCE(ip->i_mxfs_auth_stamp_lineage) ==
 				ip->i_mxfs_rearm_lineage &&
+		   /* not a tenure whose marker is written: a new lineage starts
+		    * its epochs again at 1 */
 		   !(READ_ONCE(ip->i_mxfs_relmark_epoch) ==
 				ip->i_mxfs_rearm_epoch &&
+		     READ_ONCE(ip->i_mxfs_relmark_lineage) ==
+				ip->i_mxfs_rearm_lineage &&
 		     READ_ONCE(ip->i_mxfs_relmark_res) ==
 				ip->i_mxfs_rearm_res)) {
 		/*
-		 * Instrument, no behaviour: the certificate carries no epoch
-		 * because a create served from the inode cache reset it, and
-		 * the identity that reset kept names the last token stamped
-		 * here.  The eviction publishes the marker for such a grant;
-		 * this release publishes none.  Count the ones that leave
-		 * here, so a lap says whether any does before this arm is
-		 * given one.
+		 * The certificate carries no epoch because a create served
+		 * from the inode cache reset it, or because an earlier run of
+		 * this release ended it and then put its unlock off.  The
+		 * identity kept then names the last token stamped here, and
+		 * the grant it names is given up now, with everything logged
+		 * under it at home: publish its marker, as the eviction does
+		 * (rel_late_run bit 32; clear, it is only counted).
 		 */
 		static atomic_t owed_n = ATOMIC_INIT(0);
 
+		if (READ_ONCE(mxfs_rel_late_run) & MXFS_RLR_CERT) {
+			p_rel_res = ip->i_mxfs_rearm_res;
+			p_rel_epoch = ip->i_mxfs_rearm_epoch;
+			p_rel_lineage = ip->i_mxfs_rearm_lineage;
+		}
 		atomic64_inc(&mxfs_relmark_bast_rearm_owed);
 		if (atomic_inc_return(&owed_n) <= 200)
-			mxfs_probe("mxfs: P-RELMARK-OWED site=bast-rearm ino=%llu res=%llu gepoch=%llu lineage=%llu auth_state=%u mode=%u comm=%s -- a grant whose certificate a re-arm reset is released with no clean-release marker\n",
+			mxfs_probe("mxfs: P-RELMARK-OWED site=bast-rearm ino=%llu res=%llu gepoch=%llu lineage=%llu auth_state=%u mode=%u given=%d comm=%s -- a grant whose certificate was ended earlier is released; its clean-release marker names the identity kept (given=1) or is not written (0)\n",
 				(unsigned long long)ip->i_ino,
 				(unsigned long long)ip->i_mxfs_rearm_res,
 				(unsigned long long)ip->i_mxfs_rearm_epoch,
 				(unsigned long long)ip->i_mxfs_rearm_lineage,
 				(unsigned)ip->i_mxfs_auth_state,
-				(unsigned)ip->i_dlm_mode, current->comm);
+				(unsigned)ip->i_dlm_mode, p_rel_epoch ? 1 : 0,
+				current->comm);
+		if (p_rel_epoch) {
+			/* spent: this release writes its marker, or puts its
+			 * unlock off and stores the identity again */
+			ip->i_mxfs_rearm_res = 0;
+			ip->i_mxfs_rearm_epoch = 0;
+			ip->i_mxfs_rearm_lineage = 0;
+		}
 	}
 	{ u8 dtr_om = ip->i_dlm_mode, dtr_os = ip->i_dlm_state;
 	ip->i_dlm_mode = MXFS_LOCK_NL;
 	mxfs_dlmtr_rec(ip, dtr_om, dtr_os, MXFS_SITE); }
+	mxfs_inode_authority_end_release_locked(ip, MXFS_SITE);
+	/* from here to mxfs_rel_open_end_locked the grant is on its way out while
+	 * the lock manager still holds it for this node (mxfs_rel_late_run) */
+	mxfs_rel_open_begin_locked(ip);
+	/* a run that aborted since this one set it may have cleared it */
+	if ((S_ISREG(vip->i_mode) || S_ISDIR(vip->i_mode)) &&
+	    (READ_ONCE(mxfs_rel_late_run) & MXFS_RLR_OVERLAP))
+		xfs_iflags_set(ip, MXFS_IF_DLM_RELFLUSH);
 	ip->i_dlm_epoch++; ip->i_dlm_epoch_src = MXFS_SITE; mxfs_relbar_epoch_check(ip);	/* v0.5.1: grant lost — invalidate epoch-stamped dentries */
 	ip->i_dlm_bast_starve_since_ns = 0;	/* a real release just completed */
 	ip->i_dlm_relab_streak = 0;	/* release committed — abort-backoff episode over */
@@ -5645,9 +6819,11 @@ skip_bast_cluster_stale:
 			(unsigned long long)ip->i_dlm_dir_gen,
 			(unsigned long long)ktime_get_real_ns());
 
+	p138d_race0 = ktime_get_ns();
 	mxfs_bast_close_dir_cil_ail_race(vip, ip, mp, p_held_mode,
 					 &p_clean_release, &p_shortform,
 					 p_self_demote);
+	p138d_race1 = ktime_get_ns();
 
 	/*
 	 * CANDIDATE FIX (rename_visibility dir-miss): bump this dir
@@ -5751,6 +6927,23 @@ skip_bast_cluster_stale:
 	if (mp->m_mxfs_dlm && !mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm))
 		mxfs_iunl_store_land(mp, ip, READ_ONCE(mxfs_unlprev_tenure) != 0,
 				     "release");
+	/* D-SYMLINK-*-NOT-LANDED-BEFORE-THE-EX-RELEASE exposure: every symlink
+	 * release reaching the release block, with its held mode and fork
+	 * formats (counted only with a symlink switch set) */
+	if (S_ISLNK(vip->i_mode) &&
+	    (READ_ONCE(mxfs_symlink_release_drain) ||
+	     READ_ONCE(mxfs_symlink_release_count))) {
+		atomic_inc(&mxfs_symlink_rel_seen);
+		mxfs_probe_ratelimited("mxfs: P-SYMLINK-REL-SEEN ino=%llu held_mode=%u df_fmt=%d af_fmt=%d pin=%d in_ail=%d comm=%s\n",
+			(unsigned long long)ip->i_ino, p_held_mode,
+			ip->i_df.if_format,
+			xfs_inode_has_attr_fork(ip) ? ip->i_af.if_format : -1,
+			atomic_read(&ip->i_pincount),
+			(ip->i_itemp && test_bit(XFS_LI_IN_AIL,
+				&ip->i_itemp->ili_item.li_flags)) ? 1 : 0,
+			current->comm);
+	}
+	p138d_core0 = ktime_get_ns();
 	mxfs_bast_flush_inode_core_for_release(vip, ip, &p2_drain_watch,
 					       &rel_drain_wb_err, p_held_mode,
 					       p15h_reap, mp, &p2_loop_wrote,
@@ -5758,6 +6951,7 @@ skip_bast_cluster_stale:
 					       &p196_dr_flushed,
 					       &p196_dr_pending,
 					       &p196_dr_durable, &p196_dr_flush);
+	p138d_core1 = ktime_get_ns();
 
 	/*
 	 * P21-INSTR: minimal pre-unlock log for dirs.  Captures pincount
@@ -5804,6 +6998,7 @@ skip_bast_cluster_stale:
 		mxfs_dir_release_invalidate_data_blocks(ip);
 		up_read(&ip->i_lock);
 	}
+	p138d_h26 = ktime_get_ns();
 
 	/*
 	 * D-0975: this tenure is ending, whatever mode it held.  Every clean
@@ -5849,6 +7044,7 @@ skip_bast_cluster_stale:
 	p131_t1 = ktime_get_ns();
 	mxfs_dlm_publish_unpublished(mp,
 			S_ISDIR(vip->i_mode) ? ip->i_ino : 0, NULLAGNUMBER);
+	p138d_pub = ktime_get_ns();
 
 	/* (design review design-consult consult): PROVE the stale-inode-core hole.
 	 * Log the dir inode's authoritative size + data-fork extent count at
@@ -6116,7 +7312,7 @@ skip_bast_cluster_stale:
 		u64 p2now = ktime_get_ns();
 
 		mxfs_probe_ratelimited(
-		    "mxfs: P138-BAST ino=%llu dur_us=%llu dir=%d clean=%d sa=%llu sb=%llu b1=%llu b2=%llu sc=%llu c1=%llu sd=%llu su=%llu sw=%llu sx=%llu realns=%llu\n",
+		    "mxfs: P138-BAST ino=%llu dur_us=%llu dir=%d clean=%d sa=%llu sb=%llu b1=%llu b2=%llu sc=%llu c1=%llu sd=%llu su=%llu sw=%llu sx=%llu realns=%llu gpid=%d gsys=%d gage_ms=%llu\n",
 			(unsigned long long)ip->i_ino,
 			(unsigned long long)((p2now - p131_t0) / 1000),
 			S_ISDIR(vip->i_mode) ? 1 : 0,
@@ -6137,7 +7333,45 @@ skip_bast_cluster_stale:
 			 * exited via another arm. */
 			(unsigned long long)((p2s_e && p2s_d) ? (p2s_e - p2s_d) / 1000 : 0),
 			(unsigned long long)((p2s_f && p2s_e) ? (p2s_f - p2s_e) / 1000 : 0),
-			(unsigned long long)ktime_get_real_ns());
+			(unsigned long long)ktime_get_real_ns(),
+			/* the grant this release gave up: who took it, in
+			 * which syscall, and how long ago */
+			READ_ONCE(ip->i_dlm_grant_pid),
+			READ_ONCE(ip->i_dlm_grant_sys),
+			READ_ONCE(ip->i_dlm_grant_ns) ?
+			(unsigned long long)((p2now - READ_ONCE(ip->i_dlm_grant_ns)) /
+					     NSEC_PER_MSEC) : 0ULL);
+	}
+	/*
+	 * P138D (log only): where a slow stage d went, in ms, each its own
+	 * span: stale = stage d start -> after the stale cached dir walk;
+	 * prerace = -> the dir CIL/AIL race close; race = that call; precore =
+	 * -> the inode-core flush; core = that call; h26 = the pre-unlock
+	 * device flush and dir invalidate; bmbt = the extent-tree tenure
+	 * eviction; pub = the publish drain; tail = -> stage d end.  A span
+	 * whose stamps were not both reached prints -1.
+	 */
+	if (p2s_b && p2s_d && p2s_d - p2s_b > 300 * NSEC_PER_MSEC) {
+		static atomic_t p138d_n = ATOMIC_INIT(0);
+#define P138D_MS(a, b)	(((a) && (b) && (b) >= (a)) ? \
+			 (long long)(((b) - (a)) / NSEC_PER_MSEC) : -1LL)
+
+		if (atomic_inc_return(&p138d_n) <= 4000)
+			mxfs_probe("mxfs: P138D ino=%llu dir=%d sd_ms=%llu stale=%lld prerace=%lld race=%lld precore=%lld core=%lld h26=%lld bmbt=%lld pub=%lld tail=%lld comm=%s\n",
+				(unsigned long long)ip->i_ino,
+				S_ISDIR(vip->i_mode) ? 1 : 0,
+				(unsigned long long)((p2s_d - p2s_b) / NSEC_PER_MSEC),
+				P138D_MS(p2s_b, p138d_stale),
+				P138D_MS(p138d_stale, p138d_race0),
+				P138D_MS(p138d_race0, p138d_race1),
+				P138D_MS(p138d_race1, p138d_core0),
+				P138D_MS(p138d_core0, p138d_core1),
+				P138D_MS(p138d_core1, p138d_h26),
+				P138D_MS(p138d_h26, p131_t1),
+				P138D_MS(p131_t1, p138d_pub),
+				P138D_MS(p138d_pub, p2s_d),
+				current->comm);
+#undef P138D_MS
 	}
 
 	/* Clear cached state */
@@ -6158,10 +7392,14 @@ skip_bast_cluster_stale:
 		    "mxfs: P-BP-EXIT-KEEP ino=%llu state=%u mode=%u -- pipeline exit leaving foreign state untouched\n",
 			(unsigned long long)ip->i_ino, ip->i_dlm_state,
 			ip->i_dlm_mode);
+	mxfs_rel_open_end_locked(ip, true);
+	p_mode_left = ip->i_dlm_mode;
 	spin_unlock(&ip->i_dlm_lock);
 
 	/* Wake any threads blocked in ilock_begin waiting on DEMOTING */
 	wake_up_all(&ip->i_dlm_wait);
+	if (unlikely(p_mode_left != MXFS_LOCK_NL))
+		mxfs_rel_lost_grant_check(ip, p_rel_gen);
 
 	/* P70: full-pipeline exit (master unlock done/skipped
 	 * via gen path above).  Pairs with ENTRY; a missing FULL/P15/P6Z/P6G
@@ -6255,6 +7493,312 @@ stale:
 }
 
 /*
+ * Is ip the inode cache's object for its number at this instant (no print).
+ * An RCU miss is re-checked under the ici lock (serialized against insert and
+ * delete), as mxfs_dlm_work_ident_ok does: a false "not current" here would send
+ * mxfs_dlm_work_stale_dispose down the keep branch and leave the very orphan
+ * bast_stale_recheck exists to prevent.
+ */
+static bool
+mxfs_dlm_work_now_current(struct xfs_inode *ip)
+{
+	struct xfs_mount	*mp = READ_ONCE(ip->i_mount);
+	xfs_ino_t		ino = READ_ONCE(ip->i_ino);
+	struct xfs_perag	*pag;
+	bool			cur;
+
+	if (!mp || !ino || XFS_INO_TO_AGNO(mp, ino) >= mp->m_sb.sb_agcount)
+		return false;
+	pag = xfs_perag_get(mp, XFS_INO_TO_AGNO(mp, ino));
+	if (!pag)
+		return false;
+	rcu_read_lock();
+	cur = radix_tree_lookup(&pag->pag_ici_root,
+				XFS_INO_TO_AGINO(mp, ino)) == ip;
+	rcu_read_unlock();
+	if (!cur) {
+		mxfs_ici_lock(pag);
+		cur = radix_tree_lookup(&pag->pag_ici_root,
+					XFS_INO_TO_AGINO(mp, ino)) == ip;
+		spin_unlock(&pag->pag_ici_lock);
+	}
+	xfs_perag_put(pag);
+	return cur;
+}
+
+/*
+ * A BAST WORK THAT FINDS ITS INODE NOT YET IN THE CACHE NEVER KEEPS A LAST REFERENCE.
+ *
+ * xfs_iget_cache_miss runs the inode DLM (ilock_begin, the coordinated PR of
+ * P127-IGET-COORD, ilock_end) on an inode it has not inserted yet, and a BAST in
+ * that window arms the work with an igrab (ilock.c src=7 and src=1).  When the
+ * work runs before the insert, mxfs_dlm_work_ident_ok finds no cache entry.
+ *
+ * The old answer dropped the arm's reference unless the count read 1.  That read
+ * is not about this object any more by the time it is made: the miss path can
+ * insert the inode and hand its base reference to a caller that drops it (a
+ * lookup's rebind or eviction arm) between the verdict and the decrement.  The
+ * work then reads 1 -- its OWN reference, now the only one -- and keeps it, and
+ * the inode lives in the cache with a reference no owner will ever drop: it never
+ * reaches a count of 0, a poisoning of it can never be retired, and every lookup
+ * of a name that reuses the number fails -ESTALE on that node.  Measured twice:
+ * P142-BWORK-STALE src=1 i_count=2 and P142-BWORK-LASTREF 8 us later from the same
+ * invocation, then P34H-POISON-UNRETIRED i_count=2 on that inode (2 nodes over
+ * TCP, ino 15318; 16 nodes over CAW, ino 8392875, where P-LKUP-REBIND's irele
+ * landed between the two lines).
+ *
+ * A count of 1 there cannot belong to a placeholder.  While this work runs and
+ * holds its reference, a placeholder's base reference is held by its iget until
+ * the insert hands it to the caller or until out_destroy frees the object
+ * directly -- and out_destroy's cancel_work_sync / cancel_delayed_work_sync
+ * (xfs_icache.c) cannot return while this work is still running.  So a
+ * placeholder always reads at least 2; reading 1 means the inode was inserted
+ * and its caller is done with it, and this work's reference is an ordinary last
+ * reference on a cache inode.  Then the identity verdict is simply out of date:
+ * the work runs its ordinary path on the inode (claim, the release it was armed
+ * for, and the trailing xfs_irele under the claim), exactly as it would have had
+ * it run a moment later.  That also finishes the release the bail used to drop.
+ * The reference decision is made before anything is printed, so no print widens
+ * the window.  A count of 1 on an object that is still not the cache's entry
+ * contradicts the argument above; it keeps the old leak-not-crash answer and
+ * says so.  mxfs_bast_stale_recheck=0 restores the old keep (the control).
+ *
+ * DROPPING IS NO BETTER THAN KEEPING: THE RELEASE IS OWED EITHER WAY.  The work
+ * was armed for a release (src=1: ilock_end found a peer's BAST waiting), and
+ * bailing on the identity check abandons it whatever happens to the reference.
+ * Measured (lapq_cre14, 2 nodes over TCP): every work that met the insert race
+ * and then found the count back above 1 -- the lookup had got the inode again --
+ * dropped its reference and left the inode at the cached PR it was told to give
+ * up (P71-HOLD mode=3 state=3, nobody draining) for 12 s while the peer took EX,
+ * freed the file and reused the number; this node then served the freed file's
+ * page cache under the new file's name (reader 'PROBLEM badrec name=f_87 ...
+ * owner=f35/r0', P-RECYCLE-PHANTOM 'carries a grant the DLM no longer holds').
+ * So with bast_stale_recheck=1 the decision no longer turns on the count:
+ *   - the object is in the cache by now: run the ordinary path, at any count;
+ *   - it is still a placeholder: hand this work's reference, and with it the
+ *     release, to a fresh instance of the same work (the plain work after a
+ *     20-50 us back-off; the dwork re-armed one jiffy out), which runs again
+ *     once the miss path has inserted it, or is cancelled by out_destroy's
+ *     cancel_work_sync / cancel_delayed_work_sync, which also refuse a queue
+ *     made during them.  Each work re-arms only itself: a dwork handing off to
+ *     the plain work could queue it after out_destroy had already cancelled
+ *     the plain work and before it cancels the dwork, then fire on the freed
+ *     object.  A plain work keeps bast_notify's liveness check (P72, which
+ *     reads the plain work) seeing its release as in flight.  The hand-offs do
+ *     not give up: every placeholder ends inserted (the release then runs) or
+ *     freed through out_destroy (whose cancels end the chain), and the only
+ *     removal from the radix tree is reclaim, which cancels both works first --
+ *     so a time limit could only abandon the release, which is the defect.
+ *     Past MXFS_STALE_REQUEUE_MS from the first hand-off the back-off grows
+ *     (1-2 ms; the dwork 2 ms) and the chain says so (P142-*-REQUEUE-SLOW).
+ *     Only when the queue refuses (an instance already queued owns a reference
+ *     and the release; out_destroy's cancel; the teardown gate) does the old
+ *     drop-unless-last answer apply.
+ *
+ * Returns true when the caller must run its ordinary path on ip (this work's
+ * reference still held); false when the reference has been disposed of.
+ */
+#define MXFS_STALE_REQUEUE_MS	50
+static atomic_t	mxfs_p142_recheck_n = ATOMIC_INIT(0);
+static atomic_t	mxfs_p142_orphan_n = ATOMIC_INIT(0);
+static atomic_t	mxfs_p142_requeue_n = ATOMIC_INIT(0);
+static atomic_t	mxfs_p142_requeue_slow_n = ATOMIC_INIT(0);
+/* read-only counts since load, so a lap reads them exactly (the RECHECK and
+ * LASTREF lines are capped): the fix taking the ordinary path, a kept
+ * reference on the cache's own inode (an orphan, bast_stale_recheck=0), the
+ * fix's hand-offs to a fresh instance, and hand-offs made past the time
+ * bound (with the longer back-off) */
+module_param_named(p142_recheck_n, mxfs_p142_recheck_n.counter, int, 0444);
+MODULE_PARM_DESC(p142_recheck_n,
+	"identity-failed BAST works that found their inode in the cache by decision time and ran the ordinary release (bast_stale_recheck=1)");
+module_param_named(p142_orphan_n, mxfs_p142_orphan_n.counter, int, 0444);
+MODULE_PARM_DESC(p142_orphan_n,
+	"identity-failed BAST works that kept what read as the last reference on a cached inode (bast_stale_recheck=0): orphaned references");
+module_param_named(p142_requeue_n, mxfs_p142_requeue_n.counter, int, 0444);
+MODULE_PARM_DESC(p142_requeue_n,
+	"identity-failed BAST works on a not-yet-inserted inode that handed their release and reference to a fresh instance (bast_stale_recheck=1)");
+module_param_named(p142_requeue_slow_n, mxfs_p142_requeue_slow_n.counter, int, 0444);
+MODULE_PARM_DESC(p142_requeue_slow_n,
+	"identity-failed BAST works still on a not-yet-inserted inode past the time bound, handed off with the longer back-off");
+
+/*
+ * TEST ONLY (dbg_p142_spin_us > 0): hold the reference decision until the race
+ * this function exists for is in front of it, for at most that many
+ * microseconds.  The orphan needs the miss path to insert the inode and its
+ * caller to let go of it between the identity verdict and the decision; the
+ * natural instances closed that gap in 8 us (a lookup's rebind or eviction arm
+ * dropping the reference it had just been handed), far below any sleep's
+ * granularity, so this spins (cpu_relax with cond_resched, no sleep) re-reading
+ * the count and stops at the first instant the count reads 1 on an object that
+ * is now the cache's own -- the race met -- or at the bound.  A spin that starts
+ * with the count already at 1 is not the race (nothing was seen to let go) and
+ * is counted apart.  The bound is a few milliseconds by design: far below the
+ * lookup's 200 ms poisoned-shell retirement wait, so a held reference cannot
+ * itself make a retirement fail, and short against a drain or a cancel that
+ * waits for this work.  The spin takes and drops no reference and holds no lock.
+ */
+static void
+mxfs_dlm_work_stale_spin(
+	struct xfs_inode	*ip,
+	const char		*which)
+{
+	u64			t0 = ktime_get_ns();
+	u64			end = t0 +
+				  (u64)READ_ONCE(mxfs_dbg_p142_spin_us) * 1000;
+	int			n;
+
+	if (atomic_read(&VFS_I(ip)->i_count) <= 1) {
+		atomic_inc(&mxfs_p142_spin_entry1_n);
+		return;
+	}
+	for (;;) {
+		/*
+		 * Another arm of this inode's work (queued again while this
+		 * one runs: ilock_end's src=1 after ilock_begin's src=7) owns
+		 * a reference of its own, so this instance's can never read as
+		 * the last, and the queued instance cannot run until this one
+		 * returns.  In both measured orphans it was that later
+		 * instance, still before the insert, that kept the reference
+		 * (kmsg_B 495355-495357).  Stop spinning and let it run
+		 * (lapq_cre12: every spin held the src=7 instance with the
+		 * count at 3 until after the insert).
+		 */
+		if (work_pending(&ip->i_dlm_bast_work) ||
+		    delayed_work_pending(&ip->i_dlm_bast_dwork)) {
+			atomic_inc(&mxfs_p142_spin_yield_n);
+			return;
+		}
+		if (atomic_read(&VFS_I(ip)->i_count) <= 1 &&
+		    mxfs_dlm_work_now_current(ip))
+			break;
+		if (ktime_get_ns() >= end) {
+			/* why the race was not met: still not inserted (the
+			 * miss path outlasted the spin) or inserted with
+			 * another holder (the caller kept its reference) */
+			bool	cur = mxfs_dlm_work_now_current(ip);
+
+			n = atomic_inc_return(&mxfs_p142_spin_timeout_n);
+			if (cur)
+				atomic_inc(&mxfs_p142_spin_timeout_cur_n);
+			if (n <= 60)
+				pr_warn("mxfs: P142-%s-SPIN-TIMEOUT ip=%px ino=%llu i_count=%d now_current=%d i_state=0x%lx inew=%d src=%u -- TEST: the spin ended with another holder\n",
+					which, ip, (unsigned long long)ip->i_ino,
+					atomic_read(&VFS_I(ip)->i_count),
+					cur ? 1 : 0, mxfs_istate(VFS_I(ip)),
+					xfs_iflags_test(ip, XFS_INEW) ? 1 : 0,
+					ip->i_dlm_bastq_src);
+			return;
+		}
+		cpu_relax();
+		cond_resched();
+	}
+	n = atomic_inc_return(&mxfs_p142_spin_met_n);
+	if (n <= 200)
+		pr_warn("mxfs: P142-%s-SPIN-MET ip=%px ino=%llu waited_us=%llu n=%d -- TEST: the count read 1 on the cache's own inode inside the spin\n",
+			which, ip, (unsigned long long)ip->i_ino,
+			(unsigned long long)((ktime_get_ns() - t0) / 1000), n);
+}
+
+static bool
+mxfs_dlm_work_stale_dispose(
+	struct xfs_inode	*ip,
+	const char		*which,
+	bool			dwork)
+{
+	int			ms = READ_ONCE(mxfs_dbg_p142_window_ms);
+	bool			now_cur;
+	int			n;
+
+	if (unlikely(ms > 0))
+		msleep(ms);	/* TEST ONLY: widen the verdict-to-decision window */
+	if (unlikely(READ_ONCE(mxfs_dbg_p142_spin_us) > 0))
+		mxfs_dlm_work_stale_spin(ip, which);
+
+	if (READ_ONCE(mxfs_bast_stale_recheck)) {
+		u64	now_ns, t0;
+		bool	slow, queued;
+
+		if (mxfs_dlm_work_now_current(ip)) {
+			/* in the cache by now: the release it was armed for,
+			 * at whatever count */
+			n = atomic_inc_return(&mxfs_p142_recheck_n);
+			if (n <= 200 || (n & 1023) == 0)
+				pr_warn("mxfs: P142-%s-RECHECK ip=%px ino=%llu i_count=%d window_ms=%d n=%d -- the inode entered the cache after the identity check; running the release this work was armed for\n",
+					which, ip, (unsigned long long)ip->i_ino,
+					atomic_read(&VFS_I(ip)->i_count), ms, n);
+			return true;
+		}
+		/* still a placeholder: a fresh instance owes the release */
+		now_ns = ktime_get_ns();
+		t0 = READ_ONCE(ip->i_dlm_stale_rq_ns);
+		if (!t0)
+			WRITE_ONCE(ip->i_dlm_stale_rq_ns, now_ns);
+		/* signed: the plain work and the dwork share the stamp, and
+		 * one may read a stamp the other wrote after its own clock read */
+		slow = t0 && (s64)(now_ns - t0) >=
+			(s64)MXFS_STALE_REQUEUE_MS * NSEC_PER_MSEC;
+		if (slow) {
+			n = atomic_inc_return(&mxfs_p142_requeue_slow_n);
+			pr_warn_ratelimited("mxfs: P142-%s-REQUEUE-SLOW ip=%px ino=%llu i_count=%d i_state=0x%lx n=%d -- not in the cache %u ms after the first hand-off; handing off with a longer back-off\n",
+				which, ip, (unsigned long long)ip->i_ino,
+				atomic_read(&VFS_I(ip)->i_count),
+				mxfs_istate(VFS_I(ip)), n,
+				MXFS_STALE_REQUEUE_MS);
+		}
+		if (dwork) {
+			/* the dwork re-arms itself: handing it to the plain
+			 * work could leave that queued after the miss path's
+			 * out_destroy cancelled it and before it cancels the
+			 * dwork -- on a freed object */
+			queued = mxfs_bast_arm_queue_delayed_gated(ip,
+					slow ? msecs_to_jiffies(2) + 1 : 1) > 0;
+		} else {
+			/* a short back-off: the insert is microseconds away
+			 * in the common case, and each pass takes the AG's
+			 * ici lock the insert needs */
+			if (slow)
+				usleep_range(1000, 2000);
+			else
+				usleep_range(20, 50);
+			queued = mxfs_bast_arm_queue(ip);
+		}
+		if (queued) {
+			n = atomic_inc_return(&mxfs_p142_requeue_n);
+			if (n <= 60 || (n & 1023) == 0)
+				mxfs_probe("mxfs: P142-%s-REQUEUE ip=%px ino=%llu i_count=%d n=%d -- not in the cache yet; the release and this reference go to a fresh instance\n",
+					which, ip,
+					(unsigned long long)ip->i_ino,
+					atomic_read(&VFS_I(ip)->i_count), n);
+			return false;	/* reference handed over */
+		}
+		/* not queued: an instance already queued owns a reference of
+		 * its own and the release with it, or the queue is refused
+		 * (out_destroy's cancel in flight, the teardown gate) */
+	}
+
+	if (atomic_add_unless(&VFS_I(ip)->i_count, -1, 1))
+		return false;	/* not the last reference: dropped */
+
+	/* a failed add_unless orders nothing: read the cache after the count */
+	smp_rmb();
+	now_cur = mxfs_dlm_work_now_current(ip);
+	if (now_cur && READ_ONCE(mxfs_bast_stale_recheck)) {
+		n = atomic_inc_return(&mxfs_p142_recheck_n);
+		if (n <= 200 || (n & 1023) == 0)
+			pr_warn("mxfs: P142-%s-RECHECK ip=%px ino=%llu i_count=%d window_ms=%d n=%d -- the inode entered the cache after the identity check and this work holds its last reference; running the ordinary release\n",
+				which, ip, (unsigned long long)ip->i_ino,
+				atomic_read(&VFS_I(ip)->i_count), ms, n);
+		return true;
+	}
+	if (now_cur)
+		atomic_inc(&mxfs_p142_orphan_n);
+	pr_warn("mxfs: P142-%s-LASTREF ip=%px ino=%llu now_current=%d orphans=%d window_ms=%d -- ref intentionally leaked\n",
+		which, ip, (unsigned long long)ip->i_ino,
+		now_cur ? 1 : 0, atomic_read(&mxfs_p142_orphan_n), ms);
+	return false;
+}
+
+/*
  * A RELEASE DRAIN THAT HOLDS NO DEMOTER CLAIM DOES NOT RUN.
  *
  * The drain re-enters xfs_ilock on this inode (writeback, and the trailing
@@ -6336,15 +7880,17 @@ mxfs_dlm_bast_work_fn(
 	ip = container_of(work, struct xfs_inode, i_dlm_bast_work);
 	if (unlikely(!mxfs_dlm_work_ident_ok(ip, "BWORK"))) {
 		/* Live pre-insert placeholder (freed placeholders are
-		 * cancel_sync'd in xfs_iget_cache_miss's out_destroy):
-		 * drop our arm ref unless it is the last — a last-ref
-		 * iput would VFS-destroy an uninserted inode (the
-		 * inodegc radix-tag BUG this guard exists to prevent). */
-		if (!atomic_add_unless(&VFS_I(ip)->i_count, -1, 1))
-			pr_warn("mxfs: P142-BWORK-LASTREF ino=%llu -- ref intentionally leaked\n",
-				(unsigned long long)ip->i_ino);
-		return;
+		 * cancel_sync'd in xfs_iget_cache_miss's out_destroy): never
+		 * a last-ref iput here -- it would VFS-destroy an uninserted
+		 * inode (the inodegc radix-tag BUG this guard exists to
+		 * prevent).  See mxfs_dlm_work_stale_dispose. */
+		if (!mxfs_dlm_work_stale_dispose(ip, "BWORK", false))
+			return;
+		/* the inode entered the cache meanwhile: ordinary path */
 	}
+	/* in the cache: any stale hand-off episode is over */
+	if (unlikely(READ_ONCE(ip->i_dlm_stale_rq_ns)))
+		WRITE_ONCE(ip->i_dlm_stale_rq_ns, 0);
 	mxfs_bastq_lat_probe(ip, "BWORK");
 	mxfs_dbg_bast_defer(ip, "BWORK");	/* D-0532 item (c) arm; no-op unless armed */
 	/* same retirement as the dwork sibling — a claim stranded by
@@ -6538,12 +8084,12 @@ mxfs_dlm_bast_dwork_fn(
 
 	ip = container_of(work, struct xfs_inode, i_dlm_bast_dwork.work);
 	if (unlikely(!mxfs_dlm_work_ident_ok(ip, "DWORK"))) {
-		/* See the BWORK sibling: drop the arm ref unless last. */
-		if (!atomic_add_unless(&VFS_I(ip)->i_count, -1, 1))
-			pr_warn("mxfs: P142-DWORK-LASTREF ino=%llu -- ref intentionally leaked\n",
-				(unsigned long long)ip->i_ino);
-		return;
+		/* See the BWORK sibling. */
+		if (!mxfs_dlm_work_stale_dispose(ip, "DWORK", true))
+			return;
 	}
+	if (unlikely(READ_ONCE(ip->i_dlm_stale_rq_ns)))
+		WRITE_ONCE(ip->i_dlm_stale_rq_ns, 0);
 
 	mxfs_bastq_lat_probe(ip, "DWORK");
 	mxfs_dbg_bast_defer(ip, "DWORK");	/* D-0532 item (c) arm; no-op unless armed */
@@ -6653,8 +8199,7 @@ mxfs_dlm_bast_dwork_fn(
 								 ip->i_ino),
 						jiffies +
 						msecs_to_jiffies(500));
-					xfs_iflags_clear(ip,
-							 MXFS_IF_DLM_RELFLUSH);
+					mxfs_rel_relflush_end(ip);
 					xfs_perag_put(fpag);
 				}
 				mxfs_probe_ratelimited("mxfs: P245-REL-OBLIGATION-CONVERT ino=%llu rc=%d site=reldefer pend=%llu dur=%llu\n",
@@ -6829,10 +8374,14 @@ mxfs_dlm_bast_dwork_fn(
 			return;
 		}
 		mxfs_probe_ratelimited(
-			"mxfs: P36-MHT-REARM ino=%llu busy ex=%u pr=%u pin=%u mode=%u state=%u strikes=%u exh_pid=%d exh_comm=%s exh_ms=%llu (re-arm dwork; peer NOT stranded)\n",
+			"mxfs: P36-MHT-REARM ino=%llu busy ex=%u pr=%u pin=%u acq=%u acq_pid=%d mode=%u state=%u strikes=%u exh_pid=%d exh_comm=%s exh_ms=%llu (re-arm dwork; peer NOT stranded)\n",
 			(unsigned long long)ip->i_ino,
 			ip->i_dlm_ex_holders, ip->i_dlm_pr_holders,
-			ip->i_dlm_pin_count, ip->i_dlm_mode,
+			ip->i_dlm_pin_count,
+			/* the busy test counts an in-flight acquire too: name it
+			 * (D-2TCP-SOAK-UNLINK-OF-A-SHARED-NAME-STALLED-31S) */
+			ip->i_dlm_acq_inflight, ip->i_dlm_acq_pid,
+			ip->i_dlm_mode,
 			ip->i_dlm_state, strikes,
 			ip->i_dlm_exh_pid, ip->i_dlm_exh_comm,
 			ip->i_dlm_exh_since_ns ?
@@ -7026,6 +8575,68 @@ mxfs_dlm_dir_tenure_keep_delay(
 	 * mxfs_file_ex_tenure_ms); anything else has no floor. */
 	if (!S_ISDIR(VFS_I(ip)->i_mode) && !S_ISREG(VFS_I(ip)->i_mode))
 		return 0;
+	/* contended_tenure_x: the time floor scaled to this tenure's acquire
+	 * (see its definition) */
+	if (READ_ONCE(mxfs_contended_tenure_x) > 0 &&
+	    ip->i_dlm_tenure_acq_ns >= 50 * NSEC_PER_MSEC) {
+		u64 floor_ns = ip->i_dlm_tenure_acq_ns *
+			       (u64)READ_ONCE(mxfs_contended_tenure_x);
+		u64 cap_ns = (u64)max(READ_ONCE(mxfs_contended_tenure_cap_ms), 0) *
+			     NSEC_PER_MSEC;
+
+		if (floor_ns > cap_ns)
+			floor_ns = cap_ns;
+		/* a directory tenure past dir_ex_tenure_cap_ms stops admitting
+		 * new operations (the anti-starvation cap, xfs_mxfs_ilock.c), so
+		 * flooring it longer only leaves it unused by both nodes */
+		if (S_ISDIR(VFS_I(ip)->i_mode)) {
+			extern int mxfs_dir_ex_tenure_cap_ms;
+			u64 dcap_ns = (u64)max(READ_ONCE(mxfs_dir_ex_tenure_cap_ms), 0) *
+				      NSEC_PER_MSEC;
+
+			if (dcap_ns && floor_ns > dcap_ns)
+				floor_ns = dcap_ns;
+		}
+		held_ns = ktime_get_ns() - ip->i_dlm_ex_acquire_ns;
+		if (held_ns < floor_ns) {
+			atomic_inc(&mxfs_contended_tenure_kept);
+			ip->i_dlm_tenure_floored = true;
+			return nsecs_to_jiffies(floor_ns - held_ns) + 1;
+		}
+		if (ip->i_dlm_tenure_floored) {
+			ip->i_dlm_tenure_floored = false;
+			atomic_inc(&mxfs_contended_tenure_ended);
+			atomic_add(ip->i_dlm_tenure_ops,
+				   &mxfs_contended_tenure_ops);
+		}
+	}
+	/*
+	 * dir_ex_min_ops (D-2TCP-NOINO-SOAK-OPS-STALL-OVER-30S-WITH-LOCK-
+	 * TIMEOUTS-ON-THE-SHARED-DIR): a COUNT floor beside the time window.
+	 * Under a saturated host disk one operation takes seconds, so the
+	 * millisecond window covers one operation and every create / rename /
+	 * unlink in a shared directory pays a full hand-off each way (2.2-3.2
+	 * ledger transitions a names operation, lapq_cmb1 C).  A directory EX
+	 * tenure that has served fewer than dir_ex_min_ops operations is kept for
+	 * the batch grace at this operation's end -- this is consulted only with
+	 * no holder left, so it never covers a holder blocked inside an
+	 * operation -- so the holder's next operation can enter it; never once
+	 * the tenure is older than dir_ex_min_ops_cap_ms.  A peer therefore
+	 * waits at most one more of the holder's operations, bounded by the cap.
+	 * 0 = the time window alone (default, the A/B control).
+	 */
+	if (S_ISDIR(VFS_I(ip)->i_mode) && READ_ONCE(mxfs_dir_ex_min_ops) > 0 &&
+	    ip->i_dlm_tenure_ops < READ_ONCE(mxfs_dir_ex_min_ops)) {
+		u64 cap_ns = (u64)max(READ_ONCE(mxfs_dir_ex_min_ops_cap_ms), 0) *
+			     NSEC_PER_MSEC;
+
+		held_ns = ktime_get_ns() - ip->i_dlm_ex_acquire_ns;
+		if (held_ns < cap_ns) {
+			atomic_inc(&mxfs_dir_ex_min_ops_kept);
+			return msecs_to_jiffies(mxfs_dir_ex_batch_grace_ms > 0 ?
+						mxfs_dir_ex_batch_grace_ms : 1) + 1;
+		}
+	}
 	eff_ms = mxfs_ex_tenure_window_ms(ip);
 	if (eff_ms <= 0)
 		return 0;
@@ -7083,6 +8694,8 @@ mxfs_dlm_sf_tenure_arm(
  * (lock STILL HELD) if MHT does not apply (disabled, not EX, or window already
  * elapsed) — the caller falls through to its normal immediate/deferred path.
  */
+static void mxfs_bast_irele(struct xfs_inode *ip);	/* bast_irele_defer, below */
+
 static bool
 mxfs_dlm_mht_defer_bast(
 	struct xfs_inode	*ip)
@@ -7152,8 +8765,13 @@ mxfs_dlm_mht_defer_bast(
 	spin_unlock(&ip->i_dlm_lock);
 
 	ip->i_dlm_bastq_src = 9;
+	/* dwork already armed, or the teardown gate closed (then this reference
+	 * may be the last): released through mxfs_bast_irele like every other
+	 * release a BAST notification makes, so a last release inactivates
+	 * through inodegc, never inline on the receive thread
+	 * (switch_review_1113m (4)) */
 	if (!mxfs_bast_arm_queue_delayed(ip, delay_j))
-		xfs_irele(ip);	/* dwork already armed — release the extra ref */
+		mxfs_bast_irele(ip);
 
 	return true;
 }
@@ -7211,6 +8829,155 @@ module_param_named(noino_lifecycle_requeue, mxfs_noino_lifecycle_requeue, int, 0
 MODULE_PARM_DESC(noino_lifecycle_requeue,
 	"no-inode BAST on an INEW/IRECLAIM/INACTIVATING/NEED_INACTIVE inode: 0=fence as before (probe only), 1=requeue until the local lifecycle op completes (default 1)");
 
+/*
+ * bast_irele_defer (D-4NETMESH-MASTER-UNANSWERED-45S-WHILE-WAITING-ON-ANOTHER-
+ * MASTER-MKDIR-EIO): __mxfs_dlm_bast_notify runs on the TCP peer receive thread
+ * (v5_peer_msg_cb_tcp -> v5_bast_dispatch), and each of its xfs_irele() calls
+ * can drop the inode's LAST reference.  The evict then inactivates inline
+ * (xfs_inode_mark_reclaimable's multi-node synchronous path), which takes the
+ * inode's cluster lock, and that lock's grant can only arrive on the very
+ * receive thread that is waiting for it: lapq_pme4c7 arm 3, test2's receive
+ * thread sat 61 s in xfs_inactive of ino=142 until the acquire ladder timed out,
+ * and no message reached test2 meanwhile.  Every release in that function goes
+ * through here.  A release that looks like the last reference (i_count 1) is
+ * named (P-BAST-LAST-IRELE, the instrument, logged in both arms), and with the
+ * switch on the inode is marked MXFS_IF_BAST_LAST_IRELE so its eviction
+ * inactivates through the inodegc worker (upstream XFS's own path, flushed at
+ * unmount) instead of on this thread.  1 (default) = deferred, the fix
+ * (lapq_bul2 and lapq_bul3: every control arm stalled the receive thread
+ * 18-61 s, every fix arm deferred and inactivated in under 35 ms); 0 = inline
+ * as before, kept as the control for the reproducer
+ * (tests/bast_unlinked_last_irele_lap.sh).
+ */
+static int mxfs_bast_irele_defer = 1;
+module_param_named(bast_irele_defer, mxfs_bast_irele_defer, int, 0644);
+MODULE_PARM_DESC(bast_irele_defer,
+	"a BAST notification that drops an inode's last reference has its inactivation done by the inodegc worker, never on the receive thread (1, default); 0 = inline as before (the control)");
+
+/*
+ * dbg_bast_hold_ino / _ms / _n (TEST ONLY, default 0): the next N BAST
+ * notifications for inode dbg_bast_hold_ino that find it in core sleep
+ * dbg_bast_hold_ms right after this handler took its own reference (the
+ * XFS_IGET_INCORE above 'incore:'), before touching the inode.  A process that
+ * drops its own reference during the hold (closes its last fd of an unlinked
+ * file) leaves this handler holding the LAST reference, so the release at the
+ * end goes through mxfs_bast_irele as a last release with nlink 0: the shape
+ * H-RECV-IPUT names, made certain instead of a race.  Prints P-BAST-HOLD before
+ * and P-BAST-HOLD-END after, each with i_count and nlink.  Set the inode and the
+ * delay first and the count last.
+ */
+static unsigned long mxfs_dbg_bast_hold_ino;
+module_param_named(dbg_bast_hold_ino, mxfs_dbg_bast_hold_ino, ulong, 0644);
+MODULE_PARM_DESC(dbg_bast_hold_ino, "TEST ONLY: the inode whose next BAST notifications are held (default 0: none)");
+static unsigned int mxfs_dbg_bast_hold_ms;
+module_param_named(dbg_bast_hold_ms, mxfs_dbg_bast_hold_ms, uint, 0644);
+MODULE_PARM_DESC(dbg_bast_hold_ms, "TEST ONLY: how long a held BAST notification sleeps after taking its reference (default 0)");
+static atomic_t mxfs_dbg_bast_hold_n = ATOMIC_INIT(0);
+module_param_named(dbg_bast_hold_n, mxfs_dbg_bast_hold_n.counter, int, 0644);
+MODULE_PARM_DESC(dbg_bast_hold_n, "TEST ONLY: how many BAST notifications for dbg_bast_hold_ino are held (default 0; set it last)");
+
+static void mxfs_dbg_bast_hold(struct xfs_inode *ip)
+{
+	unsigned long want = READ_ONCE(mxfs_dbg_bast_hold_ino);
+	unsigned int ms;
+
+	if (!want || ip->i_ino != want || !atomic_add_unless(&mxfs_dbg_bast_hold_n, -1, 0))
+		return;
+	ms = READ_ONCE(mxfs_dbg_bast_hold_ms);
+	/* master=: the node the inode's lock routes to, so a 4-node lap can show a
+	 * file mastered by neither of its two nodes (map ids to hosts by each node's
+	 * 'TCP DLM initialized (... node_id=...)' mount line) */
+	pr_info("mxfs: P-BAST-HOLD ino=%llu ms=%u i_count=%d nlink=%u pid=%d comm=%s master=%u master_self=%d\n",
+		(unsigned long long)ip->i_ino, ms, atomic_read(&VFS_I(ip)->i_count),
+		VFS_I(ip)->i_nlink, current->pid, current->comm,
+		(unsigned int)mxfs_v5_dlm_inode_master_node(ip->i_mount->m_mxfs_dlm, ip->i_ino),
+		mxfs_v5_dlm_inode_master_self(ip->i_mount->m_mxfs_dlm, ip->i_ino));
+	msleep(ms);
+	pr_info("mxfs: P-BAST-HOLD-END ino=%llu i_count=%d nlink=%u pid=%d\n",
+		(unsigned long long)ip->i_ino, atomic_read(&VFS_I(ip)->i_count),
+		VFS_I(ip)->i_nlink, current->pid);
+}
+
+static void mxfs_bast_irele(struct xfs_inode *ip)
+{
+	if (atomic_read(&VFS_I(ip)->i_count) == 1) {
+		static atomic_t last_n = ATOMIC_INIT(0);
+		int k = atomic_inc_return(&last_n);
+
+		if (k <= 64 || !(k % 1000))
+			mxfs_probe("mxfs: P-BAST-LAST-IRELE ino=%llu nlink=%u defer=%d total=%d pid=%d comm=%s -- a BAST notification drops this inode's last reference\n",
+				   (unsigned long long)ip->i_ino, VFS_I(ip)->i_nlink,
+				   READ_ONCE(mxfs_bast_irele_defer), k, current->pid,
+				   current->comm);
+	}
+	/*
+	 * The mark goes on EVERY release here, not only one that reads i_count 1:
+	 * that read is a snapshot before the put, so another holder dropping its
+	 * reference in between made this put the final one with no mark, and the
+	 * eviction inactivated inline on the receive thread after all.  A mark on
+	 * a release that turns out not to be the last only sends the inode's later
+	 * eviction, on whatever thread, through inodegc -- upstream XFS's own path.
+	 */
+	if (READ_ONCE(mxfs_bast_irele_defer))
+		xfs_iflags_set(ip, MXFS_IF_BAST_LAST_IRELE);
+	xfs_irele(ip);
+}
+/*
+ * caw_trim_idle_ms: how long an inode's grant must have gone unused before the
+ * on-disk lock manager's share bound may take it back (MXFS_BAST_TRIM).  The
+ * counters say how many such requests were served and declined.
+ */
+int mxfs_caw_trim_idle_ms = 2000;
+module_param_named(caw_trim_idle_ms, mxfs_caw_trim_idle_ms, int, 0644);
+MODULE_PARM_DESC(caw_trim_idle_ms,
+	"The share bound of the on-disk lock manager (caw_held_share) gives back "
+	"only inode grants unused for this many ms (default 2000).");
+atomic64_t mxfs_caw_trim_served = ATOMIC64_INIT(0);
+atomic64_t mxfs_caw_trim_declined = ATOMIC64_INIT(0);
+
+/*
+ * Recalls that arrive while this node is acquiring the inode
+ * (mxfs_ilock_recall_spent, xfs/xfs_mxfs_ilock.c).  Caller holds i_dlm_lock.
+ *
+ * note: keep the recall for the end of the acquire, with its time when it asks
+ * for a mode a shared hold conflicts with.
+ */
+static void
+mxfs_acq_recall_note(
+	struct xfs_inode	*ip,
+	uint8_t			requested_mode)
+{
+	ip->i_dlm_bast_during_acq = true;
+	if (requested_mode != MXFS_LOCK_PR && requested_mode != MXFS_LOCK_CR)
+		ip->i_dlm_acq_xrecall_us = mxfs_pal_time_us();
+}
+
+/*
+ * spares: a shared request conflicts with nothing a shared acquire will hold;
+ * its sender waits for some other node.  On-disk lock manager only, where a
+ * waiter repeats its recall for as long as it waits.
+ */
+static bool
+mxfs_recall_spares_acquire(
+	struct xfs_inode	*ip,
+	uint8_t			requested_mode)
+{
+	struct mxfs_v5_dlm	*dlm = ip->i_mount->m_mxfs_dlm;
+
+	return READ_ONCE(mxfs_acq_recall_check) &&
+	       (requested_mode == MXFS_LOCK_PR ||
+		requested_mode == MXFS_LOCK_CR) &&
+	       ip->i_dlm_acq_inflight == 1 &&
+	       ip->i_dlm_acq_mode == MXFS_LOCK_PR &&
+	       ip->i_dlm_mode != MXFS_LOCK_EX &&
+	       !ip->i_dlm_routed_iclus &&
+	       dlm && mxfs_v5_dlm_transport_caw(dlm);
+}
+
+/* every release inside __mxfs_dlm_bast_notify goes through mxfs_bast_irele;
+ * #undef'd right after the function */
+#define xfs_irele(ip)	mxfs_bast_irele(ip)
+
 void
 __mxfs_dlm_bast_notify(
 	struct xfs_mount	*mp,
@@ -7223,9 +8990,20 @@ __mxfs_dlm_bast_notify(
 	uint32_t		noino_rel_gen;
 	enum xfs_ino_lifecycle	first_lc = XFS_ILC_ABSENT;
 	bool			noino_untracked = false;
+	/* the lock manager giving back a lock this node only caches
+	 * (MXFS_BAST_TRIM, caw_held_share): served as EX, but only on an inode
+	 * nobody is using (the in-core test below) */
+	bool			trim = requested_mode & MXFS_BAST_TRIM;
 
-	mxfs_idbg("mxfs: MX-INSTR bast_notify ENTRY ino=%llu req_mode=%u",
-		(unsigned long long)ino, requested_mode);
+	requested_mode &= ~MXFS_BAST_TRIM;
+	mxfs_idbg("mxfs: MX-INSTR bast_notify ENTRY ino=%llu req_mode=%u trim=%d",
+		(unsigned long long)ino, requested_mode, trim ? 1 : 0);
+	/* the SB summary key belongs to the unmount and the covers, never to
+	 * the share bound */
+	if (trim && ino == mxfs_sb_summary_key(mp)) {
+		atomic64_inc(&mxfs_caw_trim_declined);
+		return;
+	}
 
 	/*
 	 * (D-0537): the SB summary key never has an in-core inode, so
@@ -7237,7 +9015,22 @@ __mxfs_dlm_bast_notify(
 	 * keeps waiting on its own bounded poll (see mxfs_sb_summary_bast_refuse).
 	 */
 	if (unlikely(ino == mxfs_sb_summary_key(mp))) {
-		bool held = READ_ONCE(mp->m_mxfs_sb_lock_held);
+		/*
+		 * A grant a runtime cover carried into put_super's final sync
+		 * (sb_cover_carry_unmount) has a live holder too.  The cover
+		 * raises carried then drops lock_held; the final sync raises
+		 * lock_held then drops carried (each with smp_wmb between).
+		 * Reading lock_held, carried, lock_held with read barriers
+		 * between sees a raised mark in either hand-over.
+		 */
+		bool lh1 = READ_ONCE(mp->m_mxfs_sb_lock_held), cr, lh2;
+		bool held;
+
+		smp_rmb();
+		cr = READ_ONCE(mp->m_mxfs_sb_carried);
+		smp_rmb();
+		lh2 = READ_ONCE(mp->m_mxfs_sb_lock_held);
+		held = lh1 || cr || lh2;
 		bool refuse = held && READ_ONCE(mxfs_sb_summary_bast_refuse);
 		long long n = atomic64_inc_return(&mxfs_sb_summary_bast_seen);
 
@@ -7556,11 +9349,54 @@ __mxfs_dlm_bast_notify(
 	}
 
 incore:
+	/*
+	 * A trim gives back only a grant this node caches and has not used for
+	 * caw_trim_idle_ms: no holder, no pin, no release or acquire under way,
+	 * not consumed or granted within the window.  An inode in use keeps its
+	 * grant, and the share bound takes another.  Given back to every inode it
+	 * met, the bound took the directories a copy was filling, and each one
+	 * cost a fresh grant and a cold re-read: a 4-node tree copy's churn
+	 * passes ran 200-420 s against 50-90 s at two nodes, one past its 420 s
+	 * bound.
+	 */
+	if (trim) {
+		u64 now = ktime_get_ns();
+		u64 last;
+		bool busy;
+
+		spin_lock(&ip->i_dlm_lock);
+		last = max3(ip->i_dlm_tenure_lastop_ns, ip->i_dlm_grant_ns,
+			    ip->i_dlm_ex_acquire_ns);
+		busy = ip->i_dlm_state != MXFS_DLM_ISTATE_CACHED ||
+		       ip->i_dlm_mode == MXFS_LOCK_NL ||
+		       ip->i_dlm_ex_holders || ip->i_dlm_pr_holders ||
+		       ip->i_dlm_pin_count ||
+		       now - last < (u64)READ_ONCE(mxfs_caw_trim_idle_ms) *
+				    NSEC_PER_MSEC;
+		spin_unlock(&ip->i_dlm_lock);
+		if (busy)
+			atomic64_inc(&mxfs_caw_trim_declined);
+		else
+			atomic64_inc(&mxfs_caw_trim_served);
+		mxfs_probe_ratelimited("mxfs: P-CAW-TRIM-DECIDE ino=%llu served=%d isdir=%d idle_ms=%llu served_total=%lld declined_total=%lld\n",
+			(unsigned long long)ino, busy ? 0 : 1,
+			S_ISDIR(VFS_I(ip)->i_mode) ? 1 : 0,
+			(unsigned long long)((now - last) / NSEC_PER_MSEC),
+			(long long)atomic64_read(&mxfs_caw_trim_served),
+			(long long)atomic64_read(&mxfs_caw_trim_declined));
+		if (busy) {
+			xfs_irele(ip);
+			return;
+		}
+	}
+	mxfs_dbg_bast_hold(ip);
 	spin_lock(&ip->i_dlm_lock);
 	/* v0.5.4: a peer BAST = proven peer interest in this inode; from now
 	 * on the create-time shortform-parent durability barrier must fire
-	 * for it (see i_mxfs_self_created in xfs_inode.h). */
-	ip->i_mxfs_self_created = false;
+	 * for it (see i_mxfs_self_created in xfs_inode.h).  A trim is no peer's
+	 * interest, and leaves it as it was. */
+	if (!trim)
+		ip->i_mxfs_self_created = false;
 	mxfs_idbg("mxfs: MX-INSTR bast_notify ino=%llu state=%u mode=%u ex_h=%u pr_h=%u",
 		(unsigned long long)ino, ip->i_dlm_state, ip->i_dlm_mode,
 		ip->i_dlm_ex_holders, ip->i_dlm_pr_holders);
@@ -7572,8 +9408,9 @@ incore:
 		/* STICKY — this dir has now been contended by a peer.  Arms
 		 * mxfs_dir_ail_push_defer for the rest of this incarnation so the
 		 * create-phase cold window (dir_gen still 0) still defers background
-		 * dir-block destages to the release-drain. */
-		ip->i_dlm_dir_contended = true;
+		 * dir-block destages to the release-drain.  A trim is no peer. */
+		if (!trim)
+			ip->i_dlm_dir_contended = true;
 		/*  (design review design): record whether the BAST'ing
 		 * peer wants EX (a MODIFIER).  Only an EX peer can change the
 		 * dir's blocks, so only an EX request makes our cached image
@@ -7581,7 +9418,7 @@ incore:
 		 * collateral drain must NOT force us to cold-reread on the next
 		 * acquire (the 32-node dlm_scaling read storm).  Consumed at the
 		 * release-invalidate site under mxfs_dir_release_skip_nonex. */
-		if (requested_mode == MXFS_LOCK_EX)
+		if (requested_mode == MXFS_LOCK_EX && !trim)
 			ip->i_dlm_dir_want_ex = true;
 		mxfs_probe_ratelimited(
 			"mxfs: P-DIRBAST ino=%llu state=%u mode=%u ex=%u pr=%u pin=%u realns=%llu\n",
@@ -7803,6 +9640,11 @@ incore:
 				 * dir 6291585, 330s wedge, all-8-node
 				 * convoy). */
 				if (!work_busy(&ip->i_dlm_bast_dwork.work) &&
+				    /* a committed release whose run is
+				     * alive ends by itself */
+				    !(ip->i_dlm_rel_open &&
+				      (READ_ONCE(mxfs_rel_late_run) &
+				       MXFS_RLR_OVERLAP)) &&
 				    ++ip->i_dlm_p72_strikes >=
 					    MXFS_P72_ORPHAN_STRIKES &&
 				    (ip->i_dlm_demoter == NULL ||
@@ -7843,6 +9685,11 @@ incore:
 					 * ahead of the publication. */
 					mxfs_inode_authority_begin_release_locked(
 						ip, MXFS_SITE);
+					/* the mode is NL and the bit on disk
+					 * goes below: an overridden run that
+					 * still lives leaves at its decision,
+					 * and no local task takes the grant */
+					mxfs_rel_open_begin_locked(ip);
 				}
 			} else {
 				ip->i_dlm_p72_strikes = 0;	/* shape gone — reset */
@@ -7885,6 +9732,8 @@ incore:
 				{ u8 dtr_om = ip->i_dlm_mode, dtr_os = ip->i_dlm_state;
 				ip->i_dlm_mode = MXFS_LOCK_NL;
 				mxfs_dlmtr_rec(ip, dtr_om, dtr_os, MXFS_SITE); }
+				mxfs_inode_authority_end_release_locked(ip,
+									MXFS_SITE);
 				ip->i_dlm_epoch++; ip->i_dlm_epoch_src = MXFS_SITE; mxfs_relbar_epoch_check(ip);
 				{ u8 dtr_om = ip->i_dlm_mode, dtr_os = ip->i_dlm_state;
 				ip->i_dlm_state = MXFS_DLM_ISTATE_NONE;
@@ -7894,6 +9743,7 @@ incore:
 				MXFS_CLEAR_DEMOTER(ip);
 				ip->i_dlm_stale = true; ip->i_dlm_stale_src = 20;
 				xfs_iflags_clear(ip, MXFS_IF_DLM_RELFLUSH);
+				mxfs_rel_open_end_locked(ip, true);
 				spin_unlock(&ip->i_dlm_lock);
 				wake_up_all(&ip->i_dlm_wait);
 				/* Orphan finished — swallow this BAST. */
@@ -8045,6 +9895,12 @@ incore:
 		}
 		if (ip->i_dlm_acq_inflight > 0)
 			ip->i_dlm_acq_strikes = 0;
+		if (mxfs_recall_spares_acquire(ip, requested_mode)) {
+			atomic_inc(&mxfs_acq_recall_shared_n);
+			spin_unlock(&ip->i_dlm_lock);
+			xfs_irele(ip);
+			return;
+		}
 		ip->i_dlm_stale = true; ip->i_dlm_stale_src = 6;
 		/* ROOT FIX of the dir_reuse 2/tcp ~6s handoff:
 		 * record the deferred BAST in a DEDICATED flag.  i_dlm_stale alone
@@ -8054,7 +9910,7 @@ incore:
 		 * ACQUIRING-EX BASTs lost/run, holder honored only the retry's
 		 * BAST 6s later in ~14us).  This flag survives the reload and is
 		 * honored at post-publish. */
-		ip->i_dlm_bast_during_acq = true;
+		mxfs_acq_recall_note(ip, requested_mode);
 		spin_unlock(&ip->i_dlm_lock);
 		xfs_irele(ip);
 		mxfs_idbg("mxfs: MX-INSTR bast_notify ino=%llu BRANCH=ACQUIRING -- defer via i_dlm_bast_during_acq",
@@ -8106,7 +9962,7 @@ incore:
 			 * signal: defer via i_dlm_bast_during_acq, which the
 			 * acquire completion honors (P35-ACQBAST-HONOR). */
 			if (ip->i_dlm_acq_inflight > 0) {
-				ip->i_dlm_bast_during_acq = true;
+				mxfs_acq_recall_note(ip, requested_mode);
 				spin_unlock(&ip->i_dlm_lock);
 				mxfs_probe_ratelimited(
 				    "mxfs: P-ACQWIN-DEFER ino=%llu mode=%u acq_inflight=%u (idle-release suppressed; slow-path acquire in flight)\n",
@@ -8237,7 +10093,7 @@ incore:
 				if (!ip->i_dlm_bast_pending)
 					ip->i_dlm_dwork_strikes = 0;
 				ip->i_dlm_bast_pending = true;
-				ip->i_dlm_bast_during_acq = true;
+				mxfs_acq_recall_note(ip, requested_mode);
 				ip->i_dlm_bastq_src = 13;
 				spin_unlock(&ip->i_dlm_lock);
 				pr_warn_ratelimited(
@@ -8395,7 +10251,7 @@ incore:
 	 * the NONE-idle sibling branch).  Defer via i_dlm_bast_during_acq;
 	 * the acquire completion honors it (P35-ACQBAST-HONOR). */
 	if (ip->i_dlm_acq_inflight > 0) {
-		ip->i_dlm_bast_during_acq = true;
+		mxfs_acq_recall_note(ip, requested_mode);
 		spin_unlock(&ip->i_dlm_lock);
 		mxfs_probe_ratelimited(
 		    "mxfs: P-ACQWIN-DEFER ino=%llu mode=%u state=%u (immediate-release suppressed; slow-path acquire in flight)\n",
@@ -8449,6 +10305,7 @@ incore:
 	xfs_irele(ip);
 	mxfs_idbg("mxfs: MX-INSTR bast_notify ino=%llu BRANCH=deferred (active holders) -- set BAST", (unsigned long long)ino);
 }
+#undef xfs_irele	/* bast_irele_defer: back to the plain release outside __mxfs_dlm_bast_notify */
 
 /*
  * P70 diagnostic: FUA-read this AG-meta buffer's block straight from

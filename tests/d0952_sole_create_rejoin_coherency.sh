@@ -73,7 +73,7 @@ MNT=/mnt/shared
 # mxfs_dev_resolve (tests/lib/rig.sh) ABORTs on anything else, never defaults
 . "$(dirname "$0")/lib/rig.sh"
 mxfs_dev_resolve "${MXFS_NODE_LIST%%,*}"; DEV=$MXFS_DEV_RESOLVED
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0952coh_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0952coh_$LABEL
 mkdir -p "$OUT"
 filt() { grep -av '^Unauthorized\|^Warning:\|^If you\|^$'; }
 # rs: tests/lib/rig.sh (sourced above) provides the same helper; a local copy would shadow it

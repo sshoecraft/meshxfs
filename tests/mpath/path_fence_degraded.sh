@@ -60,8 +60,10 @@ echo "  INFO $V killed at $(date -u +%T) with every survivor on one path"
 LOAD_NODES=$OTHERS
 states death_mid "$OTHERS"
 
-# 4. fenced and replayed
-tf=$(pf_wait_keys $(( 2 * (N - 1) )) 110 fenced)
+# 4. fenced and replayed.  The survivors' own keys are counted by key, not by
+# registration: on one path, each survivor's abandoned-write fence keeps its key
+# on the nexus that proved it and drops it from the failed one (pf_wait_distinct_keys)
+tf=$(pf_wait_distinct_keys $(( N - 1 )) 110 fenced)
 cklt "the survivors fenced $V: its registrations left the target, seconds after the kill" "$tf" 111
 TF=$(now_ms)
 rr=$(pf_resumed "$TF" 60 "$OTHERS")

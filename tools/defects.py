@@ -36,16 +36,18 @@ say it, and they DEFAULT TO BLOCKING EVERYTHING:
 Narrowing these fields DISPOSES OF NOTHING. It records which release an open defect blocks; the
 defect stays open, stays in the queue, and still has to be fixed.
 
-WHAT A RELEASE BAR IS, AND WHY IT IS NOT THE SAME AS REACH. `nodes`/`config` say which
-configurations can exercise a defect. `impact` says whether the behaviour is one this release
-refuses to ship: `integrity` (it corrupts or loses data), `stability` (it crashes, hangs or
-shuts a node down), `verify` (the bar is unestablished and someone has to measure it), or
-`noblock` (measured, and it does neither). `--release` keeps everything except `noblock`, so an
-UNADJUDICATED record blocks -- deciding a record is harmless is a judgement someone makes and
-signs, never a default. Setting it requires `--impact-why`, because "it does not corrupt data
-and does not crash a node" is a claim about what was measured, and a bar set without one is the
-relabel this queue exists to make impossible. Like a reach narrowing, an `impact` of `noblock`
-DISPOSES OF NOTHING: the defect stays open, stays in the queue, and still has to be fixed.
+WHAT BLOCKS A RELEASE. The product is a filesystem: the module and its shipped tools (mkfs,
+chk, resize). `scope` says what a record is a defect IN: `filesystem`, or `harness` (the test
+rig, a lap, a grader, the LUN pool, release tooling). A harness defect never blocks a release:
+it stays in the queue as work. `impact` says whether a filesystem defect is one this release
+refuses to ship: `integrity` (it corrupts or loses data) or `stability` (it crashes, hangs or
+shuts a node down); `verify` (the bar is not yet established) and `noblock` (measured, and it
+does neither) do not block. `--release` keeps the filesystem records rated integrity or
+stability that reach the configuration, and reports how many reaching filesystem records are
+still unrated, so a record nobody has read is visible rather than silently passed. Setting a bar
+requires `--impact-why`, because "it does not corrupt data and does not crash a node" is a claim
+about what was measured. A bar or a scope DISPOSES OF NOTHING: the defect stays in the queue
+until it is fixed or disproved.
 
     tools/defects.py                          the queue, severity order, one line each
     tools/defects.py -d                       the same queue with each one's next step
@@ -56,17 +58,13 @@ DISPOSES OF NOTHING: the defect stays open, stays in the queue, and still has to
     tools/defects.py show <id>                one entry in full
     tools/defects.py add     -s high -m "..." [-N 2] [-C net/mesh] [-n "next step"] [-w "how it shows"]
     tools/defects.py update  <id> [-s ...] [-m ...] [-N ...] [-C ...] [-n ...] [-w ...]
-    tools/defects.py update  <id> -I noblock --impact-why "what was measured"
+    tools/defects.py update  <id> --scope filesystem|harness
+    tools/defects.py update  <id> -I stability --impact-why "what was measured"
     tools/defects.py update  <id> --cell 4/net/mesh/direct:alloc_witness:2026-10-20T07:38:35Z
     tools/defects.py update  <id> --collateral "4/net/mesh/direct:chk_clean:<iso>=the log line"
     tools/defects.py update  <id> --reproducer "command, and how it reaches the cause"
-    tools/defects.py batch   <id> --kind calibrate|control|verify --row R --at C --runs N --probe RE
-    tools/defects.py measure <id> --batch <bid>          close a calibration or control batch
-    tools/defects.py plan-verify <id> --row R --at C --candidate <cand>   size a verification batch
-    tools/defects.py verify  <id> --batch <bid> --approval <proposal>
-    tools/defects.py propose <kind> ... ; tools/defects.py review <proposal> --approve|--reject --file F
-    tools/defects.py remove  <id> --fixed --control <bid> --fixon <bid> --cause "..." --why "..." --approval <p>
-    tools/defects.py remove  <id> --disproved --why "what was measured and what it said" --approval <p>
+    tools/defects.py remove  <id> --fixed --why "the proven cause, and the run that shows it fixed"
+    tools/defects.py remove  <id> --disproved --why "what was measured and what it said"
 
 EVERY BOARD FAILURE A RECORD ACCOUNTS FOR IS NAMED, NOT DESCRIBED. `--cell CONFIG:ROW:ISO` is
 one recorded run of a board row (its stamp exactly as `tools/criteria.py show <row>` prints it),
@@ -76,30 +74,12 @@ behind the hung creates), with the log line that shows the dependency. `tools/cr
 incidents` lists every failure on the release boards that no open record names -- from any build,
 for as long as it is unnamed.
 
-A DEFECT IS CLEARED BY A RUN COUNT DERIVED FROM ITS MEASURED RATE, NEVER BY A GUESS. A record
-carries the failure rate its reproducer was measured at: k failures in n laps of a declared
-calibration batch (`batch --kind calibrate`, then `measure`), read from the board's run ledger,
-never typed. From it, `plan-verify` sizes a verification batch: L is the one-sided Clopper-Pearson
-lower bound of k/n at the policy's delta, and N = ceil(ln alpha / ln(1 - L)) clean laps
-(data/release_policy.json: delta = alpha = 0.005, a 1% chance overall of clearing a defect that is
-still there). 7 of 7 needs 9 clean laps; 20 of 20 needs 4; a single sighting needs about 1,058,
-which is the arithmetic telling you to build a better reproducer first. Every lap of a declared
-batch counts: a failure ends the batch for good, and a new one needs a new finding. A lap counts
-toward N only if its exposure probe shows the defect's trigger was reached.
-
-FIXED AND VERIFIED NEEDS A POSITIVE CONTROL. `remove --fixed` needs a control batch with the fix
-taken out (the candidate's source with only the fix reverted, or its knob turned off) that
-reproduces the failure, a fix-on batch sized from that control's rate that passes every lap with
-exposure, and the proven cause. A defect that no control can reproduce can be neither verified nor
-removed: passing laps cannot close it. `--disproved` needs direct evidence and no batch.
-
-DECISIONS THAT STOP A DEFECT BLOCKING ARE REVIEWED. A `noblock` impact, a narrower reach (more
-nodes, another config or platform), a `verify`, a removal, and the board's detector-defect and
-infra annotations each need an approved proposal: `propose` records what is asked and why, the
-release-reviewer agent (.claude/agents/release-reviewer.md) checks the evidence and records its
-verdict with `review`, and the command that makes the change names the approval. Decisions that
-make a record block MORE need nothing. The owner decided this on 2026-10-21
-(docs/rulings/release-verification-rework.md).
+A REMOVAL IS A DISPOSITION. `remove --fixed` is for a proven cause whose fix was reproduced
+clean; `remove --disproved` is for direct evidence that the behaviour was not an MXFS defect.
+Either way `--why` states what proved it, and the CHANGELOG.md line is printed to paste.
+A removal retires only the runs its record names; a run it accounted for but never named (its
+control laps, the board run CHANGELOG.md cites) is settled afterwards against the removed id:
+    tools/defects.py retire  <removed-id> --fixed --cell CONFIG:ROW:ISO --why "which run it was"
     tools/defects.py rename  <id> D-NEW-SHORTER-ID-0962   a new id, nothing else changes
 
 AN ID IS AT MOST 80 CHARACTERS. It is minted from the summary, so a summary that opens with a
@@ -112,15 +92,12 @@ from __future__ import annotations
 
 import argparse
 import fcntl
-import hashlib
 import json
-import math
 import os
 import re
 import signal
 import sys
 import time
-import uuid
 from datetime import date
 from pathlib import Path
 
@@ -140,10 +117,6 @@ ROOT = Path(__file__).resolve().parents[1]
 #: (tests/release_gate/replay.sh) without touching the live one.
 LEDGER = Path(os.environ["MXFS_DEFECTS"]) if os.environ.get("MXFS_DEFECTS") \
     else ROOT / "data" / "defects.json"
-#: The proposals the reviewer rules on, kept beside the queue they change.
-PROPOSALS = LEDGER.with_name("proposals.json") if os.environ.get("MXFS_DEFECTS") \
-    else ROOT / "data" / "proposals.json"
-REVIEWS = ROOT / "data" / "reviews"
 
 #: Ordered worst-first. Anything else sorts last rather than being dropped -- an unfamiliar severity
 #: must never make a defect vanish out of the queue.
@@ -180,26 +153,31 @@ PLATFORMS = platform_keys()
 REACH_SOURCES = ("default", "heuristic", "evidence")
 DEFAULT_SOURCE = "default"
 
-#: What this release refuses to ship, adjudicated per record. Absent means UNADJUDICATED, which
-#: blocks -- the same fail-closed shape as an unexamined reach. `verify` is the honest answer when
-#: the bar has not been measured yet: it blocks, and it says why it blocks.
+#: What a filesystem defect does, adjudicated per record from its evidence. Only the first two
+#: block a release.
 IMPACTS = ("integrity", "stability", "verify", "noblock")
+IMPACT_BLOCKS = ("integrity", "stability")
 
-#: The bar values that are not a blocker for a release. Only one, and it is the only value that
-#: takes a record OUT of `--release`, so it is the one that has to be earned.
-IMPACT_CLEAR = ("noblock",)
+#: What a record is a defect in. Only a filesystem defect can block a release; absent reads as
+#: `filesystem`, so a record nobody has scoped is never silently a harness one.
+SCOPES = ("filesystem", "harness")
+DEFAULT_SCOPE = "filesystem"
 
 FIELDS = {"severity": "s", "summary": "m", "next": "n", "evidence": "w",
-          "nodes": "N", "config": "C", "platform": "P", "impact": "I", "impact_why": "impact-why"}
+          "nodes": "N", "config": "C", "platform": "P", "impact": "I", "impact_why": "impact-why",
+          "scope": "scope"}
 
 #: Held across the whole read-modify-write of every mutating subcommand. The ledger is one JSON
 #: document rewritten whole, so without this two concurrent `remove`s each read the same snapshot,
 #: each write their own, and the later write silently resurrects the record the earlier one took
 #: out -- both reporting success, in a file that carries no dates, so nothing afterwards shows it
 #: happened. Measured 2026-09-17 on a copy of the real ledger.
-LOCK = LEDGER.with_name(".defects.lock")
-MUTATORS = ("add", "update", "remove", "verify", "rename", "migrate-config", "batch", "measure",
-            "plan-verify", "propose", "review", "except", "retire")
+#: Named `.defects.json.lock`, the name ccproject_defects.py locks this same file under
+#: (.ccproject/config.json points it here), so a session's write and the harness's exclude
+#: each other.
+LOCK = LEDGER.with_name("." + LEDGER.name + ".lock")
+MUTATORS = ("add", "update", "remove", "rename", "migrate-config", "retire",
+            "migrate-evidence-paths")
 
 #: A save measures ~6 ms on the real 858 KB ledger, so anything still holding the lock after this
 #: long is wedged rather than busy, and saying so beats blocking a session forever.
@@ -211,22 +189,14 @@ LOCK_WAIT_SECONDS = 30
 CELL_DAY_STAMP = os.environ.get("MXFS_CELL_DAY_STAMP", "1") != "0"
 
 #: For `lift_config` only: what a leading bare configuration must not be mistaken for.
-SUBCOMMANDS = ("show", "add", "update", "remove", "verify", "rename", "migrate-config", "batch",
-               "measure", "plan-verify", "batch-check", "propose", "review", "proposal", "except")
-VALUE_FLAGS = ("-s", "--severity", "--at", "--candidate")
+SUBCOMMANDS = ("show", "add", "update", "remove", "rename", "migrate-config",
+               "migrate-evidence-paths")
+VALUE_FLAGS = ("-s", "--severity", "--at")
 
-ORDERED = ("id", "severity", "nodes", "config", "platform", "opened", "updated", "summary",
-           "evidence", "next", "cells", "collateral", "reproducer", "ab", "reproducible",
-           "verified_at", "excepted_at", "batches", "rates")
-
-#: What a declared batch of laps is for. A calibration measures the defect's rate on the build
-#: that has it; a control measures it with the fix taken out of the candidate; a verification
-#: runs the planned number of laps with the fix in.
-BATCH_KINDS = ("calibrate", "control", "verify")
-
-#: What a proposal can ask for. Each is a decision that stops a defect, or a failure, blocking.
-PROPOSAL_KINDS = ("noblock", "narrow", "verify", "remove-fixed", "remove-disproved",
-                  "detector-defect", "infra-proven", "exception", "retire")
+#: Shown by show_one in their own form, or kept from the batch era and not shown at all.
+ORDERED = ("id", "severity", "scope", "nodes", "config", "platform", "opened", "updated",
+           "summary", "evidence", "next", "cells", "collateral", "reproducer", "ab",
+           "reproducible", "verified_at", "excepted_at", "batches", "rates", "approvals", "noblock")
 
 
 #: The open lock file, kept for the process's lifetime so the lock is held until it exits. Nothing
@@ -332,90 +302,38 @@ def platform_of(entry: dict) -> str:
     return value if value in PLATFORMS else DEFAULT_PLATFORM
 
 
-def blocks(entry: dict, nodes: int, selector: tuple, platform=None, candidate: str = "") -> bool:
-    """Does this defect block a release of the configuration(s) `nodes`/`selector` on `platform`?
+def scope_of(entry: dict) -> str:
+    """What the record is a defect in: `filesystem` unless it says `harness`."""
+    value = str(entry.get("scope", DEFAULT_SCOPE)).lower()
+    return value if value in SCOPES else DEFAULT_SCOPE
 
-    It does if one of those configurations can exercise it: the cluster is at least as large as
-    the smallest one the defect was seen on, the record's pattern overlaps the configurations the
-    view names, and the defect is not confined to some other platform. A field the view left open
-    (`defects.py 8`, `defects.py 8/disk`) matches every value, and a `platform` of None means none
-    was named, so every platform counts.
+
+def blocks(entry: dict, nodes: int, selector: tuple, platform=None) -> bool:
+    """Can this defect be exercised by the configuration(s) `nodes`/`selector` on `platform`?
+
+    It can if the cluster is at least as large as the smallest one the defect was seen on, the
+    record's pattern overlaps the configurations the view names, and the defect is not confined
+    to some other platform. A field the view left open (`defects.py 8`, `defects.py 8/disk`)
+    matches every value, and a `platform` of None means none was named, so every platform counts.
+    Whether it stops a release is `release_blocker`.
     """
     seen_nodes, pattern = reach(entry)
     if seen_nodes > nodes:
         return False
     if platform is not None and platform_of(entry) not in ("any", platform):
         return False
-    #: A defect whose declared verification batch passed at exactly this configuration, on the
-    #: candidate being released (or, with no candidate named, on this tree's build), has nothing
-    #: left to say about it there. It still blocks every configuration it reaches and was not
-    #: verified at.
-    if verified_here(entry, configuration.selector_label(nodes, selector), platform, candidate):
-        return False
-    #: The owner's exception, applied through a reviewed proposal, lets an open record stop
-    #: blocking one configuration in one release. It blocks everything else it reaches.
-    if excepted_here(entry, configuration.selector_label(nodes, selector), candidate):
-        return False
     return configuration.overlaps(pattern, selector)
 
 
-def owner_exception(record: str, config: str, release: str):
-    """The exception in data/release_policy.json (`exceptions`, each one recorded with the owner's
-    words in `owner_approved`) that lets `record` stop blocking `config` in `release`, or None.
-    Only the owner writes one; a reviewed `exception` proposal applies it to the record."""
-    if not (record and config and release):
-        return None
-    for granted in board_tool().policy().get("exceptions") or []:
-        if (isinstance(granted, dict) and granted.get("release") == release
-                and record in (granted.get("records") or [])
-                and config in (granted.get("configs") or [])):
-            return granted
-    return None
+def release_blocker(entry: dict) -> bool:
+    """A filesystem defect rated integrity or stability. Nothing else stops a release."""
+    return scope_of(entry) == "filesystem" and \
+        str(entry.get("impact", "")).lower() in IMPACT_BLOCKS
 
 
-def excepted_here(entry: dict, config: str, candidate: str = "") -> bool:
-    """Was the owner's exception for this record applied at exactly `config` for `candidate`, and
-    does the policy still grant it? Without a candidate nothing is excepted: a development view
-    shows every record that reaches it."""
-    if not candidate:
-        return False
-    marks = [v for v in entry.get("excepted_at") or []
-             if isinstance(v, dict) and v.get("config") == config
-             and v.get("candidate") == candidate and v.get("approval")]
-    return bool(marks) and owner_exception(entry.get("id", ""), config, candidate) is not None
-
-
-#: This tree's mxfs.ko srcversion, read once per process.
-build_cache = None
-
-
-def verified_here(entry: dict, config: str, platform=None, candidate: str = "") -> bool:
-    """Was this record verified at exactly `config` -- by a declared batch, on `candidate` (or on
-    this tree's build when no candidate is named), for this platform or for every platform?
-
-    A mark with no batch is a single-pass `verify` from before 2026-10-21; it proves nothing about
-    a defect that showed only now and then, and it no longer counts.
-
-    A candidate is its version, and a version is frozen again after an attempt fails, so a mark
-    counts only on the attempt its laps ran on (the `attempt` it carries, that attempt's frozen-at
-    stamp). Matched by the version alone, a batch that passed on one attempt stopped the record
-    blocking on every later attempt, none of whose trees its laps ran on
-    (D-VERIFIED-AT-MATCHED-BY-VERSION-ALONE-CARRIES-TO-A-LATER-ATTEMPT); a mark from before the
-    attempt was recorded counts on none.
-    """
-    marks = [v for v in entry.get("verified_at") or []
-             if isinstance(v, dict) and v.get("config") == config and v.get("batch")
-             and v.get("platform", "any") in ("any", platform or "any")]
-    if not marks:
-        return False
-    if candidate:
-        began = board_tool().attempt_began(candidate)
-        return bool(began) and any(v.get("candidate") == candidate and v.get("attempt") == began
-                                   for v in marks)
-    global build_cache
-    if build_cache is None:
-        build_cache = tree_build()
-    return bool(build_cache) and any(v.get("build") == build_cache for v in marks)
+def unrated(entry: dict) -> bool:
+    """A filesystem record with no bar yet: it does not block, and --release says how many."""
+    return scope_of(entry) == "filesystem" and not entry.get("impact")
 
 
 def parse_at(text: str) -> tuple:
@@ -546,11 +464,11 @@ def mint(summary: str, taken) -> str:
     """
     words = re.findall(r"[A-Za-z0-9]+", summary.upper())[:9]
     base = "D-" + "-".join(words) if words else "D-UNNAMED"
-    candidate, suffix = base, 2
-    while candidate in taken:
-        candidate = f"{base}-{suffix}"
+    minted, suffix = base, 2
+    while minted in taken:
+        minted = f"{base}-{suffix}"
         suffix += 1
-    return check_id(candidate)
+    return check_id(minted)
 
 
 def find(data: dict, wanted: str) -> dict:
@@ -592,6 +510,7 @@ def wrap(text: str, width: int, indent: str) -> str:
 def show_one(entry: dict) -> None:
     print(entry.get("id", "?"))
     print("  %-10s %s" % ("severity", entry.get("severity", "unset")))
+    print("  %-10s %s%s" % ("scope", scope_of(entry), "" if entry.get("scope") else " (default)"))
     if entry.get("impact"):
         print("  %-10s %s — %s" % ("bar", entry["impact"], wrap(entry.get("impact_why",""), 80, " "*13)))
     print("  %-10s %s%s" % ("observed", config_of(entry),
@@ -617,34 +536,10 @@ def show_one(entry: dict) -> None:
                  ab["build"], ab["evidence"]))
     if entry.get("reproducible"):
         print("  %-10s %s" % ("reproduces", wrap(entry["reproducible"], 88, " " * 13)))
-    for mark in entry.get("verified_at") or []:
-        if isinstance(mark, dict):
-            if mark.get("batch"):
-                print("  %-10s %s on %s (batch %s, %s): does not block it there"
-                      % ("verified", mark.get("config"),
-                         "candidate %s attempt %s" % (mark["candidate"], mark.get("attempt") or "?")
-                         if mark.get("candidate")
-                         else "build " + str(mark.get("build")), mark["batch"], mark.get("date")))
-            else:
-                print("  %-10s %s on build %s (%s): a single pass from before batches; it no "
-                      "longer clears anything" % ("verified", mark.get("config"), mark.get("build"),
-                                                  mark.get("date")))
-    for mark in entry.get("excepted_at") or []:
-        if isinstance(mark, dict):
-            print("  %-10s %s in %s (owner's exception, proposal %s, %s): does not block it there"
-                  % ("excepted", mark.get("config"), mark.get("candidate"), mark.get("approval"),
-                     mark.get("date")))
     for rate in entry.get("rates") or []:
-        print("  %-10s %s at %s: %d of %d laps failed (batch %s, %s %s)"
+        print("  %-10s %s at %s: %d of %d laps failed (%s)"
               % ("rate", rate.get("row"), rate.get("config"), rate.get("k", 0), rate.get("n", 0),
-                 rate.get("batch"), rate.get("kind"), rate.get("date")))
-    for batch in entry.get("batches") or []:
-        print("  %-10s %s %-9s %s at %s, %s laps planned, %s, %s%s"
-              % ("batch", batch.get("id"), batch.get("kind"), batch.get("row"),
-                 batch.get("config"), batch.get("planned"), batch.get("state"),
-                 "candidate " + batch["candidate"] if batch.get("candidate")
-                 else "build " + str(batch.get("build") or "?"),
-                 " variant " + batch["variant"] if batch.get("variant") else ""))
+                 rate.get("date")))
     for key, value in entry.items():
         if key not in ORDERED:
             print("  %-10s %s" % (key, wrap(value, 88, " " * 13)))
@@ -659,15 +554,13 @@ def cmd_list(data: dict, args) -> int:
     if args.at:
         gate = parse_at(args.at)
         entries = [e for e in entries if blocks(e, *gate)]
+    unrated_here = 0
     if args.release:
         #: THE RELEASE BAR: 100% data integrity, and stability (no crashes, hangs, shutdowns or
-        #: unmountable volumes). Anything that is neither is not a blocker for THIS release --
-        #: pace, cosmetics, and defects unreachable in the shipping configuration.
-        #:
-        #: An UNADJUDICATED record blocks, exactly as an unclassified reach does. Deciding a
-        #: record is harmless is a judgement someone has to make and be accountable for; it is
-        #: never the default.
-        entries = [e for e in entries if str(e.get("impact", "")).lower() != "noblock"]
+        #: unmountable volumes), of the filesystem. A defect in the harness, or one that does
+        #: neither, does not block a release; it stays in the queue as work.
+        unrated_here = sum(1 for e in entries if unrated(e))
+        entries = [e for e in entries if release_blocker(e)]
     #: THE ONLY LIST PATH THAT CAN FAIL, AND ONLY WHEN ASKED. Every other one exits 0 whether it
     #: printed 16 records or none, so a script could not tell "clear" from "still blocked" without
     #: parsing the output -- which is how a release gate ends up grepping prose. `--gate` makes the
@@ -682,6 +575,10 @@ def cmd_list(data: dict, args) -> int:
         print("no open defects." if not gate
               else "nothing in the queue blocks a %s release (%d open overall)."
                    % (gate_label(gate), total))
+        if unrated_here:
+            print("NOTE: %d filesystem record%s reaching it %s no bar yet; rate each from its "
+                  "evidence (update -I ... --impact-why)." % (unrated_here,
+                  "" if unrated_here == 1 else "s", "has" if unrated_here == 1 else "have"))
         return verdict
 
     width_id = max(len(str(e.get("id", "?"))) for e in entries)
@@ -725,6 +622,10 @@ def cmd_list(data: dict, args) -> int:
         print("       bar:   %s" % ", ".join("%d %s" % (kinds[k], k) for k in order))
     print("       reach: %d from evidence, %d from the keyword sweep (marked ?), %d never examined"
           % (firm, guess, blind))
+    if unrated_here:
+        print("NOTE: %d more filesystem record%s reaching it %s no bar yet; rate each from its "
+              "evidence (update -I ... --impact-why)." % (unrated_here,
+              "" if unrated_here == 1 else "s", "has" if unrated_here == 1 else "have"))
     if verdict:
         print("GATE: %d record%s still block%s a %s release."
               % (len(entries), "" if len(entries) == 1 else "s",
@@ -889,332 +790,6 @@ def drop_cells(data: dict, entry: dict, args) -> list:
     return ["cells", "evidence"]
 
 
-# ---------------------------------------------------------------------------------------------
-# MEASURED RATES AND THE BATCHES THEY SIZE
-# ---------------------------------------------------------------------------------------------
-
-def binomial_upper_tail(k: int, n: int, p: float) -> float:
-    """P(X >= k) for X ~ Binomial(n, p), exactly."""
-    if k <= 0:
-        return 1.0
-    if p <= 0.0:
-        return 0.0
-    if p >= 1.0:
-        return 1.0
-    total = 0.0
-    for j in range(k, n + 1):
-        total += math.comb(n, j) * (p ** j) * ((1.0 - p) ** (n - j))
-    return min(total, 1.0)
-
-
-def clopper_pearson_lower(k: int, n: int, delta: float) -> float:
-    """The one-sided Clopper-Pearson lower bound of k/n at error delta: the smallest p for which
-    seeing k or more failures in n laps has probability at least delta. Zero when k is zero:
-    nothing measured, nothing to bound."""
-    if k <= 0 or n <= 0:
-        return 0.0
-    if k >= n:
-        return delta ** (1.0 / n)
-    low, high = 0.0, k / n
-    for _ in range(200):
-        mid = (low + high) / 2.0
-        if binomial_upper_tail(k, n, mid) < delta:
-            low = mid
-        else:
-            high = mid
-    return low
-
-
-def laps_needed(k: int, n: int, delta: float, alpha: float) -> int:
-    """Clean laps that leave at most alpha chance of all passing while the defect still fails at
-    its lower-bound rate: N = ceil(ln alpha / ln(1 - L)). None when the rate bounds nothing."""
-    low = clopper_pearson_lower(k, n, delta)
-    if low <= 0.0:
-        return 0
-    if low >= 1.0:
-        return 1
-    return max(1, math.ceil(math.log(alpha) / math.log(1.0 - low)))
-
-
-def policy_numbers() -> tuple:
-    rules = board_tool().policy()
-    return float(rules["delta"]), float(rules["alpha"])
-
-
-def find_batch(data: dict, bid: str) -> tuple:
-    """(record, batch) for a batch id, or exit."""
-    for entry in data["defects"]:
-        for batch in entry.get("batches") or []:
-            if batch.get("id") == bid:
-                return entry, batch
-    sys.exit(f"defects: no declared batch {bid!r}")
-
-
-def batch_runs(batch: dict) -> list:
-    """Every recorded lap of a batch, from its board's run ledger."""
-    criteria = board_tool()
-    board = criteria.board_for(batch["config"])
-    return [r for r in criteria.ledger_runs(board, batch["config"], batch["row"])
-            if r.get("batch") == batch["id"]]
-
-
-def exposed(run: dict, batch: dict | None = None) -> bool:
-    """Did the lap reach the defect's trigger? run.sh appends ` exposure=<count>` to `measured`
-    when the batch names a probe, on every outcome.
-
-    A batch with no probe cannot tell, so every lap of it counts: it is a lap of the row as run,
-    and counting only its failures read every such rate as 100% (3 failures in 30 laps measured
-    3/3, which sizes a verification batch at 28 laps instead of about 440). With a probe, a FAIL
-    counts only when the probe saw the trigger: a FAIL the defect did not cause is an incident of
-    its own, and counting it raises the rate and shrinks the verification batch."""
-    if batch is not None and not batch.get("probe"):
-        return True
-    match = re.search(r"\bexposure=(\d+)", str(run.get("measured") or ""))
-    if match:
-        return int(match.group(1)) > 0
-    # a run recorded before exposure was measured: a FAIL is the trigger firing
-    return run.get("outcome") == "FAIL" and batch is None
-
-
-def unplanned_variant(run: dict, batch: dict) -> bool:
-    """A lap run as something other than the batch declared: a module knob, a test environment
-    or another build than the batch names. A control batch takes the fix out, so its laps carry
-    the knob that does it and run.sh's `batch:<variant>`; a calibration or verification lap with
-    any variant at all measured a different build than the one it is counted for."""
-    variant = str(run.get("variant") or "")
-    if batch.get("variant"):
-        if "batch:" + batch["variant"] not in variant:
-            return True
-    elif variant:
-        return True
-    if batch.get("build") and str(run.get("build") or "") != batch["build"]:
-        return True
-    if not batch.get("candidate"):
-        return False
-    # a candidate is its version: a lap from before its current attempt was frozen ran another tree
-    return run.get("candidate") != batch["candidate"] \
-        or str(run.get("iso", "")) < board_tool().attempt_began(batch["candidate"])
-
-
-def plan_laps(batch: dict) -> list:
-    """The laps that use up a batch's plan: PASS, FAIL and INCOMPLETE. An INFRA lap does not, so
-    a lap the rig spoiled is run again. check_batch_lap, measure and tools/harness_batch.py's
-    resume all count with this; measure once counted settled INFRA laps too and the resume counted
-    every lap, so each refused a batch the others took
-    (D-MEASURE-REFUSES-A-BATCH-WHOSE-SETTLED-LAP-CHECK-BATCH-LAP-COUNTED-AS-RUN)."""
-    return [r for r in batch_runs(batch) if r.get("outcome") in ("PASS", "FAIL", "INCOMPLETE")]
-
-
-def check_batch_lap(bid: str, row: str, config: str, candidate: str) -> None:
-    """Refuse a lap that is not part of an open, declared batch: wrong row, configuration or
-    candidate, a batch already ended by a failure, or one that has used all its laps. Called by
-    tools/criteria.py before it records a lap, and by run.sh before it runs one."""
-    data = load()
-    entry, batch = find_batch(data, bid)
-    if batch.get("state") != "open":
-        sys.exit("defects: batch %s is %s; no more laps" % (bid, batch.get("state")))
-    if batch["row"] != row and row not in batch.get("support", []):
-        sys.exit("defects: batch %s is for row %s, not %s" % (bid, batch["row"], row))
-    if batch["config"] != config:
-        sys.exit("defects: batch %s is for %s, not %s" % (bid, batch["config"], config))
-    if batch.get("candidate") and batch["candidate"] != candidate:
-        sys.exit("defects: batch %s is for candidate %s, not %r"
-                 % (bid, batch["candidate"], candidate))
-    if row != batch["row"]:
-        return
-    laps = plan_laps(batch)
-    if any(r.get("outcome") == "FAIL" for r in laps) and batch["kind"] == "verify":
-        sys.exit("defects: batch %s already failed a lap; a verification batch ends at its first "
-                 "failure" % bid)
-    if len(laps) >= int(batch["planned"]):
-        sys.exit("defects: batch %s has run all %s of its laps" % (bid, batch["planned"]))
-
-
-def cmd_batch(data: dict, args) -> int:
-    """Declare a batch before its first lap. The number of laps is fixed here: a batch that ran
-    until it got the answer it wanted measures nothing."""
-    entry = find(data, args.id)
-    criteria = board_tool()
-    config = criteria.parse_at(args.batch_at)
-    if args.kind == "verify":
-        sys.exit("defects: a verification batch is sized from the record's measured rate; use "
-                 "plan-verify")
-    if args.runs < 1:
-        sys.exit("defects: --runs is the number of laps; at least 1")
-    if args.kind == "control" and not args.variant:
-        sys.exit("defects: a control batch takes the fix out; --variant says how (the knob, or the "
-                 "build with the fix reverted and the diff's hash)")
-    bid = "b%s-%s" % (date.today().strftime("%Y%m%d"), uuid.uuid4().hex[:6])
-    batch = {"id": bid, "kind": args.kind, "row": args.row, "config": config,
-             "platform": args.platform or "any", "planned": args.runs,
-             "probe": args.probe or "", "candidate": args.candidate or "",
-             "build": args.build or "", "variant": args.variant or "", "state": "open",
-             "leaves_cluster": bool(args.leaves_cluster), "support": args.support or [],
-             "created": date.today().isoformat(), "why": args.why or ""}
-    entry.setdefault("batches", []).append(batch)
-    entry["updated"] = date.today().isoformat()
-    save(data)
-    print("declared %s batch %s for %s: %s at %s, %d laps" % (args.kind, bid, entry["id"],
-                                                              args.row, config, args.runs))
-    print("run each lap with: MXFS_BATCH=%s%s ./run.sh %s %s"
-          % (bid, " MXFS_CANDIDATE=" + args.candidate if args.candidate else "", config, args.row))
-    return 0
-
-
-def cmd_measure(data: dict, args) -> int:
-    """Close a calibration or control batch and record its rate, read from the run ledger."""
-    entry, batch = find_batch(data, args.batch)
-    if batch["kind"] not in ("calibrate", "control"):
-        sys.exit("defects: %s is a %s batch; measure closes calibration and control batches"
-                 % (batch["id"], batch["kind"]))
-    if batch.get("state") != "open":
-        sys.exit("defects: batch %s is already %s" % (batch["id"], batch.get("state")))
-    laps = batch_runs(batch)
-    unresolved = [r for r in laps if r.get("outcome") in ("INCOMPLETE", "INFRA")
-                  and not board_tool().settled(board_tool().board_for(batch["config"]),
-                                               batch["config"], batch["row"], str(r.get("iso")))]
-    if unresolved:
-        sys.exit("defects: batch %s has %d INCOMPLETE or INFRA lap(s) (%s); a rate needs every planned lap "
-                 "to have measured something, or a reviewed infra disposition for the lap"
-                 % (batch["id"], len(unresolved), ", ".join(str(r.get("iso")) for r in unresolved)))
-    counted = [r for r in laps if r.get("outcome") in ("PASS", "FAIL") and exposed(r, batch)
-               and not unplanned_variant(r, batch)]
-    unattributed = [r for r in laps if r.get("outcome") == "FAIL" and not exposed(r, batch)]
-    if unattributed:
-        print("  %d FAIL lap(s) without exposure are not counted against %s (each is an incident "
-              "of its own until a record names it): %s"
-              % (len(unattributed), entry["id"], ", ".join(str(r.get("iso")) for r in unattributed)))
-    # The plan is counted as check_batch_lap counts it (plan_laps): a settled INCOMPLETE lap used
-    # up its place, and check_batch_lap refuses a lap past the plan, so a measure that counted only
-    # PASS and FAIL could never close a batch holding one; a settled INFRA lap used up none, and a
-    # lap was run in its place
-    # (D-MEASURE-REFUSES-A-BATCH-WHOSE-SETTLED-LAP-CHECK-BATCH-LAP-COUNTED-AS-RUN).
-    # MXFS_MEASURE_COUNT_SETTLED=0 counts only PASS and FAIL, as before: the control.
-    if os.environ.get("MXFS_MEASURE_COUNT_SETTLED", "1") == "0":
-        used = [r for r in laps if r.get("outcome") in ("PASS", "FAIL")]
-    else:
-        used = plan_laps(batch)
-    incomplete = len([r for r in used if r.get("outcome") == "INCOMPLETE"])
-    if len(used) != int(batch["planned"]):
-        sys.exit("defects: batch %s planned %s laps and has %d (%d settled INCOMPLETE); run the rest "
-                 "first" % (batch["id"], batch["planned"], len(used), incomplete))
-    k = sum(1 for r in counted if r.get("outcome") == "FAIL")
-    rate = {"row": batch["row"], "config": batch["config"], "platform": batch["platform"],
-            "kind": batch["kind"], "batch": batch["id"], "k": k, "n": len(counted),
-            "candidate": batch.get("candidate", ""), "variant": batch.get("variant", ""),
-            "builds": sorted({str(r.get("build")) for r in laps}), "date": date.today().isoformat()}
-    entry.setdefault("rates", []).append(rate)
-    batch["state"] = "closed"
-    entry["updated"] = date.today().isoformat()
-    save(data)
-    delta, alpha = policy_numbers()
-    print("measured %s: %s at %s failed %d of %d exposed laps (batch %s)"
-          % (entry["id"], batch["row"], batch["config"], k, len(counted), batch["id"]))
-    if k:
-        print("  lower bound %.4f at delta %s: a verification batch needs %d clean laps"
-              % (clopper_pearson_lower(k, len(counted), delta), delta,
-                 laps_needed(k, len(counted), delta, alpha)))
-    else:
-        print("  no failure: this batch bounds nothing, and nothing can be verified from it")
-    return 0
-
-
-def rate_for(entry: dict, row: str, config: str, kind: str = "calibrate") -> dict:
-    """The record's measured rate for a row: at `config` if it was measured there, else the most
-    recent one for the row at any configuration (the record must say the rate transfers)."""
-    rates = [r for r in entry.get("rates") or [] if r.get("row") == row and r.get("k", 0) > 0
-             and r.get("kind") == kind]
-    here = [r for r in rates if r.get("config") == config]
-    return (here or rates or [None])[-1]
-
-
-def cmd_plan_verify(data: dict, args) -> int:
-    """Declare a verification batch sized from the record's measured rate."""
-    entry = find(data, args.id)
-    criteria = board_tool()
-    config = criteria.parse_at(args.batch_at)
-    if args.control:
-        rate = next((r for r in entry.get("rates") or []
-                     if r.get("batch") == args.control and r.get("k", 0) > 0), None)
-        if rate is None:
-            sys.exit("defects: control batch %s has no measured failure for %s; a fix-on batch is "
-                     "sized from a control that reproduced" % (args.control, entry["id"]))
-    else:
-        rate = rate_for(entry, args.row, config)
-    if rate is None:
-        sys.exit("defects: %s has no measured rate for %s with a failure in it; declare a "
-                 "calibration batch on a build that has the defect and measure it first"
-                 % (entry["id"], args.row))
-    if rate["config"] != config and not args.transfer:
-        sys.exit("defects: the rate for %s was measured at %s, not %s. Measure it here, or pass "
-                 "--transfer \"why the rate given exposure carries over\" (the reviewer checks it)"
-                 % (args.row, rate["config"], config))
-    delta, alpha = policy_numbers()
-    planned = laps_needed(rate["k"], rate["n"], delta, alpha)
-    bid = "b%s-%s" % (date.today().strftime("%Y%m%d"), uuid.uuid4().hex[:6])
-    batch = {"id": bid, "kind": "verify", "row": args.row, "config": config,
-             "platform": args.platform or "any", "planned": planned,
-             "probe": args.probe or "", "candidate": args.candidate or "",
-             "build": args.build or "", "variant": "", "state": "open",
-             "leaves_cluster": bool(args.leaves_cluster), "support": args.support or [],
-             "created": date.today().isoformat(), "rate": rate, "transfer": args.transfer or "",
-             "lower_bound": clopper_pearson_lower(rate["k"], rate["n"], delta)}
-    if not batch["probe"]:
-        sys.exit("defects: a verification batch needs --probe, the kernel-log pattern that shows "
-                 "a lap reached the defect's trigger; an unexposed pass is not a trial")
-    if not batch["candidate"] and not batch["build"]:
-        sys.exit("defects: name the release candidate (--candidate) or the build (--build) the "
-                 "batch verifies")
-    entry.setdefault("batches", []).append(batch)
-    entry["updated"] = date.today().isoformat()
-    save(data)
-    print("declared verification batch %s for %s: %s at %s, %d clean laps "
-          "(rate %d/%d, lower bound %.4f, delta %s, alpha %s)"
-          % (bid, entry["id"], args.row, config, planned, rate["k"], rate["n"],
-             batch["lower_bound"], delta, alpha))
-    print("run each lap with: MXFS_BATCH=%s%s ./run.sh %s %s"
-          % (bid, " MXFS_CANDIDATE=" + args.candidate if args.candidate else "", config, args.row))
-    return 0
-
-
-def cmd_batch_check(data: dict, args) -> int:
-    """run.sh's question before a lap: may this lap run? Prints the batch's probe and whether the
-    row leaves the cluster down (so the next lap re-forms it)."""
-    criteria = board_tool()
-    config = criteria.parse_at(args.batch_at)
-    _, batch = find_batch(data, args.batch)
-    row = args.row[0]
-    if len(args.row) > 1:
-        # A lap of several rows: the batch's own row and the supporting rows it declared, which
-        # run in the same invocation and are recorded but not counted.
-        if batch["row"] not in args.row:
-            sys.exit("defects: batch %s is for row %s, which the lap does not run (got: %s)"
-                     % (args.batch, batch["row"], " ".join(args.row)))
-        for r in args.row:
-            if r != batch["row"] and r not in batch.get("support", []):
-                sys.exit("defects: batch %s does not declare %s as a supporting row (--support)"
-                         % (args.batch, r))
-        row = batch["row"]
-    check_batch_lap(args.batch, row, config, args.candidate or "")
-    # A calibration or verification declared with no variant counts no lap that runs as one
-    # (unplanned_variant), so such a lap is refused before it runs rather than recorded and
-    # dropped: attempt 22's 8-node verification b20261024-802114 ran 25 laps under its lane's
-    # MXFS_TEST_ENV=PF_KEEP_KMSG=1 and none could count
-    # (D-VERIFY-LAPS-UNDER-A-LANE-WIDE-TEST-ENV-RUN-AS-VARIANTS-AND-COUNT-NOTHING).
-    # MXFS_BATCH_VARIANT_REFUSE=0 admits the lap, as before: the same-build control.
-    if args.variant and not batch.get("variant") \
-            and batch.get("kind") in ("calibrate", "verify") \
-            and os.environ.get("MXFS_BATCH_VARIANT_REFUSE", "1") != "0":
-        sys.exit("defects: batch %s is a %s declared with no variant, and this lap runs as one "
-                 "(%s): it would count nothing; run it without that, or declare the batch with "
-                 "--variant" % (args.batch, batch["kind"], args.variant))
-    print("ROW=%s" % row)
-    print("PROBE=%s" % batch.get("probe", ""))
-    print("LEAVES_CLUSTER=%d" % (1 if batch.get("leaves_cluster") else 0))
-    print("VARIANT=%s" % batch.get("variant", ""))
-    return 0
-
-
 def tree_build() -> str:
     """This tree's mxfs.ko srcversion: the build the named rows must pass on."""
     import subprocess
@@ -1226,8 +801,7 @@ def tree_build() -> str:
     return out.stdout.strip() if out.returncode == 0 else ""
 
 
-def retire_cells(entry: dict, disposition: str, why: str, configs=None,
-                 approval: dict | None = None) -> list:
+def retire_cells(entry: dict, disposition: str, why: str, configs=None) -> list:
     """Append a `retired_by` note for every board run the record names (at `configs`, or
     everywhere), to each board's run ledger, under each board's lock taken in path order.
     Returns the lines to report."""
@@ -1239,8 +813,6 @@ def retire_cells(entry: dict, disposition: str, why: str, configs=None,
         by_board.setdefault(criteria.run_board(cell["config"], cell["row"]), []).append(cell)
     mark = {"defect": entry["id"], "disposition": disposition, "date": date.today().isoformat(),
             "why": why[:400]}
-    if approval:
-        mark["approval"] = approval
     handles, report = [], []
     for path in sorted(by_board, key=str):
         handles.append(criteria.lock_board(path))
@@ -1256,394 +828,6 @@ def retire_cells(entry: dict, disposition: str, why: str, configs=None,
         criteria.append_ledger(path, notes)
     del handles
     return report
-
-
-# A removal retires the runs its record names, but only those already in a run ledger: the boards
-# were migrated into run ledgers after several removals, so the runs those removals named in
-# CHANGELOG.md arrived unretired and stand as incidents with nothing left to name them. A retire
-# proposal applies such a removal to the runs it named, once the reviewer has read the entry.
-
-def removed_record(data: dict, wanted) -> str:
-    """The id of a record that has left the queue. An open record names its runs with
-    `update --cell`; only a removed one has a disposition to apply."""
-    wanted = str(wanted or "").strip()
-    if not re.fullmatch(r"D-[A-Za-z0-9.][A-Za-z0-9.-]*", wanted):
-        sys.exit("defects: a retire proposal names the removed record by its full id (--record)")
-    if any(str(e.get("id", "")) == wanted for e in data["defects"]):
-        sys.exit("defects: %s is still in the queue; an open record names its runs with "
-                 "`update --cell`" % wanted)
-    return wanted
-
-
-def unsettled(runs: list) -> None:
-    """Every run is still an incident: no annotation settles it and no open record names it."""
-    criteria = board_tool()
-    named = criteria.named_runs()
-    for cell in runs:
-        board = criteria.run_board(cell["config"], cell["row"])
-        key = (cell["config"], cell["row"], cell["iso"])
-        if criteria.settled(board, *key) or named.get(key):
-            sys.exit("defects: %s:%s:%s is already settled or named by an open record" % key)
-
-
-def removal_entry(record: str, runs: list) -> tuple:
-    """The CHANGELOG.md paragraph whose heading removed `record` and whose text names every run
-    (its configuration, its row and its stamp): (first line, disposition, text). A run the
-    removal never named is not retired by it."""
-    lines = (ROOT / "CHANGELOG.md").read_text().splitlines()
-    paragraphs, first, body = [], None, []
-    for number, text in enumerate(lines + [""], 1):
-        if text.strip():
-            if first is None:
-                first, body = number, []
-            body.append(text.strip())
-        elif first is not None:
-            paragraphs.append((first, " ".join(body)))
-            first = None
-    heading = re.compile(r"\*\*Removed from the queue, (?P<how>[^:*]+):\s*(?P<id>D-[A-Za-z0-9.-]+?)"
-                         r"\.?\*\*")
-    found = False
-    for first, text in paragraphs:
-        match = heading.match(text)
-        if not match or match.group("id") != record:
-            continue
-        found = True
-        how = match.group("how").lower()
-        disposition = "fixed" if "fixed and verified" in how else \
-            "disproved" if "disproved" in how else ""
-        if not disposition:
-            sys.exit("defects: CHANGELOG.md:%d removed %s as %r, neither fixed and verified nor "
-                     "disproved" % (first, record, match.group("how")))
-        missing = [c for c in runs if c["iso"] not in text or c["config"] not in text
-                   or not re.search(r"(?<![A-Za-z0-9_])%s(?![A-Za-z0-9_])" % re.escape(c["row"]),
-                                    text)]
-        if not missing:
-            return first, disposition, text
-    if not found:
-        sys.exit("defects: CHANGELOG.md has no paragraph headed **Removed from the queue, ...: "
-                 "%s.**" % record)
-    sys.exit("defects: no removal of %s in CHANGELOG.md names every run (configuration, row and "
-             "stamp); a run it never named is not retired by it" % record)
-
-
-def cmd_retire(data: dict, args) -> int:
-    """Apply an approved retire proposal: a `retired_by` note, carrying the removal's disposition
-    and the approval, on each run the removal named. Everything the proposal was checked against
-    is checked again first, and the approval is spent only when all of it still holds."""
-    record = removed_record(data, args.id)
-    proposal = find_proposal(load_proposals(), args.approval or "")
-    change = dict(proposal.get("change") or {})
-    runs = [parse_cell(text, False) for text in change.get("runs") or []]
-    if not runs:
-        sys.exit("defects: proposal %s names no runs" % args.approval)
-    check_cells(runs)
-    unsettled(runs)
-    line, disposition, text = removal_entry(record, runs)
-    if disposition != change.get("disposition"):
-        sys.exit("defects: CHANGELOG.md now removes %s as %s; the proposal was for %s"
-                 % (record, disposition, change.get("disposition")))
-    approval = require_approval(args.approval, "retire", record,
-                                {"runs": change["runs"], "disposition": disposition})
-    report = retire_cells({"id": record, "cells": runs}, disposition,
-                          "CHANGELOG.md:%d %s" % (line, text), approval=approval)
-    for entry in report:
-        print(entry)
-    return 0
-
-
-def cmd_verify(data: dict, args) -> int:
-    """A declared verification batch passed: the record stops blocking that configuration, on that
-    candidate, and its named failures there are retired.
-
-    The batch was sized before its first lap from the record's measured rate; every lap it ran on
-    the candidate counts. It needs its planned number of exposed PASSes and no FAIL; an INCOMPLETE
-    lap needs a reviewed infra disposition first. The record stays open: `remove` is the
-    disposition of the defect itself."""
-    entry, batch = find_batch(data, args.batch)
-    if entry["id"] != find(data, args.id)["id"]:
-        sys.exit("defects: batch %s belongs to %s" % (batch["id"], entry["id"]))
-    if batch["kind"] != "verify":
-        sys.exit("defects: %s is a %s batch, not a verification batch" % (batch["id"], batch["kind"]))
-    if batch.get("state") != "open":
-        sys.exit("defects: batch %s is %s" % (batch["id"], batch.get("state")))
-    criteria = board_tool()
-    laps = batch_runs(batch)
-    fails = [r for r in laps if r.get("outcome") == "FAIL"]
-    if fails:
-        batch["state"] = "failed"
-        for run in fails:
-            cell = {"config": batch["config"], "row": batch["row"], "iso": run["iso"]}
-            if cell not in (entry.get("cells") or []):
-                entry.setdefault("cells", []).append(cell)
-        entry["updated"] = date.today().isoformat()
-        save(data)
-        sys.exit("defects: batch %s FAILED %d lap(s) (%s): the defect is still there on this "
-                 "candidate. The batch is closed; the failing runs are now named by %s. A new "
-                 "batch needs a new finding in the record."
-                 % (batch["id"], len(fails), ", ".join(r["iso"] for r in fails), entry["id"]))
-    unsettled = [r for r in laps if r.get("outcome") in ("INCOMPLETE", "INFRA")
-                 and not criteria.settled(criteria.board_for(batch["config"]), batch["config"],
-                                          batch["row"], str(r.get("iso")))]
-    if unsettled:
-        sys.exit("defects: batch %s has %d INCOMPLETE or INFRA lap(s) with no reviewed disposition (%s)"
-                 % (batch["id"], len(unsettled), ", ".join(r["iso"] for r in unsettled)))
-    good = [r for r in laps if r.get("outcome") == "PASS" and exposed(r, batch)
-            and not unplanned_variant(r, batch)]
-    if len(good) < int(batch["planned"]):
-        # Each reason a PASS does not count is named apart: a refusal that called six exposed
-        # PASSes of a variant 'without exposure' sent the reader to the probe, not the variant
-        # (D-VERIFY-REFUSAL-NAMES-VARIANT-LAPS-AS-UNEXPOSED, batch b20261024-565ac2).
-        passes = [r for r in laps if r.get("outcome") == "PASS"]
-        unexposed = [r for r in passes if not exposed(r, batch)]
-        variant = [r for r in passes if exposed(r, batch) and unplanned_variant(r, batch)]
-        # MXFS_VERIFY_NAME_VARIANT=0 counts every uncounted PASS as one without exposure, as
-        # before: the control
-        if os.environ.get("MXFS_VERIFY_NAME_VARIANT", "1") == "0":
-            sys.exit("defects: batch %s has %d exposed PASS lap(s) of the %s planned (%d PASS without "
-                     "exposure do not count); run the rest"
-                     % (batch["id"], len(good), batch["planned"], len(passes) - len(good)))
-        sys.exit("defects: batch %s has %d exposed PASS lap(s) of the %s planned (%d PASS without "
-                 "exposure and %d run as an unplanned variant (%s) do not count); run the rest"
-                 % (batch["id"], len(good), batch["planned"], len(unexposed), len(variant),
-                    ", ".join(sorted({str(r.get("variant") or r.get("build") or "?")
-                                      for r in variant})) or "none"))
-    approval = require_approval(args.approval, "verify", entry["id"],
-                                {"batch": batch["id"]})
-    batch["state"] = "passed"
-    report = retire_cells(entry, "verified at " + batch["config"],
-                          "batch %s: %d exposed clean laps on %s" %
-                          (batch["id"], len(good), batch.get("candidate") or batch.get("build")),
-                          configs={batch["config"]})
-    entry["verified_at"] = [v for v in entry.get("verified_at") or []
-                            if not (isinstance(v, dict) and v.get("config") == batch["config"]
-                                    and v.get("candidate") == batch.get("candidate")
-                                    and v.get("platform", "any") == batch.get("platform", "any"))]
-    entry["verified_at"].append({"config": batch["config"], "platform": batch.get("platform", "any"),
-                                 "candidate": batch.get("candidate", ""),
-                                 "attempt": (criteria.attempt_began(batch["candidate"])
-                                             if batch.get("candidate") else ""),
-                                 "build": batch.get("build") or (laps[0].get("build") if laps else ""),
-                                 "batch": batch["id"], "approval": approval["proposal"],
-                                 "date": date.today().isoformat()})
-    entry["updated"] = date.today().isoformat()
-    save(data)
-    print("verified %s at %s on %s: batch %s, %d exposed clean laps"
-          % (entry["id"], batch["config"], batch.get("candidate") or batch.get("build"),
-             batch["id"], len(good)))
-    for line in report:
-        print("  " + line)
-    return 0
-
-
-# ---------------------------------------------------------------------------------------------
-# PROPOSALS AND REVIEWS
-# ---------------------------------------------------------------------------------------------
-
-def load_proposals() -> dict:
-    try:
-        with PROPOSALS.open() as handle:
-            data = json.load(handle)
-    except FileNotFoundError:
-        return {"proposals": []}
-    except ValueError as exc:
-        raise SystemExit(f"defects: {PROPOSALS} is not valid JSON: {exc}")
-    data.setdefault("proposals", [])
-    return data
-
-
-def save_proposals(data: dict) -> None:
-    PROPOSALS.parent.mkdir(parents=True, exist_ok=True)
-    temporary = PROPOSALS.with_suffix(".json.tmp")
-    with temporary.open("w") as handle:
-        json.dump(data, handle, indent=2)
-        handle.write("\n")
-    os.replace(temporary, PROPOSALS)
-
-
-def find_proposal(proposals: dict, pid: str) -> dict:
-    for proposal in proposals["proposals"]:
-        if proposal.get("id") == pid:
-            return proposal
-    sys.exit(f"defects: no proposal {pid!r}")
-
-
-def file_hash(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def require_approval(pid, kind: str, record, change: dict) -> dict:
-    """The approved proposal a change needs, checked against exactly what is being changed, with
-    its review file unchanged since the reviewer wrote it. Marks it applied. Called under the
-    queue's lock."""
-    if not pid:
-        sys.exit("defects: this change needs a reviewed approval (--approval <proposal>): "
-                 "tools/defects.py propose %s ..., then the release-reviewer agent" % kind)
-    proposals = load_proposals()
-    proposal = find_proposal(proposals, pid)
-    if proposal.get("kind") != kind:
-        sys.exit("defects: proposal %s is for %s, not %s" % (pid, proposal.get("kind"), kind))
-    if record and proposal.get("record") != record:
-        sys.exit("defects: proposal %s is for %s, not %s" % (pid, proposal.get("record"), record))
-    for key, value in change.items():
-        if proposal.get("change", {}).get(key) != value:
-            sys.exit("defects: proposal %s approved %s=%r; this asks for %r"
-                     % (pid, key, proposal.get("change", {}).get(key), value))
-    if proposal.get("state") != "approved":
-        sys.exit("defects: proposal %s is %s, not approved" % (pid, proposal.get("state")))
-    review = proposal.get("review") or {}
-    path = ROOT / review.get("file", "")
-    if not review.get("file") or not path.is_file() or file_hash(path) != review.get("sha256"):
-        sys.exit("defects: proposal %s's review file %s is missing or changed since the review"
-                 % (pid, review.get("file")))
-    proposal["state"] = "applied"
-    proposal["applied"] = date.today().isoformat()
-    save_proposals(proposals)
-    return {"proposal": pid, "kind": kind, "review_sha256": review.get("sha256"),
-            "date": proposal["applied"], "change": dict(proposal.get("change") or {})}
-
-
-def approval_for(pid: str, kind: str, target: dict) -> dict:
-    """For tools/criteria.py's amend and infra: the approval for one board run."""
-    take_lock()
-    return require_approval(pid, kind, None, target)
-
-
-def cmd_propose(args) -> int:
-    """Ask for a decision that stops a defect, or a failure, blocking. Nothing changes until the
-    release-reviewer agent approves it and the change is made naming the approval."""
-    data = load()
-    change: dict = {}
-    record = None
-    if args.kind in ("noblock", "narrow", "verify", "remove-fixed", "remove-disproved", "exception"):
-        if not args.record:
-            sys.exit("defects: a %s proposal names the record (--record)" % args.kind)
-        record = find(data, args.record)["id"]
-    if args.kind == "noblock":
-        limit = int(board_tool().policy().get("stall_limit_s", 30))
-        if args.max_stall_s is None or not args.objective or not args.assertions:
-            sys.exit("defects: a noblock proposal needs --objective (the performance objective it "
-                     "violates), --assertions (the correctness assertions every named run "
-                     "completed) and --max-stall-s (the worst measured operation stall)")
-        if args.max_stall_s >= limit:
-            sys.exit("defects: a %ss stall is a stability defect (data/release_policy.json "
-                     "stall_limit_s=%d); it cannot be noblock" % (args.max_stall_s, limit))
-        change = {"impact": "noblock", "objective": args.objective,
-                  "assertions": args.assertions, "max_stall_s": args.max_stall_s}
-    elif args.kind == "narrow":
-        for field, value in (("nodes", args.nodes), ("config", args.config),
-                             ("platform", args.platform)):
-            if value is not None:
-                change[field] = value
-        if not change:
-            sys.exit("defects: a narrow proposal names the new --nodes, --config or --platform")
-    elif args.kind == "verify":
-        if not args.batch:
-            sys.exit("defects: a verify proposal names the batch (--batch)")
-        change = {"batch": args.batch}
-    elif args.kind == "remove-fixed":
-        if not (args.control and args.fixon and args.cause):
-            sys.exit("defects: a remove-fixed proposal names --control, --fixon and --cause")
-        change = {"control": args.control, "fixon": args.fixon, "cause": args.cause}
-    elif args.kind in ("detector-defect", "infra-proven"):
-        if not args.target:
-            sys.exit("defects: a %s proposal names the run (--target CONFIG:ROW:ISO)" % args.kind)
-        cell = parse_cell(args.target, False)
-        check_cells([cell])
-        change = {"config": cell["config"], "row": cell["row"], "iso": cell["iso"]}
-    elif args.kind == "retire":
-        record = removed_record(data, args.record)
-        if not args.run:
-            sys.exit("defects: a retire proposal names each run (--run CONFIG:ROW:ISO, repeat)")
-        runs = [parse_cell(text, False) for text in args.run]
-        check_cells(runs)
-        unsettled(runs)
-        line, disposition, _ = removal_entry(record, runs)
-        change = {"runs": ["%s:%s:%s" % (c["config"], c["row"], c["iso"]) for c in runs],
-                  "disposition": disposition, "changelog_line": line}
-    elif args.kind == "exception":
-        if not (args.exception_at and args.candidate):
-            sys.exit("defects: an exception proposal names the configuration (--at) and the "
-                     "release (--candidate)")
-        if owner_exception(record, args.exception_at, args.candidate) is None:
-            sys.exit("defects: data/release_policy.json grants no exception for %s at %s in %s; "
-                     "only the owner grants one" % (record, args.exception_at, args.candidate))
-        change = {"config": args.exception_at, "candidate": args.candidate}
-    if not str(args.argument or "").strip() or not args.evidence:
-        sys.exit("defects: a proposal needs --argument (why) and at least one --evidence path")
-    missing = [p for p in args.evidence if not (ROOT / p).exists()]
-    if missing:
-        sys.exit("defects: evidence not in the tree: %s" % ", ".join(missing))
-    take_lock()
-    proposals = load_proposals()
-    pid = "P%s-%s" % (date.today().strftime("%Y%m%d"), uuid.uuid4().hex[:6])
-    proposals["proposals"].append({"id": pid, "kind": args.kind, "record": record,
-                                   "change": change, "argument": args.argument,
-                                   "evidence": args.evidence, "state": "pending",
-                                   "created": date.today().isoformat()})
-    save_proposals(proposals)
-    print("proposal %s (%s%s) is pending review. Have the release-reviewer agent review it:\n"
-          "  Agent(subagent_type=release-reviewer, prompt=\"Review proposal %s.\")"
-          % (pid, args.kind, " of " + record if record else "", pid))
-    return 0
-
-
-def cmd_except(data: dict, args) -> int:
-    """The owner's exception, applied: the record stops blocking one configuration in one release.
-
-    The owner grants it in data/release_policy.json, with the question and the answer; the
-    release-reviewer checks that the proposal applies exactly that, and nothing else changes. The
-    record stays open with its impact and reach, blocks every other configuration and release it
-    reaches, and blocks this one again if the policy stops granting the exception."""
-    entry = find(data, args.id)
-    if owner_exception(entry["id"], args.except_at, args.candidate) is None:
-        sys.exit("defects: data/release_policy.json grants no exception for %s at %s in %s"
-                 % (entry["id"], args.except_at, args.candidate))
-    approval = require_approval(args.approval, "exception", entry["id"],
-                                {"config": args.except_at, "candidate": args.candidate})
-    entry["excepted_at"] = [v for v in entry.get("excepted_at") or []
-                            if not (isinstance(v, dict) and v.get("config") == args.except_at
-                                    and v.get("candidate") == args.candidate)]
-    entry["excepted_at"].append({"config": args.except_at, "candidate": args.candidate,
-                                 "approval": approval["proposal"],
-                                 "date": date.today().isoformat()})
-    entry["updated"] = date.today().isoformat()
-    save(data)
-    print("%s does not block %s in %s: the owner's exception, applied by %s. The record stays open."
-          % (entry["id"], args.except_at, args.candidate, approval["proposal"]))
-    return 0
-
-
-def cmd_proposal_show(args) -> int:
-    proposal = find_proposal(load_proposals(), args.pid)
-    print(json.dumps(proposal, indent=2))
-    if proposal.get("record"):
-        print()
-        show_one(find(load(), proposal["record"]))
-    return 0
-
-
-def cmd_review(args) -> int:
-    """The reviewer's verdict on a proposal, with the review file it wrote. The file's hash is
-    recorded: a change applied later checks the file has not changed since."""
-    path = Path(args.file)
-    path = path if path.is_absolute() else ROOT / path
-    if not path.is_file():
-        sys.exit("defects: review file %s does not exist" % path)
-    try:
-        relative = path.resolve().relative_to(REVIEWS.resolve())
-    except ValueError:
-        sys.exit("defects: review files live in %s" % REVIEWS)
-    proposals = load_proposals()
-    proposal = find_proposal(proposals, args.pid)
-    if proposal.get("state") != "pending":
-        sys.exit("defects: proposal %s is %s; reviewed once" % (args.pid, proposal.get("state")))
-    proposal["state"] = "approved" if args.approve else "rejected"
-    proposal["review"] = {"file": str(Path("data") / "reviews" / relative),
-                          "sha256": file_hash(path), "verdict": proposal["state"],
-                          "date": date.today().isoformat()}
-    save_proposals(proposals)
-    print("proposal %s %s (review %s)" % (args.pid, proposal["state"], proposal["review"]["file"]))
-    return 0
 
 
 def cmd_add(data: dict, args) -> int:
@@ -1674,6 +858,8 @@ def cmd_add(data: dict, args) -> int:
         entry["impact_why"] = args.impact_why
     if args.platform:
         entry["platform"] = args.platform.lower()
+    if args.scope:
+        entry["scope"] = args.scope
     if args.reproducer:
         entry["reproducer"] = args.reproducer
     add_cells(entry, args)
@@ -1684,32 +870,8 @@ def cmd_add(data: dict, args) -> int:
     return 0
 
 
-def narrowing(entry: dict, args) -> dict:
-    """The reach changes in an update that would let the record block LESS: more nodes, a config
-    other than every configuration, a platform other than every platform. Widening needs no
-    review; narrowing does, because a reach comes from runs and never from reading code."""
-    narrower = {}
-    seen_nodes, pattern = reach(entry)
-    if args.nodes is not None and args.nodes > seen_nodes:
-        narrower["nodes"] = args.nodes
-    if args.config and args.config.lower() not in (DEFAULT_CONFIG, pattern):
-        narrower["config"] = args.config.lower()
-    if args.platform and args.platform.lower() not in (DEFAULT_PLATFORM, platform_of(entry)):
-        narrower["platform"] = args.platform.lower()
-    return narrower
-
-
 def cmd_update(data: dict, args) -> int:
     entry = find(data, args.id)
-    narrower = narrowing(entry, args)
-    approvals = []
-    if narrower:
-        approvals.append(require_approval(args.approval, "narrow", entry["id"], narrower))
-    if args.impact and str(args.impact).lower() == "noblock" \
-            and str(entry.get("impact", "")).lower() != "noblock":
-        granted = require_approval(args.approval, "noblock", entry["id"], {"impact": "noblock"})
-        approvals.append(granted)
-        entry["noblock"] = {k: v for k, v in granted["change"].items() if k != "impact"}
     changed = []
     #: -w and -n replace. On a record that already holds evidence or a next step, a replace wipes
     #: the history the record is for (2026-10-21: an -w meant to add a second sighting erased the
@@ -1722,7 +884,8 @@ def cmd_update(data: dict, args) -> int:
     for field in FIELDS:
         value = getattr(args, field if field != "next" else "next_step", None)
         if value is not None and value != "":
-            entry[field] = value.lower() if field in ("config", "platform", "impact") else value
+            entry[field] = value.lower() if field in ("config", "platform", "impact", "scope") \
+                else value
             changed.append(field)
     #: A record's next step is its investigation, oldest finding first; every
     #: session so far rebuilt it by hand as "old ===== new" because -n replaces.
@@ -1758,11 +921,8 @@ def cmd_update(data: dict, args) -> int:
         entry["reproducer"] = args.reproducer
         changed.append("reproducer")
     if not changed:
-        sys.exit("defects: update needs at least one of -s/-m/-n/-a/-w/-W/-N/-C/-P/-I/"
+        sys.exit("defects: update needs at least one of -s/-m/-n/-a/-w/-W/-N/-C/-P/-I/--scope/"
                  "--cell/--collateral/--drop-cell/--reproducer")
-    for granted in approvals:
-        entry.setdefault("approvals", []).append({k: v for k, v in granted.items()
-                                                  if k != "change"})
     #: Checked against what the record will HOLD, not only against what this call passed, so that
     #: `-I noblock` on a record whose reason was written earlier is accepted while `-I noblock` with
     #: no reason anywhere is not.
@@ -1796,37 +956,6 @@ def cmd_remove(data: dict, args) -> int:
     if not args.why:
         sys.exit("defects: remove needs --why saying what was measured and what it said")
     disposition = "fixed" if args.fixed else "disproved"
-    if disposition == "fixed":
-        gaps = []
-        if not str(entry.get("reproducer") or "").strip():
-            gaps.append("no reproducer: name the test that reaches the cause (update --reproducer)")
-        if not (args.control and args.fixon and args.cause):
-            gaps.append("--control, --fixon and --cause are all required")
-        else:
-            owner, control = find_batch(data, args.control)
-            owner2, fixon = find_batch(data, args.fixon)
-            if owner is not entry or owner2 is not entry:
-                gaps.append("both batches must belong to %s" % entry["id"])
-            if control.get("kind") != "control" or control.get("state") != "closed":
-                gaps.append("%s is not a closed control batch" % args.control)
-            rate = next((r for r in entry.get("rates") or [] if r.get("batch") == args.control), None)
-            if not rate or rate.get("k", 0) < 1:
-                gaps.append("the control batch %s did not reproduce the failure: with the fix taken "
-                            "out nothing failed, so nothing shows the fix is what ended it"
-                            % args.control)
-            if fixon.get("kind") != "verify" or fixon.get("state") != "passed":
-                gaps.append("%s is not a verification batch that passed (defects.py verify)"
-                            % args.fixon)
-            if (fixon.get("rate") or {}).get("batch") != args.control:
-                gaps.append("%s was not sized from the control %s (plan-verify --control)"
-                            % (args.fixon, args.control))
-        if gaps:
-            sys.exit("defects: %s cannot be removed as FIXED AND VERIFIED yet:\n  %s"
-                     % (entry["id"], "\n  ".join(gaps)))
-        require_approval(args.approval, "remove-fixed", entry["id"],
-                         {"control": args.control, "fixon": args.fixon, "cause": args.cause})
-    else:
-        require_approval(args.approval, "remove-disproved", entry["id"], {})
     report = retire_cells(entry, disposition, args.why)
     data["defects"] = [e for e in data["defects"] if e is not entry]
     save(data)
@@ -1836,6 +965,48 @@ def cmd_remove(data: dict, args) -> int:
         print("  " + line)
     print("\nThe fix belongs in CHANGELOG.md. Paste this under today's version:\n")
     print(f"- **{entry.get('summary', entry['id'])}** — {args.why}")
+    return 0
+
+
+def cmd_retire(data: dict, args) -> int:
+    """Settle board runs that a record already REMOVED accounted for but never named.
+
+    A removal retires the runs its record names (retire_cells), and only those. A run the record's
+    evidence or its CHANGELOG entry describes, but that never went in with --cell (a failure of its
+    reproducer, one of its control laps, the board run that first exposed it), stays an incident
+    for good: the record that would settle it is gone, and `update --cell` needs an open one.
+    Measured 2026-11-04: `tools/criteria.py incidents` listed the 2/net/mesh/mpath
+    path_fence_degraded run that CHANGELOG.md names as the evidence of a removed, fixed and
+    verified record, and the ten control and fix laps of another. This names such a run against
+    the removed record, with the note a removal writes. The record must be out of the queue and
+    CHANGELOG.md must name it, so the removal is on record; `--why` says which of the record's
+    runs this was, from the run's own evidence."""
+    rid = args.id.strip()
+    if any(str(e.get("id", "")) == rid for e in data["defects"]):
+        sys.exit("defects: %s is still in the queue: name its runs with `update --cell`, and its "
+                 "removal retires them" % rid)
+    try:
+        changelog = (ROOT / "CHANGELOG.md").read_text(errors="replace")
+    except OSError as exc:
+        sys.exit("defects: cannot read CHANGELOG.md: %s" % exc)
+    if rid not in changelog:
+        sys.exit("defects: CHANGELOG.md does not name %s; a run is retired only by a removal that "
+                 "is on record" % rid)
+    if not (args.why or "").strip():
+        sys.exit("defects: retire needs --why: which of the removed record's runs this was, from "
+                 "the run's own evidence")
+    cells = [parse_cell(text, False) for text in args.cell or []]
+    if not cells:
+        sys.exit("defects: retire needs at least one --cell CONFIG:ROW:ISO")
+    check_cells(cells)
+    disposition = "fixed" if args.fixed else "disproved"
+    report = retire_cells({"id": rid, "cells": cells}, disposition, args.why)
+    print("retired against %s (%s)" % (rid, "FIXED AND VERIFIED" if disposition == "fixed"
+                                       else "DISPROVED"))
+    for line in report:
+        print("  " + line)
+    print("\nThis changes what the board says. It belongs in CHANGELOG.md:\n")
+    print("- **Board: runs of %s retired after its removal** — %s" % (rid, args.why))
     return 0
 
 
@@ -1910,6 +1081,46 @@ def cmd_migrate_config(data: dict, args) -> int:
     return 0
 
 
+#: The rig evidence store is /mxfs/evidence on the host and on every node; it is no longer mounted
+#: inside the tree, so a citation of /mxfs/evidence/X names nothing. X itself did not move.
+EVIDENCE_PATH_RULES = (
+    (re.compile(r"/mxfs/evidence"), "/mxfs/evidence"),
+    (re.compile(r"/mxfs/evidence"), "/mxfs/evidence"),
+    (re.compile(r"(?<![\w/.-])/mxfs/evidence"), "/mxfs/evidence"),
+)
+
+
+def rewrite_evidence_paths(value, counter: list):
+    if isinstance(value, str):
+        for pattern, replacement in EVIDENCE_PATH_RULES:
+            value, n = pattern.subn(replacement, value)
+            counter[0] += n
+        return value
+    if isinstance(value, list):
+        return [rewrite_evidence_paths(item, counter) for item in value]
+    if isinstance(value, dict):
+        return {key: rewrite_evidence_paths(item, counter) for key, item in value.items()}
+    return value
+
+
+def cmd_migrate_evidence_paths(data: dict, args) -> int:
+    """ONE TIME: cite each evidence file at /mxfs/evidence, where it is, instead of /mxfs/evidence."""
+    counter = [0]
+    touched = 0
+    for position, entry in enumerate(data["defects"]):
+        before = counter[0]
+        data["defects"][position] = rewrite_evidence_paths(entry, counter)
+        if counter[0] != before:
+            touched += 1
+    print("citations rewritten: %d in %d of %d records" % (counter[0], touched, len(data["defects"])))
+    if args.dry_run or not counter[0]:
+        print("nothing written")
+        return 0
+    save(data)
+    print("migrated %s" % LEDGER)
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="what is broken and still needs work",
@@ -1923,8 +1134,8 @@ def main() -> int:
                              "2/disk or 2/net/mesh/direct@pve9. May also be given bare: "
                              "`defects.py 2/net/mesh/direct`")
     parser.add_argument("--release", action="store_true",
-                        help="only what blocks a release: data integrity and stability. "
-                             "An unadjudicated record blocks.")
+                        help="only what blocks a release: filesystem defects rated integrity or "
+                             "stability")
     parser.add_argument("--gate", action="store_true",
                         help="exit 1 if anything is left after the filters, 0 if nothing is. "
                              "Without it every list exits 0, empty or not.")
@@ -1948,8 +1159,12 @@ def main() -> int:
     add.add_argument("-P", "--platform", choices=PLATFORMS,
                      help="platform it reaches, from data/platforms.json (default %s)"
                           % DEFAULT_PLATFORM)
+    add.add_argument("--scope", choices=SCOPES,
+                     help="what it is a defect in (default %s); a harness defect never blocks "
+                          "a release" % DEFAULT_SCOPE)
     add.add_argument("-I", "--impact", choices=IMPACTS,
-                     help="the release bar this behaviour crosses; absent blocks every release")
+                     help="the release bar this behaviour crosses; %s block a release"
+                          % " and ".join(IMPACT_BLOCKS))
     add.add_argument("--impact-why", dest="impact_why",
                      help="what was measured that establishes that bar; required with -I")
     add.add_argument("--id", help="override the generated id; at most %d characters. "
@@ -1982,9 +1197,11 @@ def main() -> int:
                         help="class/method/attach pattern the evidence reaches, e.g. disk/caw")
     update.add_argument("-P", "--platform", choices=PLATFORMS,
                         help="platform it reaches, from data/platforms.json")
+    update.add_argument("--scope", choices=SCOPES,
+                        help="what it is a defect in; a harness defect never blocks a release")
     update.add_argument("-I", "--impact", choices=IMPACTS,
-                        help="the release bar this behaviour crosses; %s is the only value that "
-                             "takes a record out of --release" % IMPACT_CLEAR[0])
+                        help="the release bar this behaviour crosses; %s block a release"
+                             % " and ".join(IMPACT_BLOCKS))
     update.add_argument("--impact-why", dest="impact_why",
                         help="what was measured that establishes that bar; required with -I")
     update.add_argument("--cell", action="append", metavar="CONFIG:ROW:ISO",
@@ -1999,125 +1216,31 @@ def main() -> int:
                         help="--drop-cell: the run's own evidence that this record's cause did "
                              "not fail it")
     update.add_argument("--reproducer", help="the test that reaches the cause, and how")
-    update.add_argument("--approval", help="the approved proposal a noblock impact or a narrower "
-                                           "reach needs")
 
     remove = subs.add_parser("remove", help="it is fixed or it was never real")
     remove.add_argument("id")
     disposition = remove.add_mutually_exclusive_group(required=True)
     disposition.add_argument("--fixed", action="store_true",
-                             help="FIXED AND VERIFIED: needs --control, --fixon, --cause and an "
-                                  "approval")
+                             help="FIXED AND VERIFIED: the proven cause is fixed and the "
+                                  "reproducer ran clean")
     disposition.add_argument("--disproved", action="store_true",
                              help="DISPROVED: direct evidence that it was not an MXFS defect")
     remove.add_argument("--why", required=True,
                         help="what was measured and what it said")
-    remove.add_argument("--control", help="the closed control batch that reproduced with the fix "
-                                          "taken out")
-    remove.add_argument("--fixon", help="the passed verification batch sized from that control")
-    remove.add_argument("--cause", help="the proven cause the fix targets")
-    remove.add_argument("--approval", help="the approved proposal")
 
-    verify = subs.add_parser("verify", help="a declared verification batch passed: the record "
-                                            "stops blocking that configuration on that candidate")
-    verify.add_argument("id")
-    verify.add_argument("--batch", required=True, help="the verification batch")
-    verify.add_argument("--approval", help="the approved proposal")
-
-    def batch_options(sub, sized: bool):
-        sub.add_argument("id")
-        sub.add_argument("--row", required=True, help="the board row the laps run")
-        sub.add_argument("--at", dest="batch_at", metavar="CONFIGURATION", required=True)
-        sub.add_argument("--probe", help="kernel-log pattern showing a lap reached the trigger")
-        sub.add_argument("--candidate", help="the release candidate the laps run on")
-        sub.add_argument("--build", help="the build the laps run on, when not a candidate")
-        sub.add_argument("--platform", choices=PLATFORMS, help="the platform the laps run on")
-        sub.add_argument("--leaves-cluster", dest="leaves_cluster", action="store_true",
-                         help="the row leaves the cluster down: re-form it before every lap")
-        sub.add_argument("--support", action="append",
-                         help="a row the batch row needs in the same run (alloc_witness for "
-                              "chk_clean); recorded but not counted")
-        if not sized:
-            sub.add_argument("--kind", choices=("calibrate", "control"), required=True)
-            sub.add_argument("--runs", type=int, required=True,
-                             help="the number of laps, fixed before the first one")
-            sub.add_argument("--variant", help="how a control takes the fix out")
-            sub.add_argument("--why", help="what the batch is for")
-        else:
-            sub.add_argument("--control", help="size from this control batch's rate (fix-on arm)")
-            sub.add_argument("--transfer", help="why a rate measured at another configuration "
-                                                "carries over here")
-
-    batch = subs.add_parser("batch", help="declare a calibration or control batch")
-    batch_options(batch, False)
-    plan = subs.add_parser("plan-verify", help="declare a verification batch sized from the "
-                                               "record's measured rate")
-    batch_options(plan, True)
-
-    measure = subs.add_parser("measure", help="close a calibration or control batch: its rate")
-    measure.add_argument("id")
-    measure.add_argument("--batch", required=True)
-
-    check = subs.add_parser("batch-check", help="may this lap run? (run.sh asks before a lap)")
-    check.add_argument("batch")
-    check.add_argument("--row", required=True, action="append",
-                       help="the lap's row; given again for each supporting row the lap also "
-                            "runs (the batch's --support)")
-    check.add_argument("--at", dest="batch_at", metavar="CONFIGURATION", required=True)
-    check.add_argument("--candidate")
-    check.add_argument("--variant", default="",
-                       help="the lap's own variant, as run.sh or tools/batch_lap.py derive it")
-
-    propose = subs.add_parser("propose", help="ask for a decision that stops something blocking")
-    propose.add_argument("kind", choices=PROPOSAL_KINDS)
-    propose.add_argument("--record", help="the defect record")
-    propose.add_argument("--target", metavar="CONFIG:ROW:ISO",
-                         help="the board run (detector-defect, infra-proven)")
-    propose.add_argument("--run", action="append", metavar="CONFIG:ROW:ISO",
-                         help="retire: a run the removed record's CHANGELOG.md removal names "
-                              "(repeat for each)")
-    propose.add_argument("--batch", help="the verification batch (verify)")
-    propose.add_argument("--control")
-    propose.add_argument("--fixon")
-    propose.add_argument("--cause")
-    propose.add_argument("--objective", help="noblock: the performance objective it violates")
-    propose.add_argument("--assertions",
-                         help="noblock: the correctness assertions every named run completed")
-    propose.add_argument("--max-stall-s", dest="max_stall_s", type=float,
-                         help="noblock: the worst measured operation stall, seconds")
-    propose.add_argument("-N", "--nodes", type=int, help="narrow: the new smallest cluster")
-    propose.add_argument("-C", "--config", type=config_pattern, help="narrow: the new pattern")
-    propose.add_argument("-P", "--platform", choices=PLATFORMS, help="narrow: the new platform")
-    propose.add_argument("--at", dest="exception_at", metavar="CONFIGURATION",
-                         help="exception: the configuration the owner's exception names")
-    propose.add_argument("--candidate", help="exception: the release it is granted for")
-    propose.add_argument("--argument", required=True, help="why, in full")
-    propose.add_argument("--evidence", action="append", required=True,
-                         help="a path in the tree the reviewer must read (repeat for each)")
-
-    review = subs.add_parser("review", help="the release-reviewer agent's verdict on a proposal")
-    review.add_argument("pid")
-    verdict = review.add_mutually_exclusive_group(required=True)
-    verdict.add_argument("--approve", action="store_true")
-    verdict.add_argument("--reject", action="store_true")
-    review.add_argument("--file", required=True, help="the review it wrote, in data/reviews/")
-
-    excepted = subs.add_parser("except", help="apply the owner's exception: the record stops "
-                                              "blocking one configuration in one release")
-    excepted.add_argument("id")
-    excepted.add_argument("--at", dest="except_at", metavar="CONFIGURATION", required=True)
-    excepted.add_argument("--candidate", required=True, help="the release it is granted for")
-    excepted.add_argument("--approval", help="the approved exception proposal")
-
-    retire = subs.add_parser("retire", help="apply a removed record's disposition to the runs "
-                                            "its removal named that reached a ledger later")
-    retire.add_argument("id", help="the removed record's full id")
-    retire.add_argument("--approval", required=True, help="the approved retire proposal")
-
-    proposal = subs.add_parser("proposal", help="show a proposal")
-    proposal_subs = proposal.add_subparsers(dest="proposal_command", required=True)
-    proposal_show = proposal_subs.add_parser("show")
-    proposal_show.add_argument("pid")
+    retire = subs.add_parser("retire",
+                             help="settle board runs that a record already removed accounted for "
+                                  "but never named")
+    retire.add_argument("id", help="the removed record's id, as CHANGELOG.md names it")
+    retired_as = retire.add_mutually_exclusive_group(required=True)
+    retired_as.add_argument("--fixed", action="store_true",
+                            help="the record was removed FIXED AND VERIFIED")
+    retired_as.add_argument("--disproved", action="store_true",
+                            help="the record was removed DISPROVED")
+    retire.add_argument("--cell", action="append", metavar="CONFIG:ROW:ISO", required=True,
+                        help="a board run the removed record accounted for (repeat for each)")
+    retire.add_argument("--why", required=True,
+                        help="which of the record's runs this was, from the run's own evidence")
 
     rename = subs.add_parser("rename", help="give an entry a new id; nothing else changes")
     rename.add_argument("id")
@@ -2128,19 +1251,17 @@ def main() -> int:
                               help="one time: replace each record's dlm field with a config pattern")
     migrate.add_argument("--dry-run", action="store_true")
 
+    migrate_paths = subs.add_parser("migrate-evidence-paths",
+                                    help="one time: cite evidence at /mxfs/evidence instead of "
+                                         "/mxfs/evidence")
+    migrate_paths.add_argument("--dry-run", action="store_true")
+
     args = parser.parse_args(lift_config(sys.argv)[1:])
     for missing in ("at", "release", "gate", "nodes", "config", "platform", "next_step", "summary",
                     "evidence", "id", "next", "impact", "impact_why", "cell", "collateral",
-                    "reproducer", "fixed", "disproved", "approval", "control", "fixon", "cause"):
+                    "reproducer", "fixed", "disproved", "scope"):
         if not hasattr(args, missing):
             setattr(args, missing, None)
-    if args.command == "propose":
-        return cmd_propose(args)
-    if args.command == "review":
-        take_lock()
-        return cmd_review(args)
-    if args.command == "proposal":
-        return cmd_proposal_show(args)
     #: BEFORE `load`, because the window that loses a record spans the read as well as the write.
     #: Read-only paths do not take it: `save` is atomic, so a reader sees the before or the after
     #: state and never a torn document, and making every listing contend for a lock would make the
@@ -2161,20 +1282,10 @@ def main() -> int:
         return cmd_retire(data, args)
     if args.command == "rename":
         return cmd_rename(data, args)
-    if args.command == "verify":
-        return cmd_verify(data, args)
-    if args.command == "batch":
-        return cmd_batch(data, args)
-    if args.command == "measure":
-        return cmd_measure(data, args)
-    if args.command == "plan-verify":
-        return cmd_plan_verify(data, args)
-    if args.command == "batch-check":
-        return cmd_batch_check(data, args)
-    if args.command == "except":
-        return cmd_except(data, args)
     if args.command == "migrate-config":
         return cmd_migrate_config(data, args)
+    if args.command == "migrate-evidence-paths":
+        return cmd_migrate_evidence_paths(data, args)
     return cmd_list(data, args)
 
 

@@ -30,7 +30,7 @@
 # Usage: tests/pve_pair_concurrency.sh
 # Env:   PVE_PAIR (default "192.168.1.80 192.168.1.81"), MNT (/mnt/shared),
 #        RUN_S (60), DIO_JOBS (4), FILE_MB (256), ARM_S (30)
-# Evidence: tests/evidence/pve_pair_concurrency/<UTC stamp>/
+# Evidence: /mxfs/evidence/pve_pair_concurrency/<UTC stamp>/
 
 set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
@@ -48,7 +48,7 @@ ARM_S=${ARM_S:-30}
 LAYOUT_BUDGET=240
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 # Named for the pair too, so two pairs' runs never share a directory.
-EVID="$REPO/tests/evidence/pve_pair_concurrency/$STAMP-${PAIR[0]}"
+EVID="/mxfs/evidence/pve_pair_concurrency/$STAMP-${PAIR[0]}"
 mkdir -p "$EVID" || exit 1
 
 say() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$EVID/log"; }

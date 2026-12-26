@@ -36,7 +36,7 @@
 #
 # Usage: MXFS_DEV=<by-id path> tests/adopt_settle_window_2n.sh LABEL
 #   Env: DUR (30), REARM (2).  Evidence under
-#   tests/evidence/adopt_settle/<stamp>_<LABEL>/.  Exit 0 PASS, 1 FAIL,
+#   /mxfs/evidence/adopt_settle/<stamp>_<LABEL>/.  Exit 0 PASS, 1 FAIL,
 #   2 INFRA, 3 NOT-EXERCISED.
 #
 set -u
@@ -49,7 +49,7 @@ cd "$HERE" || exit 2
 SSH="$HERE/tools/mxfs_sshpass.sh"
 MNT=/mnt/shared
 A=test1; B=test2
-EV="$HERE/tests/evidence/adopt_settle/$(date +%Y%m%dT%H%M%S)_$LABEL"
+EV="/mxfs/evidence/adopt_settle/$(date +%Y%m%dT%H%M%S)_$LABEL"
 mkdir -p "$EV"
 exec > >(tee -a "$EV/run.log") 2>&1
 t0=$(date +%s)

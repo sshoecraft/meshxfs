@@ -12,7 +12,7 @@
 # v2: run.sh with a test filter refuses to prep a cluster with a stale node
 #     marker (test9 down) — an explicit prep_cluster stage is required first.
 cd /src/mxfs || exit 1
-LOG=tests/evidence/sess415_chain.log
+LOG=/mxfs/evidence/sess415_chain.log
 {
   echo "=== sess415 chain start $(date -u +%FT%TZ) build=$(cat VERSION) ==="
   timeout 300 ./run.sh 32/disk/caw/mpath prep_cluster

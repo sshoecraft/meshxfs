@@ -38,7 +38,7 @@ SRCDIR="$(cd "$(dirname "$0")/.." && pwd)"
 SSH="$SRCDIR/tools/mxfs_sshpass.sh"
 BUILD_S=660
 CHECK_S=120
-EV="$SRCDIR/tests/evidence/buffered_write_pos_verify/${PLAT}_$(date +%Y%m%dT%H%M%S)"
+EV="/mxfs/evidence/buffered_write_pos_verify/${PLAT}_$(date +%Y%m%dT%H%M%S)"
 mkdir -p "$EV"
 exec > >(tee -a "$EV/run.log") 2>&1
 say() { echo "[$(date +%T)] $*"; }

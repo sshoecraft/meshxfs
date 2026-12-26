@@ -22,7 +22,7 @@
 #
 # Usage: tests/pve_unaligned_dio.sh <host> [dir]   (dir default /mnt/shared/pvedio)
 # Env:   LOAD_S (default 30), RATE (default 2), EVID (default
-#        tests/evidence/pve_unaligned_dio/<UTC stamp>)
+#        /mxfs/evidence/pve_unaligned_dio/<UTC stamp>)
 set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 SSHP="$REPO/tools/mxfs_sshpass.sh"
@@ -30,7 +30,7 @@ HOST=${1:?usage: tests/pve_unaligned_dio.sh <host> [dir]}
 DIR=${2:-/mnt/shared/pvedio}
 LOAD_S=${LOAD_S:-30}
 RATE=${RATE:-2}
-EVID=${EVID:-$REPO/tests/evidence/pve_unaligned_dio/$(date -u +%Y%m%dT%H%M%SZ)}
+EVID=${EVID:-/mxfs/evidence/pve_unaligned_dio/$(date -u +%Y%m%dT%H%M%SZ)}
 mkdir -p "$EVID" || exit 1
 say() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$EVID/summary.txt"; }
 on() {  # <cmd> [timeout]

@@ -68,7 +68,7 @@ REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 SSH=$REPO/tools/mxfs_sshpass.sh
 CHK=/src/mxfs/tools/chk_mxfs
 case "$CUT" in 1) CNAME=precas;; 2) CNAME=postcas;; 3) CNAME=preunreg;; 5) CNAME=postunreg;; *) echo "bad cut $CUT"; exit 2;; esac
-OUT=$REPO/tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_crashcut${CUT}_$CNAME
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_crashcut${CUT}_$CNAME
 mkdir -p "$OUT"
 say() { echo "[crashcut$CUT/$CNAME] $*"; }
 fails=0
@@ -266,7 +266,7 @@ case "$CUT" in
     [ "$done_n" -eq 0 ] || fail "cut $CUT: a peer settled the record EMPTY although the key was present"
     ;;
 5)
-    # sess466 (chain 92, tests/evidence/20260902T090001Z_crashcut5_postunreg):
+    # sess466 (chain 92, /mxfs/evidence/20260902T090001Z_crashcut5_postunreg):
     # the victim's release stamp and its late unregister land 17 ms apart, and
     # a peer's retire worker proves the key absent and settles the record
     # EMPTY inside its next heartbeat lap (~1-2 s) — BEFORE this harness can

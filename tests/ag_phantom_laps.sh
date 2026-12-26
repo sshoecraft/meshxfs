@@ -33,7 +33,7 @@
 #   TWIN   sets the test-only ag_release_twin on every node before each row
 #   DELAY  sets the test-only ag_prepass_delay_ms on every node before each
 #          row, so the release function's runners overlap on every release
-# Output: tests/evidence/ag_phantom_laps_<LABEL>_<group>.out, last line
+# Output: /mxfs/evidence/ag_phantom_laps_<LABEL>_<group>.out, last line
 #   AG_PHANTOM_LAPS_DONE laps=<n> phantom=<sum> rearm=<sum> dup=<sum> nogrant=<sum> row_fail=<n>
 #
 # run.sh enforces each row's own budget; nothing here wraps it in a timeout.
@@ -46,7 +46,7 @@ LABEL="${4:?label}"
 ROW="${ROW:-ag_strand_repair}"
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$HERE" || exit 1
-O="tests/evidence/ag_phantom_laps_${LABEL}_${GROUP}.out"
+O="/mxfs/evidence/ag_phantom_laps_${LABEL}_${GROUP}.out"
 NODES=$(tools/mxfs_lab.sh group "$GROUP")
 : > "$O"
 echo "=== $(date -u +%FT%TZ) ag_phantom_laps cfg=$CFG group=$GROUP laps=$LAPS row=$ROW delay=${DELAY:-0} srcversion=$(modinfo -F srcversion mxfs.ko) nodes=[$NODES] ===" >> "$O"
@@ -87,9 +87,9 @@ for i in $(seq 1 "$LAPS"); do
         if [ -n "${DELAY:-}" ]; then
             for n in $NODES; do ( timeout 20 tools/mxfs_sshpass.sh "$n" "echo $DELAY > /sys/module/mxfs/parameters/ag_prepass_delay_ms" >/dev/null 2>&1 ) & done; wait
         fi
-        ./run.sh "$CFG" --group "$GROUP" "$ROW" > "tests/evidence/ag_phantom_laps_${LABEL}_${GROUP}_lap${i}${half}.log" 2>&1
+        ./run.sh "$CFG" --group "$GROUP" "$ROW" > "/mxfs/evidence/ag_phantom_laps_${LABEL}_${GROUP}_lap${i}${half}.log" 2>&1
         rc=$?
-        v=$(grep -a "^  \(PASS\|FAIL\)  $ROW" "tests/evidence/ag_phantom_laps_${LABEL}_${GROUP}_lap${i}${half}.log" | head -1 | cut -c1-200)
+        v=$(grep -a "^  \(PASS\|FAIL\)  $ROW" "/mxfs/evidence/ag_phantom_laps_${LABEL}_${GROUP}_lap${i}${half}.log" | head -1 | cut -c1-200)
         echo "LAP $i$half $(date -u +%FT%TZ) rc=$rc $v" >> "$O"
         case "$v" in *PASS*) ;; *) fail=$((fail + 1));; esac
     done

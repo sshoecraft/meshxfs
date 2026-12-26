@@ -25,7 +25,7 @@ FORGE=/src/mxfs/tools/recov_forge
 # shape.  The device is resolved, never assumed (MXFS_DEV overrides).
 export MXFS_CONFIG=${MXFS_CONFIG:-2/disk/caw/mpath}
 IMG=$(tools/mxfs_host_image.sh) || { echo "$IMG"; exit 2; }
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_chk_guard_inprogress_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_chk_guard_inprogress_$LABEL
 mkdir -p "$OUT"
 SAVE=/tmp/chkgip_slot${SLOT}_$LABEL.bin
 fails=0

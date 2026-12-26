@@ -25,10 +25,10 @@ for i in $(seq 1 "$LAPS"); do
     L0=$(date '+%Y-%m-%d %H:%M:%S')
     for r in $ROWS; do
         # harness-lint: ok - taken only to be compared with the newest directory after the run
-        D0=$(ls -dt tests/evidence/board_*"${G}_$r" 2>/dev/null | head -1)
+        D0=$(ls -dt /mxfs/evidence/board_*"${G}_$r" 2>/dev/null | head -1)
         ./run.sh "$CFG" --group "$G" "$r" 2>&1 | grep -aE "(PASS|FAIL|SKIP|UNKNOWN)  $r" | cut -c1-80
         # harness-lint: ok - refused below when it is the directory that was newest before the run
-        D=$(ls -dt tests/evidence/board_*"${G}_$r" 2>/dev/null | head -1)
+        D=$(ls -dt /mxfs/evidence/board_*"${G}_$r" 2>/dev/null | head -1)
         # a run that left no new directory (refused at its lock, preflight or
         # VM start) did not run: re-reading the previous lap's row.log scored
         # it as that lap's verdict

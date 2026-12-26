@@ -93,7 +93,7 @@ Shell scripts; no programmatic API. Invoked from the dev host.
 - **dd-zero before mkfs:** LIO-backed device sometimes has stale-disk content that mkfs's pwrite-O_SYNC zero doesn't durable. Run `dd if=/dev/zero of=/dev/sda bs=1M count=256 oflag=direct` first.
 - **Test cluster runs UTC, dev host runs CDT.** Use `date -u` when reading journalctl across nodes.
 - **rsync_bench.sh's `dmesg_hits` regex** is conservative — adds new pattern requires careful escape (it's already shell-double-quoted and grep-ERE'd).
-- **The QNAP LUN is reachable by every LAN host that ever logged into its target, and a stale host keeps writing it (0.89.4).** `tests/setup/prep_fs.sh` dumps the heartbeat table twice 3 s apart before any PR action or mkfs and refuses under any advancing record (`FS_PREP_FAIL ... still heartbeating`). Its first firing was not a previous-lap node: serv (192.168.1.5) had an fstab `_netdev` mount of the LUN with the physical-campaign DKMS mxfs, heartbeating slot 2 with a foreign fs_gen that the rig nodes skip silently and mkfs's verify read as "storage dropped writes". A stamp that advances under a torn-down fleet is the writer's own boot clock: read it, sweep the LAN (`tools/mxfs_sshpass.sh <ip> "cut -d. -f1 /proc/uptime; lsmod | grep mxfs; grep mxfs /proc/mounts"`), and stop the host; the cluster's WE-AR reservation fences such a writer only during a tenure. Evidence `tests/evidence/20260919T134608Z_foreign_writer_serv_s67/`; the module-side blindness is a queue record. `tools/mxfs_whohas.sh` finds local holders of a file/device without the fuser/lsof mmap_lock walk. findmnt/blkid cannot read an MXFS filesystem identity (the envelope offsets the superblock): use `mxfs_dev_ident`/`mxfs_dev_field ... fsid` from `tests/lib/rig.sh`.
+- **The QNAP LUN is reachable by every LAN host that ever logged into its target, and a stale host keeps writing it (0.89.4).** `tests/setup/prep_fs.sh` dumps the heartbeat table twice 3 s apart before any PR action or mkfs and refuses under any advancing record (`FS_PREP_FAIL ... still heartbeating`). Its first firing was not a previous-lap node: serv (192.168.1.5) had an fstab `_netdev` mount of the LUN with the physical-campaign DKMS mxfs, heartbeating slot 2 with a foreign fs_gen that the rig nodes skip silently and mkfs's verify read as "storage dropped writes". A stamp that advances under a torn-down fleet is the writer's own boot clock: read it, sweep the LAN (`tools/mxfs_sshpass.sh <ip> "cut -d. -f1 /proc/uptime; lsmod | grep mxfs; grep mxfs /proc/mounts"`), and stop the host; the cluster's WE-AR reservation fences such a writer only during a tenure. Evidence `/mxfs/evidence/20260919T134608Z_foreign_writer_serv_s67/`; the module-side blindness is a queue record. `tools/mxfs_whohas.sh` finds local holders of a file/device without the fuser/lsof mmap_lock walk. findmnt/blkid cannot read an MXFS filesystem identity (the envelope offsets the superblock): use `mxfs_dev_ident`/`mxfs_dev_field ... fsid` from `tests/lib/rig.sh`.
 
 ## Historical "Bugs" in Test Infra
 
@@ -857,7 +857,7 @@ A wedged host's journal going quiet is the wedge, not the absence of one.
   armed: `tests/fleet_set_params.sh "target_cache_protected=1 foreign_replay_token_enforce=1"`
   (prerequisite first — the enforce setter fails closed without it).
 - tmpfile_churn_kill.sh laps on 0.24.2: kill5e/5f/5g (auto:shared) + kill4d (auto:single)
-  all PASS, evidence tests/evidence/sess404_v0242/kill5*/ + *_sweep/ (per-node dmesg
+  all PASS, evidence /mxfs/evidence/sess404_v0242/kill5*/ + *_sweep/ (per-node dmesg
   counts EXH/CAWEXHAG/YBAG/DEMOV/AGLF).  Whether a shared-AG victim's slice carries
   REDUNDANT_CLEAN images is timing luck (5c/5f yes, 5d/5e no) — vary TCK_KILL_AFTER /
   TCK_VICTIM_GAP to get both classes.
@@ -902,7 +902,7 @@ A wedged host's journal going quiet is the wedge, not the absence of one.
   clocks (UTC) queries a window 5 h in the future and returns nothing.
 
 ## sess407 — matrix read, harness expectation fixes
-- The first full matrix (0.26.2, `tests/evidence/sess406_v0262/matrix.txt`): every
+- The first full matrix (0.26.2, `/mxfs/evidence/sess406_v0262/matrix.txt`): every
   arm run WITHOUT `target_cache_protected=1 foreign_replay_token_enforce=1` refused
   replay (POLICY-REFUSED rc=-117, quarantine=60, ATOMIC-SKIP) — the DESIGNED
   knob=0 behaviour (ledger #1: default 0 keeps the fail-closed refusal). PITFALL:
@@ -1057,7 +1057,7 @@ A wedged host's journal going quiet is the wedge, not the absence of one.
   links the REAL `dlm/dlm.c` (`dlm/dlm_user_compat.h` shim).  Any dlm.c change: run it.
 - `tests/sess422_chain.sh` / `tests/sess424_chain.sh` — build + proof + usermode gate +
   32/net/mesh/direct (mpatha, `MXFS_DEV`/`MXFS_CRIT`) token verify + d0287 + P-TAUTH sweep + 32/disk/caw/mpath
-  board.  s424 adds `tests/evidence/sess424_<label>_dmesg/<stage>_testN.txt`: per-node
+  board.  s424 adds `/mxfs/evidence/sess424_<label>_dmesg/<stage>_testN.txt`: per-node
   RAW dmesg lines (P-TAUTH*, membership, REMASTER status=12, lock-retry exhaustion,
   mount refusals) after every tcp prep/stage — the s422 run captured only counts and
   left its mount/unmount hangs undiagnosable.
@@ -1077,8 +1077,8 @@ A wedged host's journal going quiet is the wedge, not the absence of one.
 - `tests/sess430_containment_chain.sh <label> <waitlog>` (sess430/431): wait → pre-fix injector (only if fleet sv == tree sv) → build+proof → tauth gate → prep → injector (or `AB=1` → `tests/dialloc_validate_ab.sh`) → (`SHORT=1` stops here) → ffr → fhs → dre ×2 → board (`tests/sess416_board_0286.sh`) → journald sweeps. Sweep HIGHVOL now prints `fp_claim/fp_keep/fp_write/fp_durable/fp_clear_other` and the verdict line `freepub_stale=` (P-FREEPUB-CLAIM-STALE + P238 cls=freepub-stale). Launch with `setsid nohup ... & disown` (survives the relay); ~27 min for a full lap (build no-op) — RULE: TIMEOUTS ARE PERFORMANCE ASSERTIONS, NOT SAFETY NETS: measured s439 16:54→17:21Z.
 - `tests/dialloc_validate_ab.sh <label> nodeA nodeB`: arm0 (knob off) now PASSES on EITHER pre-containment shape — P-CR62/shutdown signatures OR the silent one (X handed out to a created file; s438 on 0.39.4 measured exactly that: rc=1 sig=0 X_handed_out=1). arm1 (knob on) must contain (P-DIALLOC-DISKLIVE for X, X never handed out).
 - `scripts/analyze_p_diskslive_p55c.py <evidence_dir>` (needs `<dir>/raw/testN.log` + `<dir>/all_diskslive_lines.txt`): per P-DIALLOC-DISKLIVE, the latest preceding P55C-FREE-FLUSH/CHAIN on ANY node and whether that node then had `P-CLMERGE restored bmode=00` / `P239 arm=restore` / `P56-NL-LOGGED-DIR-SKIP` within 2 s. TRAP fixed sess431: `[ secs]` stamps are per-VM monotonic — the script converts each node to wall-clock from the median of `realms=`/1000 − t (P291-EXWIN carries realms=); never compare raw stamps across nodes.
-- `scripts/freepub_claim_chain.py <raw logs...>`: per FREE claim (P-FREEPUB-CLAIM ino/gen/epoch/seq) follows KEEP → WRITE → CLAIM-CLEAR why=; prints `ends:` histogram, STALE lines, and BAD claims (ended other than durable/discharge, or durable without keep+write). Exit 1 on any BAD/STALE. Journals: `journalctl -k -q --since '<MARKTIME>' -o short-monotonic | grep -a mxfs` per node into `tests/evidence/<label>_inos/raw/testN.log` (32-way backgrounded ssh with per-node rc files).
-- Evidence dirs: `tests/evidence/sess430_s437_inos` (0.39.3 board, the restore-chain proof), `tests/evidence/sess431_s439_inos` (0.39.5 board, claim chain clean, residual FOREIGN class).
+- `scripts/freepub_claim_chain.py <raw logs...>`: per FREE claim (P-FREEPUB-CLAIM ino/gen/epoch/seq) follows KEEP → WRITE → CLAIM-CLEAR why=; prints `ends:` histogram, STALE lines, and BAD claims (ended other than durable/discharge, or durable without keep+write). Exit 1 on any BAD/STALE. Journals: `journalctl -k -q --since '<MARKTIME>' -o short-monotonic | grep -a mxfs` per node into `/mxfs/evidence/<label>_inos/raw/testN.log` (32-way backgrounded ssh with per-node rc files).
+- Evidence dirs: `/mxfs/evidence/sess430_s437_inos` (0.39.3 board, the restore-chain proof), `/mxfs/evidence/sess431_s439_inos` (0.39.5 board, claim chain clean, residual FOREIGN class).
 - (sess431) The chain's usermode gate: `formation_test` check 1 ("no lock request failed across the ramp", rc=-35/-11) is the OPEN D-0352 signature and fails ~50% of local runs; the gate prints `STAGE tauth gate: D-0352 OCCURRENCE ...` and continues for exactly that signature only — every other usermode failure still ABORTs the lap. Rate evidence lives on the D-0352 ledger record; never widen this exception.
 - (sess432) `tests/lone_mount_create.sh <label> [node=test1] [nodes=32] [arm=fixed|p130|p131]`:
   umounts the whole fleet (per-node bounded, per-node rc files), mounts ONE node alone on the
@@ -1102,7 +1102,7 @@ A wedged host's journal going quiet is the wedge, not the absence of one.
   plainly.  D-379 record item 4.
 - (sess433) `tests/sess433_chain_0400.sh` — board-wait + build + prep + the
   arms above + lone_crash_replay e1/e0; log
-  tests/evidence/sess433_chain_0400_<label>.log.
+  /mxfs/evidence/sess433_chain_0400_<label>.log.
 - (sess434) `tests/lone_rsync_bench.sh <label> [A=test1] [nodes=32]` (120 s):
   RULE: TIMEOUTS ARE PERFORMANCE ASSERTIONS, NOT SAFETY NETS lone-node bench — fleet umount sweep, A mounts alone, rsyncs
   /root/open-gpu-kernel-modules (659 MB, 8714 files) into a fresh dir, sync,
@@ -1136,12 +1136,12 @@ A wedged host's journal going quiet is the wedge, not the absence of one.
 - (sess434) chains, each detached with setsid and gated on the previous
   log's `DONE`: `sess434_chain1_0401.sh` (node_death_replay row on 0.40.1),
   `sess434_chain2_0401.sh` (fixed mwindow window arm; also waits for
-  tests/evidence/.s434_mwindow_fixed), `sess434_chain2b_0401.sh` (0.40.1
+  /mxfs/evidence/.s434_mwindow_fixed), `sess434_chain2b_0401.sh` (0.40.1
   lone bench baseline x2), `sess434_chain3_0410.sh` (build 0.41.0 + fixed +
   bench x2 + d379b + lone_crash_replay e1/e0).
 
 ### sess435 (0.41.2)
-- `tests/sess435_chain8_0412.sh <label>` — build 0.41.2, prep, `lone_crash_replay enforce1` ×2 (test5/6, test7/8), prep, `lone_rsync_bench`, prep, knob-armed 32/disk/caw/mpath board + journal sweep (adds P308/P308NA/P310 counters). Log `tests/evidence/sess435_chain8_0412_<label>.log`.
+- `tests/sess435_chain8_0412.sh <label>` — build 0.41.2, prep, `lone_crash_replay enforce1` ×2 (test5/6, test7/8), prep, `lone_rsync_bench`, prep, knob-armed 32/disk/caw/mpath board + journal sweep (adds P308/P308NA/P310 counters). Log `/mxfs/evidence/sess435_chain8_0412_<label>.log`.
 - `tests/lone_crash_replay.sh`: `quarantine=` now excludes the barrier line's `quarantined=0x0` (was a false FAIL on a real pass, s434j).
 - `tests/lone_rsync_bench.sh`: aborts the node-side script on `mrc!=0` (s434j ran rsync onto a rebooted node's root fs — the module was not loaded; never run it on a node that was virsh-destroyed without a prep in between).
 
@@ -1159,7 +1159,7 @@ A wedged host's journal going quiet is the wedge, not the absence of one.
 - Chain scripts `tests/sess436_chain{1..7}_*.sh` (setsid; gated on the previous DONE).
   Trap: a chain's `timeout N harness` kills the harness with TERM — harnesses need a TERM
   trap or their evidence dir ends up holding only knobs.
-- `inode_mht_ms` sweep evidence: `tests/evidence/sess436_chain2_0417_intents_mht_s436b/mht*/`.
+- `inode_mht_ms` sweep evidence: `/mxfs/evidence/sess436_chain2_0417_intents_mht_s436b/mht*/`.
 
 ## sess445 harness notes (2026-08-29)
 - `run.sh` kill-time phase capture (`$tmpd/$kn.ccph`, run.sh ~1358): the remote
@@ -1287,7 +1287,7 @@ A wedged host's journal going quiet is the wedge, not the absence of one.
   (gated), `tests/sess454_chain76_retire_pending_0600.sh` (gated + go-file).
 
 ## sess456 additions
-- `tests/incarnation_mismatch_probe.sh` REWRITTEN: keeps every survivor's `mxfs:`/`disklock:` line since the marker under `tests/evidence/<UTC>_incmis_<arm>/v.<node>` (journalctl fallback if the marker rolled out), saves the victim's pre-injection record (`pre.bin`), zero arm RESTORES the record after the detect window (a zero sector cannot self-heal by design) and expects P-HB-INC-ZERO + PENDING(E1) + P238-FENCE-ZEROINC + no descriptor + REDRIVE→COMPLETE under E1 within 100 s; nonzero arm expects P237-FENCE-SUPERSEDED(-RETIRED), no GUARD in the detect window, then the frozen successor expiring within 180 s.
+- `tests/incarnation_mismatch_probe.sh` REWRITTEN: keeps every survivor's `mxfs:`/`disklock:` line since the marker under `/mxfs/evidence/<UTC>_incmis_<arm>/v.<node>` (journalctl fallback if the marker rolled out), saves the victim's pre-injection record (`pre.bin`), zero arm RESTORES the record after the detect window (a zero sector cannot self-heal by design) and expects P-HB-INC-ZERO + PENDING(E1) + P238-FENCE-ZEROINC + no descriptor + REDRIVE→COMPLETE under E1 within 100 s; nonzero arm expects P237-FENCE-SUPERSEDED(-RETIRED), no GUARD in the detect window, then the frozen successor expiring within 180 s.
 - `tests/sess456_chain79_0612_incmis.sh`: build 0.61.2 + both probe arms (prep between). `tests/sess456_chain80_d0517_lab_postmark.sh`: LAB build + `icluster_dlm=1 dino_clobber_check=1` + N postmark_crash laps with `dmesg -w` streamed from all 32 nodes (victims' pre-kill lines) + per-lap sweeps, then production rebuild.
 
 ## sess464 harness notes (2026-09-02)
@@ -1344,7 +1344,7 @@ A wedged host's journal going quiet is the wedge, not the absence of one.
   mid-row.  Chain 97 corrected to 1320 s.
 
 ## sess472 (2026-09-02)
-- Frozen builds: `tests/evidence/sess472_frozen_06414` (sv 35FBA14B), `_06415` (4F5F37A9),
+- Frozen builds: `/mxfs/evidence/sess472_frozen_06414` (sv 35FBA14B), `_06415` (4F5F37A9),
   `_06416` + `_06416_lab` (D8320EFC; LAB = `make modules KCFLAGS=-DMXFS_ICLUS_RELMARK_READY=1`,
   distinguished only by `modinfo | grep mxfs_iclus_relmark_lab`).  Scratch-build recipe
   (rsync excluding *.o/*.cmd/*.ko/*.mod/*.mod.c/modules.order/Module.symvers/tests/evidence,
@@ -1365,8 +1365,8 @@ A wedged host's journal going quiet is the wedge, not the absence of one.
   still in its gate loop by pid (check `/proc/<pid>/cmdline` first; `tools/mxfs_pgrep.sh`
   also matches the calling shell).
 - Chain 112/113 = `tests/sess470_chain109_dirshard_06411.sh` relaunched with PROD env; its
-  dmesg captures land in `tests/evidence/sess470_chain109_dmesg_<label>/` and the selftest
-  dir in `tests/evidence/<stamp>_dirshard_stage1/`.
+  dmesg captures land in `/mxfs/evidence/sess470_chain109_dmesg_<label>/` and the selftest
+  dir in `/mxfs/evidence/<stamp>_dirshard_stage1/`.
 
 ## sess473 (2026-09-02)
 - `tests/dirshard_stage1_selftest.sh` step 7: the N=64 `info` pipe now strips the tool's header
@@ -1379,8 +1379,8 @@ A wedged host's journal going quiet is the wedge, not the absence of one.
   `P-DIRSHARD-SHELL-ADOPTED>0` (0 = VACUOUS: the reuse never landed on a number the peer cached).
   Requires the 0.64.20+ module (checks the ADOPTED string in mxfs.ko).
 - NEW `tests/sess473_chain115_d0533_dirshard_06419.sh` = chain-109 shape + the reuse harness on
-  the frozen 0.64.20 (`tests/evidence/sess473_frozen_06420`, sv 219263724F44BF60A6D7297); dmesg in
-  `tests/evidence/sess473_chain115_dmesg_<label>/`, chk in `sess473_chain115_chk_<label>.txt`.
+  the frozen 0.64.20 (`/mxfs/evidence/sess473_frozen_06420`, sv 219263724F44BF60A6D7297); dmesg in
+  `/mxfs/evidence/sess473_chain115_dmesg_<label>/`, chk in `sess473_chain115_chk_<label>.txt`.
 - `tests/d0527_untrusted_iget_peer.sh`: probe-line sweep is now bounded by the peer's UPTIME mark
   (chain 110 s472k counted 5 NOREC lines from an hour-earlier run: the old sweep read the whole
   ring); reads `untrusted_imap_aglock_n` before/after; verdict FAIL on any post-mark
@@ -1534,7 +1534,7 @@ Three rules it encodes:
 - `tests/sess482_chain129_create_ladder_F.sh` — holds P at 32 and varies **F** (files/node) over 8/16/32/64/128 via `create_scale_curve.sh`'s first argument with `LADDER=32`. It exists to falsify a reading of chain 124, not to confirm one: a spike recurring at some op index K means a **batching quantum** and K is the batch size; op1's share falling smoothly with F and no second spike means a **one-time admission** cost. It prints per-index means and flags any index whose mean is ≥10x the median, so the two predictions separate in the raw series rather than in a summary statistic.
 - `tests/sess482_chain130_affine_audit.sh` — runs `node_death_replay` twice, control then armed with `mxfs.affine_audit_pct=5`, and sweeps `P165-AFFINE-AUDIT*`. Chosen because that row currently passes with real headroom (368-380 s against 470 s) *and* manufactures a dead parent incarnation every lap. Four hard gates, each guarding against a clean-looking zero: `modinfo` must expose the knob, readback must be 32/32, the **control** lap must yield zero audit lines (proves the knob gates), and the **armed** lap must yield nonzero `n` (proves it armed). The verdict rule — including that `operr` is not a miss and that a zero is a `3/n` bound quoted with `n`, never a proof — is written into the script *before* it runs.
 
-- `tests/sess480_chain126_cc_private_barrier.sh` — the shared-vs-private A/B for the failing `crash_consistency` row. **Its freshness gate was wrong until sess483 and it discarded the experiment's own answer.** The gate asked "did the row run?" by looking for a NEW `tests/evidence/run_crash_consistency_*` directory — **which is written only when the row FAILS**. A passing row writes none, so both `CC_PRIVATE=1` legs (the outcome the chain existed to detect) were reported `NOT SCORED` while their captured output said PASS 32/32, 204/204 checks, 18–19 s of a 90 s budget. Now keyed on the `run_id=` stamp run.sh prints on **every** invocation plus the presence of a `nodes_pass` verdict row; the evidence directory is used only for per-node parked/straggler detail, and its absence prints "nothing parked" instead of refusing the leg. **Generalise this before writing any liveness gate: key it on something the step emits in every outcome, and ask what the gate does on the result you are hoping for.**
+- `tests/sess480_chain126_cc_private_barrier.sh` — the shared-vs-private A/B for the failing `crash_consistency` row. **Its freshness gate was wrong until sess483 and it discarded the experiment's own answer.** The gate asked "did the row run?" by looking for a NEW `/mxfs/evidence/run_crash_consistency_*` directory — **which is written only when the row FAILS**. A passing row writes none, so both `CC_PRIVATE=1` legs (the outcome the chain existed to detect) were reported `NOT SCORED` while their captured output said PASS 32/32, 204/204 checks, 18–19 s of a 90 s budget. Now keyed on the `run_id=` stamp run.sh prints on **every** invocation plus the presence of a `nodes_pass` verdict row; the evidence directory is used only for per-node parked/straggler detail, and its absence prints "nothing parked" instead of refusing the leg. **Generalise this before writing any liveness gate: key it on something the step emits in every outcome, and ask what the gate does on the result you are hoping for.**
 - `tests/sess483_chain132_dirtenure.sh` — tests whether the shared-directory create cost is driven by F at all, and if so whether the mechanism is a collapsing directory tenure. **Two structural lessons are baked into it and both generalise.** (1) **It runs the ladder forward AND then backward on the same un-re-prepped filesystem.** Chain 129's sweep ran 8→128 in one fixed order, so "cost rises with F" and "cost rises with how long the test has been running" fit the same numbers; the reverse pass separates them — F driving it repeats the mapping, elapsed time driving it inverts it. Any parameter ladder run in one direction on state that is not reset between points has this confound. (2) **Every figure is reported as p50/p90 with its n, never a bare mean**, because the acquire-wait distribution is bimodal (dlk_ms p50 1 ms against p90 2133 ms) and a mean moves for two different reasons. It also refuses to run unless the module carries `gap_ms` as well as `P483-DIRTENURE`: without the gap field a tenure of 1 cannot be told from grant churn under retained control, and those are opposite findings.
 - `tests/sess483_chain131_agfree_window.sh` — measures the unmount AG-release window for `D-UNMOUNT-AG-GRANTS-PUBLISHED-BEFORE-METADATA-QUIESCE-0483`. Builds, freezes, preps 32 nodes, churns `FILES` (default 400) files per node in a **private** per-node subdirectory (private deliberately: the shared-directory create path costs seconds per op on this fleet and would spend the entire budget without adding one inode to the inodegc queue), then unmounts the whole fleet and reads one `P483-AGFREE-WINDOW` line per node. Five gates, in this order, each guarding a specific way the run could report a meaningless zero: (1) `strings mxfs.ko` must carry all three probe literals — **and the pattern is `AFTER-AGFREE`, not `P483-AGMETA-AFTER-AGFREE`, because that probe's format string is `P483-%s-AFTER-AGFREE` and picks its tag at runtime, so the runtime tag is not in the module at all**; (2) every node's `/sys/module/mxfs/srcversion` must equal the frozen build's; (3) per-node churn accounting, so a node that produced no files is not silently counted as a clean zero; (4) per-node umount rc **and** `mountpoint` recheck; (5) the verdict **refuses to score** unless the window line was actually printed, and prints `covered/32` as the denominator. It also sweeps `P482-UMOUNT-AGREL` for `ags_released` — **the population denominator**: an AG handed off cooperatively before unmount is never published by this path, so a fleet with `ags_released=0` has an empty window by construction and its zeros say nothing about the defect. Field extraction anchors on the space before each name because `nodlm_wr` is a suffix of `iclus_nodlm_wr`.
 
@@ -1622,7 +1622,7 @@ Three rules it encodes:
   re-forms on CAW, B `force_transport=1` → `P-TRANSPORT-MISMATCH-REFUSED`,
   not mounted), arm C (B default → joins CAW, `P-TRANSPORT-CONFORMED caw`),
   arm D (both leave; re-prep after). Evidence dir
-  `tests/evidence/<ts>_transport_conformance_<label>/`.
+  `/mxfs/evidence/<ts>_transport_conformance_<label>/`.
 - `tests/sameboot_remount.sh <label> [A] [B]` (`ARMS=1,2,3`, `MXFS_MODARGS`
   default `target_cache_protected=1 force_transport=1`): arm 1 = whole-cluster
   clean stop + A remounts first then B (D-0905/0906/0907 assertions: zero
@@ -1654,7 +1654,7 @@ Three rules it encodes:
   as INFO. Step 11 bound 400 s (measured 165-173 s). Driver:
   `tests/sess511_chain_0756.sh <label> [steps]` = prep, sameboot arm 1, vm_cycle,
   prep, sameboot all, vm_cycle, prep, transport_conformance, prep,
-  rejoin_residue (measured 432 s on 0.75.14; `tests/evidence/sess511_chain_0756_<label>.log`).
+  rejoin_residue (measured 432 s on 0.75.14; `/mxfs/evidence/sess511_chain_0756_<label>.log`).
 - `tests/d513_write_eio_containment.sh`: `D513_ARM=verify` uses
   `freplay_inject_verify_fail` and asserts `P227-FR-INJECT-VERIFY-FAIL`,
   `P227-FR-VERIFY-FAIL`, zero `Corruption of in-memory data`, no
@@ -1670,8 +1670,8 @@ Three rules it encodes:
 
 ## sess496 — a chain's sweep directory is not the run's log; the bogus-i_mode producer chain
 
-- **Trap: `tests/evidence/<chain>/<leg>/kernlog_testN.gz` written by a chain's `sweep()` is a FILTERED journal extract** (the `grep -aE 'P132-CREATE|...'` in `tests/sess495_chain141_adopt_skip.sh` and `tests/sess494_lkp_attrib.sh`), typically ~1000 lines against ~100 000 in the same row's `tests/evidence/run_<row>_<RUNID>/kernlog_testN.gz`. Counting any probe the sweep did not keep (sess496: `P26-DSCAN` read 0 there and 68-171 in the run directory) is a vacuous negative. Count in the `run_*` directory; the sweep directory is for the fields its own summary prints.
-- `tests/sess496_bogus_imode_joiner.sh` (`GATE=<log> KO=<frozen ko> WANT_SV=<sv>`): gate + `rig_wait_free` + frozen-ko install + `prep_cluster` + fleet identity, then per-node journal snapshots of `bogus i_mode` / `P116-ZOMBIE-ADOPT` / `P-RELOAD-IOPS-REWIRE`, `tests/guard_race_arms.sh joiner test2 test1` under its own 560 s cap, snapshots again and prints the GROWTH per node (`STAGE growth bogus_i_mode=+N on M nodes; P116-ZOMBIE-ADOPT=+N ...`). The positive control is part of the verdict: P116 must grow on the fd holder (test1) or the freed-shell adopt never ran and the zero is vacuous. Raw lines kept in `tests/evidence/sess496_bogus_imode_<label>/kernlog_testN.gz`. Budget ~17 min (prep 300 + joiner 560 + two 90 s sweeps).
+- **Trap: `/mxfs/evidence/<chain>/<leg>/kernlog_testN.gz` written by a chain's `sweep()` is a FILTERED journal extract** (the `grep -aE 'P132-CREATE|...'` in `tests/sess495_chain141_adopt_skip.sh` and `tests/sess494_lkp_attrib.sh`), typically ~1000 lines against ~100 000 in the same row's `/mxfs/evidence/run_<row>_<RUNID>/kernlog_testN.gz`. Counting any probe the sweep did not keep (sess496: `P26-DSCAN` read 0 there and 68-171 in the run directory) is a vacuous negative. Count in the `run_*` directory; the sweep directory is for the fields its own summary prints.
+- `tests/sess496_bogus_imode_joiner.sh` (`GATE=<log> KO=<frozen ko> WANT_SV=<sv>`): gate + `rig_wait_free` + frozen-ko install + `prep_cluster` + fleet identity, then per-node journal snapshots of `bogus i_mode` / `P116-ZOMBIE-ADOPT` / `P-RELOAD-IOPS-REWIRE`, `tests/guard_race_arms.sh joiner test2 test1` under its own 560 s cap, snapshots again and prints the GROWTH per node (`STAGE growth bogus_i_mode=+N on M nodes; P116-ZOMBIE-ADOPT=+N ...`). The positive control is part of the verdict: P116 must grow on the fd holder (test1) or the freed-shell adopt never ran and the zero is vacuous. Raw lines kept in `/mxfs/evidence/sess496_bogus_imode_<label>/kernlog_testN.gz`. Budget ~17 min (prep 300 + joiner 560 + two 90 s sweeps).
 - `tools/p13_release_shape.py --files <list> --workers 8 --out <json>` correlates every `P-ICD-TENURE-REFUSE` / `P13-SFPARENT-DURABLE-FAIL` event with its pipeline entry (`P70-BP ENTRY`), orphan-proceed, `P146-RELDUR` dirty state, `P51-REL`, the ledger markers and the follow-on reload; `tools/xfs_dahash_collisions.py --cc T N` (or names on stdin) prints the `xfs_da_hashname` bucket-size histogram of a name set — how many data blocks a hashed lookup can legitimately read.
 
 ## sess552 — the cross-grant unmount workload and what the unload check now reports
@@ -1821,7 +1821,7 @@ against a dead filesystem and report counts.**
 
 ### PITFALL — an evidence file named after a lap is not windowed to that lap
 
-Counting `ATOMIC-SKIP` across `tests/evidence/<lap>/…txt` gave 16 for an arm the
+Counting `ATOMIC-SKIP` across `/mxfs/evidence/<lap>/…txt` gave 16 for an arm the
 driver scored `atomic_skips=0`. Those captures are `dmesg` TAILS carrying earlier
 laps' and earlier boots' lines. **Trust the driver's own per-lap windowed
 counters** (each lap opens a `$MK` marker and reads `sed -n '/$MK/,$p'`); a grep
@@ -2009,7 +2009,7 @@ board is the verdict, not the run's PASS lines), packages unless
 `dist/<version>` exists, then the four platforms in parallel (packaged round
 on each configuration with `CONFIG=`, both pve kernels, freeze-death on each
 configuration, sVirt on rhel9), each to
-`tests/evidence/full_verify_<version>_<platform>.log`, merged into
+`/mxfs/evidence/full_verify_<version>_<platform>.log`, merged into
 `full_verify_<version>.log`. Launch it `nohup setsid` (a background Bash task
 dies at a session relay) and never build the module while it runs: the
 packages are built from the tree after the boards.
@@ -2038,15 +2038,14 @@ runs both boards; `2/...` configurations run the two-node ones, and
 `4/net/mesh/direct:row,row` runs one lap of those rows on a freshly forced
 cluster under one run id — the unit a flake window is cleared with.
 
-**Qualifying a release (0.90.133 on).** There is no flake window to clear and
-no window lap: every run stays in the ledger, and a failure counts until a
-defect record names it. A release is qualified on a frozen candidate
-(`tools/release_candidate.py create`) by `tools/release_run.py start <id>`,
-which runs presteps, build, text check, packages, boards in waves
-(`tests/board_4node_chain.sh`), DRBD, each Proxmox kernel, platforms, guards,
-verification batches, repeats and the soak, then seals; `tools/release_run.py
-status <id>` shows each step. `tests/release_verify_chain.sh` and its wrappers
-were deleted with the window. `docs/release-process.md` is the design.
+**Verifying a release.** There is no flake window to clear and no window lap:
+every run stays in the ledger, and a failure counts until a defect record names
+it. Once the filesystem defects that block a release are fixed, the
+verification runs once on the finished tree: each claimed configuration's board
+through `run.sh` (`tests/board_4node_chain.sh` runs several), the DRBD
+verification, then `tools/release_status.py --gate`. `scripts/release.sh
+--publish` refuses unless that gate passes. `docs/release-process.md` is the
+design.
 
 **The blocked-recovery probe arm at N nodes** (`TDR_BLOCK_INJECT=1
 TDR_PROBE_NODES=<n,n>`): after FENCE_BLOCKED the probes' path operations
@@ -2185,7 +2184,7 @@ directory, and judges whether the survivors contained it.
 
 `tests/multi_victim_containment.sh` (0.90.28):
 
-- **The panic channel.**  The offset of `tests/evidence/netconsole.log` is
+- **The panic channel.**  The offset of `/mxfs/evidence/netconsole.log` is
   taken when the cluster forms; what arrived after it is kept as
   `netconsole_lap.txt` and a line naming a kernel fault fails the lap.  A
   node that panics reboots and its followed journal loses its last lines:
@@ -2230,7 +2229,7 @@ channel has it.
 
 The rig guests' console level passes `KERN_ERR` and above to netconsole.  Ten
 `pr_warn` summary lines of the unload instrument were in the nodes' journals
-and none in `tests/evidence/netconsole.log`.  An instrument whose line must
+and none in `/mxfs/evidence/netconsole.log`.  An instrument whose line must
 survive the panic it explains prints with `pr_err`.
 
 ### PITFALL — the fields of the crash table are not the event's lines
@@ -2351,3 +2350,51 @@ load; the files are saved as `<node>.watch` in the evidence directory.  A rank
 that hangs reads as `NO RESULT (1 start line)`.  The per-node `refused=` and
 `insert_*` counts are dmesg greps over a ring that is not cleared between laps,
 so for per-lap numbers read the `.watch` files instead.
+
+## 0.90.135 laps: crash recovery under churn, open-vs-unlink, the real tree, chattr
+
+All of these hold their VMs (`vmhold_take`) and form the pair with
+`run.sh --group <g> prep_cluster`, so they run on any 2-node group.  Two lanes on
+one configuration collide on run.sh's configuration lock unless both export
+`MXFS_CONFIG_LOCK_WAIT_S`; pick distinct configurations otherwise.
+
+| lap | what it answers | knobs |
+|---|---|---|
+| `tests/resv_ahead_recovery_lap.sh <l> [laps]` | a node power-cut (`MODE=powercut`) or cut off from the lock network (`MODE=partition`) while both churn creates/deletes (stampio churn, own dir + shared dir); survivor verify against clyde ledgers (`tests/churn_verify_crash.py`: a dead writer's un-fsynced unlink or unacked create may go either way), kernel-log grade, cold `chk_mxfs -n` | `RA` (resv_ahead, 32), `EXTRA_MODARGS` (a fix's control), `CUT_AT_S`, `CHURN_S`, `POST_S` |
+| `tests/open_unlink_race_lap.sh <l>` | open racing a peer's unlink must be ENOENT; `MODE=churn` runs the benchmark's churn on both nodes and then a cold check (the crash-free control for the orphan leak) | `MODE`, `SECS`, `KNOBS` |
+| `tests/tree_walk_stacks_lap.sh <l>` | the benchmark's linux-6.8 tree: untar both, each counts the other's tree (caches dropped), rm both; count and rm stacks sampled every 5 ms | `KNOBS` |
+| `tests/chattr_flags_lap.sh <l>` | `chattr +i/+a` set on A honoured on B (EPERM), cleared on B seen on A, the flag on the platter after a cold check and remount | -- |
+| `tests/caw_fast_rejoin_lap.sh <l> [laps]` | issue #4 reproducer on a group; a lap whose W mounted after H's P163 is VACUOUS (the reproducer prints `WINDOW inside|after`) | `REJOIN_DELAY_S` (0-4 on the rig, which recovers in ~17 s) |
+
+Measured with them on 2026-10-30: the power-cut lap reproduced a survivor shutdown
+in `xfs_iunlink_remove_inode` 2 of 4 (hash bucket used for a slot-bucket orphan;
+fixed by `unl_bucket_resolve`), an orphan inode on no bucket 1 of 4, and an
+application ESTALE 1 of 6; the churn lap reproduced the ESTALE without a crash 1
+of 2 on 2/net/mesh/direct, 0 of 3 on direct4k.  `P82-ADD` prints only its first
+300 events, so an unlinked bucket cannot be replayed from the log.
+
+## Cross-filesystem suites: `bench/cmpbench`, `integrity/`, `harness/` (0.90.137)
+
+Three directories, separate from the MeshXFS release rig above (`run.sh`, `tests/suite`):
+
+| dir | what | driver |
+|---|---|---|
+| `bench/cmpbench/` | speed only: fio-own, fio-own-buf, fio-shared-*, md-private, md-shared, tree-untar-rm, tree-walk on v-sata; on the pve pair guests-<G> only (VM numbers; host workloads are refused) | `cmpbench.sh <track> <row> <N> [wl]` |
+| `integrity/` | pass/fail: md-samename, integrity, devtree, integ-* (stampio ledgers, same-file unlink/truncate/rename races, power cut, partition) | `suite.sh <track> <row> <N> [wl]` |
+| `harness/` | the row both drivers source (`row.sh`: tracks, resource locks, bring-up, fresh fs per run, fsck + kernel-log gate), node-side `node/` (fs.sh, attach, kaslr/modload), `vmsnap.sh`, `pin.sh`, `luns.sh`, `queue.sh` (lines start with the suite word), `state.sh`/`state.py`, `gate.py` | sourced |
+
+- Run output is never in the tree: `harness/state.sh` puts it under `~/.local/state/mxfs/{bench,integrity}` (XDG state, clyde's root NVMe, off the 870 EVO that v-sata measures). LUN images stay on the drive under test.
+- Locks are per shared resource (`harness/row.sh`): `/tmp/mxfs_res.clyde.lock` + the rig lock for v-*/p-scst, `/tmp/mxfs_res.qnap.lock` for p-qnap and any row running devtree, node locks for the pair. A p-qnap or p-drbd row runs beside a v-sata row.
+- `harness/node/kaslr.sh` + `modload.sh` are hashed into every saved guest (`SETUP`): any byte change invalidates all of them (ccmemory `trap-editing-kaslr-or-modload-sh-invalidates-every-saved-bench-guest`).
+- On a pair track the row mounts at `/mnt/pve/<device>-<row>` and guests-* adds that as a `dir` storage of the same name (`CB_STORE`), full qcow2 clone per guest, a timed `first_write` pass, then steady-state fio phases.
+- `bench/RESULTS.md` holds every benchmark's published results and is generated: `bench/cmpbench/report_page.py` fills `bench/cmpbench/results_template.md`'s marker lines (`boards` via `tools/bench_report.tables()`, `speed <track>`, `tables <track>`, `runs <track>`, `asof`) from `report.collect` and the release boards. Never hand-edit it; text goes in the template, which quotes no number. Each cell = newest invocation of that track/row/N/workload, passed or not (DNF/failed shown, never an older pass); `SINCE` drops pre-harness invocations, `EXCLUDED` keeps a filesystem off, `MXFS_RELEASE` admits a MeshXFS run only from its track's benchmark package (the defect session's dev-build cmpbench runs share the results store: 0.90.138 runs on v-sata on 2026-11-05 silently replaced the 0.90.135 numbers until this pin). Bold = best per column per table. `scripts/release.sh`: `--write` on a build, `--check` on `--publish`; `tools/release_text_check.py` item 8 runs `bench_report.py --check` against RESULTS.md. Board gaps: `--check` fails closed, print/`--write` show a neutral one-line note. Procedure: `bench/README.md` "Publishing the results".
+- The fsck step's verdict is `harness/node/fs.sh` `check_verdict` (also `fs.sh verdict <row> <output> <rc>` on a saved output): checker rc non-zero fails, and so does any `WARN:` from fsck.cetra, which exits 0 on WARN findings such as leaked blocks. Every WARN/ERR line is logged as `CHECK_FINDING`. After changing it, run `tests/fs_check_verdict.sh`, which replays every saved `check.log` and fails on any verdict change other than a cetrafs WARN.
+- Whether a run passed has one definition, `harness/gate.py` (`gate_ok`, `checked_per_run`): `bench/cmpbench/report.py` re-exports it for `bands.py`, and `integrity/report.py` imports it.
+- Reports: `bench/cmpbench/report.py` tables the speed workloads per workload and guests-* per track and metric (`guests_tables`: rows down, G across; a guests run without `io.g*.first_write.json` is a pre-0.90.137 linked-clone run and reports nothing), and skips integrity workloads in old result sets (`is_bench`). `integrity/report.py` prints a pass/fail matrix per track plus `integ_summary.py`'s counts; pointed at an old bench result set it reports only the integrity runs.
+- `integrity/node/stampio.py` verdict keys include `stall` (one operation over `--stall-s`, which `wl/integ.sh` reads from `data/release_policy.json` `stall_limit_s`). `tests/stampio_selftest.sh` plants each damage class and requires it counted; run it after any stampio change.
+- A `make clean` (`backup_mx` runs one) removes `mxfs.ko` AND the userspace tools: a v-* row refuses without `mxfs.ko`; a pair row fails "cannot pack the harness" without `tools/mkfs_mxfs`/`chk_mxfs`. `make modules` then `make tools`.
+- `wl/integ.sh`, `suite.sh` and `cmpbench.sh` are top-level bash scripts read as they run: never edit one while a row executes it. (`harness/row.sh` is sourced, read whole, and ends in `exit`: editing it under a running row is safe; so is `pin.sh`, run fresh each call.)
+- v-sata bench pool: test11..test18 (`CMPBENCH_NODES` default). test11/test12 on NUMA node 0, test13..test18 on node 1 (`harness/vmxml/<vm>.{mxfs,nvme}-root.xml` = before/after; roots in `~/vms-bench`, never `~/vms/qemu` which is on `/mxfs`, the drive under test). `pin.sh`: node-0 layout unchanged for 2-node rows; node-1 guests take cores 15-25 then hyperthread siblings 43-55, emulator/vhost on 26-27. Each needs a saved guest per row (`vmsnap.sh make`; ~423 s for six nodes per row).
+- `SUITE_CLYDE_ALONE=1` (cmpbench.sh): a v-* bench row also takes the pair's node locks, so it never measures beside a pair row (one such row moved untar 2.3%); integrity rows don't set it. `SUITE_PHYS_ONLY_WL` (suite.sh: integ-vmlife) is dropped on VM tracks.
+- guests-* diagnostics: `CMPBENCH_GUEST_IOLOG=1` (per-second fio IOPS per guest + host diskstats/vmbr0), `CMPBENCH_HOSTSTAT_HOSTS`, `CMPBENCH_GUEST_RAMP/RUNTIME`. Measured windows are 15 s ramp + 120 s; snapshots x5 and backups x3, medians (report.py `GUEST_TIMES`). guests.sh refuses after the first clone when the storage cannot hold G clones (the QNAP LUN holds 7).
+- `integrity/wl/vmlife.sh` (integ-vmlife, pair only): remounts the row's fs the admins' way (MeshXFS plugin storage + modprobe.d transport; fstab `_netdev,nofail` + enabled dlm / o2cb+ocfs2 units; iSCSI node.startup automatic), records every host setting first and restores it in an EXIT trap. `INTEG_VMLIFE_REBOOT=1` adds clean host reboots: off by default (sessions do not reboot the pair).

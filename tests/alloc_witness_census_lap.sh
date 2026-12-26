@@ -70,7 +70,7 @@ if not runs:
     sys.exit(2)
 run = runs[-1]
 measured, reason = str(run.get("measured", "")), str(run.get("reason", ""))
-rank2 = Path("tests/evidence/alloc_witness") / str(run.get("run_id", "")) / "rank2.txt"
+rank2 = Path("/mxfs/evidence/alloc_witness") / str(run.get("run_id", "")) / "rank2.txt"
 text = rank2.read_text(errors="replace") if rank2.is_file() else ""
 print(f"LAP aw_census run={run.get('run_id')} outcome={run.get('outcome')} "
       f"elapsed={run.get('elapsed_s')}s budget={run.get('budget_s')}s reason=[{reason[:300]}]")

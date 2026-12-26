@@ -22,8 +22,8 @@
 # budget: budgets from each harness header (see there); build 600; prep 300.
 cd /src/mxfs || exit 1
 LABEL=${1:-s460a}
-GATE=${GATE:-tests/evidence/sess459_chain84_g3_arms_s459d.log}
-LOG=tests/evidence/sess460_chain86_review6_$LABEL.log
+GATE=${GATE:-/mxfs/evidence/sess459_chain84_g3_arms_s459d.log}
+LOG=/mxfs/evidence/sess460_chain86_review6_$LABEL.log
 while ! grep -q "^DONE" "$GATE" 2>/dev/null; do sleep 30; done
 lap() { # <budget_s> <label> <cmd...>
   local b="$1" l="$2"; shift 2
@@ -33,10 +33,10 @@ lap() { # <budget_s> <label> <cmd...>
 {
   echo "=== sess460 chain86 START $(date -u +%FT%TZ) tree VERSION=$(cat VERSION) sv_before=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') ==="
   T0=$(date +%s)
-  timeout 600 make modules > tests/evidence/sess460_chain86_build_$LABEL.log 2>&1; brc=$?
-  timeout 120 make tools >> tests/evidence/sess460_chain86_build_$LABEL.log 2>&1
+  timeout 600 make modules > /mxfs/evidence/sess460_chain86_build_$LABEL.log 2>&1; brc=$?
+  timeout 120 make tools >> /mxfs/evidence/sess460_chain86_build_$LABEL.log 2>&1
   s1=$(strings -a mxfs.ko | grep -c 'P-DBG-DEPART-CUT'); s2=$(strings -a mxfs.ko | grep -c 'P-DBG-RETIRE-HANG'); s3=$(strings -a mxfs.ko | grep -c 'P-DBG-CAS-NOCAW')
-  echo "STAGE build rc=$brc wall=$(( $(date +%s) - T0 ))s sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') errors=$(grep -c 'error:' tests/evidence/sess460_chain86_build_$LABEL.log) strings cut=$s1 hang=$s2 nocaw=$s3"
+  echo "STAGE build rc=$brc wall=$(( $(date +%s) - T0 ))s sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') errors=$(grep -c 'error:' /mxfs/evidence/sess460_chain86_build_$LABEL.log) strings cut=$s1 hang=$s2 nocaw=$s3"
   if [ "$brc" != 0 ] || [ "$s1" = 0 ] || [ "$s2" = 0 ] || [ "$s3" = 0 ]; then echo "ABORT: build failed or injector strings missing"; echo "DONE $(date -u +%FT%TZ)"; exit 1; fi
   lap 300 prep ./run.sh 32/disk/caw/mpath prep_cluster
   lap 120 "cond4 vergate noncaw_refuse test32"     tests/vergate.sh test32 noncaw_refuse

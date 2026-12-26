@@ -118,6 +118,260 @@ module_param_named(dbg_relstate_wedge_on_free,
 MODULE_PARM_DESC(dbg_relstate_wedge_on_free,
 	"TEST: free every inode with its release state WEDGED (0 = off)");
 
+/*
+ * TEST ONLY: the recycle gate's generation order as it was before 0.89.76.
+ * Today xfs_iget_recycle adopts a live platter image of any other incarnation
+ * (disk_gen != incore_gen && disk_gen + 1 != incore_gen); before 0.89.76 it
+ * adopted only a strictly newer one, (s32)(disk_gen - incore_gen) > 0, a coin
+ * flip on a reused number because XFS draws each generation at random.  1 =
+ * decide by the old order; the live-image term (di_mode != 0) is kept in both,
+ * and every regular-file image is live, so for the class recycle_gen_flip_reg
+ * counts the switch is exactly the old rule.  0 (default) = today's rule, the
+ * decision unchanged.  For the D-32CAWMPATH-DIR-REUSE-ROUND7 control: the
+ * 2026-09-04 build predates 0.89.76.  2 = the old order for a regular-file
+ * platter image only, today's for everything else: with 1, a round directory's
+ * reused number held as a regular-file shell is refused and readdir breaks
+ * within 2-3 rounds at 32 nodes (lapq_drc32d CG1), which masks the file case
+ * the record's R3 candidate needs (an old FILE shell kept across the round's
+ * drop_caches, dbg_reclaim_hold, then recycled for a peer's new file).  2
+ * requires the in-core shell to be a regular file as well: keyed on the platter
+ * image alone it also took the round directory's shell reused as a file, and
+ * every lapq_drh1 H2 run broke on exactly that (ino 131, incore_mode 040755,
+ * disk_mode 0100644, refused -ESTALE at the lookup), the CG1 class again.
+ */
+static int mxfs_dbg_recycle_gen_newer_only;
+module_param_named(dbg_recycle_gen_newer_only, mxfs_dbg_recycle_gen_newer_only,
+		   int, 0644);
+MODULE_PARM_DESC(dbg_recycle_gen_newer_only,
+	"TEST: recycle gate adopts only a strictly newer platter generation, the rule before 0.89.76 (0 = off, 1 = every image, 2 = only a regular-file shell meeting a regular-file image)");
+
+/*
+ * Counted in every setting of the switch above: a recycle of a number whose
+ * platter image is a regular file, where today's rule and the old order
+ * disagree on adopting it.  The first 64 each print one unratelimited line
+ * (P-RECYCLE-GEN-FLIP); P-RECYCLE-GATE is ratelimited and its first burst is
+ * spent on the round directory, so it cannot measure this.
+ */
+static atomic_t mxfs_recycle_gen_flip_reg = ATOMIC_INIT(0);
+module_param_named(recycle_gen_flip_reg, mxfs_recycle_gen_flip_reg.counter,
+		   int, 0444);
+MODULE_PARM_DESC(recycle_gen_flip_reg,
+	"Regular-file recycles where the recycle gate's rule and the pre-0.89.76 order disagree, since load (read-only)");
+/* Of those, the ones whose in-core shell is a regular file too: the R3 case
+ * (an old file shell recycled for a new file), apart from a directory's shell
+ * reused as a file */
+static atomic_t mxfs_recycle_gen_flip_regshell = ATOMIC_INIT(0);
+module_param_named(recycle_gen_flip_regshell,
+		   mxfs_recycle_gen_flip_regshell.counter, int, 0444);
+MODULE_PARM_DESC(recycle_gen_flip_regshell,
+	"Of recycle_gen_flip_reg, the recycles whose in-core shell was a regular file as well, since load (read-only)");
+
+static void
+mxfs_recycle_gen_flip_note(struct xfs_inode *ip, uint32_t dgen, uint32_t igen,
+			   bool adopt_now, bool legacy)
+{
+	int n = atomic_inc_return(&mxfs_recycle_gen_flip_reg);
+
+	if (S_ISREG(VFS_I(ip)->i_mode))
+		atomic_inc(&mxfs_recycle_gen_flip_regshell);
+	/*
+	 * Uncapped while the old order is actually deciding: a lap that runs
+	 * dbg_recycle_gen_newer_only attributes each kept or refused image to
+	 * its own inode, and a cap of 64 per load would cut that attribution
+	 * off mid-run.  i_flags and i_count say what kept the shell in core
+	 * until this recycle (reclaimable, held, being torn down).
+	 */
+	if (n <= 64 || legacy)
+		pr_warn("mxfs: P-RECYCLE-GEN-FLIP ino=%llu disk_gen=%u incore_gen=%u incore_mode=0%o adopt_now=%d adopt_old=%d decided=%s opens=%d iflags=0x%lx icount=%d comm=%s total=%d -- a reused number's regular-file image the old generation order decides the other way\n",
+			(unsigned long long)ip->i_ino, dgen, igen,
+			VFS_I(ip)->i_mode, adopt_now ? 1 : 0, adopt_now ? 0 : 1,
+			legacy ? "old" : "now",
+			atomic_read(&ip->i_mxfs_open_n),
+			(unsigned long)ip->i_flags,
+			atomic_read(&VFS_I(ip)->i_count), current->comm, n);
+}
+
+/*
+ * Round-7 reachability census (D-32CAWMPATH-DIR-REUSE-ROUND7, counting only:
+ * nothing here decides anything or changes a path).  The record's R3 route
+ * needs a reader's FILE shell to outlive the round's drop_caches and then be
+ * recycled by the next verify lookup for a peer's new incarnation of the same
+ * number.  Each step's entry is counted since load, for shells whose in-core
+ * mode is a regular file:
+ *  - census_r3_rcl: shells the reclaim walk freed; census_r3_rcl_fg: of those,
+ *    the ones freed in a task's own context (drop_caches, or direct reclaim)
+ *    rather than a kernel thread's (background reclaim, kswapd);
+ *  - census_r3_skip_<why>: shells a reclaim walk passed over, left in cache:
+ *    sick, dbg_reclaim_hold, ILOCK busy, IFLUSHING, log-pinned, not clean, a
+ *    live publication obligation; census_r3_skip_fg: of all of them, the ones
+ *    passed over in a task's own context;
+ *  - census_r3_rec: shells a lookup or create recycled; _nc: of those, the
+ *    non-create ones (the verify lookup's case); _unread: of those, the ones
+ *    neither stale-marked nor poisoned, whose in-core image is kept without
+ *    the platter re-read; _otherinc: re-reads that met a live image of a
+ *    different incarnation (the number reused: R3's event itself);
+ *  - census_r3_shells (read): the regular-file reclaimable shells in the last
+ *    multi-node mount's cache at the moment of the read, written
+ *    shells/dirty/pinned/flushing/pubob/live, live being the regular-file
+ *    inodes still active in the VFS.  tests/suite/dir_reuse_coherency.sh reads
+ *    it after each round's drop_caches, so the survivors of that drop are
+ *    counted where they stand.
+ */
+static atomic_t mxfs_census_r3_rcl = ATOMIC_INIT(0);
+module_param_named(census_r3_rcl, mxfs_census_r3_rcl.counter, int, 0444);
+MODULE_PARM_DESC(census_r3_rcl,
+	"Regular-file reclaimable shells the reclaim walk freed, since load (read-only)");
+static atomic_t mxfs_census_r3_rcl_fg = ATOMIC_INIT(0);
+module_param_named(census_r3_rcl_fg, mxfs_census_r3_rcl_fg.counter, int, 0444);
+MODULE_PARM_DESC(census_r3_rcl_fg,
+	"Of census_r3_rcl, those freed in a task's own context (drop_caches, direct reclaim), since load (read-only)");
+static atomic_t mxfs_census_r3_skip_sick = ATOMIC_INIT(0);
+module_param_named(census_r3_skip_sick, mxfs_census_r3_skip_sick.counter, int, 0444);
+MODULE_PARM_DESC(census_r3_skip_sick,
+	"Regular-file shells a reclaim walk left because they were sick, since load (read-only)");
+static atomic_t mxfs_census_r3_skip_hold = ATOMIC_INIT(0);
+module_param_named(census_r3_skip_hold, mxfs_census_r3_skip_hold.counter, int, 0444);
+MODULE_PARM_DESC(census_r3_skip_hold,
+	"Regular-file shells a reclaim walk left under dbg_reclaim_hold, since load (read-only)");
+static atomic_t mxfs_census_r3_skip_ilock = ATOMIC_INIT(0);
+module_param_named(census_r3_skip_ilock, mxfs_census_r3_skip_ilock.counter, int, 0444);
+MODULE_PARM_DESC(census_r3_skip_ilock,
+	"Regular-file shells a reclaim walk left because their ILOCK was busy, since load (read-only)");
+static atomic_t mxfs_census_r3_skip_flushing = ATOMIC_INIT(0);
+module_param_named(census_r3_skip_flushing, mxfs_census_r3_skip_flushing.counter, int, 0444);
+MODULE_PARM_DESC(census_r3_skip_flushing,
+	"Regular-file shells a reclaim walk left because they were being flushed, since load (read-only)");
+static atomic_t mxfs_census_r3_skip_pinned = ATOMIC_INIT(0);
+module_param_named(census_r3_skip_pinned, mxfs_census_r3_skip_pinned.counter, int, 0444);
+MODULE_PARM_DESC(census_r3_skip_pinned,
+	"Regular-file shells a reclaim walk left because the log pinned them, since load (read-only)");
+static atomic_t mxfs_census_r3_skip_dirty = ATOMIC_INIT(0);
+module_param_named(census_r3_skip_dirty, mxfs_census_r3_skip_dirty.counter, int, 0444);
+MODULE_PARM_DESC(census_r3_skip_dirty,
+	"Regular-file shells a reclaim walk left because they were not clean, since load (read-only)");
+static atomic_t mxfs_census_r3_skip_pubob = ATOMIC_INIT(0);
+module_param_named(census_r3_skip_pubob, mxfs_census_r3_skip_pubob.counter, int, 0444);
+MODULE_PARM_DESC(census_r3_skip_pubob,
+	"Regular-file shells a reclaim walk left for a live publication obligation, since load (read-only)");
+static atomic_t mxfs_census_r3_skip_fg = ATOMIC_INIT(0);
+module_param_named(census_r3_skip_fg, mxfs_census_r3_skip_fg.counter, int, 0444);
+MODULE_PARM_DESC(census_r3_skip_fg,
+	"Of the census_r3_skip_* shells, those left in a task's own context (drop_caches, direct reclaim), since load (read-only)");
+static atomic_t mxfs_census_r3_rec = ATOMIC_INIT(0);
+module_param_named(census_r3_rec, mxfs_census_r3_rec.counter, int, 0444);
+MODULE_PARM_DESC(census_r3_rec,
+	"Regular-file reclaimable shells recycled by a lookup or create, since load (read-only)");
+static atomic_t mxfs_census_r3_rec_nc = ATOMIC_INIT(0);
+module_param_named(census_r3_rec_nc, mxfs_census_r3_rec_nc.counter, int, 0444);
+MODULE_PARM_DESC(census_r3_rec_nc,
+	"Of census_r3_rec, the non-create recycles (a lookup), since load (read-only)");
+static atomic_t mxfs_census_r3_rec_unread = ATOMIC_INIT(0);
+module_param_named(census_r3_rec_unread, mxfs_census_r3_rec_unread.counter, int, 0444);
+MODULE_PARM_DESC(census_r3_rec_unread,
+	"Of census_r3_rec_nc, those neither stale-marked nor poisoned (in-core image kept, no platter re-read), since load (read-only)");
+static atomic_t mxfs_census_r3_rec_otherinc = ATOMIC_INIT(0);
+module_param_named(census_r3_rec_otherinc, mxfs_census_r3_rec_otherinc.counter, int, 0444);
+MODULE_PARM_DESC(census_r3_rec_otherinc,
+	"Regular-file shell recycles whose platter re-read met a live image of a different incarnation, since load (read-only)");
+
+/* a reclaim walk run in a task's own context: drop_caches or direct reclaim */
+static inline bool
+mxfs_census_task_context(void)
+{
+	return !(current->flags & PF_KTHREAD);
+}
+
+static inline void
+mxfs_census_r3_skip(
+	struct xfs_inode	*ip,
+	atomic_t		*why)
+{
+	if (!S_ISREG(VFS_I(ip)->i_mode))
+		return;
+	atomic_inc(why);
+	if (mxfs_census_task_context())
+		atomic_inc(&mxfs_census_r3_skip_fg);
+}
+
+static int
+mxfs_census_r3_shells_get(
+	char			*buffer,
+	const struct kernel_param *kp)
+{
+	struct xfs_mount	*mp = READ_ONCE(mxfs_dbg_mp);
+	struct xfs_perag	*pag = NULL;
+	unsigned int		shells = 0, dirty = 0, pinned = 0;
+	unsigned int		flushing = 0, pubob = 0, live = 0;
+
+	if (!mp)
+		return sysfs_emit(buffer, "none\n");
+	while ((pag = xfs_perag_next(mp, pag))) {
+		struct xfs_inode	*batch[32];
+		uint32_t		first = 0;
+		int			nr, i;
+		bool			done = false;
+
+		do {
+			uint32_t	next = first;
+
+			rcu_read_lock();
+			nr = radix_tree_gang_lookup(&pag->pag_ici_root,
+					(void **)batch, first, ARRAY_SIZE(batch));
+			for (i = 0; i < nr; i++) {
+				struct xfs_inode *ip = batch[i];
+				unsigned long	fl;
+				xfs_ino_t	ino;
+
+				spin_lock(&ip->i_flags_lock);
+				ino = ip->i_ino;
+				fl = ip->i_flags;
+				/*
+				 * A shell being freed reads ino 0 and RCU can
+				 * show one reused in another AG: neither moves
+				 * the cursor (the walk in xfs_icwalk_ag does the
+				 * same), and a batch that moves it nowhere ends
+				 * this AG's walk.
+				 */
+				if (ino && XFS_INO_TO_AGNO(mp, ino) == pag_agno(pag) &&
+				    XFS_INO_TO_AGINO(mp, ino) + 1 > next)
+					next = XFS_INO_TO_AGINO(mp, ino) + 1;
+				if (!ino || !S_ISREG(VFS_I(ip)->i_mode) ||
+				    (fl & (XFS_INEW | XFS_IRECLAIM))) {
+					spin_unlock(&ip->i_flags_lock);
+					continue;
+				}
+				if (!(fl & XFS_IRECLAIMABLE)) {
+					live++;
+				} else {
+					shells++;
+					if (!xfs_inode_clean(ip))
+						dirty++;
+					if (xfs_ipincount(ip))
+						pinned++;
+					if (fl & XFS_IFLUSHING)
+						flushing++;
+					if (fl & MXFS_IF_PUBOB)
+						pubob++;
+				}
+				spin_unlock(&ip->i_flags_lock);
+			}
+			rcu_read_unlock();
+			if (next <= first)
+				done = true;
+			first = next;
+		} while (!done && nr == ARRAY_SIZE(batch));
+	}
+	return sysfs_emit(buffer, "%u/%u/%u/%u/%u/%u\n", shells, dirty, pinned,
+			  flushing, pubob, live);
+}
+
+static const struct kernel_param_ops mxfs_census_r3_shells_ops = {
+	.get = mxfs_census_r3_shells_get,
+};
+module_param_cb(census_r3_shells, &mxfs_census_r3_shells_ops, NULL, 0444);
+MODULE_PARM_DESC(census_r3_shells,
+	"Regular-file reclaimable shells in the last multi-node mount's cache now: shells/dirty/pinned/flushing/pubob/live (read-only)");
+
 /* Radix tree tags for incore inode tree. */
 
 /* inode is to be reclaimed */
@@ -308,7 +562,7 @@ mxfs_report_leaked_inodes(void)
 			int	nd = 0;
 			struct dentry *de;
 
-			hlist_for_each_entry(de, &vip->i_dentry, d_u.d_alias)
+			mxfs_for_each_alias(de, vip)
 				nd++;
 			mxfs_probe("mxfs: P206-OWNERS ino=%llu fsnotify=%d flctx=%d iprivate=%d nrpages=%lu readcount=%d dentry_count=%d i_state=0x%lx i_opflags=0x%x -- which OWNER object still contains this inode\n",
 				(unsigned long long)ip->i_ino,
@@ -514,6 +768,14 @@ xfs_inode_alloc(
 	atomic_set(&ip->i_mxfs_attr_setting, 0);
 	ip->i_mxfs_openprot_pid = 0;
 	ip->i_mxfs_openprot_arm = 0;
+	ip->i_mxfs_rl_src = MXFS_RL_SRC_NONE;
+	ip->i_mxfs_rl_prev_src = MXFS_RL_SRC_NONE;
+	ip->i_mxfs_rl_gen = 0;
+	ip->i_mxfs_rl_prev_gen = 0;
+	ip->i_mxfs_rl_pid = 0;
+	ip->i_mxfs_rl_prev_pid = 0;
+	ip->i_mxfs_rl_ns = 0;
+	ip->i_mxfs_rl_prev_ns = 0;
 	ip->i_mxfs_open_pub = false;
 	ip->i_mxfs_open_setting = false;
 	ip->i_mxfs_dirshard = NULL;	/* sharded-parent manifest cache */
@@ -690,6 +952,22 @@ xfs_inode_free(
 }
 
 /*
+ * TEST ONLY: queue background inode reclaim no sooner than N seconds from now
+ * (0, the default: every xfssyncd_centisecs / 6, 5 s).  The module registers no
+ * fs.mxfs sysctls (pal/linux/xfs_sysctl.c is left out of the build), so this is
+ * the one way to keep reclaimable inodes in core for a measured window without
+ * dropping them: tests/sole_recycle_lap.sh sets it on a survivor for the last
+ * seconds of a soak, so that shells poisoned while its peer was a member are
+ * still in reclaim when the survivor, alone, looks their names up.  It takes
+ * effect at the next queueing (at most one current period later).  Memory
+ * pressure still reclaims through the shrinker.
+ */
+int mxfs_dbg_reclaim_defer_s;
+module_param_named(dbg_reclaim_defer_s, mxfs_dbg_reclaim_defer_s, int, 0644);
+MODULE_PARM_DESC(dbg_reclaim_defer_s,
+		 "test only: queue background inode reclaim no sooner than N seconds from now; 0 (default) = every xfssyncd_centisecs/6");
+
+/*
  * Queue background inode reclaim work if there are reclaimable inodes and there
  * isn't reclaim work already scheduled or in progress.
  */
@@ -697,11 +975,22 @@ static void
 xfs_reclaim_work_queue(
 	struct xfs_mount        *mp)
 {
+	unsigned int		ms = xfs_syncd_centisecs / 6 * 10;
+	int			defer_s = READ_ONCE(mxfs_dbg_reclaim_defer_s);
 
+	if (defer_s > 86400)
+		defer_s = 86400;
+	if (defer_s > 0 && (unsigned int)defer_s * 1000 > ms)
+		ms = (unsigned int)defer_s * 1000;
+	/* umount_reclaim_stop_early: put_super has stopped background reclaim
+	 * before freeing the DLM context; the unmount's own synchronous reclaim
+	 * (xfs_unmount_flush_inodes) frees what is left */
+	if (READ_ONCE(mp->m_mxfs_reclaim_stopped))
+		return;
 	rcu_read_lock();
 	if (xfs_group_marked(mp, XG_TYPE_AG, XFS_PERAG_RECLAIM_MARK)) {
 		queue_delayed_work(mp->m_reclaim_workqueue, &mp->m_reclaim_work,
-			msecs_to_jiffies(xfs_syncd_centisecs / 6 * 10));
+			msecs_to_jiffies(ms));
 	}
 	rcu_read_unlock();
 }
@@ -877,6 +1166,7 @@ xfs_reinit_inode(
 	inode_state_assign_raw(inode, 0);
 	mxfs_set_nlink(XFS_I(inode), nlink);
 	inode->i_generation = generation;
+	mxfs_gen_note(XFS_I(inode), MXFS_GEN_SRC_REINIT);
 	inode_set_iversion_queried(inode, version);
 	inode->i_mode = mode;
 	inode->i_rdev = dev;
@@ -933,6 +1223,49 @@ mxfs_recycle_deadshell_stale(
 	return guard;
 }
 
+/*
+ * This node is allocating the number a cached inode carries for a new file,
+ * under the AG's exclusive lock: nobody else can hold it.  What the inode noted
+ * about the image of the file before says nothing about the new one, and acts
+ * on it for as long as the inode stays cached:
+ *
+ *   i_mxfs_dead_incarn_gen  refuses its every flush, so the file never reaches
+ *                           the platter (the recycle path clears it for this,
+ *                           see P-RECYCLE-DEADSTAMP-CLEAR; a cached inode taken
+ *                           over while still live kept it);
+ *   i_mxfs_fork_rejected    makes each lock of it read the platter over it;
+ *   i_mxfs_reload_owed      makes a new directory's first operation repeat the
+ *                           old one's reload, and fail EIO past the gate's
+ *                           bound (P-DIR-OWED-UNLANDED).
+ *
+ * A cache miss starts from mxfs_dlm_inode_init, which clears all three.  Found
+ * by review; none of the lines that would show it is in 62 integrity runs.
+ */
+static atomic_t mxfs_new_life_cleared_n = ATOMIC_INIT(0);
+module_param_named(new_life_cleared_n, mxfs_new_life_cleared_n.counter, int, 0444);
+MODULE_PARM_DESC(new_life_cleared_n,
+		 "cached inodes taken over for a new file that still carried a verdict on the file before, since load");
+
+static void
+mxfs_iget_create_new_life(
+	struct xfs_inode	*ip,
+	const char		*how)
+{
+	if (likely(!ip->i_mxfs_dead_incarn_gen && !ip->i_mxfs_fork_rejected &&
+		   !READ_ONCE(ip->i_mxfs_reload_owed)))
+		return;
+	atomic_inc(&mxfs_new_life_cleared_n);
+	pr_warn_ratelimited("mxfs: P-NEW-LIFE-CLEARS ino=%llu how=%s dead_gen=%u fork_rejected=%d owed=0x%x incore_gen=%u comm=%s -- a create takes over a cached inode; what it noted about the file before is dropped\n",
+		(unsigned long long)ip->i_ino, how, ip->i_mxfs_dead_incarn_gen,
+		ip->i_mxfs_fork_rejected ? 1 : 0,
+		READ_ONCE(ip->i_mxfs_reload_owed), VFS_I(ip)->i_generation,
+		current->comm);
+	ip->i_mxfs_dead_incarn_gen = 0;
+	ip->i_mxfs_fork_rejected = false;
+	WRITE_ONCE(ip->i_mxfs_reload_owed, 0);
+	ip->i_mxfs_reload_owed_src = 0;
+}
+
 static int
 xfs_iget_recycle(
 	struct xfs_perag	*pag,
@@ -949,8 +1282,30 @@ xfs_iget_recycle(
 	bool			recycle_bast_kept;
 	bool			recycle_adopt = false;
 	uint8_t			recycle_prev_state, recycle_prev_mode;
+	/* a non-create recycle of a poisoned shell (P-RECYCLE-POISONED) */
+	bool			poisoned = false;
+	bool			poisoned_reread = false;
+	bool			poisoned_stale_in = false;
+	bool			poisoned_read = false;
+	uint16_t		poisoned_disk_mode = 0;
+	uint32_t		poisoned_disk_gen = 0;
+	uint32_t		poisoned_gen_in = 0;
+	uint32_t		poisoned_stamp = 0;
+	uint8_t			poisoned_dlm_mode = 0;
 
 	trace_xfs_iget_recycle(ip);
+	/* the round-7 census (above), before anything here changes the shell */
+	if (S_ISREG(inode->i_mode)) {
+		atomic_inc(&mxfs_census_r3_rec);
+		if (!create && !deadshell_create) {
+			atomic_inc(&mxfs_census_r3_rec_nc);
+			if (!ip->i_dlm_stale &&
+			    !xfs_iflags_test(ip, MXFS_IF_INCARN_STALE))
+				atomic_inc(&mxfs_census_r3_rec_unread);
+		}
+	}
+	/* the kept-poisoned mark describes one life: this recycle starts another */
+	xfs_iflags_clear(ip, MXFS_IF_RECYCLE_KEPT);
 
 	/*
 	 *  direct-evidence probe (review-guided,
@@ -1099,6 +1454,62 @@ xfs_iget_recycle(
 		mxfs_dlm_recycle_grant_check(ip, noino_at_start);
 
 	/*
+	 * D-2TCP-SOAK-FREED-INODES-LIVE-CORE-AFTER-CLEAN-UNMOUNT-ON-HONOR-0-DEFAULT:
+	 * a poisoned shell (MXFS_IF_INCARN_STALE) is a dead incarnation by a
+	 * reload's own platter read, and the reset at the end of this function
+	 * clears the poison on the belief that the recycled shell is the new
+	 * incarnation.  That holds only when the platter re-read below runs,
+	 * and it runs for a non-create recycle only when i_dlm_stale is set.
+	 * The lookup-side retirement (xfs_lookup) sets it before letting the
+	 * shell go; the reload that poisoned the shell cleared it, and a shell
+	 * whose last reference went anywhere else -- the revocation worker's,
+	 * after a namespace operation was refused on it -- arrives unmarked.
+	 * Its recycle kept the dead life's core and extent map, the reset
+	 * cleared the poison, and with the grant still cached no grant-time
+	 * reload ran: the refused rename's retry unlinked the dead life and
+	 * freed its block and its number in the inode btree while the platter's
+	 * live incarnation held the number (lapq_ice1 lines 10-11 on
+	 * 2/net/mesh/direct, seven inodes, each P-INACT-POISONED-SKIP and then
+	 * P87-OPEN-CHECK on the dead generation).  recycle_poisoned_reread=1
+	 * sends such a recycle through the re-read; the outcome is counted and
+	 * printed in both settings.
+	 */
+	/*
+	 * TEST ONLY (dbg_recycle_force_poison, xfs_mxfs_debug.c): turn a
+	 * regular-file shell's non-create recycle into the revocation worker's
+	 * shape -- poisoned, not stale-marked -- so the branch below is entered
+	 * without the stale-marked re-read that otherwise covers it.  stale_in and
+	 * poisoned_in record what the shell arrived as.  Default off.
+	 */
+	if (!error && mp->m_mxfs_dlm && !create && !deadshell_create &&
+	    S_ISREG(inode->i_mode) &&
+	    (ip->i_dlm_stale || !xfs_iflags_test(ip, MXFS_IF_INCARN_STALE))) {
+		extern bool mxfs_dbg_recycle_force_poison_take(void);
+
+		if (unlikely(mxfs_dbg_recycle_force_poison_take())) {
+			pr_warn("mxfs: P-DBG-RECYCLE-FORCE-POISON ino=%llu gen=%u stale_in=%d poisoned_in=%d dlm_mode=%u comm=%s -- TEST: a file shell's non-create recycle forced poisoned and unmarked (the revocation worker's shape)\n",
+				(unsigned long long)ip->i_ino, inode->i_generation,
+				ip->i_dlm_stale ? 1 : 0,
+				xfs_iflags_test(ip, MXFS_IF_INCARN_STALE) ? 1 : 0,
+				(unsigned int)READ_ONCE(ip->i_dlm_mode), current->comm);
+			xfs_iflags_set(ip, MXFS_IF_INCARN_STALE);
+			ip->i_dlm_stale = false;
+		}
+	}
+
+	if (!error && mp->m_mxfs_dlm && !create && !deadshell_create &&
+	    xfs_iflags_test(ip, MXFS_IF_INCARN_STALE)) {
+		extern int mxfs_recycle_poisoned_reread;
+
+		poisoned = true;
+		poisoned_reread = READ_ONCE(mxfs_recycle_poisoned_reread) != 0;
+		poisoned_stale_in = ip->i_dlm_stale;
+		poisoned_gen_in = VFS_I(ip)->i_generation;
+		poisoned_stamp = ip->i_mxfs_dead_incarn_gen;
+		poisoned_dlm_mode = READ_ONCE(ip->i_dlm_mode);
+	}
+
+	/*
 	 * mxfs: a reclaimable inode in a cluster may have been FREED and
 	 * REUSED by a peer for a different incarnation/type while it sat
 	 * idle in our cache (we hold no DLM on an idle inode → no BAST
@@ -1124,7 +1535,15 @@ xfs_iget_recycle(
 	 * i_generation, so the compare is valid.
 	 */
 	if (!error && mp->m_mxfs_dlm &&
-	    !mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm) &&
+	    /*
+	     * A poisoned shell under recycle_poisoned_reread (above) is
+	     * re-read on a single-node mount too: the poison is a platter
+	     * read's verdict, and a peer's departure after it does not bring
+	     * the dead life back.  Skipping the read there would refuse the
+	     * recycle -ESTALE on every lookup until reclaim freed the shell.
+	     */
+	    (poisoned_reread ||
+	     (!mxfs_v5_dlm_alone_skips(mp->m_mxfs_dlm, MXFS_SS_IGET_RECYCLE_REREAD) &&
 	    /*
 	     * a peer-freed dead shell may arrive with
 	     * i_dlm_stale unset (the peer freed it without ever BASTing our
@@ -1132,7 +1551,7 @@ xfs_iget_recycle(
 	     * re-read regardless — the P-RECYCLE-SANITIZE / reject arms
 	     * below resolve the shell from the platter verdict.
 	     */
-	    (ip->i_dlm_stale || deadshell_create)) {
+	      (ip->i_dlm_stale || deadshell_create)))) {
 		struct xfs_buf	*rbp = NULL;
 		struct xfs_buf	*stale_bp = NULL;
 		bool		p91_protected = false;
@@ -1277,9 +1696,30 @@ xfs_iget_recycle(
 			{
 				uint32_t	dgen = be32_to_cpu(dip->di_gen);
 				uint32_t	igen = VFS_I(ip)->i_generation;
-
-				recycle_adopt = be16_to_cpu(dip->di_mode) != 0 &&
+				uint16_t	dmode = be16_to_cpu(dip->di_mode);
+				bool		adopt_now = dmode != 0 &&
 						dgen != igen && dgen + 1 != igen;
+				bool		adopt_old = dmode != 0 &&
+						(int32_t)(dgen - igen) > 0;
+				int		gsw = READ_ONCE(mxfs_dbg_recycle_gen_newer_only);
+				/* 2 = the old order only for a regular-file
+				 * shell meeting a regular-file image */
+				bool		legacy = gsw == 1 ||
+						(gsw == 2 && S_ISREG(dmode) &&
+						 S_ISREG(VFS_I(ip)->i_mode));
+
+				/* with the switch 0 this is exactly adopt_now */
+				recycle_adopt = legacy ? adopt_old : adopt_now;
+				if (adopt_now && S_ISREG(VFS_I(ip)->i_mode))
+					atomic_inc(&mxfs_census_r3_rec_otherinc);
+				if (S_ISREG(dmode) && adopt_now != adopt_old)
+					mxfs_recycle_gen_flip_note(ip, dgen, igen,
+								   adopt_now, legacy);
+			}
+			if (poisoned) {
+				poisoned_read = true;
+				poisoned_disk_mode = be16_to_cpu(dip->di_mode);
+				poisoned_disk_gen = be32_to_cpu(dip->di_gen);
 			}
 			/* decisive always-on diagnostic for the
 			 * INODE-REUSE type-confusion residual.  When a stale
@@ -1377,6 +1817,7 @@ xfs_iget_recycle(
 					ip->i_df.if_data = NULL;
 					ip->i_df.if_nextents = 0;
 					VFS_I(ip)->i_generation = pre_gen;
+					mxfs_gen_note(ip, MXFS_GEN_SRC_PRE_GEN);
 					error = fd_error;
 				} else {
 					i_size_write(VFS_I(ip),
@@ -1387,6 +1828,17 @@ xfs_iget_recycle(
 					 * onto it (flag-leak). */
 					xfs_iflags_clear(ip,
 						MXFS_IF_LOCAL_UNLINK);
+					/*
+					 * A poisoned shell's re-read adopted
+					 * the platter's incarnation whole: a
+					 * dead-incarnation write stamp from the
+					 * old life does not name this one, and
+					 * under a cached grant no reload will
+					 * come to clear it (the reload's own
+					 * adoption clears it the same way).
+					 */
+					if (poisoned_reread)
+						ip->i_mxfs_dead_incarn_gen = 0;
 					/*
 					 * (instrumented): we just adopted a
 					 * DIFFERENT incarnation of this reused dir
@@ -1454,6 +1906,7 @@ xfs_iget_recycle(
 				ip->i_diflags2 = mp->m_ino_geo.new_diflags2;
 				VFS_I(ip)->i_generation =
 					be32_to_cpu(dip->di_gen);
+				mxfs_gen_note(ip, MXFS_GEN_SRC_SANITIZE);
 				/* prior-life intent must not leak
 				 * into the new life (flag-leak). */
 				xfs_iflags_clear(ip, MXFS_IF_LOCAL_UNLINK | MXFS_IF_ADOPTED_UNLINK);
@@ -1467,6 +1920,65 @@ xfs_iget_recycle(
 		kfree(sr_tmp);
 		if (!error)
 			ip->i_dlm_stale = false;
+	}
+
+	/*
+	 * The poisoned shell's outcome.  kept: handed out with its own image,
+	 * the dead incarnation (no re-read, or a re-read that did not adopt
+	 * with the switch off) -- the defect's step.  adopted: the platter's
+	 * live incarnation of another generation replaced the dead one.
+	 * refused (switch on only): the platter held no such incarnation (free,
+	 * the shell's own or the adjacent generation, or unreadable), so the
+	 * recycle fails -ESTALE and the shell goes back to reclaim still
+	 * poisoned, for the next recycle to judge again.  error: the adoption
+	 * itself failed (P-RECYCLE-ADOPT-FROMDISK-FAIL).  current: the re-read
+	 * found the platter live under the shell's OWN generation -- a reload
+	 * already adopted the new incarnation in place over the poison
+	 * (P-ADOPT-OVER-POISON leaves the poison set), so the shell is the live
+	 * file and the reset below clears a poison that no longer names it.
+	 * Refusing it (lapq_prr1 line 6: 49 of 55 refusals) only failed a valid
+	 * lookup -ESTALE until reclaim.
+	 */
+	if (poisoned) {
+		extern atomic_t mxfs_recycle_poisoned_kept;
+		extern atomic_t mxfs_recycle_poisoned_adopted;
+		extern atomic_t mxfs_recycle_poisoned_refused;
+		extern atomic_t mxfs_recycle_poisoned_current;
+		static atomic_t	prp_n = ATOMIC_INIT(0);
+		const char	*outcome;
+		int		n;
+
+		if (error) {
+			outcome = "error";
+		} else if (poisoned_read && recycle_adopt) {
+			outcome = "adopted";
+			atomic_inc(&mxfs_recycle_poisoned_adopted);
+		} else if (poisoned_read && poisoned_disk_mode != 0 &&
+			   poisoned_disk_gen == poisoned_gen_in &&
+			   VFS_I(ip)->i_generation == poisoned_gen_in) {
+			outcome = "current";
+			atomic_inc(&mxfs_recycle_poisoned_current);
+		} else if (poisoned_reread) {
+			outcome = "refused";
+			atomic_inc(&mxfs_recycle_poisoned_refused);
+			error = -ESTALE;
+		} else {
+			outcome = "kept";
+			atomic_inc(&mxfs_recycle_poisoned_kept);
+			/* the free owner check's only witness of this life */
+			xfs_iflags_set(ip, MXFS_IF_RECYCLE_KEPT);
+		}
+		n = atomic_inc_return(&prp_n);
+		if (n <= 4000)
+			pr_warn("mxfs: P-RECYCLE-POISONED ino=%llu gen_in=%u gen_out=%u stale_in=%d dlm_mode=%u stamp=%u reread=%d read=%d disk_mode=0%o disk_gen=%u outcome=%s error=%d comm=%s total=%d -- a non-create recycle of a poisoned shell\n",
+				(unsigned long long)ip->i_ino, poisoned_gen_in,
+				VFS_I(ip)->i_generation,
+				poisoned_stale_in ? 1 : 0,
+				(unsigned int)poisoned_dlm_mode, poisoned_stamp,
+				poisoned_reread ? 1 : 0, poisoned_read ? 1 : 0,
+				(unsigned int)poisoned_disk_mode,
+				poisoned_disk_gen, outcome, error,
+				current->comm, n);
 	}
 
 	/*
@@ -1529,6 +2041,8 @@ xfs_iget_recycle(
 			VFS_I(ip)->i_generation);
 		ip->i_mxfs_dead_incarn_gen = 0;
 	}
+	if (!error && (create || deadshell_create))
+		mxfs_iget_create_new_life(ip, "recycle");
 	/*
 	 * (D-0351 chain): the number is being re-allocated by THIS node
 	 * while its previous life's FREE obligation may still be open — the
@@ -2092,6 +2606,9 @@ xfs_icache_ino_drain_state(
 	st = mxfs_istate(VFS_I(ip));
 	ds->cc = inode_peek_iversion(VFS_I(ip));
 	ds->dlm_mode = READ_ONCE(ip->i_dlm_mode);
+	ds->mode = VFS_I(ip)->i_mode;
+	ds->gen = VFS_I(ip)->i_generation;
+	ds->nlink = VFS_I(ip)->i_nlink;
 	ds->pin = xfs_ipincount(ip);
 	iip = READ_ONCE(ip->i_itemp);
 	if (iip) {
@@ -2474,6 +2991,12 @@ xfs_iget_cache_hit(
 
 		if (inode_grabbed) {
 			extern int mxfs_reuse_dlm;
+			/* r7_census B6: pages a mode-0 shell still holds here
+			 * are pages of a life whose last tenure ended without
+			 * the release-time invalidate */
+			bool r7 = unlikely(READ_ONCE(mxfs_r7_census));
+			unsigned long r7_pages = r7 ? READ_ONCE(inode->i_mapping->nrpages) : 0;
+
 			spin_unlock(&ip->i_flags_lock);
 			rcu_read_unlock();
 			mxfs_dlm_reload_inode(ip, XFS_DIR3_FT_UNKNOWN, false);
@@ -2488,6 +3011,25 @@ xfs_iget_cache_hit(
 				mxfs_dlm_ilock_begin(ip, MXFS_LOCK_PR);
 				mxfs_dlm_reload_inode(ip, XFS_DIR3_FT_UNKNOWN, false);
 				mxfs_dlm_ilock_end(ip, MXFS_LOCK_PR);
+			}
+			/* r7_census B6: after both reloads, so a shell that turns
+			 * regular only at the reuse_dlm reload is counted too */
+			if (r7) {
+				atomic_inc(&mxfs_r7_liveshell_n);
+				if (r7_pages) {
+					atomic_inc(&mxfs_r7_liveshell_pages_n);
+					if (S_ISREG(VFS_I(ip)->i_mode) &&
+					    READ_ONCE(inode->i_mapping->nrpages)) {
+						int n = atomic_inc_return(&mxfs_r7_liveshell_reg_pages_n);
+
+						if (n <= 200)
+							pr_warn("mxfs: P-R7-LIVESHELL-PAGES ino=%llu pages_before=%lu pages_after=%lu gen=%u n=%d -- a mode-0 shell reloaded in place as a live regular file kept page-cache pages (r7_census)\n",
+								(unsigned long long)ip->i_ino,
+								r7_pages,
+								READ_ONCE(inode->i_mapping->nrpages),
+								VFS_I(ip)->i_generation, n);
+					}
+				}
 			}
 			error = (VFS_I(ip)->i_mode != 0) ? -EAGAIN : -ENOENT;
 			/* name the live-shell reload outcome —
@@ -2540,6 +3082,8 @@ xfs_iget_cache_hit(
 	 */
 	{ extern int mxfs_reuse_reload, mxfs_reuse_reload_ungranted;
 	  bool ungranted = false;
+	  /* H-IC1 reproducer (dbg_reuse_reclaim_hold_n), read under i_flags_lock */
+	  bool noino_rel = (ip->i_flags & MXFS_IF_NOINO_RELEASED) != 0;
 
 	  if (mxfs_reuse_reload &&
 	    ip->i_mount->m_mxfs_dlm &&
@@ -2616,13 +3160,47 @@ xfs_iget_cache_hit(
 					(unsigned long long)ktime_get_real_ns());
 		}
 
+		{
+		extern atomic_t mxfs_dbg_reuse_reclaim_hold_n;
+		extern atomic_t mxfs_dbg_reuse_reclaim_held;
+		/*
+		 * Read while XFS_IRECLAIM still keeps reclaim off the inode:
+		 * once it is cleared below, reclaim may free it.
+		 */
+		bool still_free = VFS_I(ip)->i_mode == 0;
+		xfs_ino_t hold_ino = ip->i_ino;
+		uint32_t hold_gen = VFS_I(ip)->i_generation;
+		bool hold = noino_rel && !still_free &&
+			    atomic_read(&mxfs_dbg_reuse_reclaim_hold_n) > 0 &&
+			    atomic_dec_if_positive(&mxfs_dbg_reuse_reclaim_hold_n) >= 0;
+
 		spin_lock(&ip->i_flags_lock);
 		ip->i_flags &= ~XFS_IRECLAIM;
 		spin_unlock(&ip->i_flags_lock);
+		/*
+		 * TEST ONLY (H-IC1's reproducer): wait one reclaim period and a
+		 * second before the retry, with the inode open to reclaim, so the
+		 * worker's next pass takes it the way the soaks' one in two
+		 * hundred did.  ip is not touched again.
+		 */
+		if (hold) {
+			unsigned int hold_ms = xfs_syncd_centisecs / 6 * 10 + 1000;
+			static atomic_t p_hold_n = ATOMIC_INIT(0);
+
+			atomic_inc(&mxfs_dbg_reuse_reclaim_held);
+			if (atomic_inc_return(&p_hold_n) <= 400)
+				pr_warn("mxfs: P-DBG-REUSE-RECLAIM-HOLD ino=%llu gen=%u hold_ms=%u left=%d comm=%s -- a reuse reload of a no-inode-released inode adopted a live dinode; holding the retry for a reclaim pass (test only)\n",
+					(unsigned long long)hold_ino, hold_gen,
+					hold_ms,
+					atomic_read(&mxfs_dbg_reuse_reclaim_hold_n),
+					current->comm);
+			msleep(hold_ms);
+		}
 		/* the platter still reads free: the number is free now */
-		if (ungranted && VFS_I(ip)->i_mode == 0)
+		if (ungranted && still_free)
 			return -ENOENT;
 		return -EAGAIN;
+		}
 	} }
 
 	/*
@@ -2695,6 +3273,7 @@ xfs_iget_cache_hit(
 		 * mxfs_iget_create_prev_changecount / xfs_iget_recycle).
 		 */
 		if (flags & XFS_IGET_CREATE) {
+			mxfs_iget_create_new_life(ip, "live");
 			ip->i_mxfs_prev_changecount = 0;
 			if (mxfs_ccprev_enable && mp->m_mxfs_dlm) {
 				uint64_t incore_cc = inode_peek_iversion(inode);
@@ -2821,6 +3400,38 @@ mxfs_dinode_cached_allocated(
  * mxfs_ccprev_reads (helper calls), _tenure_hit (re-read skipped),
  * _nostale (locked by tp/xfsaild, read as cached, not stamped).
  */
+/*
+ * r7_census A8 (xfs/xfs_mxfs_dir_evict.c): the seed just read came from a
+ * P91-protected cached cluster copy.  Count it, side-read the platter, and
+ * count a platter change count above the seed (the new life would start at or
+ * below an image already on the platter).  Count-only.
+ */
+static noinline void
+mxfs_r7_seed_note(
+	struct xfs_inode	*ip)
+{
+	struct xfs_dinode	pd;
+	u64			pcc;
+
+	atomic_inc(&mxfs_r7_seed_protected_n);
+	if (mxfs_r7_platter_dinode(ip, &pd) ||
+	    pd.di_magic != cpu_to_be16(MXFS_DINODE_MAGIC) || pd.di_version < 3) {
+		atomic_inc(&mxfs_r7_seed_readfail_n);
+		return;
+	}
+	pcc = be64_to_cpu(pd.di_changecount);
+	if (pcc > ip->i_mxfs_prev_changecount) {
+		int n = atomic_inc_return(&mxfs_r7_seed_behind_n);
+
+		if (n <= 200)
+			pr_warn("mxfs: P-R7-SEED-BEHIND ino=%llu seed_cc=%llu platter_cc=%llu platter_mode=0%o platter_gen=%u n=%d -- a new life's change-count seed is below the platter's (r7_census)\n",
+				(unsigned long long)ip->i_ino,
+				(unsigned long long)ip->i_mxfs_prev_changecount,
+				(unsigned long long)pcc,
+				be16_to_cpu(pd.di_mode), be32_to_cpu(pd.di_gen), n);
+	}
+}
+
 static int
 mxfs_iget_create_prev_changecount(
 	struct xfs_mount	*mp,
@@ -2834,6 +3445,7 @@ mxfs_iget_create_prev_changecount(
 					.bm_len = ip->i_imap.im_len };
 	u64			tenure = pag ? pag->ag_dlm_tenure_id : 0;
 	bool			fresh = true;	/* true miss / staled / tenure hit */
+	bool			seeded;
 	int			error;
 
 	if (tp && xfs_trans_buf_item_match(tp, mp->m_ddev_targp, &map, 1)) {
@@ -2859,10 +3471,15 @@ mxfs_iget_create_prev_changecount(
 	if (fresh && tenure)
 		bp->b_tenure_id = tenure;
 	dip = xfs_buf_offset(bp, ip->i_imap.im_boffset);
-	if (be16_to_cpu(dip->di_magic) == MXFS_DINODE_MAGIC &&
-	    dip->di_version >= 3)
+	seeded = be16_to_cpu(dip->di_magic) == MXFS_DINODE_MAGIC &&
+		 dip->di_version >= 3;
+	if (seeded)
 		ip->i_mxfs_prev_changecount = be64_to_cpu(dip->di_changecount);
 	xfs_trans_brelse(tp, bp);
+	/* r7_census A8: a seed read from a P91-protected cached copy, against
+	 * the platter's change count (a side read; the seed is unchanged) */
+	if (unlikely(READ_ONCE(mxfs_r7_census)) && seeded && !fresh && stale_bp)
+		mxfs_r7_seed_note(ip);
 	return 0;
 }
 
@@ -2907,7 +3524,7 @@ xfs_iget_cache_miss(
 	 * and no-DLM mounts have no peer to be stale against and skip it.
 	 */
 	if ((flags & XFS_IGET_UNTRUSTED) && mp->m_mxfs_dlm &&
-	    !mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm)) {
+	    !mxfs_v5_dlm_alone_skips(mp->m_mxfs_dlm, MXFS_SS_IGET_UNTRUSTED_AGLOCK)) {
 		int budgets = 0;
 
 		/*
@@ -2961,8 +3578,15 @@ xfs_iget_cache_miss(
 			}
 			if (error == -EAGAIN &&
 			    budgets < MXFS_UNTRUSTED_AGLOCK_BUDGETS &&
-			    !fatal_signal_pending(current))
+			    !fatal_signal_pending(current) &&
+			    !mxfs_acqfall_past_deadline(ino))
 				continue;
+			/* H-JMB2: the mount's root lookup takes no budget
+			 * past its deadline */
+			if (error == -EAGAIN && mxfs_acqfall_past_deadline(ino))
+				mxfs_probe("mxfs: P-IMAP-UNTRUSTED-AGLOCK-DEADLINE ino=%llu agno=%u budgets=%d comm=%s -- the lookup's deadline passed; no further budget\n",
+					(unsigned long long)ino, pag_agno(pag),
+					budgets, current->comm);
 			if (error == -EAGAIN) {
 				mxfs_probe("mxfs: P-IMAP-UNTRUSTED-AGLOCK-GIVEUP ino=%llu agno=%u budgets=%d comm=%s -- the AG's authority stayed unreachable for every budget; failing the lookup with EIO instead of retrying forever\n",
 					(unsigned long long)ino, pag_agno(pag),
@@ -3057,6 +3681,7 @@ xfs_iget_cache_miss(
 	 */
 	if (xfs_has_v3inodes(mp) && (flags & XFS_IGET_CREATE)) {
 		VFS_I(ip)->i_generation = get_random_u32();
+		mxfs_gen_note(ip, MXFS_GEN_SRC_IGET_RANDOM);
 		ip->i_mxfs_prev_changecount = 0;
 		/*
 		 * A single-node mount continues the count too: its journal is
@@ -3074,6 +3699,10 @@ xfs_iget_cache_miss(
 		}
 	} else {
 		struct xfs_buf		*bp;
+		/* r7_census class 1: which cached-buffer case served this
+		 * install with no platter read (1 = P91 keep, 2 =
+		 * inode_cluster_owned_skip), 0 = neither */
+		int			r7_site = 0;
 
 		/*
 		 * MXFS: if we just acquired the DLM lock above, another node
@@ -3111,7 +3740,7 @@ xfs_iget_cache_miss(
 		 */
 		if (dlm_acquired ||
 		    (mp->m_mxfs_dlm &&
-		     !mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm))) {
+		     !mxfs_v5_dlm_alone_skips(mp->m_mxfs_dlm, MXFS_SS_IGET_MISS_CLUSTER_STALE))) {
 			struct xfs_buf	*stale_bp = NULL;
 
 			if (xfs_buf_incore(mp->m_ddev_targp, ip->i_imap.im_blkno,
@@ -3147,6 +3776,8 @@ xfs_iget_cache_miss(
 					    list_empty(&stale_bp->b_li_list) ? 1 : 0,
 					    stale_bp->b_log_item ? 1 : 0,
 					    stale_bp->b_flags, current->comm);
+					if (stale_bp->b_flags & XBF_DONE)
+						r7_site = 1;
 				} else if (mxfs_inode_cluster_owned_skip &&
 					   (stale_bp->b_flags & XBF_DONE) &&
 					   mxfs_dinode_cached_allocated(stale_bp,
@@ -3172,6 +3803,7 @@ xfs_iget_cache_miss(
 					 * risk) still falls through to the stale below.
 					 */
 					atomic64_inc(&mxfs_fua_inode_owned_skip);
+					r7_site = 2;
 				} else {
 					/* P20 forensic — see recycle-site twin.
 					 * run14d: gated for ship. */
@@ -3223,6 +3855,13 @@ xfs_iget_cache_miss(
 				bp->b_flags);
 		}
 		xfs_trans_brelse(tp, bp);
+
+		/* r7_census class 1: a regular file built from a cached cluster
+		 * buffer with no platter read; side-read and follow it (count-only) */
+		if (unlikely(r7_site) && !error &&
+		    unlikely(READ_ONCE(mxfs_r7_census)) &&
+		    S_ISREG(VFS_I(ip)->i_mode))
+			mxfs_r7_cinst_note(ip, r7_site);
 
 		/*
 		 * P99: cache-MISS read of a regular file that landed
@@ -3329,6 +3968,26 @@ xfs_iget_cache_miss(
 			"mxfs: P127-IGET-COORD ino=0x%llx post_mode=0%o (0=>genuinely free; !=0=>creator flush forced)\n",
 			(unsigned long long)ino, VFS_I(ip)->i_mode);
 		error = xfs_iget_check_free_state(ip, flags);
+	}
+
+	/*
+	 * TEST ONLY (dbg_p142_insert_delay_us, default 0): when the coordination
+	 * above armed this inode's BAST work and it is still queued or running,
+	 * wait that long before the insert, so the work starts on the placeholder
+	 * (its identity check fails) and makes its reference decision around the
+	 * insert and the caller's use of the inode -- the window the natural
+	 * orphan of D-32CAWMPATH-COLDREAD-ESTALE-FROM-LOOKUP-AFTER-POISON-UNRETIRED-
+	 * RELOOKUPS fell into in microseconds.  Only without a transaction or an
+	 * inode lock to hand back (a lookup's iget holds neither), so nothing of
+	 * the filesystem's is held while it sleeps.
+	 */
+	if (!error && unlikely(READ_ONCE(mxfs_dbg_p142_insert_delay_us) > 0) &&
+	    !tp && !lock_flags && mp->m_mxfs_dlm &&
+	    work_busy(&ip->i_dlm_bast_work)) {
+		int	us = READ_ONCE(mxfs_dbg_p142_insert_delay_us);
+
+		atomic_inc(&mxfs_p142_insert_delay_n);
+		usleep_range(us, us + us / 4 + 1);
 	}
 
 	if (error)
@@ -3707,6 +4366,7 @@ xfs_reclaim_igrab(
 	/* Don't reclaim a sick inode unless the caller asked for it. */
 	if (ip->i_sick &&
 	    (!icw || !(icw->icw_flags & XFS_ICWALK_FLAG_RECLAIM_SICK))) {
+		mxfs_census_r3_skip(ip, &mxfs_census_r3_skip_sick);
 		spin_unlock(&ip->i_flags_lock);
 		return false;
 	}
@@ -3719,6 +4379,7 @@ xfs_reclaim_igrab(
 	 */
 	if (unlikely(READ_ONCE(mxfs_dbg_reclaim_hold)) &&
 	    (!icw || !(icw->icw_flags & XFS_ICWALK_FLAG_RECLAIM_SICK))) {
+		mxfs_census_r3_skip(ip, &mxfs_census_r3_skip_hold);
 		spin_unlock(&ip->i_flags_lock);
 		return false;
 	}
@@ -3743,7 +4404,8 @@ xfs_reclaim_igrab(
 static void
 xfs_reclaim_inode(
 	struct xfs_inode	*ip,
-	struct xfs_perag	*pag)
+	struct xfs_perag	*pag,
+	struct mxfs_dlm_relbatch *rb)	/* dl_reclaim_page_batch, or NULL */
 {
 	xfs_ino_t		ino = ip->i_ino; /* for radix_tree_delete */
 	/*
@@ -3759,10 +4421,14 @@ xfs_reclaim_inode(
 	 */
 	bool			dlm_begun = false;
 
-	if (!xfs_ilock_nowait(ip, XFS_ILOCK_EXCL))
+	if (!xfs_ilock_nowait(ip, XFS_ILOCK_EXCL)) {
+		mxfs_census_r3_skip(ip, &mxfs_census_r3_skip_ilock);
 		goto out;
-	if (xfs_iflags_test_and_set(ip, XFS_IFLUSHING))
+	}
+	if (xfs_iflags_test_and_set(ip, XFS_IFLUSHING)) {
+		mxfs_census_r3_skip(ip, &mxfs_census_r3_skip_flushing);
 		goto out_iunlock;
+	}
 
 	/*
 	 * Check for log shutdown because aborting the inode can move the log
@@ -3772,6 +4438,9 @@ xfs_reclaim_inode(
 	 * incorrectly propagated to disk.
 	 */
 	if (xlog_is_shutdown(ip->i_mount->m_log)) {
+		/* dl_reclaim_page_batch: nothing staged waits out the sleeps
+		 * below */
+		mxfs_v5_dlm_relbatch_flush(ip->i_mount->m_mxfs_dlm, rb);
 		xfs_iunpin_wait(ip);
 		/*
 		 * Avoid a ABBA deadlock on the inode cluster buffer vs
@@ -3785,10 +4454,14 @@ xfs_reclaim_inode(
 		dlm_begun = true;
 		goto reclaim;
 	}
-	if (xfs_ipincount(ip))
+	if (xfs_ipincount(ip)) {
+		mxfs_census_r3_skip(ip, &mxfs_census_r3_skip_pinned);
 		goto out_clear_flush;
-	if (!xfs_inode_clean(ip))
+	}
+	if (!xfs_inode_clean(ip)) {
+		mxfs_census_r3_skip(ip, &mxfs_census_r3_skip_dirty);
 		goto out_clear_flush;
+	}
 	/* (d), design-consult ruling: reclaim must REFUSE an inode with a live
 	 * publication obligation regardless of ili_fields — reclaiming the
 	 * shell strands an on-disk unlinked-list entry whose home dinode still
@@ -3802,12 +4475,18 @@ xfs_reclaim_inode(
 			ip->i_itemp ? ip->i_itemp->ili_fields : 0,
 			xfs_iflags_test(ip, MXFS_IF_PUBOB_FLUSHED) ? 1 : 0,
 			VFS_I(ip)->i_nlink, current->comm);
+		mxfs_census_r3_skip(ip, &mxfs_census_r3_skip_pubob);
 		goto out_clear_flush;
 	}
 
 	xfs_iflags_clear(ip, XFS_IFLUSHING);
 reclaim:
 	trace_xfs_inode_reclaiming(ip);
+	if (S_ISREG(VFS_I(ip)->i_mode)) {
+		atomic_inc(&mxfs_census_r3_rcl);
+		if (mxfs_census_task_context())
+			atomic_inc(&mxfs_census_r3_rcl_fg);
+	}
 
 	/* tripwire: a live publication obligation means this inode is
 	 * an on-disk unlinked-list member whose home-dinode nlink=0 conversion
@@ -3843,7 +4522,7 @@ reclaim:
 	}
 
 	/* MXFS: release any cached DLM lock before i_ino is zeroed */
-	mxfs_dlm_evict(ip);
+	mxfs_dlm_evict(ip, rb);
 
 	/*
 	 * Because we use RCU freeing we need to ensure the inode always appears
@@ -4574,7 +5253,8 @@ xfs_icwalk_process_inode(
 	enum xfs_icwalk_goal	goal,
 	struct xfs_inode	*ip,
 	struct xfs_perag	*pag,
-	struct xfs_icwalk	*icw)
+	struct xfs_icwalk	*icw,
+	struct mxfs_dlm_relbatch *rb)
 {
 	int			error = 0;
 
@@ -4583,10 +5263,96 @@ xfs_icwalk_process_inode(
 		error = xfs_blockgc_scan_inode(ip, icw);
 		break;
 	case XFS_ICWALK_RECLAIM:
-		xfs_reclaim_inode(ip, pag);
+		xfs_reclaim_inode(ip, pag, rb);
 		break;
 	}
 	return error;
+}
+
+/*
+ * umount_reclaim_stop_early: true in the background reclaim worker once
+ * put_super has stopped it (m_mxfs_reclaim_stopped).  The worker then leaves
+ * at the next gang boundary, so put_super's cancel waits for at most the gang
+ * commit in flight, never for the worker's whole pass (lapq_rcl1: waiting for
+ * the whole pass, one ~5 s commit a gang, held the unmount past 60 s).  The
+ * unmount's own synchronous reclaim is not the worker and walks to the end.
+ */
+static bool
+xfs_icwalk_bg_stopped(
+	struct xfs_mount	*mp,
+	enum xfs_icwalk_goal	goal)
+{
+	return goal == XFS_ICWALK_RECLAIM &&
+	       READ_ONCE(mp->m_mxfs_reclaim_stopped) &&
+	       current_work() == &mp->m_reclaim_work.work;
+}
+
+/*
+ * TEST (D-TCP-UNMOUNT-PANIC-RECLAIM-COMMIT-USES-FREED-TAUTH-STORE): make the
+ * race certain.  lapq_rcl2's controls panicked in 1 of 3 arms, too few to set
+ * a fix arm's clean result against.  Armed (dbg_umount_reclaim_hold_ms > 0,
+ * one-shot), the background reclaim worker's first gang commit after put_super
+ * begins (m_mxfs_putsuper_begun; lapq_rcl3 armed it at the final sync, which
+ * left it a single AG publish to land in on a fix arm and it fired in one of
+ * three) takes the DLM context pointer and then
+ * holds: until put_super clears mp->m_mxfs_dlm, after which it sleeps the armed
+ * time (past the context's free) and commits through the pointer it took -- the
+ * use the panic was; or until put_super raises m_mxfs_reclaim_stopped
+ * (umount_reclaim_stop_early), after which it commits at once through a context
+ * put_super is still keeping alive while it waits for this worker.  Bounded at
+ * 120 s overall.  Prints P-DBG-RECLAIM-TEARDOWN-HOLD.
+ */
+/*
+ * TEST (D-2TCP-SURVIVOR-RX-THREAD-HELD-IN-GOODBYE-DRAIN-UNMOUNT-OVER-30S): the
+ * background reclaim worker sleeps this many ms before each inode it reclaims,
+ * standing in for a gang whose single releases each take a slow ledger commit
+ * (lapq_uph1 arm b: three 5 s commits after the stop flag, wait_ms=15359), so
+ * a gang is certainly in flight across put_super.  0 = off.
+ */
+static int mxfs_dbg_reclaim_inode_delay_ms;
+module_param_named(dbg_reclaim_inode_delay_ms, mxfs_dbg_reclaim_inode_delay_ms, int, 0644);
+MODULE_PARM_DESC(dbg_reclaim_inode_delay_ms,
+	"TEST: the background inode reclaim worker sleeps this many ms before each inode (0 = off)");
+
+static int mxfs_dbg_umount_reclaim_hold_ms;
+module_param_named(dbg_umount_reclaim_hold_ms, mxfs_dbg_umount_reclaim_hold_ms, int, 0644);
+MODULE_PARM_DESC(dbg_umount_reclaim_hold_ms,
+	"TEST, one-shot: the background reclaim worker's first gang commit after put_super's final sync holds the DLM context pointer across the context's clear and commits through it this many ms later (0 = off)");
+
+static void
+xfs_icwalk_dbg_teardown_hold(
+	struct xfs_mount		*mp,
+	struct mxfs_dlm_relbatch	*rb)
+{
+	struct mxfs_v5_dlm	*gctx = mp->m_mxfs_dlm;
+	int			hold = READ_ONCE(mxfs_dbg_umount_reclaim_hold_ms);
+	unsigned long		t0 = jiffies;
+	const char		*why = "timeout";
+
+	if (hold <= 0 || !gctx ||
+	    !READ_ONCE(mp->m_mxfs_putsuper_begun) ||
+	    current_work() != &mp->m_reclaim_work.work ||
+	    cmpxchg(&mxfs_dbg_umount_reclaim_hold_ms, hold, 0) != hold) {
+		mxfs_v5_dlm_relbatch_gang_end(mp->m_mxfs_dlm, rb);
+		return;
+	}
+	mxfs_probe("mxfs: P-DBG-RECLAIM-TEARDOWN-HOLD phase=begin ms=%d ctx=%px -- TEST: the reclaim worker holds the DLM context pointer across put_super's teardown\n",
+		   hold, gctx);
+	while (time_before(jiffies, t0 + msecs_to_jiffies(120000))) {
+		if (READ_ONCE(mp->m_mxfs_reclaim_stopped)) {
+			why = "stopped";
+			break;
+		}
+		if (!READ_ONCE(mp->m_mxfs_dlm)) {
+			why = "cleared";
+			msleep(hold);
+			break;
+		}
+		msleep(50);
+	}
+	mxfs_probe("mxfs: P-DBG-RECLAIM-TEARDOWN-HOLD phase=commit why=%s held_ms=%u ctx=%px -- TEST: committing the gang through the pointer taken before the hold\n",
+		   why, jiffies_to_msecs(jiffies - t0), gctx);
+	mxfs_v5_dlm_relbatch_gang_end(gctx, rb);
 }
 
 /*
@@ -4604,7 +5370,17 @@ xfs_icwalk_ag(
 	int			last_error = 0;
 	int			skipped;
 	bool			done;
+	bool			bg_stopped = false;
 	int			nr_found;
+	/*
+	 * dl_reclaim_page_batch: the releases this walk's reclaims make on
+	 * resources this node masters, staged and committed a ledger page at a
+	 * time.  Committed when each gang ends, so none outlives its gang, the
+	 * walk's sleeps or its return.  NULL (the switch off, CAW, no ledger, no
+	 * memory) releases each the single way, as before.
+	 */
+	struct mxfs_dlm_relbatch *rb = goal == XFS_ICWALK_RECLAIM ?
+			mxfs_v5_dlm_relbatch_begin(mp->m_mxfs_dlm) : NULL;
 
 restart:
 	done = false;
@@ -4665,8 +5441,35 @@ restart:
 		for (i = 0; i < nr_found; i++) {
 			if (!batch[i])
 				continue;
+			/*
+			 * umount_reclaim_stop_entry: put_super has begun; the
+			 * background worker leaves between two inodes, handing
+			 * back the ones it grabbed (XFS_IRECLAIM cleared, still
+			 * reclaimable) to the unmount's synchronous reclaim.
+			 */
+			if (goal == XFS_ICWALK_RECLAIM &&
+			    READ_ONCE(mp->m_mxfs_reclaim_leave_now) &&
+			    current_work() == &mp->m_reclaim_work.work) {
+				int j, left = 0;
+
+				for (j = i; j < nr_found; j++) {
+					if (!batch[j])
+						continue;
+					xfs_iflags_clear(batch[j], XFS_IRECLAIM);
+					batch[j] = NULL;
+					left++;
+				}
+				mxfs_probe("mxfs: P-RECLAIM-LEAVE-MIDGANG ag=%u left=%d done=%d -- the background reclaim worker left its gang between two inodes as put_super began (umount_reclaim_stop_entry)\n",
+					   pag_agno(pag), left, i);
+				bg_stopped = true;
+				break;
+			}
+			if (goal == XFS_ICWALK_RECLAIM &&
+			    unlikely(READ_ONCE(mxfs_dbg_reclaim_inode_delay_ms) > 0) &&
+			    current_work() == &mp->m_reclaim_work.work)
+				msleep(READ_ONCE(mxfs_dbg_reclaim_inode_delay_ms));
 			error = xfs_icwalk_process_inode(goal, batch[i], pag,
-					icw);
+					icw, rb);
 			if (error == -EAGAIN) {
 				skipped++;
 				continue;
@@ -4674,12 +5477,25 @@ restart:
 			if (error && last_error != -EFSCORRUPTED)
 				last_error = error;
 		}
+		/* the gang's staged releases, durable before anything else */
+		if (unlikely(READ_ONCE(mxfs_dbg_umount_reclaim_hold_ms) > 0) &&
+		    rb && goal == XFS_ICWALK_RECLAIM)
+			xfs_icwalk_dbg_teardown_hold(mp, rb);
+		else
+			mxfs_v5_dlm_relbatch_gang_end(mp->m_mxfs_dlm, rb);
 
 		/* bail out if the filesystem is corrupted.  */
 		if (error == -EFSCORRUPTED)
 			break;
 
 		cond_resched();
+
+		/* umount_reclaim_stop_early: the background worker leaves at a
+		 * gang boundary once put_super has stopped it */
+		if (bg_stopped || xfs_icwalk_bg_stopped(mp, goal)) {
+			bg_stopped = true;
+			break;
+		}
 
 		if (icw && (icw->icw_flags & XFS_ICWALK_FLAG_SCAN_LIMIT)) {
 			icw->icw_scan_limit -= XFS_LOOKUP_BATCH;
@@ -4694,10 +5510,11 @@ restart:
 		WRITE_ONCE(pag->pag_ici_reclaim_cursor, first_index);
 	}
 
-	if (skipped) {
+	if (skipped && !bg_stopped) {
 		delay(1);
 		goto restart;
 	}
+	mxfs_v5_dlm_relbatch_end(mp->m_mxfs_dlm, rb);
 	return last_error;
 }
 
@@ -4714,6 +5531,10 @@ xfs_icwalk(
 
 	while ((pag = xfs_perag_grab_next_tag(mp, pag, goal))) {
 		error = xfs_icwalk_ag(pag, goal, icw);
+		if (xfs_icwalk_bg_stopped(mp, goal)) {
+			xfs_perag_rele(pag);
+			break;
+		}
 		if (error) {
 			last_error = error;
 			if (error == -EFSCORRUPTED) {
@@ -5190,6 +6011,36 @@ xfs_inode_mark_reclaimable(
 		 * has already committed (journal_info == NULL) before the final
 		 * iput/evict that lands here.
 		 */
+		/*
+		 * bast_irele_defer (xfs/xfs_mxfs_bast.c): a final reference
+		 * dropped by a BAST notification is inactivated by the inodegc
+		 * worker, as when nested in a transaction above: inline, it
+		 * would wait on the receive thread for a grant only that thread
+		 * can deliver.
+		 */
+		if (xfs_iflags_test_and_clear(ip, MXFS_IF_BAST_LAST_IRELE)) {
+			static atomic_t bdef_n = ATOMIC_INIT(0);
+			int k = atomic_inc_return(&bdef_n);
+			unsigned int nofs;
+
+			if (k <= 64 || !(k % 1000))
+				mxfs_probe("mxfs: P-BAST-INACT-DEFERRED ino=%llu total=%d pid=%d comm=%s -- a BAST-dropped last reference inactivates through inodegc, not on this thread\n",
+					   (unsigned long long)ip->i_ino, k,
+					   current->pid, current->comm);
+			/*
+			 * Queued in a NOFS scope so xfs_inodegc_queue never throttles
+			 * this thread: past XFS_INODEGC_MAX_BACKLOG items, or after a
+			 * shrinker hit, it flushes the CPU's inodegc work and waits for
+			 * it, and that worker may be inactivating an inode whose grant
+			 * only this receive thread can deliver -- the same wait on
+			 * itself, moved one hop.  xfs_inodegc_want_flush_work skips the
+			 * flush in a NOFS scope for exactly this kind of deadlock.
+			 */
+			nofs = memalloc_nofs_save();
+			xfs_inodegc_queue(ip);
+			memalloc_nofs_restore(nofs);
+			return;
+		}
 		if (mp->m_mxfs_dlm &&
 		    !mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm) &&
 		    current->journal_info == NULL) {

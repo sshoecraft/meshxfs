@@ -64,9 +64,9 @@
 set -u
 cd /src/mxfs || exit 1
 LABEL=${1:-s482a}
-GATE=${GATE:-tests/evidence/sess481_chain128_create_cost_s481a.log}
-LOG=tests/evidence/sess482_chain129_ladderF_$LABEL.log
-EV=tests/evidence/sess482_ladderF_$LABEL
+GATE=${GATE:-/mxfs/evidence/sess481_chain128_create_cost_s481a.log}
+LOG=/mxfs/evidence/sess482_chain129_ladderF_$LABEL.log
+EV=/mxfs/evidence/sess482_ladderF_$LABEL
 FLIST=${FLIST:-8 16 32 64 128}
 mkdir -p "$EV"
 

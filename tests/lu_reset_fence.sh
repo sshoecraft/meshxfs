@@ -31,7 +31,11 @@
 #            used afterwards is pure damage.
 #   certify  Every fact present.  A REAL LOGICAL UNIT RESET is issued against
 #            the shipping LUN, witnessed, and the post-reset barrier holds.
-#            Must CERTIFY, with kind 24 and all three retirement fields set
+#            Must CERTIFY, with kind 33 (LU_RESET_RETIRE_PROVEN_V2: the
+#            target states on every path, before the reset and after its
+#            barrier, that a LUN RESET's response follows the completion of
+#            every command on the unit; kind 24 is no longer minted) and all
+#            three retirement fields set
 #            together — the consumer demotes any proving kind back to
 #            KEY_ABSENT_UNPROVEN when the basis is NONE, so a half-filled
 #            certificate is not a weaker one, it is none at all.
@@ -49,8 +53,22 @@
 # retire anybody's work, which is the defect this whole route exists to close.
 # The control arm is the one that has to issue the reset.
 #
+# LRF_EXPECT=refuse-class: THE TARGET DOES NOT STATE LUR_ALL.  Kind 33 needs
+# the target's own statement, on every path, that a LUN RESET's response
+# follows the completion of every command on the unit (INQUIRY page 0xC9, or
+# no LIO evidence).  On a target that answers without that bit -- the lab's
+# SCST, whose copy-manager writes take no command count, so a reset can answer
+# while one is still landing -- or on LIO, the reset must not be issued at
+# all: it could certify nothing and would still abort every other initiator's
+# commands.  In this mode the certify arm must REFUSE after admission with
+# verdict retire-class-unproven, kind 34, ISSUE NOTHING, and its P-RETIRE-CLASS
+# lur-pre line must say UNPROVEN; the lapsed arm is not run (it measures a
+# barrier after an issued reset, and nothing is issued); the tally is no reset,
+# three fences, no certificate.
+#
 # Usage: tests/lu_reset_fence.sh <label>
 # Env:   MXFS_NODE_LIST (default test1,test2)
+#        LRF_EXPECT certify (default) | refuse-class
 # Exit 0 PASS, 1 FAIL, 2 ABORT/INFRA, 3 VACUOUS.
 #
 # Budget (derived): boot-wait plus prep_cluster, measured 72-137 s, bound 300
@@ -76,7 +94,7 @@ A=${MXFS_NODE_LIST%%,*}          # the node that fences
 B=${MXFS_NODE_LIST##*,}          # the other registrant, unmounted after arm 1
 SSH=tools/mxfs_sshpass.sh
 MNT=/mnt/shared
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_lrf_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_lrf_$LABEL
 mkdir -p "$OUT"
 fails=0
 . "$(dirname "$0")/lib/rig.sh"
@@ -96,8 +114,10 @@ HELPKNOB=/sys/module/mxfs/parameters/lu_reset_helper
 # A release string the pin cannot possibly carry.  It names itself so a reader
 # of the kernel log knows immediately that it is an injected value.
 FAKEKREL="0.0.0-mxfs-unaudited-probe"
+EXPECT=${LRF_EXPECT:-certify}
+case "$EXPECT" in certify|refuse-class) ;; *) echo "ABORT: LRF_EXPECT=$EXPECT is neither certify nor refuse-class"; echo "RESULT: ABORT label=$LABEL stage=args evidence=$OUT"; exit 2 ;; esac
 
-echo "=== lu_reset_fence label=$LABEL A(fencer)=$A B(peer)=$B $(date -u +%FT%TZ) ==="
+echo "=== lu_reset_fence label=$LABEL A(fencer)=$A B(peer)=$B expect=$EXPECT $(date -u +%FT%TZ) ==="
 
 if [ "$(strings -a mxfs.ko | grep -c 'P308-LURESET-FENCE')" = 0 ]; then
     echo "ABORT: mxfs.ko carries no witnessed-LU-reset fence, so there is nothing here to measure"
@@ -180,7 +200,7 @@ arm() {   # $1 name, $2 timeout-s, $3 pause-ms (0 = none), $4 krel-probe ("" = n
          e=\$(date +%s%N); echo WALL_MS=\$(( (e-s)/1000000 )); \
          echo 0 > $PAUSEKNOB 2>/dev/null; \
          echo '' > $KRELKNOB 2>/dev/null; \
-         dmesg | sed -n '/$MARKID-$name/,\$p' | grep -a 'P308-LURESET\|P307-LURESET\|P306-LURESET\|P305-LURESET\|P-HB-INJECT-PAUSE\|P290-AUTH-CLOSED\|Shutting down filesystem' | sed 's/^/DMESG: /'; \
+         dmesg | sed -n '/$MARKID-$name/,\$p' | grep -a 'P308-LURESET\|P307-LURESET\|P306-LURESET\|P305-LURESET\|P-RETIRE-CLASS\|P-HB-INJECT-PAUSE\|P290-AUTH-CLOSED\|Shutting down filesystem' | sed 's/^/DMESG: /'; \
          echo ARM_END"
     grep -a '^DMESG: ' "$OUT/A_arm_${name}.txt" > "$OUT/A_arm_${name}.dmesg"
 }
@@ -260,6 +280,24 @@ echo "FINDING krel verdict=$(ffield krel verdict) krel=$(ffield krel krel) wall_
 # ---- arm 3: THE CONTROL.  Every fact present.  This issues a real LOGICAL
 #      UNIT RESET against the shipping LUN.
 arm certify 120 0 ""
+# The class verdict line (P-RETIRE-CLASS, dlm/scsipr.c) ends 'verdict=<V> paths=[...]'.
+ckclass() { grep -a 'P-RETIRE-CLASS' "$OUT/A_arm_$1.dmesg" | grep -a "phase=$2 " | grep -ac "verdict=$3 "; }
+if [ "$EXPECT" = refuse-class ]; then
+ck "certify: the admission gate was asked"          "$(ffield certify admit_run)" 1
+ck "certify: and admitted"                          "$(ffield certify admitted)" 1
+ck "certify: THE FENCE REFUSED"                     "$(ffield certify certified)" 0
+ck "certify: and named the retirement class"        "$(ffield certify verdict)" retire-class-unproven
+ck "certify: NOTHING was issued"                    "$(ffield certify issued)" 0
+ck "certify: and no reset verdict was even reached" "$(nresets certify)" 0
+ck "certify: the result is kind 34, not a proving kind" "$(ffield certify kind)" 34
+ck "certify: no retirement basis was claimed"       "$(ffield certify basis)" none
+ck "certify: no retirement claim was made"          "$(ffield certify claim)" none
+ck "certify: the write was refused" \
+   "$([ "$(field "$OUT/A_arm_certify.txt" FENCE_RC)" != 0 ] && echo refused || echo accepted)" refused
+ckge "certify: the class was read after admission and said UNPROVEN" "$(ckclass certify lur-pre UNPROVEN)" 1
+ck "certify: no read of it said PROVEN"             "$(ckclass certify lur-pre PROVEN)" 0
+echo "FINDING certify(refuse-class) verdict=$(ffield certify verdict) kind=$(ffield certify kind) issued=$(ffield certify issued) class=[$(grep -a 'P-RETIRE-CLASS' "$OUT/A_arm_certify.dmesg" | grep -a 'phase=lur-pre ' | head -1 | grep -ao 'need=[^ ]* caps=[^ ]* npaths=[^ ]* lio=[^ ]* unread=[^ ]* mismatch=[^ ]*\|paths=\[[^]]*\]' | tr '\n' ' ')] wall_ms=$(field "$OUT/A_arm_certify.txt" WALL_MS) at +$(el)s"
+else
 ck "certify: a LOGICAL UNIT RESET was issued"      "$(ffield certify issued)" 1
 ck "certify: exactly one reset verdict was reached" "$(nresets certify)" 1
 ck "certify: the target answered it"               "$(ffield certify pal)" WITNESSED
@@ -274,7 +312,11 @@ ck "certify: the write succeeded"                  "$(field "$OUT/A_arm_certify.
 # THE THREE RETIREMENT FIELDS, ASSERTED SEPARATELY.  The consumer demotes any
 # proving kind back to KEY_ABSENT_UNPROVEN when the basis is NONE, so a lap
 # that read only the kind could pass on a certificate that authorises nothing.
-ck "certify: the durable kind is the witnessed-LU-reset profile" "$(ffield certify kind)" 24
+ck "certify: the durable kind is the witnessed-LU-reset profile" "$(ffield certify kind)" 33
+# 0.90.138: kind 33 needs the target's own statement (page 0xC9, LUR_ALL) on
+# every path, read before the reset and again after its barrier.
+ckge "certify: the target stated LUR_ALL before the reset" "$(ckclass certify lur-pre PROVEN)" 1
+ckge "certify: and again after the barrier"               "$(ckclass certify lur-post PROVEN)" 1
 ck "certify: the phase is VERIFIED"                "$(ffield certify phase)" VERIFIED
 ck "certify: the retirement basis is a completed target operation" \
    "$(ffield certify basis)" completed-target-op
@@ -290,6 +332,7 @@ ck "certify: the PR generation did not move across the reset" \
    "$([ -n "$GEN_B" ] && [ "$GEN_B" = "$GEN_A" ] && echo same || echo "differ($GEN_B/$GEN_A)")" same
 ckge "certify: and it is a generation the target actually reports" "$GEN_B" 1
 echo "FINDING certify kind=$(ffield certify kind) basis=$(ffield certify basis) reset_ms=$(ffield certify reset_ms) total_ms=$(ffield certify total_ms) gen=$GEN_B->$GEN_A wall_ms=$(field "$OUT/A_arm_certify.txt" WALL_MS) at +$(el)s"
+fi
 
 # ---- 5. what the reset did to the target's PR state, MEASURED BEFORE THE ARM
 #         THAT COSTS A's AUTHORITY.  A LOGICAL UNIT RESET is a task-management
@@ -315,6 +358,9 @@ ck "no registration appeared or vanished across the reset" \
 #      authority gate closes itself at the deadline.  This is the arm that
 #      separates a fence which certifies because the barrier held from one
 #      that certifies because it reached the end of a function.
+if [ "$EXPECT" = refuse-class ]; then
+    echo "SKIPPED lapsed: in refuse-class mode no reset is issued, so the barrier this arm measures is never reached"
+else
 arm lapsed 150 45000 ""
 if [ "$(haspause lapsed)" = 0 ]; then
     echo "VACUOUS: the heartbeat pause was never taken in the lapsed arm, so the lease had no reason to expire and this arm measured the certify arm twice"
@@ -342,6 +388,7 @@ ck "lapsed: the attempt is recorded as having submitted" \
 ck "lapsed: the module closed the authority lease itself" \
    "$(grep -ac 'P290-AUTH-CLOSED' "$OUT/A_arm_lapsed.dmesg")" 1
 echo "FINDING lapsed verdict=$(ffield lapsed verdict) kind=$(ffield lapsed kind) reset_ms=$(ffield lapsed reset_ms) total_ms=$(ffield lapsed total_ms) wall_ms=$(field "$OUT/A_arm_lapsed.txt" WALL_MS) at +$(el)s"
+fi
 
 # ---- 6. the whole-lap accounting.  Exactly two resets were issued — one per
 #         arm that was supposed to issue one — and neither refusal arm issued
@@ -355,10 +402,17 @@ measure "$A" 40 "$OUT/A_tally.txt" '^TALLY_END$' "the whole-lap reset tally on $
      echo OOPS=\$(dmesg | sed -n '/$MARKID-pre/,\$p' | grep -ac 'BUG:\|Oops\|general protection'); \
      echo CORRUPT=\$(dmesg | sed -n '/$MARKID-pre/,\$p' | grep -ac 'Corruption of in-memory'); \
      echo TALLY_END"
+if [ "$EXPECT" = refuse-class ]; then
+ck "no LOGICAL UNIT RESET was issued in this lap"            "$(field "$OUT/A_tally.txt" VERDICTS)" 0
+ck "and none was witnessed"                                  "$(field "$OUT/A_tally.txt" WITNESSED)" 0
+ck "the fence was asked three times"                         "$(field "$OUT/A_tally.txt" FENCES)" 3
+ck "and certified nothing"                                   "$(field "$OUT/A_tally.txt" CERTS)" 0
+else
 ck "exactly two LOGICAL UNIT RESETS were issued in this lap" "$(field "$OUT/A_tally.txt" VERDICTS)" 2
 ck "and the target witnessed both"                           "$(field "$OUT/A_tally.txt" WITNESSED)" 2
 ck "the fence was asked four times"                          "$(field "$OUT/A_tally.txt" FENCES)" 4
 ck "and certified exactly once"                              "$(field "$OUT/A_tally.txt" CERTS)" 1
+fi
 ck "no BUG or Oops on A"                                     "$(field "$OUT/A_tally.txt" OOPS)" 0
 ck "no in-memory corruption reported on A"                   "$(field "$OUT/A_tally.txt" CORRUPT)" 0
 

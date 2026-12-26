@@ -185,12 +185,18 @@ MODULE_PARM_DESC(fr_stab_early,
 module_param_named(fr_stab_at_claim, mxfs_fr_stab_at_claim, int, 0644);
 MODULE_PARM_DESC(fr_stab_at_claim,
 	"1 (default): a replayer whose claim succeeds starts the victim slice's stability proof on a worker at once, overlapping the manifest's load and verify; 0: the proof runs inline after them, as before");
+module_param_named(fr_stab_trust_pa, mxfs_fr_stab_trust_pa, int, 0644);
+MODULE_PARM_DESC(fr_stab_trust_pa,
+	"1: a victim whose certificate is PREEMPT_ABORT_PROVEN has its slice snapshot taken from one full read, with no equality passes (docs/rulings/replayer-recovery-under-slow-storage.md, A1; only for a target qualified by tests/mpath/preempt_abort_landing.sh); 0 (default): every victim's slice is re-read until it compares equal, as before");
 module_param_named(fr_stab_prefetch, mxfs_fr_stab_prefetch, int, 0644);
 MODULE_PARM_DESC(fr_stab_prefetch,
 	"/445: pipeline DEPTH of victim-slice snapshot stability proofs run on workers ahead of the mount-cohort barrier's replays (each holds ~68 MiB); 0 = inline only, default 3, max 8");
 module_param_named(fr_stab_interval_ms, mxfs_fr_stab_interval_ms, int, 0644);
 MODULE_PARM_DESC(fr_stab_interval_ms,
 		 "delay between foreign-slice stabilization compare passes (ms)");
+module_param_named(fr_skip_clear_stale, mxfs_fr_skip_clear_stale, int, 0644);
+MODULE_PARM_DESC(fr_skip_clear_stale,
+	"1: a foreign replay keeps the stale-block checks but skips the stale-block writes to the victim's slice (its next tenant clears before appending); 0 (default): writes them, as before");
 module_param_named(fr_stab_passes, mxfs_fr_stab_passes, int, 0644);
 MODULE_PARM_DESC(fr_stab_passes,
 		 "consecutive identical full-slice reads required before foreign replay may start");
@@ -212,6 +218,89 @@ atomic_t mxfs_freplay_work_inv = ATOMIC_INIT(0);	/* work fn invocations */
  * a peer that is replaying this node's journal — leaves the device intact and
  * calls for an entirely different response.
  */
+/*
+ * fpr_after_withdraw_stamp: a LOCKNET_MINORITY withdrawal is a node that has
+ * NOT been fenced yet: its key is registered and its disk heartbeat lands, so
+ * no PREEMPT AND ABORT has left a write unanswered, and the fenced-path reset
+ * (xfs_do_force_shutdown, pal/linux/kern.c) has nothing to release.  Run at
+ * the shutdown, it dropped the node's only iSCSI connection ~40 ms before the
+ * withdrawal's own WITHDRAWN CAW, which failed rc=-5 (lapq_rrc4w1 lap 5,
+ * 4/net/mesh/direct): no survivor saw the stamp, and certification waited for
+ * the heartbeat expiry, +24.3 s after the cut against ~+15 s.  1 defers the
+ * reset to just after the stamp, once per mount as before; 0 is the control.
+ * Every other self-fence reason resets at the shutdown, unchanged.
+ */
+static int mxfs_fpr_after_withdraw_stamp;
+module_param_named(fpr_after_withdraw_stamp, mxfs_fpr_after_withdraw_stamp,
+		   int, 0644);
+MODULE_PARM_DESC(fpr_after_withdraw_stamp,
+	"1: a lock-network-minority withdrawal drops its fenced paths only after its WITHDRAWN stamp is written; 0: at the shutdown (control)");
+
+/*
+ * WHY DEFERRING CANNOT LET A WRITE LAND LATER, AND WHAT BOUNDS IT.
+ *
+ * The reset fences nothing.  The survivors fence this node with PREEMPT AND
+ * ABORT on its registration key, and certify only once that has removed the
+ * key; any command of this node reaching the target after it, resent or not,
+ * meets RESERVATION CONFLICT.  The reset only returns early the commands that
+ * abort left unanswered (pal/linux/kern.c: a resent write lands before the
+ * preempt or bounces after it, never later than without the reset), so moving
+ * it later can delay only this node's own release of held writes, never let
+ * one land after certification.  By the time of this withdrawal the shutdown
+ * has already stopped every new write; the one write the withdrawal still
+ * issues is the stamp itself, a compare-and-write of this node's own slot
+ * that a survivor's guard makes miscompare.
+ *
+ * The stamp's compare-and-write is synchronous and unbounded: a target that
+ * drops it leaves the initiator holding it for its whole timeout ladder.  So
+ * the deferred reset carries a deadline of one authority lease: without the
+ * stamp no survivor can declare this node dead, and so preempt it, before its
+ * lease runs out, so a reset at the deadline still comes before any write a
+ * PREEMPT AND ABORT could leave held.  Whichever comes first, the stamp's
+ * return or the deadline, runs it, once (XFS_OPSTATE_MXFS_FENCED_PATHS_RESET).
+ */
+static int mxfs_fpr_stamp_deadline_ms = 8000;	/* the authority lease, lease_ms */
+module_param_named(fpr_stamp_deadline_ms, mxfs_fpr_stamp_deadline_ms, int,
+		   0644);
+MODULE_PARM_DESC(fpr_stamp_deadline_ms,
+	"with fpr_after_withdraw_stamp: drop the paths anyway if the WITHDRAWN stamp has not returned after this long (ms; the authority lease)");
+
+static void
+mxfs_fenced_paths_reset_deferred(
+	struct xfs_mount	*mp,
+	const char		*why)
+{
+	extern void mxfs_pal_scsi_fenced_path_reset_bdev(struct block_device *);
+
+	if (!test_bit(XFS_OPSTATE_MXFS_FENCED_PATHS_DEFER, &mp->m_opstate) ||
+	    test_and_set_bit(XFS_OPSTATE_MXFS_FENCED_PATHS_RESET, &mp->m_opstate))
+		return;
+	pr_notice("mxfs: P-FENCED-PATH-RESET-AFTER-STAMP dev=%s why=%s -- dropping the withdrawal's paths now\n",
+		  mp->m_ddev_targp->bt_bdev->bd_disk->disk_name, why);
+	mxfs_pal_scsi_fenced_path_reset_bdev(mp->m_ddev_targp->bt_bdev);
+}
+
+void
+mxfs_fenced_paths_reset_after_stamp(
+	struct xfs_mount	*mp)
+{
+	if (!test_bit(XFS_OPSTATE_MXFS_FENCED_PATHS_DEFER, &mp->m_opstate))
+		return;
+	cancel_delayed_work(&mp->m_mxfs_fpr_deadline_work);
+	mxfs_fenced_paths_reset_deferred(mp, "stamp-returned");
+}
+
+void
+mxfs_fpr_deadline_work_fn(
+	struct work_struct	*work)
+{
+	struct xfs_mount	*mp = container_of(to_delayed_work(work),
+						   struct xfs_mount,
+						   m_mxfs_fpr_deadline_work);
+
+	mxfs_fenced_paths_reset_deferred(mp, "deadline");
+}
+
 void
 mxfs_dlm_fence_notify(
 	void			*data,
@@ -223,6 +312,13 @@ mxfs_dlm_fence_notify(
 		"P131-SELF-FENCE [%s]: %s -- forcing shutdown",
 		mxfs_self_fence_reason_name(reason),
 		mxfs_self_fence_reason_desc(reason));
+	if (reason == MXFS_SELF_FENCE_LOCKNET_MINORITY &&
+	    READ_ONCE(mxfs_fpr_after_withdraw_stamp) &&
+	    !test_bit(XFS_OPSTATE_MXFS_FENCED_PATHS_RESET, &mp->m_opstate) &&
+	    !test_and_set_bit(XFS_OPSTATE_MXFS_FENCED_PATHS_DEFER,
+			      &mp->m_opstate))
+		schedule_delayed_work(&mp->m_mxfs_fpr_deadline_work,
+			msecs_to_jiffies(max(READ_ONCE(mxfs_fpr_stamp_deadline_ms), 0)));
 	/* a fence, not a metadata I/O error: xlog_force_shutdown must not try
 	 * to flush a log this node may no longer write */
 	xfs_force_shutdown(mp, SHUTDOWN_CLUSTER_FENCED);
@@ -499,6 +595,26 @@ mxfs_freplay_classify_terminal(
 	int				orc;
 
 	orc = mxfs_v5_dlm_recovery_read_outcome(mp->m_mxfs_dlm, slot, &oc);
+	return mxfs_freplay_classify_terminal_from(mp, slot, orc, &oc);
+}
+
+/*
+ * The classifier's decision from a read already made: orc and *ocp are what
+ * mxfs_v5_dlm_recovery_read_outcome returned for this slot (or that slot's
+ * entry of one table read, mxfs_v5_dlm_recovery_read_outcomes).  Same returns
+ * as mxfs_freplay_classify_terminal.
+ */
+int
+mxfs_freplay_classify_terminal_from(
+	struct xfs_mount		*mp,
+	unsigned int			slot,
+	int				orc,
+	const struct mxfs_recov_outcome	*ocp)
+{
+	struct mxfs_recov_outcome	oc;
+
+	if (orc == 0)
+		oc = *ocp;
 	switch (orc) {
 	case -ENOENT:	/* no recovery descriptor yet (fresh death) */
 	case -EAGAIN:	/* live descriptor, no verdict */
@@ -774,17 +890,97 @@ mxfs_freplay_obl_evidence(
  * with a non-zero count cannot succeed the replay (xfs_log.c refuses it), so
  * obl_count > 0 here always has a list.
  */
-/* 0.85.0: the engine's home-write (contract in xfs_mxfs_dlm.h) */
+/*
+ * D-OBL-HOME-FLUSH-WAITS-FOR-AN-EMPTY-AIL-THAT-A-FREEZE-PARKED-EFI-PINS.  The
+ * engine's home write used to be the join's destage (mxfs_dlm_peer_joined_flush),
+ * which waits for this node's WHOLE AIL to empty.  A survivor operation that
+ * frees blocks in an AG of the case commits its extent-free intent in the first
+ * roll of its defer chain and then parks on the case's freeze before the free
+ * (mxfs_defer_agwait).  An intent item has no push method, so its EFI stays in
+ * the AIL until its done item commits, which needs the freeze lifted, which
+ * needs OBLIGATIONS_DONE, which waited for the empty AIL.  The cycle ended only
+ * at the freeze budget (120 s): the parked acquire failed -ETIMEDOUT, its dirty
+ * defer chain was cancelled and the survivor shut its filesystem down
+ * (tests/obl_retry_stall_lap.sh, five laps of five on C56F9D3D, P128-AILSTUCK
+ * with the EFI at the head in every one).
+ *
+ * What the proof needs is narrower: the case's frees on the platter
+ * independently of this node's log.  Every block those frees touch is free-space
+ * metadata of an AG of the case -- AGF, AGFL, by-block and by-count btree
+ * blocks (the engine refuses rmapbt and reflink geometry, the superblock
+ * counters are lazy, and an AGFL block a refill frees is stale-logged, which
+ * the log force retires).  So the home write is the AG release path's own
+ * per-AG metadata drain over exactly the AGs the case's list names, every entry
+ * of it (an earlier failed run's committed frees are in the same AGs), each
+ * under this node's AG lock -- the custodian is exempt from the freeze it holds,
+ * as in the claim and the frees -- and then the durable device flush.  An
+ * intent item is never one of those buffers, so nothing parked on the freeze
+ * can hold the proof back.  The caller has forced the log.
+ *
+ * obl_home_flush_ag=0 is the empty-AIL destage, kept as the same-build
+ * measurement control.
+ */
+static int mxfs_obl_home_flush_ag = 1;
+module_param_named(obl_home_flush_ag, mxfs_obl_home_flush_ag, int, 0644);
+MODULE_PARM_DESC(obl_home_flush_ag,
+	"1 (default): the obligation engine's home write drains only the case AGs' metadata; 0: the whole-AIL destage (measurement control only)");
+
+/* the engine's home-write (contract in xfs_mxfs_dlm.h) */
 int
 mxfs_recov_obl_home_flush(
-	struct xfs_mount		*mp)
+	struct xfs_mount		*mp,
+	unsigned int			slot,
+	const struct mxfs_recov_obl_ext	*ext,
+	uint32_t			count)
 {
+	unsigned long			t0 = jiffies;
+	xfs_agnumber_t			agno = NULLAGNUMBER;
+	unsigned int			nag = 0;
+	uint32_t			i;
 	int				rc;
 
-	rc = mxfs_dlm_peer_joined_flush(mp);
+	if (!READ_ONCE(mxfs_obl_home_flush_ag)) {
+		xfs_alert(mp,
+	"MXFS: P-OBL-HOMEWRITE-AIL slot=%u -- obl_home_flush_ag=0 (measurement control): the home write waits for this node's whole AIL to empty",
+			  slot);
+		rc = mxfs_dlm_peer_joined_flush(mp);
+		if (rc)
+			return rc;
+		return mxfs_blkdev_flush_durable(mp);
+	}
+	/* the list is sorted by AG (the engine validated it), so each AG of
+	 * the case is met once, as one run of entries */
+	for (i = 0; i < count; i++) {
+		struct xfs_perag	*pag;
+
+		if (ext[i].agno == agno)
+			continue;
+		agno = ext[i].agno;
+		if (xfs_is_shutdown(mp))
+			return -EIO;
+		pag = xfs_perag_get(mp, agno);
+		if (!pag)
+			return -EFSCORRUPTED;
+		rc = mxfs_ag_dlm_lock(mp, pag);
+		if (rc) {
+			xfs_perag_put(pag);
+			return rc;
+		}
+		mxfs_dlm_ag_drain_meta_buffers(pag);
+		mxfs_ag_dlm_unlock(mp, pag);
+		xfs_perag_put(pag);
+		nag++;
+	}
+	/* a failed synchronous metadata write shuts the mount down */
+	if (xfs_is_shutdown(mp))
+		return -EIO;
+	rc = mxfs_blkdev_flush_durable(mp);
 	if (rc)
 		return rc;
-	return mxfs_blkdev_flush_durable(mp);
+	xfs_notice(mp,
+	"MXFS: P-OBL-HOMEWRITE slot=%u ags=%u entries=%u wall_ms=%u -- the case AGs' free-space metadata written home and the device flushed; no wait on this node's other log items",
+		   slot, nag, count, jiffies_to_msecs(jiffies - t0));
+	return 0;
 }
 
 /* 0.85.0: the engine's terminal outcome (contract in xfs_mxfs_dlm.h) */
@@ -813,7 +1009,8 @@ mxfs_recov_obl_publish_terminal(
 	}
 	mxfs_freplay_import_verdict(mp, slot, &ocanon, "obl-terminal");
 	set_bit(slot, mp->m_mxfs_foreign_torn_slots);
-	mxfs_oblf_note(mp, (int)slot, MXFS_OBL_NONE, 0, 0, 0, 0, false);
+	/* synchronous: the terminal verdict is durable, the quarantine holds */
+	(void)mxfs_oblf_note(mp, (int)slot, MXFS_OBL_NONE, 0, 0, 0, 0, false, 0);
 	mxfs_v5_dlm_recovery_release(mp->m_mxfs_dlm, slot);
 	xfs_alert(mp,
 		"MXFS foreign replay slot=%u: P-OBL-TERMINAL ag_mask=0x%llx -- an obligation extent was unreconcilable; terminal outcome PUBLISHED, the victim domain is quarantined cluster-wide, freeze lifted, needs repair + remount",
@@ -850,6 +1047,55 @@ mxfs_barrier_note_open_cases(
 	}
 	set_bit(MXFS_REAPF_FREPLAY, &mp->m_mxfs_reap_duties);
 	*published |= open;
+}
+
+static unsigned int mxfs_freplay_open_case_blocked_by(struct xfs_mount *mp,
+						      unsigned int slot);
+
+/*
+ * (D-HANDED-OPEN-CASE-FREEZE-STALLS-THE-OWNERS-OWN-LOG-RECOVERY-IN-THE-FROZEN-AG)
+ * Settle the OPEN cases this barrier handed to the post-mount worker, before
+ * this mount's own log recovery (mxfs_recov_obl_settle).  The settle reads
+ * the free-space btrees, so every slice that may hold a prior custodian's
+ * frees must be home first: nothing is settled while the barrier left a
+ * slice unreplayed (`unreplayed`), and a case whose takeover dependency is
+ * another dead slot below IMAGES_REPLAYED keeps its freeze, as the worker's
+ * own P-OBL-DEFER does.
+ */
+void
+mxfs_barrier_settle_open_cases(
+	struct xfs_mount		*mp,
+	uint64_t			open,
+	uint64_t			unreplayed)
+{
+	unsigned int			s, dep;
+
+	if (unreplayed) {
+		xfs_notice(mp,
+			"MXFS mount recovery: P-OBL-SETTLE-DEFER open=0x%llx unreplayed=0x%llx -- a slice this barrier did not replay may hold a prior custodian's frees; every handed case keeps its freeze through this mount",
+			(unsigned long long)open,
+			(unsigned long long)unreplayed);
+		return;
+	}
+	for (s = 0; s < 64; s++) {
+		uint32_t	done = 0, count = 0;
+		int		rc;
+
+		if (!(open & (1ULL << s)))
+			continue;
+		dep = mxfs_freplay_open_case_blocked_by(mp, s);
+		if (dep < 64) {
+			xfs_notice(mp,
+				"MXFS mount recovery: P-OBL-SETTLE-DEFER slot=%u blocked_by=%u -- the case waits for that slot's replay; its freeze stays through this mount",
+				s, dep);
+			continue;
+		}
+		rc = mxfs_recov_obl_settle(mp, s, &done, &count);
+		if (rc)
+			xfs_notice(mp,
+				"MXFS mount recovery: P-OBL-SETTLE-KEPT slot=%u rc=%d done=%u/%u -- the case is not settled; its freeze stays through this mount",
+				s, rc, done, count);
+	}
 }
 
 int
@@ -1286,9 +1532,10 @@ MODULE_PARM_DESC(dbg_replay_cut_hold_ms,
  *
  * The replay pass writes every image it applied and waits for those writes,
  * and a durable flush precedes the IMAGES_REPLAYED milestone, so the call
- * after the replay needs nothing more of the AIL either.  The join and the
- * intent engine's home write keep the full destage: there, this node's own
- * content really must be on the platter.
+ * after the replay needs nothing more of the AIL either.  The join keeps the
+ * full destage: there, all of this node's own content really must be on the
+ * platter.  The intent engine's home write needs only its own frees there, and
+ * writes home just the case AGs' metadata (mxfs_recov_obl_home_flush).
  */
 int
 mxfs_dlm_foreign_replay_barrier(
@@ -1330,6 +1577,59 @@ mxfs_dlm_foreign_replay_barrier(
 }
 
 /*
+ * The wait before an OPEN obligation case is run again after a failed engine
+ * run (D-OBLIGATION-RETRY-KEEPS-THE-FREEZE-30S-SO-A-SURVIVOR-OP-ON-A-CASE-AG-
+ * STALLS).  The case's AGs stay frozen across the wait, and every blocking AG
+ * acquire there, on every node, waits for OBLIGATIONS_DONE with it: the old
+ * fixed MXFS_REAP_RETRY_MS (30 s) put a survivor operation that had to use a
+ * case AG past the 30 s a file operation may stall after any one failure.  The
+ * wait is obl_retry_ms, doubled for each consecutive failure of the same case
+ * and capped at MXFS_REAP_RETRY_MS, so one transient failure costs about a
+ * second while a failure that keeps recurring falls back to the old pace
+ * instead of retrying every second for as long as it lasts.
+ * obl_retry_ms=30000 is the pre-fix behaviour (the measurement control).
+ */
+static unsigned int mxfs_obl_retry_ms = 1000;
+module_param_named(obl_retry_ms, mxfs_obl_retry_ms, uint, 0644);
+MODULE_PARM_DESC(obl_retry_ms,
+	"wait before an OPEN obligation case is run again after a failed engine run, doubled per consecutive failure up to 30000 ms (default 1000; 30000 = the fixed pre-fix wait, test control)");
+
+static unsigned int
+mxfs_obl_retry_delay_ms(
+	uint32_t		nfail)
+{
+	unsigned int		base = READ_ONCE(mxfs_obl_retry_ms);
+	uint64_t		cap = max_t(uint64_t, base, MXFS_REAP_RETRY_MS);
+	uint64_t		d;
+
+	if (base == 0)
+		base = 1;
+	d = (uint64_t)base << min_t(uint32_t, nfail, 20);
+	return (unsigned int)min_t(uint64_t, d, cap);
+}
+
+/*
+ * An OPEN obligation case deferred behind another dead slot (P-OBL-DEFER) is
+ * asked again at the end of the pass that deferred it, and the pass runs
+ * again at once when its dependency has landed
+ * (D-OBL-DEFER-POLLS-30S-WITH-THE-FREEZE-KEPT-AFTER-ITS-DEPENDENCY-LANDS).
+ * The pass visits dead slots low to high, so a case whose dependency is a
+ * HIGHER slot is deferred before the same pass replays that slot, and the
+ * only later look was the pass's own 30 s reschedule (MXFS_REAP_RETRY_MS),
+ * with the case's AGs frozen all the while: a survivor operation parked on
+ * the freeze waited that long past the moment the case could complete.  The
+ * dead slots are replayed by the lowest live slot, so the node holding the
+ * case is the node replaying its dependency, and every pass that replays the
+ * dependency visits the case before it.
+ * obl_defer_relook=0 is the pre-fix behaviour (the measurement control).
+ */
+#define MXFS_OBL_RELOOK_MAX	8
+static int mxfs_obl_defer_relook = 1;
+module_param_named(obl_defer_relook, mxfs_obl_defer_relook, int, 0644);
+MODULE_PARM_DESC(obl_defer_relook,
+	"an OPEN obligation case deferred behind another dead slot is looked at again right after the pass that deferred it when its dependency has landed (1, default); 0 = only at the pass's 30 s reschedule (test control)");
+
+/*
  * v0.5.0 live foreign-slice replay of a dead peer's log slice.
  *
  * The dead node's fsync-acknowledged metadata may exist only in its
@@ -1349,6 +1649,12 @@ mxfs_dlm_foreign_replay_work_fn(
 						   m_mxfs_foreign_replay_work);
 	struct mxfs_recovtask	recov;
 	unsigned int		slot;
+	/* the slots whose OPEN case this pass deferred behind another dead slot
+	 * (mxfs_obl_defer_relook) */
+	uint64_t		deferred = 0;
+	/* recovery_ioprio: the claim, the replay, its verify and the completion
+	 * at the real-time I/O class; put back at every exit of this function */
+	int			iotok = mxfs_v5_recov_io_raise();
 
 	/*
 	 * (incident474, design-consult b2/b3): this whole function runs as
@@ -1371,6 +1677,7 @@ mxfs_dlm_foreign_replay_work_fn(
 
 		if (xfs_is_shutdown(mp)) {
 			mxfs_recovtask_exit(&recov);
+			mxfs_v5_recov_io_restore(iotok);
 			return;
 		}
 		/*
@@ -1396,8 +1703,13 @@ mxfs_dlm_foreign_replay_work_fn(
 		 */
 		if (!mp->m_mxfs_dlm) {
 			mxfs_recovtask_exit(&recov);
+			mxfs_v5_recov_io_restore(iotok);
 			return;
 		}
+		/* a case the mount settled before its own log recovery is
+		 * taken up here: the ladder's OPEN branch below freezes it on
+		 * this node again before the engine's first transaction */
+		mxfs_oblf_unsettle(mp, (int)slot);
 
 		/*
 		 * — THE REPLAY GATE, ahead of everything else.
@@ -1483,7 +1795,13 @@ mxfs_dlm_foreign_replay_work_fn(
 				continue;
 			}
 		}
-		if (auth == -EPERM && READ_ONCE(mxfs_fr_stab_early)) {
+		/* fr_stab_cert_arm covers the elected node that is NOT the prover
+		 * this way: its claim is refused while the prover seals, and the
+		 * certified exclusion is already durable (lapq_rrc3w2 laps 9 and 13:
+		 * the replayer was slot 1, never the prover, so the prover-side arm
+		 * never fired) */
+		if (auth == -EPERM && (READ_ONCE(mxfs_fr_stab_early) ||
+				       READ_ONCE(mxfs_fr_stab_cert_arm))) {
 			/* the certificate may already prove the exclusion while
 			 * its prover seals the manifest: the slice's stability
 			 * proof, reads only, needs nothing more */
@@ -1504,6 +1822,13 @@ mxfs_dlm_foreign_replay_work_fn(
 								   slot);
 
 			mxfs_xlog_snap_prefetch_settle(mp, slot, tag);
+			/* the certificate kind, through the lease we now hold: a
+			 * qualified PREEMPT_ABORT_PROVEN fence lets the proof below
+			 * take one read (fr_stab_trust_pa) */
+			if (tag)
+				mxfs_xlog_snap_trust(mp, slot, tag,
+						     mxfs_v5_dlm_recovery_cert_kind(mp->m_mxfs_dlm,
+										    slot));
 			/* the slice is ours to replay: prove its stability on a
 			 * worker now, while the manifest is loaded and verified,
 			 * not inline after them (fr_stab_at_claim); an entry
@@ -1764,40 +2089,77 @@ complete_ladder:
 				 * its committed completion frees must be home
 				 * before any bnobt query, or a freed extent
 				 * reads EMPTY and is freed twice.  Deferred
-				 * cases keep their freeze; the worker re-enters
-				 * once the other slice lands.
+				 * cases keep their freeze; the end of this
+				 * pass asks them again and runs the pass anew
+				 * for any whose dependency landed in it
+				 * (mxfs_obl_defer_relook says why), and the
+				 * 30 s reschedule looks at the rest.
 				 */
 				unsigned int	dep;
 				int		erc;
 
 				dep = mxfs_freplay_open_case_blocked_by(mp, slot);
 				if (dep < 64) {
+					uint32_t	ndef = READ_ONCE(mp->m_mxfs_obl_defer_n[slot]);
+
+					if (ndef < U32_MAX)
+						WRITE_ONCE(mp->m_mxfs_obl_defer_n[slot],
+							   ndef + 1);
+					deferred |= 1ULL << slot;
 					xfs_alert(mp,
-						"MXFS foreign replay slot=%u: P-OBL-DEFER -- the OPEN obligation case waits for dead slot %u to reach IMAGES_REPLAYED (a prior custodian's completion frees must be home first); freeze retained",
-						slot, dep);
+						"MXFS foreign replay slot=%u: P-OBL-DEFER -- the OPEN obligation case waits for dead slot %u to reach IMAGES_REPLAYED (a prior custodian's completion frees must be home first); freeze retained (deferrals=%u relook=%d)",
+						slot, dep, ndef + 1,
+						READ_ONCE(mxfs_obl_defer_relook));
 					set_bit(MXFS_REAPF_FREPLAY,
 						&mp->m_mxfs_reap_duties);
 					mxfs_reap_sched(mp, MXFS_REAP_RETRY_MS,
 							"obl-defer");
 					continue;
 				}
+				if (READ_ONCE(mp->m_mxfs_obl_defer_n[slot])) {
+					xfs_notice(mp,
+						"MXFS foreign replay slot=%u: P-OBL-UNDEFER deferrals=%u -- no other dead slot blocks the OPEN obligation case any more; running it",
+						slot, READ_ONCE(mp->m_mxfs_obl_defer_n[slot]));
+					WRITE_ONCE(mp->m_mxfs_obl_defer_n[slot], 0);
+				}
 				erc = mxfs_recov_obl_complete(mp, slot);
-				if (erc == 0)
+				if (erc == 0) {
+					WRITE_ONCE(mp->m_mxfs_obl_retry_n[slot], 0);
 					goto complete_ladder;
+				}
 				if (erc > 0) {
 					/* a TERMINAL outcome was published: the
 					 * next pass classifies and latches it */
+					WRITE_ONCE(mp->m_mxfs_obl_retry_n[slot], 0);
 					set_bit(MXFS_REAPF_FREPLAY,
 						&mp->m_mxfs_reap_duties);
 					mxfs_reap_sched(mp, MXFS_REAP_RETRY_MS,
 							"obl-terminal");
 					continue;
 				}
-				xfs_alert(mp,
-					"MXFS foreign replay slot=%u: obligation completion did not finish rc=%d -- the case stays OPEN (freeze retained, grants retired), retrying",
-					slot, erc);
-				set_bit(MXFS_REAPF_FREPLAY, &mp->m_mxfs_reap_duties);
-				mxfs_reap_sched(mp, MXFS_REAP_RETRY_MS, "obl-retry");
+				if (erc == -EINPROGRESS) {
+					/* another case's claim on a shared AG:
+					 * that case completes in about a second
+					 * once it runs, so this one is tried
+					 * again then, not after the full retry */
+					set_bit(MXFS_REAPF_FREPLAY,
+						&mp->m_mxfs_reap_duties);
+					mxfs_reap_sched(mp, MXFS_OBL_CLAIM_RETRY_MS,
+							"obl-claim-wait");
+					continue;
+				}
+				{
+					uint32_t	nfail = READ_ONCE(mp->m_mxfs_obl_retry_n[slot]);
+					unsigned int	delay = mxfs_obl_retry_delay_ms(nfail);
+
+					if (nfail < U32_MAX)
+						WRITE_ONCE(mp->m_mxfs_obl_retry_n[slot], nfail + 1);
+					xfs_alert(mp,
+						"MXFS foreign replay slot=%u: obligation completion did not finish rc=%d -- the case stays OPEN (freeze retained, grants retired), retrying in %u ms (P-OBL-RETRY failures=%u)",
+						slot, erc, delay, nfail + 1);
+					set_bit(MXFS_REAPF_FREPLAY, &mp->m_mxfs_reap_duties);
+					mxfs_reap_sched(mp, delay, "obl-retry");
+				}
 				continue;
 			}
 			case MXFS_RECOV_COMPLETE_FATAL_INVARIANT:
@@ -1822,6 +2184,23 @@ complete_ladder:
 					"bounded completion deadline exceeded (lease given back)");
 				clear_bit(slot, mp->m_mxfs_foreign_dead_slots);
 				xfs_force_shutdown(mp, SHUTDOWN_META_IO_ERROR);
+				/*
+				 * (D-4TCP4K-ROOT-PARKED-AFTER-CRASH-AUDIT-UMOUNT-HUNG-90S)
+				 * `recov` lives in this frame and sits in the global
+				 * recovery-task hash until it is taken out: leaving
+				 * it there on this return left a node of a dead stack
+				 * frame in the hash, and the next task to look itself
+				 * up in that bucket (mxfs_task_recovery_phase, from
+				 * any inode acquire) walked into it.  Measured on
+				 * 4/net/mesh/direct4k (lapq_ca4k1 lap 31): a general
+				 * protection fault in mxfs_task_recovery_phase from
+				 * `ls` within 5 s of this withdrawal (the replayer's
+				 * 120 s completion deadline fell at 280.8 s, the fault
+				 * at 285.6 s), and the node panicked.  Every other
+				 * return here exits first.
+				 */
+				mxfs_recovtask_exit(&recov);
+				mxfs_v5_recov_io_restore(iotok);
 				return;
 			}
 		}
@@ -1848,7 +2227,7 @@ complete_ladder:
 	 * (D-TWO-VICTIM-DEATH-SECOND-SLICE-REPLAY-NOT-STARTED-0514,
 	 * 0.53.3): the sweeps NEVER run inside this work item any more.
 	 *
-	 * PROVEN on the rig (chain 52, 0.53.2, tests/evidence/
+	 * PROVEN on the rig (chain 52, 0.53.2, /mxfs/evidence/
 	 * 20260829T130114Z_d0514_forced_s447b/recov_test1.txt): this work
 	 * item is ONE work_struct.  When its tail sat in the inline bucket
 	 * sweep of victim A, victim B's death notify printed P-FREPLAY-NOTIFY
@@ -1869,6 +2248,39 @@ complete_ladder:
 	 * replay running concurrently here.  The bits set above are the
 	 * durable duty; the batch-complete reap_sched below is the wakeup.
 	 */
+	/*
+	 * A case this pass deferred may have been waiting for a slot this same
+	 * pass then replayed (mxfs_obl_defer_relook): ask each one again, and
+	 * run the pass again now for any that is no longer blocked rather than
+	 * at the 30 s reschedule below.  The work runs one instance at a time, so
+	 * the queued one starts when this one returns.  A case put off more than
+	 * MXFS_OBL_RELOOK_MAX times in a row gets no more of these (a descriptor
+	 * read that keeps failing and recovering would otherwise run the pass
+	 * back to back); the reschedule still looks at it.
+	 */
+	if (deferred && READ_ONCE(mxfs_obl_defer_relook) &&
+	    !xfs_is_shutdown(mp) && mp->m_mxfs_dlm) {
+		uint64_t	ready = 0;
+		unsigned int	s;
+
+		for (s = 0; s < 64; s++) {
+			if (!(deferred & (1ULL << s)) ||
+			    !test_bit(s, mp->m_mxfs_foreign_dead_slots) ||
+			    READ_ONCE(mp->m_mxfs_obl_defer_n[s]) > MXFS_OBL_RELOOK_MAX)
+				continue;
+			if (mxfs_freplay_open_case_blocked_by(mp, s) >= 64)
+				ready |= 1ULL << s;
+		}
+		if (ready) {
+			bool	q = queue_work(system_unbound_wq,
+					       &mp->m_mxfs_foreign_replay_work);
+
+			xfs_notice(mp,
+				"MXFS foreign replay: P-OBL-RELOOK deferred=0x%llx ready=0x%llx queued=%d -- what this pass deferred OPEN cases behind has landed; looking at them again now",
+				(unsigned long long)deferred,
+				(unsigned long long)ready, q ? 1 : 0);
+		}
+	}
 	if (!bitmap_empty(mp->m_mxfs_sweep_pending_slots, 64))
 		mxfs_probe("mxfs: P-FREPLAY-PHASE inv=%d phase=SWEEP-DEFERRED sweep_pending=0x%llx dead_slots=0x%llx -- bucket sweeps handed to the reap worker (D-0514 fix)\n",
 			atomic_read(&mxfs_freplay_work_inv),
@@ -1884,6 +2296,28 @@ complete_ladder:
 	set_bit(MXFS_REAPF_UBSCAN, &mp->m_mxfs_reap_duties);
 	mxfs_reap_sched(mp, MXFS_REAP_RETRY_MS, "batch-complete");
 	mxfs_recovtask_exit(&recov);
+	mxfs_v5_recov_io_restore(iotok);
+}
+
+/*
+ * fr_stab_cert_arm (dlm/v5_mount.c): the victim's exclusion was just certified on
+ * this, the elected, node.  Start the slice's stability proof on a worker,
+ * tagged with the victim's incarnation, so it reads while the prover collects
+ * and seals the fence-time manifest; the claim later consumes it only for that
+ * same incarnation (mxfs_xlog_snap_prefetch_settle).  PR-worker context: the arm
+ * takes a mutex and queues work, nothing more.
+ */
+void
+mxfs_dlm_excl_proven_notify(
+	void			*data,
+	uint32_t		dead_slot,
+	uint64_t		victim_epoch)
+{
+	struct xfs_mount	*mp = data;
+
+	if (!mp || dead_slot >= 64 || !victim_epoch)
+		return;
+	mxfs_xlog_snap_prefetch_tagged(mp, dead_slot, victim_epoch);
 }
 
 /*
@@ -1906,6 +2340,10 @@ mxfs_dlm_dead_node_notify(
 	 * describes its content.  Clear before set so the work fn attempts
 	 * exactly one fresh replay. */
 	clear_bit(dead_slot, mp->m_mxfs_foreign_torn_slots);
+	/* a new incarnation's case starts its failed-run and deferral
+	 * backoffs from the base */
+	WRITE_ONCE(mp->m_mxfs_obl_retry_n[dead_slot], 0);
+	WRITE_ONCE(mp->m_mxfs_obl_defer_n[dead_slot], 0);
 	set_bit(dead_slot, mp->m_mxfs_foreign_dead_slots);
 	{
 		/* D-0514 provenance: was the work item already running

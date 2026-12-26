@@ -10,9 +10,9 @@
 # budget: prep (300); negative full restart (1080: chain 37 measured 4 min
 # to the refusal); prep2.
 cd /src/mxfs || exit 1
-while ! grep -q "^DONE" tests/evidence/sess445_chain40_0511_prefetch_ring_s445c.log 2>/dev/null; do sleep 30; done
+while ! grep -q "^DONE" /mxfs/evidence/sess445_chain40_0511_prefetch_ring_s445c.log 2>/dev/null; do sleep 30; done
 LABEL=${1:-s445d}
-LOG=tests/evidence/sess445_chain41_0510_icreate_negative3_$LABEL.log
+LOG=/mxfs/evidence/sess445_chain41_0510_icreate_negative3_$LABEL.log
 {
   echo "=== sess445 chain41 start $(date -u +%FT%TZ) sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') VERSION=$(cat VERSION) ==="
   timeout 300 ./run.sh 32/disk/caw/mpath prep_cluster; prc=$?; echo "STAGE prep rc=$prc"

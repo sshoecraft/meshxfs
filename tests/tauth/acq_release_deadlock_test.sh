@@ -74,7 +74,9 @@ done
 timeout "$RUN_BUDGET" "$OUT/test_fix" > "$OUT/run-fix.log" 2>&1; rc_fix=$?
 timeout "$RUN_BUDGET" "$OUT/test_control" > "$OUT/run-control.log" 2>&1; rc_control=$?
 
-DEADLOCK='mxfs_pal_rwlock_wrlock: pthread_rwlock_wrlock failed: Resource deadlock avoided'
+# The hand-back looks at the table under the read lock before it takes the write lock, so the recursion under the
+# caller's write lock is met at either of the two.
+DEADLOCK='mxfs_pal_rwlock_(rd|wr)lock: pthread_rwlock_(rd|wr)lock failed: Resource deadlock avoided'
 bad=0
 for arm in control fix; do
     log=$OUT/run-$arm.log
@@ -85,10 +87,10 @@ for arm in control fix; do
         echo "acq_release_deadlock: $arm ran past its ${RUN_BUDGET}s budget"
         bad=1
     elif [ "$arm" = control ]; then
-        if [ "$rc" != 0 ] && grep -qF -- "$DEADLOCK" "$log"; then
-            echo "acq_release_deadlock: control aborted on the recursive write lock, as predicted"
+        if [ "$rc" != 0 ] && grep -qE -- "$DEADLOCK" "$log"; then
+            echo "acq_release_deadlock: control aborted on the recursive table lock, as predicted"
         else
-            echo "acq_release_deadlock: control did NOT abort on the recursive write lock: the test does not reach the bug"
+            echo "acq_release_deadlock: control did NOT abort on the recursive table lock: the test does not reach the bug"
             bad=1
         fi
     elif [ "$rc" = 0 ] && ! grep -q 'pthread_rwlock' "$log"; then

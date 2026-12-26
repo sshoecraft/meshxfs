@@ -46,7 +46,7 @@ export MXFS_NODE_LIST=${MXFS_NODE_LIST:-test1,test2}
 # mxfs_dev_resolve (tests/lib/rig.sh) ABORTs on anything else, never defaults
 . "$(dirname "$0")/lib/rig.sh"
 mxfs_dev_resolve "${MXFS_NODE_LIST%%,*}"; export MXFS_DEV=$MXFS_DEV_RESOLVED
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_controls_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_controls_$LABEL
 mkdir -p "$OUT"
 SV=$(modinfo mxfs.ko | sed -n 's/^srcversion: *//p')
 echo "=== sess583_chain_controls label=$LABEL sv=$SV $(date -u +%FT%TZ) ==="

@@ -52,7 +52,7 @@ DEV=/dev/loop6
 MNT=/mnt/ddtl
 BIN=/tmp/ddtl_$LABEL
 SRC=/src/mxfs/tests/delalloc_dirty_tail_race.c
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_ddtl_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_ddtl_$LABEL
 mkdir -p "$OUT"
 fails=0
 . "$(dirname "$0")/lib/rig.sh"

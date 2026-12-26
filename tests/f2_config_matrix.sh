@@ -24,7 +24,7 @@ REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$REPO"
 NODE=${1:-test5}
 SSH=tools/mxfs_sshpass.sh
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_f2cfg_$NODE
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_f2cfg_$NODE
 mkdir -p "$OUT"
 # value_now_into (tests/lib/rig.sh): every knob read or set a verdict is
 # taken from crosses the boundary in the parent shell first; a failed ssh is

@@ -42,7 +42,7 @@ VIRSH="sudo virsh -c qemu:///system"
 MNT=${MXFS_MNT:-/mnt/shared}
 PARM=/sys/module/mxfs/parameters
 case "$ARM" in fix) INJ=0;; inject1) INJ=1;; inject2) INJ=2;; *) echo "bad arm $ARM"; exit 2;; esac
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0512_${LABEL}_${ARM}
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0512_${LABEL}_${ARM}
 mkdir -p "$OUT"
 TREE_SV=$(modinfo mxfs.ko 2>/dev/null | awk '/srcversion/{print $2}')
 fails=0
@@ -73,7 +73,7 @@ VNODE=$(sshq 20 "$VIC" "dmesg | grep -ao 'DLM init: node_id=[0-9]*' | tail -1 | 
 info "victim node_id=$VNODE"
 STAMP=@$(date +%s)
 D="$MNT/d0512_${LABEL}_${ARM}"
-# sess446 (chain 42 lap 2, tests/evidence/20260829T111303Z_d0512_s445e_fix +
+# sess446 (chain 42 lap 2, /mxfs/evidence/20260829T111303Z_d0512_s445e_fix +
 # ..._inject1): 24 sync'd creates then `sync` left only the victim's LAST 3-4
 # transactions in its slice (P273-SHADOW-EVAL txn=4 buf=14 / txn=3 buf=10) —
 # mxfs_destage_kick pushes the AIL on every create, so the sf->block txn

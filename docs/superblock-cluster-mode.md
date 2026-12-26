@@ -189,7 +189,7 @@ longer the last word on the counter syncs.
 
 ### 0.64.33 (sess476) — D-0537: the summary key had no holder the DLM could see
 
-Chain 116 v2 (0.64.30, `tests/evidence/sess475_chain116_d0133_s475a.log`) passed
+Chain 116 v2 (0.64.30, `/mxfs/evidence/sess475_chain116_d0133_s475a.log`) passed
 its three normal laps and both adversarial laps (Y's grant epoch = X's + 1 only
 after X's UNLOCK line, Y's umount wall 20.3 s = X's hold), but the
 holder-failure lap granted Y (test5) epoch 2 in **255 ms** while X (test4) was

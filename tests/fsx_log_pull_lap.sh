@@ -62,7 +62,7 @@ if run.get("outcome") != "FAIL" or len(logs) < 2:
     sys.exit(2)
 print("EXPOSED: the fsx row failed both checks, logs named: "
       + " ".join(f"{node}:{path}" for node, path, _ in logs))
-art = Path("tests/evidence") / f"run_fsx_{run.get('run_id')}"
+art = Path("/mxfs/evidence") / f"run_fsx_{run.get('run_id')}"
 missing = []
 for node, path, base in logs:
     kept = art / f"{node}_{base}"

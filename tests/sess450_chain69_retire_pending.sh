@@ -10,14 +10,14 @@
 # host — chain 59's 300 s was too short and killed the build); prep 300.
 # Gated on chain 68 DONE (which ends with a prep).
 cd /src/mxfs || exit 1
-while ! grep -q "^DONE" tests/evidence/sess449_chain68_pr_restamp_s449d.log 2>/dev/null; do sleep 30; done
+while ! grep -q "^DONE" /mxfs/evidence/sess449_chain68_pr_restamp_s449d.log 2>/dev/null; do sleep 30; done
 LABEL=${1:-s450a}
-LOG=tests/evidence/sess450_chain69_retire_pending_$LABEL.log
+LOG=/mxfs/evidence/sess450_chain69_retire_pending_$LABEL.log
 {
   echo "=== sess450 chain69 start $(date -u +%FT%TZ) sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') VERSION=$(cat VERSION) p304=$(strings -a mxfs.ko | grep -c 'P304-RETIRE') ==="
   if [ "$(strings -a mxfs.ko | grep -c 'P304-RETIRE-EXPIRED-WITHDRAWN')" = 0 ]; then
-    T0=$(date +%s); timeout 420 make modules -j8 > tests/evidence/sess450_chain69_build_$LABEL.log 2>&1; echo "STAGE build rc=$? wall=$(( $(date +%s) - T0 ))s sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') p304=$(strings -a mxfs.ko | grep -c 'P304-RETIRE')"
-    timeout 120 make tools > tests/evidence/sess450_chain69_tools_$LABEL.log 2>&1; echo "STAGE tools rc=$?"
+    T0=$(date +%s); timeout 420 make modules -j8 > /mxfs/evidence/sess450_chain69_build_$LABEL.log 2>&1; echo "STAGE build rc=$? wall=$(( $(date +%s) - T0 ))s sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') p304=$(strings -a mxfs.ko | grep -c 'P304-RETIRE')"
+    timeout 120 make tools > /mxfs/evidence/sess450_chain69_tools_$LABEL.log 2>&1; echo "STAGE tools rc=$?"
     timeout 300 ./run.sh 32/disk/caw/mpath prep_cluster; echo "STAGE prep rc=$?"
   fi
   T0=$(date +%s); timeout 300 tests/pr_unregister_fail_restamp.sh 32 test2 test1 restamp; echo "STAGE pr_restamp mode=restamp victim=test2 rc=$? wall=$(( $(date +%s) - T0 ))s"

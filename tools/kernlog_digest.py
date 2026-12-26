@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Digest the per-node kernel logs of one board run directory.
 
-A run directory (tests/evidence/run_<row>_<runid>) holds one
+A run directory (/mxfs/evidence/run_<row>_<runid>) holds one
 kernlog_<node>.gz per node: `dmesg -T` output, so every line starts with a
 wall-clock stamp "[Mon Sep 28 22:30:10 2026]" in the node's own time zone
 (UTC on the rig).  The logs carry tens of thousands of probe lines per node;

@@ -4,7 +4,7 @@
 # next without polling and without two laps ever sharing its nodes.
 #
 #   cd <checkout> && setsid nohup tests/lap_queue_after.sh <pid> <label> <queue> \
-#       > tests/evidence/lapq_<label>.after 2>&1 < /dev/null &
+#       > /mxfs/evidence/lapq_<label>.after 2>&1 < /dev/null &
 #
 # <pid> is the running lap's `timeout` wrapper (ps -o pid,args -C timeout).
 # Stop that lap's own queue runner first (kill its lap_queue.sh pid), or it
@@ -19,7 +19,7 @@ PID=${1:?usage: lap_queue_after.sh <pid> <label> <queue-file>}
 LABEL=${2:?label}; QUEUE=${3:?queue file}
 cd "$(dirname "$0")/.." || exit 2
 [ -r "$QUEUE" ] || { echo "ABORT: no queue file $QUEUE"; exit 2; }
-[ -e "tests/evidence/lapq_$LABEL.log" ] && { echo "ABORT: tests/evidence/lapq_$LABEL.log exists; pick another label"; exit 2; }
+[ -e "/mxfs/evidence/lapq_$LABEL.log" ] && { echo "ABORT: /mxfs/evidence/lapq_$LABEL.log exists; pick another label"; exit 2; }
 echo "=== lap_queue_after $LABEL waiting on pid $PID (comm $(cat /proc/$PID/comm 2>/dev/null || echo gone)) $(date -u +%FT%TZ) ==="
 tail --pid="$PID" -f /dev/null
 echo "pid $PID gone $(date -u +%FT%TZ); starting tests/lap_queue.sh $LABEL $QUEUE in $(pwd)"

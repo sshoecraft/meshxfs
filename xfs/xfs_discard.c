@@ -22,6 +22,7 @@
 #include "xfs_health.h"
 #include "xfs_rtbitmap.h"
 #include "xfs_rtgroup.h"
+#include "../pal/pal.h"	/* mxfs_pal_mp_wrap_bio / mxfs_pal_mp_sync_wait (mp_abandoned_fence) */
 
 /*
  * Notes on an efficient, low latency fstrim algorithm
@@ -134,6 +135,11 @@ xfs_discard_extents(
 	if (bio) {
 		bio->bi_private = extents;
 		bio->bi_end_io = xfs_discard_endio;
+		/* the chain's last bio completes after all of it: a discard that
+		 * may still have a copy in flight on a failed multipath path is
+		 * not complete (the extent not reusable) until that copy can no
+		 * longer execute (mp_abandoned_fence, pal/linux/kern.c) */
+		mxfs_pal_mp_wrap_bio(bio);
 		submit_bio(bio);
 	} else {
 		xfs_discard_endio_work(&extents->endio_work);
@@ -492,6 +498,9 @@ xfs_discard_rtdev_extents(
 
 	if (bio) {
 		error = submit_bio_wait(bio);
+		/* (mp_abandoned_fence, as the data device's discard above) */
+		if (!error)
+			error = mxfs_pal_mp_sync_wait(bdev);
 		if (error == -EOPNOTSUPP)
 			error = 0;
 		if (error)

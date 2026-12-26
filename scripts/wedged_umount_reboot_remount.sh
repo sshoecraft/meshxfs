@@ -9,7 +9,7 @@ EV=${1:?evidence dir}
 SCR=${2:?scratch dir}
 T0=${3:?T0 epoch}
 BUDGET=${4:?budget seconds}
-SSH=/home/steve/src/mxfs/tools/mxfs_sshpass.sh
+SSH="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)/tools/mxfs_sshpass.sh"
 BANNER='Warning:|Unauthorized|disconnect immediately|^If you'
 CMD='grep " cs:" /proc/drbd; grep -c " /mnt/shared mxfs " /proc/mounts; systemctl is-active mxfs-drbd@mxfs'
 

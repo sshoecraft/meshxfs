@@ -14,9 +14,9 @@
 # pair's DRBD /mnt/shared) keep theirs and the parameter is never touched.
 #
 # Usage: scripts/pve_mxfs_san_disk.sh up|off|status
-#   up   refuses while anything on SAN_DEV is mounted on either host; formats
-#        it from host A (whatever is on it is lost), mounts it on both at once,
-#        adds the storage
+#   up   refuses while anything on SAN_DEV is mounted on either host; clears
+#        the LU's registrations and formats it from host A (whatever is on it
+#        is lost), mounts it on both at once, adds the storage
 #   join mount the volume on every host that does not hold it (a host back
 #        from a reset), joining the cluster the others hold, and adds the
 #        storage back if `off` removed it; never formats
@@ -31,7 +31,7 @@ set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 SSHP="$REPO/tools/mxfs_sshpass.sh"
 read -r -a PAIR <<<"${PVE_PAIR:-192.168.1.80 192.168.1.81}"
-SAN_DEV=${SAN_DEV:-/dev/disk/by-path/ip-192.168.1.166:3260-iscsi-iqn.2026-05.local.mxfs:pve-caw-01-lun-0}
+SAN_DEV=${SAN_DEV:-/dev/disk/by-path/ip-192.168.0.26:3260-iscsi-iqn.2026-05.local.mxfs:pve-caw-01-lun-0}
 MNT=${MNT:-/mnt/mxfssan}; STORE=${STORE:-mxfssan}
 P=/sys/module/mxfs/parameters/force_transport
 
@@ -53,8 +53,26 @@ up() {
             echo \"PREP_OK \$(hostname) dev=\$d force_transport=\$(cat $P)\"" 60 | tail -2 | sed "s/^/$h: /"
         [ "${PIPESTATUS[0]}" = 0 ] || exit 1
     done
+    # The LU's registrations go before the format.  A mount that withdrew
+    # (a self-fence) keeps its key registered on its nexuses as the fence
+    # target, and after a whole-cluster self-fence every host's key is left
+    # so.  The new filesystem's records explain none of them, and a key
+    # nothing explains can write, so every mount of the new volume is
+    # refused (P-BOOT-KEY-UNCLASSIFIED) and the format leaves a volume no
+    # host can mount.  Nothing is mounted on any host here (checked above),
+    # so they are dropped as tests/setup/prep_fs.sh drops them on the rig: a
+    # scratch key by REGISTER AND IGNORE, then CLEAR, then READ KEYS must
+    # show none left.
+    on "${PAIR[0]}" "command -v sg_persist > /dev/null || { echo 'REFUSE: no sg_persist (sg3-utils) to clear the registrations'; exit 1; }
+        echo \"PR before: \$(sg_persist --in --read-keys $SAN_DEV 2>&1 | grep -E 'generation|0x' | tr -s ' ' | tr '\n' ' ')\"
+        sg_persist --out --register-ignore --param-sark=0x5eed $SAN_DEV > /dev/null 2>&1
+        sg_persist --out --clear --param-rk=0x5eed $SAN_DEV > /dev/null 2>&1; crc=\$?
+        k=\$(sg_persist --in --read-keys $SAN_DEV 2>&1)
+        echo \"PR after: clear rc=\$crc \$(echo \"\$k\" | grep -E 'generation|0x' | tr -s ' ' | tr '\n' ' ')\"
+        echo \"\$k\" | grep -q 'there are NO registered reservation keys' && echo PR_CLEAR_OK" 120 \
+        | sed "s/^/${PAIR[0]}: /" | tee -a /dev/stderr | grep -q 'PR_CLEAR_OK' || die "the registrations on $SAN_DEV could not be cleared"
     on "${PAIR[0]}" "wipefs -a -q $SAN_DEV && mkfs.mxfs -f $SAN_DEV 2>&1 | tail -3; echo \"mkfs rc=\${PIPESTATUS[0]}\"" 300 \
-        | sed "s/^/${PAIR[0]}: /" | tee /dev/stderr | grep -q 'mkfs rc=0' || die "mkfs.mxfs failed"
+        | sed "s/^/${PAIR[0]}: /" | tee -a /dev/stderr | grep -q 'mkfs rc=0' || die "mkfs.mxfs failed"
     # both at once, each forming on CAW
     d=$(mktemp -d) || exit 1
     i=0

@@ -1,0 +1,5 @@
+# The cross-node kernel-tree walk that fails the benchmark's tree-untar-rm at every node count: sample BOTH count
+# directions (the slow one never sampled before), on the build the 0.90.135 bench ran (F6DB8C864811D09DAE5AF9C).
+export GROUP=g2e
+export CONFIG=2/net/mesh/direct
+tests/tree_walk_stacks_lap.sh tw2

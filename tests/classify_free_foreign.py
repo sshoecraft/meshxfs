@@ -3,7 +3,7 @@
 classify_free_foreign.py — classify every P55C-FREE-FOREIGN line across a
 32-node MXFS board journal capture (the source-tree rule: persistent, not /tmp).
 
-Evidence dir: tests/evidence/sess429_s433_dmesg/board_journal_test<N>.txt
+Evidence dir: /mxfs/evidence/sess429_s433_dmesg/board_journal_test<N>.txt
 Each line: [ <uptime_s> ] <node> kernel: mxfs: <TAG> <k=v ...> — <prose>
 
 Cross-node timeline caveat (stated up front, not buried): the only wall-clock
@@ -25,7 +25,7 @@ import sys
 from collections import defaultdict
 from datetime import datetime, timezone
 
-EVID_DIR = "/src/mxfs/tests/evidence/sess429_s433_dmesg"
+EVID_DIR = "/mxfs/evidence/sess429_s433_dmesg"
 
 LINE_RE = re.compile(
     r"^\[\s*(?P<ts>[0-9]+\.[0-9]+)\]\s+(?P<node>\S+)\s+kernel:\s+mxfs:\s+(?P<tag>\S+)\s+(?P<rest>.*)$"

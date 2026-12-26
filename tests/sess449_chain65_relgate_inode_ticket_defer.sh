@@ -9,9 +9,9 @@
 # dump (~5 s) ~ 27-30 s; 3 stages x <=2 cycles = 180 s + counters/liveness
 # ~20 s => bound 260 s.  Gated on chain 64 DONE.
 cd /src/mxfs || exit 1
-while ! grep -q "^DONE" tests/evidence/sess448_chain64_matrix_r8_s448g.log 2>/dev/null; do sleep 30; done
+while ! grep -q "^DONE" /mxfs/evidence/sess448_chain64_matrix_r8_s448g.log 2>/dev/null; do sleep 30; done
 LABEL=${1:-s449a}
-LOG=tests/evidence/sess449_chain65_relgate_inode_$LABEL.log
+LOG=/mxfs/evidence/sess449_chain65_relgate_inode_$LABEL.log
 {
   echo "=== sess449 chain65 start $(date -u +%FT%TZ) sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') VERSION=$(cat VERSION) modinfo_lab=$(modinfo mxfs.ko | grep -c '_lab') tkdefer_str=$(strings -a mxfs.ko | grep -c 'P228-RELBAR-TICKET-DEFER') ==="
   T0=$(date +%s); timeout 260 tests/relgate_fault_inject.sh inode test2 3 32; echo "STAGE relgate_inode rc=$? wall=$(( $(date +%s) - T0 ))s"

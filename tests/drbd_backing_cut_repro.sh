@@ -69,6 +69,7 @@ while [ "$REPO" != / ] && [ ! -f "$REPO/tools/mxfs_lab.sh" ]; do REPO=$(dirname 
 [ -f "$REPO/tools/mxfs_lab.sh" ] || { echo "RESULT: ABORT label=$LABEL stage=root (no tools/mxfs_lab.sh above $HERE)"; exit 2; }
 cd "$REPO" || exit 2
 . tools/mxfs_lab.sh
+. tests/lib/oops_count.sh
 SSH=tools/mxfs_sshpass.sh
 POOL=tools/lun_pool.sh
 RES=cutrepro
@@ -77,7 +78,7 @@ PORT=7830
 SIZE=1G
 # the host's cache of linux-modules-extra packages, one per guest kernel (data, not code)
 DEBS=$HOME/.cache/mxfs-lab/debs
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_drbdcut_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_drbdcut_$LABEL
 mkdir -p "$OUT"
 exec > >(tee -a "$OUT/run.log") 2>&1
 T0=$(date +%s)
@@ -213,7 +214,8 @@ say "$N1 boot before the cut $BOOT1, after ${BOOT2:-none}; console since the cut
 
 # ---- verdict
 STAGE=verdict
-bug=$(grep -ac 'BUG: kernel NULL pointer dereference' "$OUT/console_$N1.txt")
+# per event, from any of an oops's lines: a serial console can lose the 'BUG:' line
+bug=$(oops_events "$OUT/console_$N1.txt")
 chg=$(grep -ac '__drbd_change_sync' "$OUT/console_$N1.txt")
 grep -a 'BUG:\|RIP:\|Comm:\|Tainted\|Modules linked in\|__drbd_change_sync\|__req_mod\|drbd_request_endio\|submit_bio_noacct\|Kernel panic' "$OUT/console_$N1.txt" | head -20 | cut -c1-200
 if [ "$CUT_ORDER" = quiet ]; then

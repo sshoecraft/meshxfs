@@ -25,6 +25,7 @@
 #include "xfs_ag.h"
 #include "xfs_iunlink_item.h"
 #include "xfs_inode_item.h"
+#include "xfs_icache.h"	/* xfs_iget: the insert-race injector */
 
 uint16_t
 xfs_flags2diflags(
@@ -483,7 +484,8 @@ xfs_inode_init(
 	 * (xfs_dialloc just returned the number free), so INSERT mode is
 	 * legitimate.  mxfs_dinode_nu_clear stays for the fault injector.
 	 */
-	if (mp->m_mxfs_dlm && !mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm)) {
+	if (mp->m_mxfs_dlm &&
+	    !mxfs_v5_dlm_alone_skips(mp->m_mxfs_dlm, MXFS_SS_CREATE_FOSSIL_CLEAR)) {
 		struct xfs_perag *cpag = xfs_perag_get(mp,
 					XFS_INO_TO_AGNO(mp, ip->i_ino));
 
@@ -678,6 +680,265 @@ xfs_iunlink_update_bucket(
 	return 0;
 }
 
+/*
+ * A sole survivor's insert-path fossil defence that iunl_fossil_sole=0 skipped
+ * (the control arm): counted in iunl_fossil_sole_skip_n, the first 200 named.
+ */
+static void
+mxfs_iunl_fossil_sole_skipped(
+	struct xfs_inode	*ip,
+	xfs_agino_t		agino,
+	int			bucket,
+	xfs_agino_t		head,
+	const char		*what)
+{
+	extern atomic_t mxfs_iunl_fossil_sole_skip_n;
+	static atomic_t skn = ATOMIC_INIT(0);
+
+	atomic_inc(&mxfs_iunl_fossil_sole_skip_n);
+	if (atomic_inc_return(&skn) <= 200)
+		mxfs_probe("mxfs: P-IUNL-FOSSIL-SOLE-SKIP ino=%llu agino=0x%x bucket=%d head=0x%x incore_next=0x%x what=%s comm=%s -- a sole survivor's insert-path fossil defence skipped (iunl_fossil_sole=0)\n",
+			(unsigned long long)ip->i_ino, agino, bucket, head,
+			ip->i_next_unlinked, what, current->comm);
+}
+
+/*
+ * An insert's reload of the bucket head failing -ENOENT is not proof that the
+ * head is free.  xfs_iget_cache_hit answers a non-create lookup of an in-core
+ * inode queued for inactivation with nlink 0 (XFS_NEED_INACTIVE) with -ENOENT,
+ * and that inode is allocated: an unlinked member, the bucket's real head.
+ * This node's reaper makes exactly that copy (xfs_mxfs_evict.c: xfs_iget, then
+ * xfs_irele), and when it does so between update_backref's miss and the
+ * reload's iget, the heal in xfs_iunlink_insert_inode took the head for a free
+ * one and made the new inode the sole head, cutting the head and its tail out
+ * of the bucket allocated with nlink 0 on no list.  Measured on two TCP nodes:
+ * the head stayed on no bucket, every reap of it found it missing from the
+ * bucket it walked, and the cold audit after a clean unmount called it
+ * orphaned (D-2TCP-SOAK-UNLINKED-INODE-LOST-FROM-ITS-AGI-BUCKET-ORPHANED-AT-
+ * THE-COLD-AUDIT).
+ *
+ * The heal's premise is that the head is free, so the premise is put to the
+ * inode btree, which answers it with authority here: the transaction holds the
+ * AGI, so no allocation or free of the number can run on this node or a peer
+ * while the heal decides, and the btree's blocks are revalidated against a
+ * peer's changes as they are read (xfs_btree.c).  The head's in-core state is
+ * no answer: it moves while the heal runs -- a copy queued for inactivation can
+ * finish or skip its inactivation within the platter read below and turn
+ * reclaimable -- so it is only printed.
+ *
+ * iunl_ins_alloc_keep: 1 keeps a head that the disk's bucket head names and the
+ * inode btree calls allocated -- the insert chains to it, and sets its backref
+ * when it is in core, as update_backref does for any in-core member (the
+ * default); 0 lets the heal cut it, the control, which orphans the head: with
+ * the reaper's iget and release forced before the reload, every cut head was
+ * orphaned at the cold audit on both transports, and with 1 every such head was
+ * kept and the audit was clean (lapq_iuh2, lapq_iuh3).  At either setting each
+ * heal the reload's -ENOENT reaches prints P-INS-ENOENT-HEAD (the first 400)
+ * and is counted.
+ */
+int mxfs_iunl_ins_alloc_keep = 1;
+module_param_named(iunl_ins_alloc_keep, mxfs_iunl_ins_alloc_keep, int, 0644);
+MODULE_PARM_DESC(iunl_ins_alloc_keep,
+		 "1 (default): an unlinked-list insert whose reload of the bucket head failed -ENOENT keeps a head that the disk's bucket head names and the inode btree calls allocated, instead of cutting it; 0: the heal cuts it (control; orphans the head)");
+/* heals whose head the disk agrees on and the inode btree calls allocated (either setting) */
+atomic_t mxfs_iunl_ins_alloc_n = ATOMIC_INIT(0);
+module_param_named(iunl_ins_alloc_n, mxfs_iunl_ins_alloc_n.counter, int, 0644);
+MODULE_PARM_DESC(iunl_ins_alloc_n,
+		 "insert heals whose -ENOENT bucket head the disk's bucket head named and the inode btree called allocated, at either iunl_ins_alloc_keep setting (write resets)");
+atomic_t mxfs_iunl_ins_alloc_kept = ATOMIC_INIT(0);
+module_param_named(iunl_ins_alloc_kept, mxfs_iunl_ins_alloc_kept.counter, int, 0644);
+MODULE_PARM_DESC(iunl_ins_alloc_kept,
+		 "of those, heads kept and chained to (iunl_ins_alloc_keep=1) (write resets)");
+atomic_t mxfs_iunl_ins_heal_cut = ATOMIC_INIT(0);
+module_param_named(iunl_ins_heal_cut, mxfs_iunl_ins_heal_cut.counter, int, 0644);
+MODULE_PARM_DESC(iunl_ins_heal_cut,
+		 "insert heals that cut the bucket head after the reload's -ENOENT and made the inserted inode the sole head (write resets)");
+
+/*
+ * TEST ONLY: at the next N inserts, on a mount with a peer, whose bucket head
+ * is not in core, do to the head what the reaper's retry does -- xfs_iget, then
+ * xfs_irele -- just before the reload, so that an unlinked head is queued for
+ * inactivation when the reload looks it up.  It forces the interleaving the
+ * orphan came from, which otherwise needs a reaper pass to land inside one
+ * insert's reload.  The same two calls are what the reload itself makes; only
+ * their place moves.  It injects only where the platter's bucket head (a FUA
+ * read) is the in-core one, the shape the orphan's heal had (P-INS-STALE
+ * differs=0): where they differ, the reload's -ENOENT would take the heal's
+ * other arm, a different path.  Decrements per injection; 0 (default) = off.
+ */
+int mxfs_iunl_ins_race_inject;
+module_param_named(iunl_ins_race_inject, mxfs_iunl_ins_race_inject, int, 0644);
+MODULE_PARM_DESC(iunl_ins_race_inject,
+		 "fault-inject (test only): at the next N unlinked-list inserts whose bucket head is not in core, iget and release the head just before the reload, as the reaper's retry does (P-IUNL-INS-RACE-INJECT); 0=off");
+atomic_t mxfs_iunl_ins_race_injected = ATOMIC_INIT(0);
+module_param_named(iunl_ins_race_injected, mxfs_iunl_ins_race_injected.counter, int, 0644);
+MODULE_PARM_DESC(iunl_ins_race_injected,
+		 "injections iunl_ins_race_inject made whose iget of the head succeeded and was released (write resets)");
+
+static bool
+mxfs_iunl_ins_race_inject_one(
+	struct xfs_trans	*tp,
+	struct xfs_perag	*pag,
+	struct xfs_buf		*agibp,
+	struct xfs_inode	*ip,
+	xfs_agino_t		agino,
+	xfs_agino_t		head,
+	short			bucket)
+{
+	struct xfs_inode	*hip = NULL;
+	int			left = READ_ONCE(mxfs_iunl_ins_race_inject);
+	unsigned int		nl = 0;
+	umode_t			md = 0;
+	int			rc;
+
+	if (left <= 0 || head == NULLAGINO)
+		return false;
+	if (mxfs_agi_disk_bucket_head(agibp, bucket) != head)
+		return false;
+	if (cmpxchg(&mxfs_iunl_ins_race_inject, left, left - 1) != left)
+		return false;
+	rc = xfs_iget(tp->t_mountp, tp, xfs_agino_to_ino(pag, head),
+		      XFS_IGET_UNTRUSTED, 0, &hip);
+	if (!rc) {
+		nl = VFS_I(hip)->i_nlink;
+		md = VFS_I(hip)->i_mode;
+		xfs_irele(hip);
+		atomic_inc(&mxfs_iunl_ins_race_injected);
+	}
+	mxfs_probe("mxfs: P-IUNL-INS-RACE-INJECT ino=%llu agino=0x%x bucket=%d head=0x%x rc=%d nlink=%u mode=0%o left=%d comm=%s -- the reaper's iget and release of the bucket head, just before the reload (test only)\n",
+		(unsigned long long)ip->i_ino, agino, (int)bucket, head, rc,
+		nl, md, left - 1, current->comm);
+	return rc == 0;
+}
+
+/*
+ * The bucket head's in-core life, read under its i_flags_lock as
+ * xfs_iget_cache_hit reads it.  It names what the reload's -ENOENT met; it is
+ * never the heal's answer.
+ */
+struct mxfs_iunl_head_life {
+	const char	*lc;
+	unsigned long	fl;
+	unsigned int	nl;
+	umode_t		md;
+	uint32_t	gn;
+};
+
+/*
+ * Read the head's in-core life into @hl.  With @backref not NULLAGINO, also set
+ * the copy's backref (prev @backref, @bucket) in the same hold, on any copy not
+ * being torn down (XFS_IRECLAIM); the caller holds the AGI, which serialises it
+ * against every other writer of the unlinked pointers.  Returns true when the
+ * backref was set.
+ */
+static bool
+mxfs_iunl_head_life_read(
+	struct xfs_perag		*pag,
+	xfs_agino_t			head,
+	struct mxfs_iunl_head_life	*hl,
+	xfs_agino_t			backref,
+	short				bucket)
+{
+	xfs_ino_t		hino = xfs_agino_to_ino(pag, head);
+	struct xfs_inode	*hip;
+	bool			set = false;
+
+	hl->lc = "absent";
+	hl->fl = 0;
+	hl->nl = 0;
+	hl->md = 0;
+	hl->gn = 0;
+	rcu_read_lock();
+	hip = radix_tree_lookup(&pag->pag_ici_root, head);
+	if (hip) {
+		spin_lock(&hip->i_flags_lock);
+		if (hip->i_ino == hino) {
+			hl->fl = hip->i_flags;
+			hl->nl = VFS_I(hip)->i_nlink;
+			hl->md = VFS_I(hip)->i_mode;
+			hl->gn = VFS_I(hip)->i_generation;
+			hl->lc = (hl->fl & XFS_IRECLAIM) ? "ireclaim" :
+				 (hl->fl & XFS_INACTIVATING) ? "inactivating" :
+				 (hl->fl & XFS_NEED_INACTIVE) ? "need_inactive" :
+				 (hl->fl & XFS_INEW) ? "inew" :
+				 (hl->fl & XFS_IRECLAIMABLE) ? "reclaimable" :
+							       "live";
+			if (backref != NULLAGINO && !(hl->fl & XFS_IRECLAIM)) {
+				hip->i_prev_unlinked = backref;
+				hip->i_unlinked_bucket = bucket;
+				set = true;
+			}
+		}
+		spin_unlock(&hip->i_flags_lock);
+	}
+	rcu_read_unlock();
+	return set;
+}
+
+/*
+ * The heal's question, put where it has an answer before the heal cuts: is the
+ * head the reload could not load free?  The disk's bucket head must name it,
+ * and xfs_imap's untrusted lookup reads the inode btree under the AGI this
+ * transaction holds -- the lookup the reload's own iget makes on a cache miss:
+ * 0 is allocated, -EINVAL free or in no chunk.  Only an allocated head is kept,
+ * and only with iunl_ins_alloc_keep set; anything else is cut as before.  @hl0
+ * is the head's in-core life as the -ENOENT branch began, before the platter
+ * read; it is printed beside the life at the decision so that every heal names
+ * what the -ENOENT met.  Returns true when the head is kept.  Not inlined: its
+ * locals and its probe's arguments would otherwise widen xfs_iunlink's frame
+ * under the reload's iget, the deepest call this insert makes.
+ */
+static noinline bool
+mxfs_iunl_ins_enoent_head(
+	struct xfs_trans			*tp,
+	struct xfs_perag			*pag,
+	struct xfs_inode			*ip,
+	xfs_agino_t				agino,
+	xfs_agino_t				head,
+	short					bucket,
+	uint32_t				disk_head,
+	int					valid,
+	const struct mxfs_iunl_head_life	*hl0,
+	bool					injected)
+{
+	static atomic_t			pn = ATOMIC_INIT(0);
+	struct mxfs_iunl_head_life	hl1;
+	struct xfs_imap			imap;
+	bool				agree = valid && disk_head == head;
+	bool				alloc = false;
+	bool				keep;
+	bool				brset;
+	int				irc = 0;
+
+	if (agree) {
+		irc = xfs_imap(pag, tp, xfs_agino_to_ino(pag, head), &imap,
+			       XFS_IGET_UNTRUSTED);
+		alloc = irc == 0;
+	}
+	keep = alloc && READ_ONCE(mxfs_iunl_ins_alloc_keep);
+	brset = mxfs_iunl_head_life_read(pag, head, &hl1,
+					 keep ? agino : NULLAGINO, bucket);
+	if (alloc)
+		atomic_inc(&mxfs_iunl_ins_alloc_n);
+	if (keep)
+		atomic_inc(&mxfs_iunl_ins_alloc_kept);
+	else
+		atomic_inc(&mxfs_iunl_ins_heal_cut);
+	if (atomic_inc_return(&pn) <= 400)
+		mxfs_probe("mxfs: P-INS-ENOENT-HEAD ino=%llu agino=0x%x bucket=%d head=0x%x disk_head=0x%x valid=%d asked=%d imap=%d alloc=%d keep=%d brset=%d inj=%d lc0=%s iflags0=0x%lx nlink0=%u mode0=0%o gen0=%u lc1=%s iflags1=0x%lx nlink1=%u mode1=0%o comm=%s -- %s\n",
+			(unsigned long long)ip->i_ino, agino, (int)bucket,
+			head, disk_head, valid, agree ? 1 : 0, irc,
+			alloc ? 1 : 0, keep ? 1 : 0, brset ? 1 : 0,
+			injected ? 1 : 0, hl0->lc, hl0->fl, hl0->nl, hl0->md,
+			hl0->gn, hl1.lc, hl1.fl, hl1.nl, hl1.md,
+			current->comm,
+			keep ? "the inode btree calls the head allocated: chained to, not cut" :
+			alloc ? "control (iunl_ins_alloc_keep=0): the allocated head is cut" :
+			agree ? "the inode btree does not call the head allocated: cut" :
+				"the disk's bucket head is not this head, or is garbage: cut");
+	return keep;
+}
+
 static int
 xfs_iunlink_insert_inode(
 	struct xfs_trans	*tp,
@@ -691,6 +952,31 @@ xfs_iunlink_insert_inode(
 	xfs_agino_t		agino = XFS_INO_TO_AGINO(mp, ip->i_ino);
 	short			bucket_index = xfs_iunlink_pick_bucket(mp, agino);
 	int			error;
+	/*
+	 * Whether the fossil defences below apply, read once.  They answer a
+	 * platter a peer has written and the caches a cluster filled, which a
+	 * peer's sole survivor keeps after the peer is gone: fossil_peer is a
+	 * mount that has had a peer (one now, or its sole survivor), and the
+	 * defences run there unless it is the sole survivor and
+	 * iunl_fossil_sole is 0, the control (xfs/xfs_mxfs_relbar.c).  A mount
+	 * that never had a peer keeps upstream's strict path either way.
+	 */
+	extern int		mxfs_iunl_fossil_sole;
+	extern atomic_t		mxfs_iunl_fossil_sole_n;
+	bool			fossil_peer = false;
+	bool			fossil_sole = false;
+	bool			fossil_defend;
+	/* iunl_ins_race_inject released the head before this insert's reload */
+	bool			race_injected = false;
+
+	if (mp->m_mxfs_dlm) {
+		fossil_peer = !mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm);
+		if (!fossil_peer)
+			fossil_peer = fossil_sole =
+				mxfs_v5_dlm_sole_survivor(mp->m_mxfs_dlm);
+	}
+	fossil_defend = fossil_peer &&
+			(!fossil_sole || READ_ONCE(mxfs_iunl_fossil_sole));
 
 	/*
 	 * Get the index into the agi hash table for the list this inode will
@@ -721,9 +1007,12 @@ xfs_iunlink_insert_inode(
 	 * "i_next_unlinked == next_agino" corruption check is reached with the
 	 * true pre-state (the equality it guards against is exactly this
 	 * fossil, not real membership).  Loud: every hit is an ingress leak to
-	 * chase (P-IUNL-FOSSIL-INGRESS names the importer).  Multinode only.
+	 * chase (P-IUNL-FOSSIL-INGRESS names the importer).  On a mount that
+	 * has had a peer (fossil_defend above); the injector below runs there
+	 * whatever the defences' switch says, so both arms of a sole-survivor
+	 * A/B plant the same fossils.
 	 */
-	if (mp->m_mxfs_dlm && !mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm)) {
+	if (fossil_peer) {
 		extern int mxfs_iunl_fossil_inject;
 		extern int mxfs_iunl_fossil_fix;
 		int inj = READ_ONCE(mxfs_iunl_fossil_inject);
@@ -791,10 +1080,13 @@ xfs_iunlink_insert_inode(
 			}
 		}
 
-		if (ip->i_next_unlinked != NULLAGINO) {
+		if (ip->i_next_unlinked != NULLAGINO && !fossil_defend) {
+			mxfs_iunl_fossil_sole_skipped(ip, agino, bucket_index,
+						      next_agino, "entry");
+		} else if (ip->i_next_unlinked != NULLAGINO) {
 			int fix = READ_ONCE(mxfs_iunl_fossil_fix);
 
-			mxfs_probe("mxfs: P-IUNL-FOSSIL-ENTRY ino=%llu agino=0x%x bucket=%d fossil_next=0x%x head=0x%x gen=%u nlink=%u prev=0x%x ub=%d lu=%d au=%d cert=%u fix=%d comm=%s -- insert-path inode carried an in-core next pointer%s\n",
+			mxfs_probe("mxfs: P-IUNL-FOSSIL-ENTRY ino=%llu agino=0x%x bucket=%d fossil_next=0x%x head=0x%x gen=%u nlink=%u prev=0x%x ub=%d lu=%d au=%d cert=%u fix=%d sole=%d comm=%s -- insert-path inode carried an in-core next pointer%s\n",
 				(unsigned long long)ip->i_ino, agino,
 				(int)bucket_index, ip->i_next_unlinked,
 				next_agino, VFS_I(ip)->i_generation,
@@ -803,11 +1095,13 @@ xfs_iunlink_insert_inode(
 				xfs_iflags_test(ip, MXFS_IF_LOCAL_UNLINK) ? 1 : 0,
 				xfs_iflags_test(ip, MXFS_IF_ADOPTED_UNLINK) ? 1 : 0,
 				READ_ONCE(ip->i_mxfs_nu_cert_valid), fix,
-				current->comm,
+				fossil_sole ? 1 : 0, current->comm,
 				fix ? "; reset to NULLAGINO" :
 				      "; FIX DISABLED (control arm) -- kept");
 			if (fix)
 				ip->i_next_unlinked = NULLAGINO;
+			if (fossil_sole)
+				atomic_inc(&mxfs_iunl_fossil_sole_n);
 		}
 	}
 
@@ -836,7 +1130,7 @@ xfs_iunlink_insert_inode(
 		 * strict check.
 		 */
 		if (next_agino == agino && mp->m_mxfs_dlm &&
-		    !mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm)) {
+		    !mxfs_v5_dlm_alone_skips(mp->m_mxfs_dlm, MXFS_SS_IUNLINK_INSERT_HEAL)) {
 			pr_warn("mxfs: P-IUNLINK-RECYCLE-HEAL ino=0x%llx agino=0x%x bucket=%d -- adopting leaked prior-life bucket entry as this unlink's insert\n",
 				(unsigned long long)ip->i_ino, agino,
 				(int)bucket_index);
@@ -855,9 +1149,14 @@ xfs_iunlink_insert_inode(
 	 * inode.
 	 */
 	error = xfs_iunlink_update_backref(pag, agino, next_agino);
-	if (error == -ENOLINK)
+	if (error == -ENOLINK) {
+		if (fossil_peer && !fossil_sole)
+			race_injected = mxfs_iunl_ins_race_inject_one(tp, pag,
+					agibp, ip, agino, next_agino,
+					bucket_index);
 		error = xfs_iunlink_reload_next(tp, agibp, agino, next_agino,
 				bucket_index);
+	}
 	if (error == -ENOENT && next_agino != NULLAGINO) {
 		/*
 		 * mxfs: the in-core AGI bucket head (next_agino)
@@ -872,10 +1171,19 @@ xfs_iunlink_insert_inode(
 		 * FUA-read the authoritative on-disk head and recover instead
 		 * of shutting the filesystem down.
 		 */
-		uint32_t disk_head = mxfs_agi_disk_bucket_head(agibp,
-				bucket_index);
-		int valid = (disk_head != 0xfffffffeU) &&
-			    xfs_verify_agino_or_null(pag, disk_head);
+		struct mxfs_iunl_head_life hl0;
+		uint32_t disk_head;
+		int valid;
+
+		/*
+		 * What the reload's -ENOENT met, read before the platter read
+		 * below gives the head's in-core copy time to move on: printed
+		 * by the heal's instrument, never used to decide.
+		 */
+		mxfs_iunl_head_life_read(pag, next_agino, &hl0, NULLAGINO, 0);
+		disk_head = mxfs_agi_disk_bucket_head(agibp, bucket_index);
+		valid = (disk_head != 0xfffffffeU) &&
+			xfs_verify_agino_or_null(pag, disk_head);
 		mxfs_probe("mxfs: P-INS-STALE agno=%u bucket=%d incore_head=0x%x "
 			"disk_head=0x%x valid=%d ino=%llu agino=0x%x differs=%d\n",
 			pag_agno(pag), (int)bucket_index, next_agino, disk_head,
@@ -899,6 +1207,16 @@ xfs_iunlink_insert_inode(
 			} else {
 				error = 0;
 			}
+		} else if (mxfs_iunl_ins_enoent_head(tp, pag, ip, agino,
+				next_agino, bucket_index, disk_head, valid,
+				&hl0, race_injected)) {
+			/*
+			 * The disk head agrees, and the inode btree calls the
+			 * head allocated: the -ENOENT was not a free (iget
+			 * refuses a copy queued for inactivation with nlink 0).
+			 * Chain to it; its backref is set if it is in core.
+			 */
+			error = 0;
 		} else {
 			/*
 			 * Disk head agrees it is the (now free) inode, or is
@@ -941,17 +1259,23 @@ xfs_iunlink_insert_inode(
 		 * Reset the fossil so the transition is the legitimate
 		 * NULLAGINO -> next_agino; the != next_agino fossil case is already
 		 * handled downstream by the precommit fossil backstop.
-		 * Multinode only; single-node keeps upstream's strict detector.
+		 * On a mount that has had a peer (fossil_defend); one that never
+		 * had a peer keeps upstream's strict detector.
 		 */
-		if (mp->m_mxfs_dlm &&
-		    !mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm) &&
+		if (fossil_peer && !fossil_defend &&
 		    ip->i_next_unlinked == next_agino) {
-			mxfs_probe("mxfs: P-IUNL-FOSSIL-RESET ino=%llu agino=0x%x bucket=%d fossil_next=0x%x head=0x%x gen=%u comm=%s -- insert-path i_next_unlinked is a reloaded prior-life fossil; resetting to NULLAGINO before insert\n",
+			mxfs_iunl_fossil_sole_skipped(ip, agino, bucket_index,
+						      next_agino, "reset");
+		} else if (fossil_defend &&
+			   ip->i_next_unlinked == next_agino) {
+			mxfs_probe("mxfs: P-IUNL-FOSSIL-RESET ino=%llu agino=0x%x bucket=%d fossil_next=0x%x head=0x%x gen=%u sole=%d comm=%s -- insert-path i_next_unlinked is a reloaded prior-life fossil; resetting to NULLAGINO before insert\n",
 				(unsigned long long)ip->i_ino, agino,
 				(int)bucket_index, ip->i_next_unlinked,
 				next_agino, VFS_I(ip)->i_generation,
-				current->comm);
+				fossil_sole ? 1 : 0, current->comm);
 			ip->i_next_unlinked = NULLAGINO;
+			if (fossil_sole)
+				atomic_inc(&mxfs_iunl_fossil_sole_n);
 		}
 		/*
 		 * (0.23.5 test25 kill; design-consult ruling ccmemory
@@ -962,17 +1286,23 @@ xfs_iunlink_insert_inode(
 		 * dirty rename transaction.  The insert path proves the inode
 		 * is on no list, so use the INSERT-mode item: at sorted
 		 * precommit any buffer value is a fossil and is overwritten by
-		 * the transition (P-IUNL-PRECOMMIT-INSERT-FOSSIL).  Multinode
-		 * + fix knob only; single-node keeps upstream's strict item.
+		 * the transition (P-IUNL-PRECOMMIT-INSERT-FOSSIL).  On a mount
+		 * that has had a peer (fossil_defend) + fix knob; one that never
+		 * had a peer keeps upstream's strict item.
 		 */
-		if (mp->m_mxfs_dlm &&
-		    !mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm) &&
+		if (fossil_defend &&
 		    ({ extern int mxfs_iunl_fossil_fix;
-		       READ_ONCE(mxfs_iunl_fossil_fix); }))
+		       READ_ONCE(mxfs_iunl_fossil_fix); })) {
 			error = xfs_iunlink_log_inode_insert(tp, ip, pag,
 							     next_agino, 1);
-		else
+			if (fossil_sole)
+				atomic_inc(&mxfs_iunl_fossil_sole_n);
+		} else {
+			if (fossil_peer && !fossil_defend)
+				mxfs_iunl_fossil_sole_skipped(ip, agino,
+						bucket_index, next_agino, "item");
 			error = xfs_iunlink_log_inode(tp, ip, pag, next_agino);
+		}
 		if (error) {
 			/* xfs_iunlink_log_inode's i_next_unlinked ==
 			 * next_agino check is the other silent -EFSCORRUPTED. */
@@ -987,8 +1317,12 @@ xfs_iunlink_insert_inode(
 			return error;
 		}
 		ip->i_next_unlinked = next_agino;
-	} else if (mp->m_mxfs_dlm &&
-		   !mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm) &&
+	} else if (fossil_peer && !fossil_defend) {
+		/* a sole survivor with iunl_fossil_sole=0: no item for the
+		 * inode's own slot, as before (the control) */
+		mxfs_iunl_fossil_sole_skipped(ip, agino, bucket_index,
+					      next_agino, "empty");
+	} else if (fossil_defend &&
 		   ({ extern int mxfs_iunl_fossil_fix;
 		      READ_ONCE(mxfs_iunl_fossil_fix); })) {
 		/*
@@ -1024,6 +1358,8 @@ xfs_iunlink_insert_inode(
 				current->comm);
 			return error;
 		}
+		if (fossil_sole)
+			atomic_inc(&mxfs_iunl_fossil_sole_n);
 	}
 
 	/* Point the head of the list to point to this inode. */
@@ -1039,6 +1375,17 @@ xfs_iunlink_insert_inode(
  * We place the on-disk inode on a list in the AGI.  It will be pulled from this
  * list when the inode is freed.
  */
+/*
+ * P82-ADD's print budget.  300 by default: at 32 nodes an rm storm fired it
+ * ~2000 times in 145 s and, with its sibling teardown probes, put 22k lines
+ * through printk on the kworkers that serve DLM requests.  A lap that must
+ * reconstruct one node's unlinked lists raises it at module load.
+ */
+static int mxfs_p82add_cap = 300;
+module_param_named(p82add_cap, mxfs_p82add_cap, int, 0644);
+MODULE_PARM_DESC(p82add_cap,
+		 "how many P82-ADD (unlinked-list insert) lines the module prints (default 300)");
+
 int
 xfs_iunlink(
 	struct xfs_trans	*tp,
@@ -1097,15 +1444,20 @@ xfs_iunlink(
 	 * and — with its 5 sibling teardown probes — put 22k lines through
 	 * printk while the SAME kworkers service DLM requests: peers saw
 	 * 130s P-LKTIMEOUT blackouts from serialized console time alone. */
+	/* next= is the inode's new successor, the bucket head it displaced, so
+	 * one node's ADD/REM lines reconstruct its buckets whole
+	 * (D-SOLE-SURVIVOR-REAP-FOLLOWS-A-STALE-UNLINKED-POINTER-IFREE-EINVAL-
+	 * SHUTS-DOWN); the budget is mxfs.p82add_cap, 300 unless a lap raises
+	 * it at module load. */
 	{
 		static atomic_t p82a_n = ATOMIC_INIT(0);
 
-		if (atomic_inc_return(&p82a_n) <= 300)
-			mxfs_probe("mxfs: P82-ADD ino=%llu agno=%u agino=0x%x bucket=%d vfs_nlink=%u rc=%d realns=%llu\n",
+		if (atomic_inc_return(&p82a_n) <= READ_ONCE(mxfs_p82add_cap))
+			mxfs_probe("mxfs: P82-ADD ino=%llu agno=%u agino=0x%x bucket=%d vfs_nlink=%u next=0x%x rc=%d realns=%llu\n",
 				(unsigned long long)ip->i_ino, pag_agno(pag),
 				XFS_INO_TO_AGINO(mp, ip->i_ino),
 				(int)ip->i_unlinked_bucket,
-				VFS_I(ip)->i_nlink, error,
+				VFS_I(ip)->i_nlink, ip->i_next_unlinked, error,
 				(unsigned long long)ktime_get_real_ns());
 	}
 	/* publication obligation: this inode is now (or is about to be,
@@ -1321,9 +1673,21 @@ xfs_iunlink_remove_inode(
 				ip->i_next_unlinked);
 		prev_ip->i_next_unlinked = ip->i_next_unlinked;
 	} else {
-		/* Point the head of the list to the next unlinked inode. */
-		error = xfs_iunlink_update_bucket(tp, pag, agibp, bucket_index,
-				ip->i_next_unlinked);
+		/* xfs/xfs_mxfs_relbar.c: TEST ONLY, a leaked prior-life head */
+		extern unsigned long long mxfs_dbg_iunl_head_leak_ino;
+
+		if (unlikely(READ_ONCE(mxfs_dbg_iunl_head_leak_ino) == ip->i_ino) &&
+		    ip->i_next_unlinked == NULLAGINO) {
+			WRITE_ONCE(mxfs_dbg_iunl_head_leak_ino, 0);
+			mxfs_probe("mxfs: P-DBG-IUNL-HEAD-LEAK ino=%llu agno=%u agino=0x%x bucket=%d -- TEST ONLY: the bucket head left naming this inode as it leaves the list\n",
+				(unsigned long long)ip->i_ino, pag_agno(pag),
+				agino, (int)bucket_index);
+			error = 0;
+		} else {
+			/* Point the head of the list to the next unlinked inode. */
+			error = xfs_iunlink_update_bucket(tp, pag, agibp,
+					bucket_index, ip->i_next_unlinked);
+		}
 	}
 
 	/* P82-REM: mirror of P82-ADD — trace every
@@ -1558,6 +1922,7 @@ xfs_inode_uninit(
 	 * by reincarnations of this inode.
 	 */
 	VFS_I(ip)->i_generation++;
+	mxfs_gen_note(ip, MXFS_GEN_SRC_IFREE);
 	xfs_trans_log_inode(tp, ip, XFS_ILOG_CORE);
 	return 0;
 }

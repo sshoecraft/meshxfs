@@ -4,7 +4,7 @@
 # unarmed) + regression.  Stage caps (budget): prep 300 (new srcversion),
 # t2 ladder ~55s bound 150, d512 gate 100, t1 90, zsl 120, board 1400.
 cd /src/mxfs || exit 1
-LOG=tests/evidence/sess415_verify_0284.log
+LOG=/mxfs/evidence/sess415_verify_0284.log
 {
   echo "=== sess415 0.28.4 verify start $(date -u +%FT%TZ) build=$(cat VERSION) sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') ==="
   timeout 300 ./run.sh 32/disk/caw/mpath prep_cluster

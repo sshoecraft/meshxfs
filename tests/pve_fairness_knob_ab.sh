@@ -24,7 +24,7 @@ VB=${3:?value B}
 PAIRS=${4:-3}
 PAIR_S=${PVE_PAIR:-192.168.120.137 192.168.120.192}
 read -r -a PAIR <<<"$PAIR_S"
-OUT=$REPO/tests/evidence/pve_fairness_knob_ab/$(date -u +%Y%m%dT%H%M%SZ)-$P
+OUT=/mxfs/evidence/pve_fairness_knob_ab/$(date -u +%Y%m%dT%H%M%SZ)-$P
 mkdir -p "$OUT" || exit 1
 on() {
     timeout "${3:-20}" "$SSHP" "$1" "$2" </dev/null 2>&1 | grep -avE '^Warning:|^Unauthorized|^If you|^$'
@@ -48,7 +48,7 @@ for i in $(seq 1 "$PAIRS"); do
         rc=$?
         it=$(grep -a '^iterations' "$OUT/$n.out" | tail -1)
         err=$(grep -ac 'FAIL: loop error .*: [a-z]* [0-9]*$' "$OUT/$n.out")
-        ev=$(grep -ao "$REPO/tests/evidence/pve_churn_fairness/[^ ]*" "$OUT/$n.out" | tail -1)
+        ev=$(grep -ao "/mxfs/evidence/pve_churn_fairness/[^ ]*" "$OUT/$n.out" | tail -1)
         # a loop that died on an error stops early; the per-loop rate of the
         # loops that ran to the end is the pace comparison it leaves standing
         alive=$(python3 -I - "$OUT/$n.out" <<'PY'

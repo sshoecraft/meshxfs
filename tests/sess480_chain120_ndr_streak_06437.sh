@@ -11,7 +11,7 @@
 # resets it to zero -- it is a CONSECUTIVE streak, not a tally of passes.
 #
 # Anti-fabrication gates, learned the expensive way.  Chain 87's harvest loop
-# did `ls -dt tests/evidence/board_*_node_death_replay | head -1` and read the
+# did `ls -dt /mxfs/evidence/board_*_node_death_replay | head -1` and read the
 # VERDICT out of whatever that returned.  If the row does not actually run --
 # run.sh refused on the run lock, prep failed, the timeout fired -- that glob
 # returns the PREVIOUS lap's directory and its stale `VERDICT PASS` is scored
@@ -28,8 +28,8 @@
 set -u
 cd /src/mxfs || exit 1
 LABEL=${1:-s480c}; N_NDR=${2:-10}
-GATE=${GATE:-tests/evidence/sess479_chain119_board_s480b.log}
-LOG=tests/evidence/sess480_chain120_ndr_streak_$LABEL.log
+GATE=${GATE:-/mxfs/evidence/sess479_chain119_board_s480b.log}
+LOG=/mxfs/evidence/sess480_chain120_ndr_streak_$LABEL.log
 PROD_KO=${PROD_KO:?PROD_KO required}
 PROD_SV=${PROD_SV:?PROD_SV required}
 while ! grep -q "^DONE" "$GATE" 2>/dev/null; do sleep 30; done
@@ -81,12 +81,12 @@ while ! grep -q "^DONE" "$GATE" 2>/dev/null; do sleep 30; done
       echo "LAP$lap FAIL: prep rc=$prc — streak resets ($streak -> 0)"
       streak=0; continue
     fi
-    pre_dir=$(ls -dt tests/evidence/board_*_node_death_replay 2>/dev/null | head -1)
+    pre_dir=$(ls -dt /mxfs/evidence/board_*_node_death_replay 2>/dev/null | head -1)
     T0=$(date +%s)
     timeout 500 ./run.sh 32/disk/caw/mpath node_death_replay; rrc=$?
     wall=$(( $(date +%s) - T0 ))
     echo "STAGE node_death_replay$lap rc=$rrc wall=${wall}s budget=500s"
-    post_dir=$(ls -dt tests/evidence/board_*_node_death_replay 2>/dev/null | head -1)
+    post_dir=$(ls -dt /mxfs/evidence/board_*_node_death_replay 2>/dev/null | head -1)
     laps_run=$((laps_run+1))
     if [ "$post_dir" = "$pre_dir" ] || [ -z "$post_dir" ]; then
       echo "LAP$lap FAIL: the death row produced NO new evidence directory (still '$pre_dir', rc=$rrc).  The row did not run; the previous lap's VERDICT must not be scored as this one's.  Streak resets ($streak -> 0)"

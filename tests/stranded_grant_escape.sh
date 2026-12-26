@@ -94,7 +94,7 @@ B=${MXFS_NODE_LIST#*,}; B=${B%%,*}
 MNT=/mnt/shared
 KNOB=/sys/module/mxfs/parameters/dbg_strand_ino
 HKNOB=/sys/module/mxfs/parameters/dbg_strand_hold_ms
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_strand_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_strand_$LABEL
 mkdir -p "$OUT"
 fails=0
 . "$(dirname "$0")/lib/rig.sh"

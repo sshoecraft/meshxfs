@@ -8,9 +8,9 @@
 # ~112 s measured (bound 300), V restart 45 s.
 cd /src/mxfs || exit 1
 LABEL=${1:-s439a}
-LOG=tests/evidence/sess439_chain19_takeover_rerun2_$LABEL.log
-EV=tests/evidence/sess439_chain19_takeover_rerun2_$LABEL
-GATE=tests/evidence/sess438_chain18_openunlink_deaths_armed_s438d.log
+LOG=/mxfs/evidence/sess439_chain19_takeover_rerun2_$LABEL.log
+EV=/mxfs/evidence/sess439_chain19_takeover_rerun2_$LABEL
+GATE=/mxfs/evidence/sess438_chain18_openunlink_deaths_armed_s438d.log
 mkdir -p "$EV"
 {
   echo "=== sess439 chain19 start $(date -u +%FT%TZ) ==="

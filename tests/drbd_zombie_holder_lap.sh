@@ -24,7 +24,7 @@
 #
 # Bound: up measured about 140 s on the third_vote laps that run the same down/up with
 # DRBD_RIG_NO_BASELINE=1 (b20261023-242a48: 164-168 s a lap through up and a refused mxfs), mxfs
-# ~25 s, down ~3 s (tests/evidence/lanes/g2_a16_followup_20261024T015355Z/summary.log steps 12
+# ~25 s, down ~3 s (/mxfs/evidence/lanes/g2_a16_followup_20261024T015355Z/summary.log steps 12
 # and 15).  About 3.5 min a lap; each drbd_rig.sh step carries its own bounds, and a caller bounds
 # the lap at twice what the precheck measures.
 #

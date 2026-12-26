@@ -55,7 +55,7 @@ VIRSH="virsh -c qemu:///system"
 MNT=${MXFS_MNT:-/mnt/shared}
 PARAMS=/sys/module/mxfs/parameters
 CHK=/src/mxfs/tools/chk_mxfs
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0965kill_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0965kill_$LABEL
 mkdir -p "$OUT"
 # rs/rsx/measure/window_count_into/mxfs_dev_resolve (tests/lib/rig.sh):
 # every count a verdict is taken from is acquired into its own file and

@@ -45,7 +45,7 @@ SRC=/root/open-gpu-kernel-modules
 # (8714 files on test1, 8137 on test29), so count it rather than assume one
 WANT_FILES=$(timeout 30 $SSH "$A" "find $SRC -type f | wc -l" 2>/dev/null | grep -a '^[0-9][0-9]*$' | tail -1)
 [ -n "$WANT_FILES" ] && [ "$WANT_FILES" -gt 0 ] || { echo "RESULT: ABORT label=$LABEL -- could not count the files of $SRC on $A"; exit 2; }
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_lone_rsync_bench_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_lone_rsync_bench_$LABEL
 mkdir -p "$OUT"
 MARK="LRB-$LABEL-$$"
 echo "=== lone_rsync_bench label=$LABEL A=$A sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') out=$OUT $(date -u +%FT%TZ) ==="

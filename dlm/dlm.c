@@ -82,6 +82,16 @@ module_param_named(dl_relall_step_ms, mxfs_dl_relall_step_ms, uint, 0644);
 MODULE_PARM_DESC(dl_relall_step_ms,
 		 "TEST ONLY: ms to sleep after each release of the shutdown release-all (0 = off)");
 /*
+ * TEST ONLY (tests/ever_multi_race_lap.sh): sleep this many ms between
+ * installing a view of two or more members and calling the membership
+ * callback for it, so the peer can join, write and leave before the callback
+ * runs.  0 = off.
+ */
+unsigned int mxfs_dl_dbg_memb_cb_delay_ms;
+module_param_named(dl_dbg_memb_cb_delay_ms, mxfs_dl_dbg_memb_cb_delay_ms, uint, 0644);
+MODULE_PARM_DESC(dl_dbg_memb_cb_delay_ms,
+		 "TEST ONLY: ms to sleep before the membership callback of a view with two or more members (0 = off)");
+/*
  * The release-all sends a master nothing more once a release to it has failed
  * after its retries (0.90.54).  0 = every release is still sent with its
  * retries: the same-build control arm, never a production value.
@@ -108,6 +118,148 @@ unsigned int mxfs_dl_relall_threads = 8;
 module_param_named(dl_relall_threads, mxfs_dl_relall_threads, uint, 0644);
 MODULE_PARM_DESC(dl_relall_threads,
 		 "threads the departure release-all commits locally-mastered releases on (8, default); 1 = test control");
+/*
+ * (D-CLEAN-UNMOUNT-RELEASES-EVERY-GRANT-ONE-AT-A-TIME-61S-FOR-96K, H-RL1) A
+ * release waiting for its RELEASE_ACK is recorded at the head of the pending
+ * list, and an acknowledgement searches the list from the head.  A master
+ * acknowledges in about the order the releases were sent, so each search
+ * walks past every release sent after the one acknowledged, holding rel_lock,
+ * which the record of the next release sent takes too: a clean departure's
+ * ~48,000 serial sends to its peer master took 6.7-7.0 s on the 2-node TCP
+ * rig (lapq_rdx1).  1 (default) = a release is recorded at the tail, so an
+ * acknowledgement in send order meets its record first.  0 = at the head, as
+ * before: the same-build control.  The default is 1 with the rest of the
+ * release batching (lapq_rbx4: the set on together, against all of it off,
+ * unmounted ~96,000 grants in 7.8-9.1 s against 24.8 s with the whole
+ * 2/net/mesh/direct board passing).
+ */
+int mxfs_dl_rel_pending_fifo = 1;	/* lapq_hlk2: the batching does not leave the holder residue */
+module_param_named(dl_rel_pending_fifo, mxfs_dl_rel_pending_fifo, int, 0644);
+MODULE_PARM_DESC(dl_rel_pending_fifo,
+		 "a release awaiting its acknowledgement is recorded at the tail of the pending list (1, default); 0 = at the head, as before (the control)");
+/*
+ * (D-CLEAN-UNMOUNT-RELEASES-EVERY-GRANT-ONE-AT-A-TIME-61S-FOR-96K, H-RL2) The
+ * clean departure's release-all commits one ledger transition per grant it
+ * masters: a whole page commit (base read, ticket swap, FUA body, publish
+ * swap, three flushes, readback) for one record, although about 13 of the
+ * departing node's grants share each page it masters (lapq_rdx1: ~48,500
+ * releases on ~3,700 pages, 10.5-11.6 s on 8 threads).  1 = before that
+ * walk, the releases of each page whose resource has no waiter and no other
+ * entry of this node are committed as ONE transition of the page, with the
+ * ops the walk would have built for them, and their table entries are
+ * retired as the walk's finalize retires a durable release; the walk
+ * releases what is left (1, the default with dl_relall_ack_barrier and
+ * dl_relall_barrier_expiry_unclean, which keep its GOODBYE from overtaking
+ * unacknowledged releases).  0 = the walk alone, as before: the same-build
+ * control.
+ */
+int mxfs_dl_relall_page_batch = 1;	/* lapq_hlk2: the batching does not leave the holder residue */
+module_param_named(dl_relall_page_batch, mxfs_dl_relall_page_batch, int, 0644);
+MODULE_PARM_DESC(dl_relall_page_batch,
+		 "a clean departure's release-all commits each ledger page's own releases as one transition before its walk (1, default); 0 = the walk alone (the control)");
+/*
+ * The design consult of 2026-11-09 (S-B, with lock_rx_page_shard and
+ * lock_rx_release_batch on the master): the release-all sends its releases of
+ * peer-mastered resources in its table's bucket order, so consecutive releases
+ * at a master are on unrelated ledger pages and the master's run of one page's
+ * releases is one long.  1 (default) = they are sent sorted by ledger page, so
+ * each page's arrive together; 0 = bucket order, as before (the control).
+ */
+int mxfs_dl_relall_remote_page_order = 1;	/* lapq_hlk2: the batching does not leave the holder residue */
+module_param_named(dl_relall_remote_page_order, mxfs_dl_relall_remote_page_order, int, 0644);
+MODULE_PARM_DESC(dl_relall_remote_page_order,
+		 "a clean departure sends its releases of peer-mastered resources sorted by ledger page (1, default); 0 = table order, as before (the control)");
+/*
+ * With dl_relall_page_batch, each page's batch is still its own store commit
+ * (base read, ticket swap, body, publish, flushes, readback), ~1.25 ms a page
+ * on the rig's ~3,700 pages but ~25 ms on the physical DRBD pair, where the
+ * survivor's purge commits ~6,700 pages at ~1.25 ms a page by writing up to
+ * MXFS_TAUTH_WRITE_BATCH pages per store commit.  1 = the batch thread takes
+ * up to that many of its consecutive pages' batches, each chosen, checked,
+ * applied and settled exactly as a one-page batch, and writes them as ONE
+ * store commit (mxfs_tauth_ledger_commit_pages), the default; 0 = one store
+ * commit a page (the control).  Needs dl_relall_page_batch.
+ */
+int mxfs_dl_relall_page_batch_pages = 1;	/* lapq_hlk2: the batching does not leave the holder residue */
+module_param_named(dl_relall_page_batch_pages, mxfs_dl_relall_page_batch_pages, int, 0644);
+MODULE_PARM_DESC(dl_relall_page_batch_pages,
+		 "with dl_relall_page_batch, up to 32 pages' batches are written as one store commit (1, default); 0 = one store commit a page (the control)");
+/*
+ * (D-2NETMESH-CONCURRENT-UNTAR-UNDER-SHARED-PARENT-OVER-450S-VS-XFS-9S-0-90-132,
+ * D-CLEAN-UNMOUNT-RELEASES-EVERY-GRANT-ONE-AT-A-TIME-61S-FOR-96K) Inode
+ * reclaim releases each grant it holds on a resource this node masters with a
+ * ledger transition of its own: a whole page commit for one record, made
+ * serially by the reclaiming thread.  lapq_utw2: a drop of caches right after
+ * a 2-node untar spent 47.6 s in 32,600 such commits (~1.4 ms each), although
+ * the consecutive inode numbers of one reclaim gang share ledger pages, eight
+ * to a routing shard.  1 = the reclaim walk stages each such release of a gang
+ * (its entry PENDING_RELEASE, so a new acquire waits for it as for any release
+ * in flight) and commits each page's staged releases as ONE transition when
+ * the gang ends or before any step that can sleep; a staged release the page
+ * did not apply goes on to the single release as it stands, never back to
+ * GRANTED.  0 = one transition a release, as before: the same-build control.
+ * dl_reclaim_batch_stats is the A/B's instrument.
+ *
+ * Default 1 since lapq_rcb2-rcb5 (four builds, 2/net/mesh/direct, the drop of
+ * caches after a 2-node kernel-tree untar): 0.62-0.63 of the old drop, 14
+ * drops 16.3-28.1 s against 27.9-35.2 s (6 of 10 over 30 s) at 0, no
+ * integrity, census or fault finding of its own.
+ */
+int mxfs_dl_reclaim_page_batch = 1;
+module_param_named(dl_reclaim_page_batch, mxfs_dl_reclaim_page_batch, int, 0644);
+MODULE_PARM_DESC(dl_reclaim_page_batch,
+		 "inode reclaim commits each ledger page's staged releases of one gang as one transition (1, default); 0 = one transition a release, as before (the control)");
+/*
+ * The batch's counts since the module loaded: releases staged; releases a
+ * batch was offered and made the single way (another master, a waiter, a
+ * conversion, an open-mark change); flushes with something staged, by cause
+ * (the gang's end, a step that can sleep, a single release, a full batch);
+ * page commits and the releases they applied; staged releases handed to the
+ * single release, and those already retired when their flush came; waiters
+ * promoted after an applied release.  The two maxima (us) are the longest a
+ * staged release waited for its flush and the longest page commit, kept under
+ * the table lock of the mount that measured them.  own_retry counts, in either
+ * arm, this node's acquires that met its own release still committing and
+ * were answered RETRY after a 10 ms sleep (dlm_retry reason 6): what a staged
+ * release costs a thread that wants the grant back.
+ */
+atomic_t mxfs_dl_rcb_staged = ATOMIC_INIT(0);
+atomic_t mxfs_dl_rcb_sync = ATOMIC_INIT(0);
+atomic_t mxfs_dl_rcb_flush[4] = { ATOMIC_INIT(0), ATOMIC_INIT(0),
+				  ATOMIC_INIT(0), ATOMIC_INIT(0) };
+atomic_t mxfs_dl_rcb_commits = ATOMIC_INIT(0);
+atomic_t mxfs_dl_rcb_applied = ATOMIC_INIT(0);
+atomic_t mxfs_dl_rcb_single = ATOMIC_INIT(0);
+atomic_t mxfs_dl_rcb_gone = ATOMIC_INIT(0);
+atomic_t mxfs_dl_rcb_promoted = ATOMIC_INIT(0);
+atomic_t mxfs_dl_rcb_own_retry = ATOMIC_INIT(0);
+/* the batch's page commits' total wall time, in 10 us units (an atomic_t, as
+ * dlm/ builds user-mode too: ~21,000 s of commits before it wraps): with
+ * `commits`, what one costs, against the drop's own wall time */
+atomic_t mxfs_dl_rcb_commit_10us = ATOMIC_INIT(0);
+int mxfs_dl_rcb_hold_us_max;
+int mxfs_dl_rcb_commit_us_max;
+static int dl_reclaim_batch_stats_get(char *buffer, const struct kernel_param *kp)
+{
+	(void)kp;
+	return snprintf(buffer, 4096,
+			"staged=%d sync=%d flush_gang=%d flush_sleep=%d flush_single=%d flush_full=%d commits=%d applied=%d single=%d gone=%d promoted=%d hold_us_max=%d commit_us_max=%d own_retry=%d commit_ms=%lld\n",
+			atomic_read(&mxfs_dl_rcb_staged), atomic_read(&mxfs_dl_rcb_sync),
+			atomic_read(&mxfs_dl_rcb_flush[0]), atomic_read(&mxfs_dl_rcb_flush[1]),
+			atomic_read(&mxfs_dl_rcb_flush[2]), atomic_read(&mxfs_dl_rcb_flush[3]),
+			atomic_read(&mxfs_dl_rcb_commits), atomic_read(&mxfs_dl_rcb_applied),
+			atomic_read(&mxfs_dl_rcb_single), atomic_read(&mxfs_dl_rcb_gone),
+			atomic_read(&mxfs_dl_rcb_promoted), READ_ONCE(mxfs_dl_rcb_hold_us_max),
+			READ_ONCE(mxfs_dl_rcb_commit_us_max),
+			atomic_read(&mxfs_dl_rcb_own_retry),
+			(long long)atomic_read(&mxfs_dl_rcb_commit_10us) / 100);
+}
+static const struct kernel_param_ops dl_reclaim_batch_stats_ops = {
+	.get = dl_reclaim_batch_stats_get,
+};
+module_param_cb(dl_reclaim_batch_stats, &dl_reclaim_batch_stats_ops, NULL, 0444);
+MODULE_PARM_DESC(dl_reclaim_batch_stats,
+		 "dl_reclaim_page_batch's counts since the module loaded (read only)");
 /*
  * A request that asked not to queue answers would-block when this node, the
  * resource's master, cannot decide yet because the resource's ledger page is
@@ -434,6 +586,34 @@ MODULE_PARM_DESC(dl_local_acq_end_n,
  * NL, and every later EX on the resource was refused for good.
  * 0 = the shortcut ends the record unclaimed, as before (test control).
  */
+/*
+ * D-2TCP-RENAME-OF-OWN-JUST-CREATED-FILE-RETURNS-ENOENT: the orphan NAK (the
+ * gen-0 release that names no grant) was decided by the master after its
+ * sender's next grant and retired that live grant, promoting a second EX
+ * holder.  The fix has three parts, each with its own switch so a control arm
+ * can run any one of them as before (1 = the fix, the default; 0 = control):
+ *   dl_nak_floor           the master retires an entry for a NAK only if it
+ *                          was acquired before the NAK (dlm_rrel_floor_admits)
+ *   dl_nak_grant_refuse    a grant answering an attempt sent before this
+ *                          node's NAK is taken by no wait (dlm_nak_refuses_grant)
+ *   dl_reaffirm_acq_fwd    an upgraded entry is named after the converting
+ *                          acquisition, and a re-affirm never names an entry
+ *                          after an older one than it carries
+ *                          (dlm_entry_name_acq)
+ */
+int mxfs_dl_nak_floor = 1;
+module_param_named(dl_nak_floor, mxfs_dl_nak_floor, int, 0644);
+MODULE_PARM_DESC(dl_nak_floor,
+		 "an orphan NAK retires only an entry acquired before it (default 1); 0 = whatever entry of its sender the master holds, as before (test control)");
+int mxfs_dl_nak_grant_refuse = 1;
+module_param_named(dl_nak_grant_refuse, mxfs_dl_nak_grant_refuse, int, 0644);
+MODULE_PARM_DESC(dl_nak_grant_refuse,
+		 "a grant answering an attempt sent before this node's orphan NAK of the resource is not taken (default 1); 0 = taken, as before (test control)");
+int mxfs_dl_reaffirm_acq_fwd = 1;
+module_param_named(dl_reaffirm_acq_fwd, mxfs_dl_reaffirm_acq_fwd, int, 0644);
+MODULE_PARM_DESC(dl_reaffirm_acq_fwd,
+		 "an upgraded entry is named after the converting acquisition and a re-affirm never names an entry after an older one (default 1); 0 = the upgrade keeps the old name and a re-affirm takes whatever the request carries, as before (test control)");
+
 int mxfs_dl_shortcut_claim = 1;
 module_param_named(dl_shortcut_claim, mxfs_dl_shortcut_claim, int, 0644);
 MODULE_PARM_DESC(dl_shortcut_claim,
@@ -471,6 +651,163 @@ module_param_named(dl_reserve_held_local_n, mxfs_dl_reserve_held_local_n.counter
 MODULE_PARM_DESC(dl_reserve_held_local_n,
 		 "inode-number reserves answered from a held EX mirror without asking the master, since dl_reserve_held_local was last written");
 /*
+ * The same answer for a number this node MASTERS (the per-create cost,
+ * D-2NETMESH-MDTEST-PRIVATE-CREATE-168-OPS-210X-SLOWER-THAN-XFS-0-90-132,
+ * H-RSV1).  A reserve of a locally mastered number this node already holds EX
+ * is answered by the already-granted shortcut with the generation the entry
+ * has and no ledger write, but only after dlm_ledger_prepare, which takes the
+ * number's ledger page mutex; the reserve-ahead worker holds that mutex across
+ * its durable commits of the next numbers on the page.  Measured (lapq_dfe1,
+ * one node creating with its peer mounted): 12 of 43 create samples waited on
+ * that mutex under the allocator's probe.  1 = such a reserve is answered from
+ * the table before the prepare, under the shortcut's own conditions (the entry
+ * GRANTED EX, neither imported nor unclaimed, no conflicting holder of another
+ * node); anything else takes the path it always took.  0 = the prepare first
+ * (the same-build control).  dl_reserve_held_master_seen counts the reserves
+ * that met such an entry before the prepare (both settings),
+ * dl_reserve_held_master_n those answered there; writing the knob resets both.
+ */
+int mxfs_dl_reserve_held_master;
+atomic_t mxfs_dl_reserve_held_master_seen = ATOMIC_INIT(0);
+atomic_t mxfs_dl_reserve_held_master_n = ATOMIC_INIT(0);
+static int dl_reserve_held_master_set(const char *val, const struct kernel_param *kp)
+{
+	int rc = param_set_int(val, kp);
+
+	if (!rc) {
+		atomic_set(&mxfs_dl_reserve_held_master_seen, 0);
+		atomic_set(&mxfs_dl_reserve_held_master_n, 0);
+	}
+	return rc;
+}
+static const struct kernel_param_ops dl_reserve_held_master_ops = {
+	.set = dl_reserve_held_master_set,
+	.get = param_get_int,
+};
+module_param_cb(dl_reserve_held_master, &dl_reserve_held_master_ops, &mxfs_dl_reserve_held_master, 0644);
+MODULE_PARM_DESC(dl_reserve_held_master,
+		 "an inode-number reserve for a locally mastered number this node already holds EX is answered from the table before its ledger page is prepared (1); 0 (default) = the page first (test control); writing it resets dl_reserve_held_master_seen and _n");
+module_param_named(dl_reserve_held_master_seen, mxfs_dl_reserve_held_master_seen.counter, int, 0444);
+MODULE_PARM_DESC(dl_reserve_held_master_seen,
+		 "inode-number reserves of a locally mastered number that found this node's EX grant before the ledger page preparation, since dl_reserve_held_master was last written");
+module_param_named(dl_reserve_held_master_n, mxfs_dl_reserve_held_master_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_reserve_held_master_n,
+		 "of those, the reserves answered there without preparing the page, since dl_reserve_held_master was last written");
+/*
+ * First-touch page activation as the create's cost with a peer mounted
+ * (D-2NETMESH-MDTEST-PRIVATE-CREATE-168-OPS-210X-SLOWER-THAN-XFS-0-90-132,
+ * H-RSV3).  On a freshly formatted volume an inode number's first request lands
+ * on a ledger page nobody has used: its master, if not the bootstrap node,
+ * asks the bootstrap to prepare the page to it, parks the decision and answers
+ * REMASTER, and the requester sleeps its retry park (4 ms, doubling) before it
+ * asks again.  lapq_rsv1's creator took 423-586 REMASTER answers a lap, each
+ * equal to its peer's handoff_parked, but both are printed only as a mount
+ * stops (P-DLM-RETRY-TALLY, P-TAUTH-DLM-STATS), so no arm of a lap could be
+ * told from another.  These count the same live, every mount of the node
+ * together; writing a value sets it (0 resets):
+ *   dl_retry_remaster_n  REMASTER answers this node's acquires were given
+ *                        (dlm_retry reason 2)
+ *   dl_retry_park_ms     milliseconds its acquires slept in the retry loop's
+ *                        park after a plain RETRY answer, whatever the reason
+ *   dl_handoff_parked_n  decisions this node parked because the page's
+ *                        durable authority was not yet this node's (what it
+ *                        answers a peer REMASTER for)
+ */
+atomic_t mxfs_dl_retry_remaster_n = ATOMIC_INIT(0);
+atomic_t mxfs_dl_retry_park_ms = ATOMIC_INIT(0);
+atomic_t mxfs_dl_handoff_parked_n = ATOMIC_INIT(0);
+module_param_named(dl_retry_remaster_n, mxfs_dl_retry_remaster_n.counter, int, 0644);
+MODULE_PARM_DESC(dl_retry_remaster_n,
+		 "REMASTER answers this node's lock acquires were given, every mount together (write sets; 0 resets)");
+module_param_named(dl_retry_park_ms, mxfs_dl_retry_park_ms.counter, int, 0644);
+MODULE_PARM_DESC(dl_retry_park_ms,
+		 "milliseconds this node's lock acquires slept in the retry park after a RETRY answer, every mount together (write sets; 0 resets)");
+module_param_named(dl_handoff_parked_n, mxfs_dl_handoff_parked_n.counter, int, 0644);
+MODULE_PARM_DESC(dl_handoff_parked_n,
+		 "lock decisions this node parked because the ledger page was not yet its own, every mount together (write sets; 0 resets)");
+/* MXFS_LKF_PAGEREADY requests this node, as master, answered would-block
+ * because the ledger page was not ready, without preparing it */
+atomic_t mxfs_dl_pageready_deny_n = ATOMIC_INIT(0);
+module_param_named(dl_pageready_deny_n, mxfs_dl_pageready_deny_n.counter, int, 0644);
+MODULE_PARM_DESC(dl_pageready_deny_n,
+		 "page-ready-only requests (reserve-ahead) this node, as master, answered would-block on an unready ledger page instead of preparing it, every mount together (write sets; 0 resets)");
+/*
+ * Instrument only (D-REMOUNT-FAILS-AT-ROOT-DEADLINE-WHILE-SURVIVOR-APPLIES-
+ * DEPARTURE-BACKLOG, hypothesis H-RRD4 in /mxfs/evidence/rrd4_hypothesis.txt).
+ * lapq_rrd3 (2026-11-27, 2/net/mesh/direct, the survivor's store commits slowed
+ * to 500 ms): in 3 of 3 laps where the rejoining node mastered AG 0 its mount
+ * asked the survivor for that resource's ledger page for 20 s (prepare_site
+ * ask-owner=201..204), never had it, and failed at the root deadline, while the
+ * same mount was handed 39-41 OTHER pages in those 20 s.  Nothing printed says
+ * whether the survivor's FREEZE_REQ handler ever saw those asks, what it
+ * answered, or what its hand-off worker was doing instead: the engine's
+ * handoff_* counts are per mount and printed nowhere, and the worker's own
+ * P-HRX-STATS is printed only as a mount stops.  These count the same live,
+ * every mount of the node together since the module was loaded, read-only:
+ *   asking node
+ *     dl_hoff_ask_tx_n        FREEZE_REQ messages sent
+ *     dl_hoff_ans_frozen_n    FROZEN received for this incarnation
+ *     dl_hoff_ans_defer_n     DEFER received
+ *     dl_hoff_ans_notowner_n  NOT_OWNER received
+ *   answering node (mxfs_dlm_process_page_handoff, kind FREEZE_REQ)
+ *     dl_hoff_freq_rx_n       FREEZE_REQs the handler was entered for
+ *     dl_hoff_freq_defer_n    answered DEFER
+ *     dl_hoff_freq_notowner_n answered NOT_OWNER
+ *     dl_hoff_freq_drain_n    left unanswered: the freeze drain did not finish
+ *     dl_hoff_freq_frozen_n   answered FROZEN (the page prepared to the asker)
+ *     dl_hoff_freq_silent_n   left unanswered for any other reason
+ *   either node
+ *     dl_hoff_frozen_stale_n  FROZENs processed that were sent under a view
+ *                             that is no longer this node's (a departed node's
+ *                             hand-offs still being activated after it left)
+ * The lines that go with them (P-HOFF-ASK, P-HOFF-ANSWER, P-HOFF-FREQ-EXIT,
+ * P-HOFF-FREQ-DRAIN-HELD, P-HOFF-FROZEN-RX) are bounded by dlm_hoff_trace_ok.
+ */
+atomic_t mxfs_dl_hoff_ask_tx_n = ATOMIC_INIT(0);
+atomic_t mxfs_dl_hoff_ans_frozen_n = ATOMIC_INIT(0);
+atomic_t mxfs_dl_hoff_ans_defer_n = ATOMIC_INIT(0);
+atomic_t mxfs_dl_hoff_ans_notowner_n = ATOMIC_INIT(0);
+atomic_t mxfs_dl_hoff_freq_rx_n = ATOMIC_INIT(0);
+atomic_t mxfs_dl_hoff_freq_defer_n = ATOMIC_INIT(0);
+atomic_t mxfs_dl_hoff_freq_notowner_n = ATOMIC_INIT(0);
+atomic_t mxfs_dl_hoff_freq_drain_n = ATOMIC_INIT(0);
+atomic_t mxfs_dl_hoff_freq_frozen_n = ATOMIC_INIT(0);
+atomic_t mxfs_dl_hoff_freq_silent_n = ATOMIC_INIT(0);
+atomic_t mxfs_dl_hoff_frozen_stale_n = ATOMIC_INIT(0);
+module_param_named(dl_hoff_ask_tx_n, mxfs_dl_hoff_ask_tx_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_hoff_ask_tx_n,
+		 "read-only: ledger page FREEZE_REQ messages this node sent, every mount together");
+module_param_named(dl_hoff_ans_frozen_n, mxfs_dl_hoff_ans_frozen_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_hoff_ans_frozen_n,
+		 "read-only: ledger page FROZEN messages this node received for its own incarnation, every mount together");
+module_param_named(dl_hoff_ans_defer_n, mxfs_dl_hoff_ans_defer_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_hoff_ans_defer_n,
+		 "read-only: ledger page DEFER answers this node received, every mount together");
+module_param_named(dl_hoff_ans_notowner_n, mxfs_dl_hoff_ans_notowner_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_hoff_ans_notowner_n,
+		 "read-only: ledger page NOT_OWNER answers this node received, every mount together");
+module_param_named(dl_hoff_freq_rx_n, mxfs_dl_hoff_freq_rx_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_hoff_freq_rx_n,
+		 "read-only: peers' ledger page FREEZE_REQs this node's handler was entered for, every mount together");
+module_param_named(dl_hoff_freq_defer_n, mxfs_dl_hoff_freq_defer_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_hoff_freq_defer_n,
+		 "read-only: peers' FREEZE_REQs this node answered DEFER, every mount together");
+module_param_named(dl_hoff_freq_notowner_n, mxfs_dl_hoff_freq_notowner_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_hoff_freq_notowner_n,
+		 "read-only: peers' FREEZE_REQs this node answered NOT_OWNER, every mount together");
+module_param_named(dl_hoff_freq_drain_n, mxfs_dl_hoff_freq_drain_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_hoff_freq_drain_n,
+		 "read-only: peers' FREEZE_REQs this node left unanswered because the page's freeze drain did not finish, every mount together");
+module_param_named(dl_hoff_freq_frozen_n, mxfs_dl_hoff_freq_frozen_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_hoff_freq_frozen_n,
+		 "read-only: peers' FREEZE_REQs this node answered FROZEN (page prepared to the asker), every mount together");
+module_param_named(dl_hoff_freq_silent_n, mxfs_dl_hoff_freq_silent_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_hoff_freq_silent_n,
+		 "read-only: peers' FREEZE_REQs this node left unanswered for a reason other than the freeze drain, every mount together");
+module_param_named(dl_hoff_frozen_stale_n, mxfs_dl_hoff_frozen_stale_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_hoff_frozen_stale_n,
+		 "read-only: ledger page FROZEN messages this node processed that were sent under a view no longer its own, every mount together");
+/*
  * A ledger page import retires, on that page, the records of owners already
  * purged before it marks the page imported, then imports the page again
  * (P-TAUTH-IMPORT-RETIRE-FIRST).  The import never installs such a record as
@@ -504,6 +841,33 @@ MODULE_PARM_DESC(dl_import_retire_first,
 module_param_named(dl_import_retire_first_n, mxfs_dl_import_retire_first_n.counter, int, 0444);
 MODULE_PARM_DESC(dl_import_retire_first_n,
 		 "pages whose purged owners' records an import retired before marking the page imported, since dl_import_retire_first was last written");
+/*
+ * D-3PLUS-NODE-SURVIVOR-STALL-OVER-30S-WHEN-THE-REPLAYERS-STORAGE-IS-SLOW.  After
+ * a page import found purged owners' records it ran one owner purge PER RECORD
+ * found -- each a walk of every page this node masters, committing each page
+ * that still carries the owner -- in the importing thread, which for a peer's
+ * lock request is a receive shard's worker.  Measured in lapq_vfr1 lap 2: the new
+ * master of a shared directory decided one request for 44.3 s while 94 messages
+ * waited behind it in the shard; its walks raced the bulk takeover that was
+ * activating the dead owner's pages and retiring the same records itself.
+ *
+ * An owner already marked purged needs no walk from an import: its recovery's
+ * purge walked (or is walking) every page this node masters, a walk that did not
+ * complete is re-driven from the tick (D-0342), and every page this node gains
+ * afterwards retires the owner's records on itself -- at its takeover's
+ * activation (P-TAUTH-TAKEOVER-RETIRE) or at its own import, before it answers as
+ * imported.  1 (default) = an import walks once per distinct owner it found, and
+ * not at all for an owner already marked purged; 0 = one walk per record found,
+ * as before (the control).  dl_import_purge_skipped_n counts the walks not made.
+ */
+int mxfs_dl_import_purge_skip_purged = 1;
+module_param_named(dl_import_purge_skip_purged, mxfs_dl_import_purge_skip_purged, int, 0644);
+MODULE_PARM_DESC(dl_import_purge_skip_purged,
+		 "a ledger page import walks no owner purge for an owner already marked purged, and at most one per distinct owner otherwise (1, default); 0 = one walk per record found, as before (control)");
+atomic_t mxfs_dl_import_purge_skipped_n = ATOMIC_INIT(0);
+module_param_named(dl_import_purge_skipped_n, mxfs_dl_import_purge_skipped_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_import_purge_skipped_n,
+		 "read-only: owner purge walks a page import did not make (dl_import_purge_skip_purged), every mount together");
 /*
  * A master's release of its own exclusive grant names the record the page
  * holds for it, not whatever its table entry carries.  The entry's grant id
@@ -734,6 +1098,271 @@ module_param_named(dl_inject_import_lazy_delay_ms, mxfs_dl_inject_import_lazy_de
 MODULE_PARM_DESC(dl_inject_import_lazy_delay_ms,
 		 "TEST ONLY: ms an import that found purged owners' records sleeps between marking the page imported and retiring them (0 = off)");
 /*
+ * LEFTOVERS OF THIS NODE ON A PAGE IT HAS TAKEN OVER.  A shared record in this
+ * node's name that no grant of it accounts for is a release the former master
+ * never carried out; the node installs it as its own and releases it.  The page
+ * answers requests from the moment it is marked imported, and the releases
+ * follow without the table lock, one ledger commit each.  A request of this node
+ * for the same resource can come in between: it adopts the record as its grant,
+ * with a generation of its own, and the caller caches the inode under it.
+ *
+ * 1: the release names a record without a generation and is refused when the
+ * record has one (mxfs_dlm_unlock_unanchored, decided under the table lock).
+ * 0: it releases what it finds, and this node reads its cached copy while
+ * another node is free to write (the control).  Found by review, not in a run.
+ *
+ * bit 2: a further membership change leaves the import mark on a record of this
+ * node that no request has adopted yet.  Without it the next request took the
+ * record for a grant it already had: no generation of its own, and the grant id
+ * of the tenure that had ended.
+ */
+int mxfs_dl_residue_spares_adopted = 3;
+module_param_named(dl_residue_spares_adopted, mxfs_dl_residue_spares_adopted, int, 0644);
+MODULE_PARM_DESC(dl_residue_spares_adopted,
+		 "a leftover shared lock record of this node, found on a page it takes over, is not released once a request of the node has adopted it as its grant: bit 1 = refused then, bit 2 = a further membership change leaves it marked as a leftover; 0 = as before (the control)");
+static atomic_t mxfs_dl_residue_adopted_n = ATOMIC_INIT(0);
+module_param_named(dl_residue_adopted_n, mxfs_dl_residue_adopted_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_residue_adopted_n,
+		 "leftover lock records of this node that a request had adopted before their release came, and that were kept (dl_residue_spares_adopted), since load");
+/*
+ * A RELEASE ENDS WITH THE NEXT GRANT OF ITS RESOURCE.  The release call returns
+ * before the master has acknowledged it, and the tick sends it again until it
+ * has, to whoever is the master then.  A master tells a late one from the tenure
+ * it finds by the generation and by the grant id.  Both can be missing: at every
+ * membership change a master drops the other nodes' entries and reads them
+ * again from the ledger, which knows no generation, and a shared grant has no
+ * id.  The release of an earlier tenure then ends the one this node holds now,
+ * and another node is given the resource beside it.  One node unmounting under
+ * load is enough: it refuses the release, its page has moved; this node asks the
+ * page's next master and is granted; the node is gone and the entries are read
+ * again; the tick sends the release.
+ *
+ * bit 1: when an acquire returns a grant, the releases of that resource still on
+ * the list are earlier tenures' and come off it.  Where the master has carried
+ * one out there is nothing left to do; where it has not, the record now stands
+ * for the new grant, whose own release ends it.
+ * bit 2: where the generations cannot be compared, a master takes a release for
+ * another tenure's when one of the two is shared and the other exclusive, or
+ * when both are shared and their lineages differ.  The ledger refuses exactly
+ * these; without the bit the table entry was dropped all the same, and the
+ * node's bit stayed on the platter with nobody to ask for it.
+ * bit 4: the tick looks before each send: a release of a resource this node
+ * holds again, or is waiting for at that moment, is not sent.  It matters where
+ * the resource has a new master, which read the grant from the ledger.
+ * bit 8: the open mark a dropped release carried goes out with the next release
+ * of the resource, unless that one states a mark of its own.
+ * 0: as before (the control).  Found by review, not in a run.
+ */
+/*
+ * WHAT A NODE STATES WHEN IT GIVES A LOCK BACK STAYS TRUE (dl_rel_names).
+ *
+ * The master stamps a new generation each time it affirms a lock, and a release
+ * had to name the latest one: a release that named an older generation was taken
+ * for another tenure's and forgotten, and one without a generation could end a
+ * tenure that began after it.  Every acquisition of a node has a name that only
+ * rises (acq_seq).  So a release, a cancellation and the answer "I hold nothing"
+ * all state one thing: nothing of mine on this resource lives under a name up to
+ * q.  The master ends the node's entry iff its name is not above q, whatever the
+ * order or the number of copies; the node takes a grant only for a wait that
+ * stands and is not younger than the grant's name.  An entry the master read from the
+ * ledger has no name: the master asks for the statement again and has a value
+ * of its own echoed, so a statement made before that reading ends nothing.
+ * bit 1: the rule.
+ * bit 2: two orders in which the rule alone ended a live lock.  A grant that came
+ * late from a former master found its entry gone on under the next master's grant
+ * (or taken by a local task) and was given back as if nobody had it, with a
+ * statement over the names of the lock that stood.  And an entry the master had
+ * read from the ledger took the name of the first request that met it, which can be
+ * a late copy from before that lock was acquired: such a name says only that the
+ * lock is no older, so the master asks again as for an entry without a name.
+ * 0: by generation, as before (the control).
+ */
+int mxfs_dl_rel_names = 3;
+module_param_named(dl_rel_names, mxfs_dl_rel_names, int, 0644);
+MODULE_PARM_DESC(dl_rel_names,
+	"a release ends the sender's lock by the name of the acquisition it answers (bit 1); not over a lock that a late grant became part of, nor by a name the master only guessed (bit 2); 3 = default, 0 = by generation, as before (the control)");
+static atomic_t mxfs_dl_rel_again_n = ATOMIC_INIT(0);
+module_param_named(dl_rel_again_n, mxfs_dl_rel_again_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_rel_again_n,
+	"releases of locks known from the ledger only, asked for again (dl_rel_names), since load");
+int mxfs_dl_rel_superseded = 15;
+module_param_named(dl_rel_superseded, mxfs_dl_rel_superseded, int, 0644);
+MODULE_PARM_DESC(dl_rel_superseded,
+		 "a lock release the master has not acknowledged cannot end a later grant of the same resource: bit 1 = it is not sent again once this node has the resource again, bit 2 = a master tells tenures apart by mode and lineage where the generations are not known, bit 4 = the tick sends none of a resource this node holds or is waiting for, bit 8 = the open mark of a release that is not sent again goes with the next one; 0 = as before (the control)");
+static atomic_t mxfs_dl_rel_held_back_n = ATOMIC_INIT(0);
+module_param_named(dl_rel_held_back_n, mxfs_dl_rel_held_back_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_rel_held_back_n,
+		 "times a due release was not sent again because this node held the resource or was waiting for it (dl_rel_superseded bit 4), since load");
+/*
+ * A MASTER KEEPS THE GENERATION OF ITS PEERS' GRANTS OVER A MEMBERSHIP CHANGE.
+ * Every change makes it drop the other nodes' entries and read them again from
+ * the ledger, which has no generation, and a release of an earlier tenure then
+ * passes for one of the grant it finds.  While a page stays this node's nobody
+ * else can write it, so the record read again is the grant that was dropped:
+ * it gets back its generation, the name of its acquisition and its request,
+ * when owner, incarnation, mode and grant id (shared: lineage) agree.  A release
+ * that arrives behind a request of its sender is told apart by that.
+ * 0: the generation is lost, as before (the control).  Found by review.
+ */
+int mxfs_dl_import_keeps_gen = 1;
+module_param_named(dl_import_keeps_gen, mxfs_dl_import_keeps_gen, int, 0644);
+MODULE_PARM_DESC(dl_import_keeps_gen,
+		 "a peer's lock record read again after a membership change, on a page that stayed this node's, keeps the generation of its grant (1, default); 0 = it has none, as before (the control)");
+static atomic_t mxfs_dl_import_gen_kept_n = ATOMIC_INIT(0);
+module_param_named(dl_import_gen_kept_n, mxfs_dl_import_gen_kept_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_import_gen_kept_n,
+		 "peers' lock records that kept the generation of their grant over a membership change (dl_import_keeps_gen), since load");
+/*
+ * A PEER'S LOCK STANDS IN THIS TABLE ONLY WHILE ITS PAGE IS THIS NODE'S.  A
+ * master's entry for another node says what the ledger said while the page was its
+ * own.  Once the page has gone, the next master grants and ends locks the entry
+ * knows nothing of.  When the page then comes back without a membership change in
+ * between, nothing drops the entry: the import takes it for the record of a live
+ * lock, and a request of its owner was affirmed without a look at the ledger,
+ * beside the node that held the lock.  Two ways leave one: a grant whose commit
+ * lands after the page has gone (the purge of a membership change spares what is in
+ * flight), and a page handed over without a membership change.
+ * bit 1: a peer's grant that lands on a page no longer this node's is delivered and
+ * its entry freed; the next master reads the record.
+ * bit 2: before a page comes back, the entries of other nodes on every page that is
+ * not this node's are dropped, in one walk of the table.
+ * bit 4: a request is answered from the table alone only when the ledger names its
+ * sender a holder; an entry the ledger does not know is dropped and the request
+ * decided anew.  With bits 1 and 2 it finds none: dl_affirm_refused_n stays 0.
+ * 0: as before (the control).
+ */
+int mxfs_dl_entry_needs_page = 7;
+module_param_named(dl_entry_needs_page, mxfs_dl_entry_needs_page, int, 0644);
+MODULE_PARM_DESC(dl_entry_needs_page,
+		 "a master's entry for another node's lock ends when the lock's ledger page leaves the master: bit 1 = also one whose grant lands after that, bit 2 = also on a page handed over without a membership change, bit 4 = a lock is confirmed to its holder only when the ledger names it; 7 = default, 0 = as before (the control)");
+atomic_t mxfs_dl_entry_late_freed_n = ATOMIC_INIT(0);
+module_param_named(dl_entry_late_freed_n, mxfs_dl_entry_late_freed_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_entry_late_freed_n,
+		 "peers' lock entries freed because their transition ended after the page had left this node (dl_entry_needs_page bit 1), since load");
+atomic_t mxfs_dl_entry_swept_n = ATOMIC_INIT(0);
+module_param_named(dl_entry_swept_n, mxfs_dl_entry_swept_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_entry_swept_n,
+		 "peers' lock entries on pages no longer this node's, dropped before a page came back (dl_entry_needs_page bit 2), since load");
+atomic_t mxfs_dl_affirm_refused_n = ATOMIC_INIT(0);
+module_param_named(dl_affirm_refused_n, mxfs_dl_affirm_refused_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_affirm_refused_n,
+		 "peers' lock entries dropped because the ledger did not name their owner when it asked again (dl_entry_needs_page bit 4), since load; expected 0");
+/*
+ * A WAIT GIVEN UP TAKES NOTHING AWAY FROM THE NODE.  The cancellation names an
+ * acquisition, and the master ends whatever entry carries the name: a request
+ * gives its name to the grant the node already holds (a re-affirm, an upgrade),
+ * and two tasks waiting for one resource share one name.  So nothing is
+ * cancelled while the node holds the resource; and once a cancellation goes
+ * out, a grant that answers any earlier request of the resource is refused.
+ * 0: as before (the control).  Found by review.
+ */
+int mxfs_dl_cancel_spares_held = 1;
+module_param_named(dl_cancel_spares_held, mxfs_dl_cancel_spares_held, int, 0644);
+MODULE_PARM_DESC(dl_cancel_spares_held,
+		 "a lock wait that is given up does not end a grant of the resource this node holds or is just getting (1, default); 0 = it can, as before (the control)");
+static atomic_t mxfs_dl_rel_mark_owed_n = ATOMIC_INIT(0);
+module_param_named(dl_rel_mark_owed_n, mxfs_dl_rel_mark_owed_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_rel_mark_owed_n,
+		 "open marks of releases that were not sent again, handed to the next release of the resource (dl_rel_superseded bit 8), since load");
+/*
+ * A GRANT ANSWERS THE ACQUISITION THAT ASKED FOR IT.  A grant names the request
+ * it answers, and a node numbers its requests upward, but a grant that arrived
+ * used to complete whatever wait for the resource it found.  Two ways bring one
+ * that belongs to an earlier acquisition: a wait is given up at its deadline and
+ * another begins at once, while the master's grant and the cancellation cross;
+ * or a master grants a queued request, hands its page over, and the message
+ * arrives after the next master has granted, been released and moved on.  The
+ * master behind the wait has given the resource to another node by then.
+ *
+ * bit 1: a grant older than the first request of a wait does not complete it, is not
+ * kept for it, and does not change the entry of a newer grant.  It is given back
+ * like any grant nobody asked for.
+ * bit 2: between two grants of one master the generation has to be older too.  Two
+ * tasks of a node can ask at once and their requests reach the master out of number
+ * order; without the bit the master's newer grant was dropped, and this node's
+ * release then named one the master had replaced.
+ * 0: as before (the control).  Found by review,
+ * not in a run.
+ */
+int mxfs_dl_grant_names_wait = 3;
+module_param_named(dl_grant_names_wait, mxfs_dl_grant_names_wait, int, 0644);
+MODULE_PARM_DESC(dl_grant_names_wait,
+		 "a lock grant completes only a wait of the acquisition that asked for it (bit 1), and between grants of one master the generation decides as well (bit 2); 3 = default, 0 = any wait for the resource that it covers, as before (the control)");
+static atomic_t mxfs_dl_grant_older_n = ATOMIC_INIT(0);
+module_param_named(dl_grant_older_n, mxfs_dl_grant_older_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_grant_older_n,
+		 "waits and held grants that a grant for an earlier acquisition did not touch (dl_grant_names_wait), since load");
+atomic_t mxfs_dl_grant_merged_n = ATOMIC_INIT(0);
+module_param_named(dl_grant_merged_n, mxfs_dl_grant_merged_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_grant_merged_n,
+		 "grants no wait took whose entry had gone on under a later grant, or been given back by then: not given back a second time, since load");
+static atomic_t mxfs_dl_rel_superseded_n = ATOMIC_INIT(0);
+module_param_named(dl_rel_superseded_n, mxfs_dl_rel_superseded_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_rel_superseded_n,
+		 "unacknowledged releases taken off the list because this node was granted the resource again (dl_rel_superseded bit 1), since load");
+static atomic_t mxfs_dl_rel_mode_refused_n = ATOMIC_INIT(0);
+module_param_named(dl_rel_mode_refused_n, mxfs_dl_rel_mode_refused_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_rel_mode_refused_n,
+		 "releases that met another tenure of their sender, told by its mode or lineage, and did not end it (dl_rel_superseded bit 2), since load");
+/* TEST ONLY, one shot: between the look for a grant kept for a wait and the wait's own
+ * entry in the list of open requests */
+unsigned int mxfs_dl_inject_pending_gap_ms;
+module_param_named(dl_inject_pending_gap_ms, mxfs_dl_inject_pending_gap_ms, uint, 0644);
+MODULE_PARM_DESC(dl_inject_pending_gap_ms,
+		 "TEST ONLY: ms the next request to another node sleeps after looking for a grant kept for its wait (0 = off)");
+atomic_t mxfs_dl_grant_gone_n = ATOMIC_INIT(0);	/* read by tests/tauth */
+module_param_named(dl_grant_gone_n, mxfs_dl_grant_gone_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_grant_gone_n,
+		 "tasks told that their request was granted that found the lock given back meanwhile and asked again, since load");
+/* TEST ONLY, one shot each: between a release's leaving the lock table and its message
+ * or its ledger write; between a release's page check and its look at the table, or a
+ * run of releases' look and their ledger write; after an orphan answer's look */
+unsigned int mxfs_dl_inject_rel_gap_ms;
+module_param_named(dl_inject_rel_gap_ms, mxfs_dl_inject_rel_gap_ms, uint, 0644);
+MODULE_PARM_DESC(dl_inject_rel_gap_ms, "TEST ONLY: ms the next release sleeps after its entry has left the lock table (0 = off)");
+unsigned int mxfs_dl_inject_rrel_gap_ms;
+module_param_named(dl_inject_rrel_gap_ms, mxfs_dl_inject_rrel_gap_ms, uint, 0644);
+MODULE_PARM_DESC(dl_inject_rrel_gap_ms, "TEST ONLY: ms the next release from another node sleeps between its page check and the table (0 = off)");
+unsigned int mxfs_dl_inject_txn_gap_ms;
+module_param_named(dl_inject_txn_gap_ms, mxfs_dl_inject_txn_gap_ms, uint, 0644);
+MODULE_PARM_DESC(dl_inject_txn_gap_ms, "TEST ONLY, one shot: ms the next grant sleeps before its ledger write, or before it is taken back as cancelled (0 = off)");
+unsigned int mxfs_dl_inject_nak_gap_ms;
+module_param_named(dl_inject_nak_gap_ms, mxfs_dl_inject_nak_gap_ms, uint, 0644);
+MODULE_PARM_DESC(dl_inject_nak_gap_ms, "TEST ONLY: ms the next orphan answer sleeps after its look at the lock table (0 = off)");
+static void dlm_inject_gap(unsigned int *ms)
+{
+	unsigned int gap = READ_ONCE(*ms);
+
+	if (likely(!gap))
+		return;
+	*ms = 0;
+	mxfs_pal_sleep_ms(gap);
+}
+/*
+ * Waits of this node that keep their name at once.  A wait whose record was taken away
+ * for another has no name any more: its grant is refused, given back and asked for
+ * again, up to a second later and behind the others.
+ */
+unsigned int mxfs_dl_acq_slots = MXFS_DLM_ACQ_SLOTS;
+module_param_named(dl_acq_slots, mxfs_dl_acq_slots, uint, 0644);
+MODULE_PARM_DESC(dl_acq_slots, "lock waits of this node that are tracked at once, at most 512 (default 512); one more takes the oldest one's record");
+atomic_t mxfs_dl_rel_kept_mark_n = ATOMIC_INIT(0);
+module_param_named(dl_rel_kept_mark_n, mxfs_dl_rel_kept_mark_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_rel_kept_mark_n, "releases of this node's own that the ledger refused or no master could take, kept for their open mark, since load");
+/*
+ * TEST ONLY, one shot: sleep this many ms between a grant's provisional entry and
+ * the look for the wait it answers, so that another grant of the same lock, or a
+ * local task, meets the entry in between.  Never set in production.
+ */
+unsigned int mxfs_dl_inject_grant_gap_ms;
+module_param_named(dl_inject_grant_gap_ms, mxfs_dl_inject_grant_gap_ms, uint, 0644);
+MODULE_PARM_DESC(dl_inject_grant_gap_ms,
+		 "TEST ONLY: ms the next grant without an entry sleeps between making one and looking for its wait (0 = off)");
+unsigned int mxfs_dl_inject_residue_delay_ms;
+module_param_named(dl_inject_residue_delay_ms, mxfs_dl_inject_residue_delay_ms, uint, 0644);
+MODULE_PARM_DESC(dl_inject_residue_delay_ms,
+		 "TEST ONLY: ms to sleep before each release of a leftover lock record of this node on a page it takes over (0 = off)");
+/*
  * TEST ONLY: sleep this many ms in the purge that first marks an owner
  * purged, between the mark and its walk of the ledger.  The recovery
  * completion's purge is that first one, and its walk retires the owner's
@@ -820,6 +1449,115 @@ MODULE_PARM_DESC(dl_drop_lockreq_ag,
 		 "writing it resets dl_drop_lockreq_n");
 
 /*
+ * TEST ONLY (D-UNRECEIPTED-ACQUIRE-GIVES-UP-AFTER-THREE-LADDERS-184S-OVER-THE-
+ * STALL-LIMIT): the two arms Part 2's design consult asked for beside the
+ * request drop.  This node, the requester, holds back or cuts off the queue
+ * receipts it receives for ONE inode, while the master stays a live member
+ * that really has the request queued (tests/tcp_lockreq_blackhole.sh
+ * FAULT=hold_qack keeps the master's own grant with hold_grant_fault_ino).
+ *
+ *   dl_qack_fault_mode 1: each receipt for the inode counts only
+ *     dl_qack_fault_delay_ms after it arrived: a slow master.  A held receipt
+ *     is released by the first receipt to arrive after its time (the master
+ *     receipts every one-second attempt while the wait lasts) and is then
+ *     recorded as if it had arrived at that moment: the queue ring by that
+ *     time, the wait's anchor by the issue time of the attempt it names,
+ *     inside the response allowance (MXFS_DLM_ACQ_STATUS_LATENCY_MS) or not
+ *     at all (dlm_acq_note_receipt).  A receipt with no free slot is dropped,
+ *     never counted early, and dl_qack_overflow_n says so.
+ *   dl_qack_fault_mode 2: the first receipt for the inode after the knobs were
+ *     last written counts, every later one is dropped: a master that answered
+ *     once and then went silent.
+ *
+ *   dl_qack_fault_mode 0 with the inode set: receipts are left alone and only
+ *     counted, the control that the master receipted at all.
+ *
+ * dl_qack_fault_ino is the inode, 0 = off (nothing is looked at).  Every
+ * receipt for it is counted in dl_qack_seen_n whatever the mode (the receipt
+ * probe line cannot show that: its print budget is spent early in a module's
+ * life).  Writing the inode or the mode restarts the counters and discards
+ * whatever is held.  Never set in production.
+ */
+unsigned long long mxfs_dl_qack_fault_ino;
+int mxfs_dl_qack_fault_mode;
+unsigned int mxfs_dl_qack_fault_delay_ms = 14000;
+static atomic_t mxfs_dl_qack_fault_gen = ATOMIC_INIT(0);
+static atomic_t mxfs_dl_qack_seen_n = ATOMIC_INIT(0);
+static atomic_t mxfs_dl_qack_held_n = ATOMIC_INIT(0);
+static atomic_t mxfs_dl_qack_released_n = ATOMIC_INIT(0);
+static atomic_t mxfs_dl_qack_dropped_n = ATOMIC_INIT(0);
+static atomic_t mxfs_dl_qack_passed_n = ATOMIC_INIT(0);
+static atomic_t mxfs_dl_qack_overflow_n = ATOMIC_INIT(0);
+
+static void dl_qack_fault_restart(void)
+{
+	atomic_set(&mxfs_dl_qack_seen_n, 0);
+	atomic_set(&mxfs_dl_qack_held_n, 0);
+	atomic_set(&mxfs_dl_qack_released_n, 0);
+	atomic_set(&mxfs_dl_qack_dropped_n, 0);
+	atomic_set(&mxfs_dl_qack_passed_n, 0);
+	atomic_set(&mxfs_dl_qack_overflow_n, 0);
+	(void)atomic_inc_return(&mxfs_dl_qack_fault_gen);
+}
+static int dl_qack_fault_ino_set(const char *val, const struct kernel_param *kp)
+{
+	int rc = param_set_ullong(val, kp);
+
+	if (!rc)
+		dl_qack_fault_restart();
+	return rc;
+}
+static const struct kernel_param_ops dl_qack_fault_ino_ops = {
+	.set = dl_qack_fault_ino_set,
+	.get = param_get_ullong,
+};
+module_param_cb(dl_qack_fault_ino, &dl_qack_fault_ino_ops,
+		&mxfs_dl_qack_fault_ino, 0644);
+MODULE_PARM_DESC(dl_qack_fault_ino,
+		 "TEST ONLY: hold back or cut off the queue receipts this node receives "
+		 "for this inode as dl_qack_fault_mode says (0 = off); writing it "
+		 "restarts the dl_qack_* counters and discards held receipts");
+static int dl_qack_fault_mode_set(const char *val, const struct kernel_param *kp)
+{
+	int rc = param_set_int(val, kp);
+
+	if (!rc)
+		dl_qack_fault_restart();
+	return rc;
+}
+static const struct kernel_param_ops dl_qack_fault_mode_ops = {
+	.set = dl_qack_fault_mode_set,
+	.get = param_get_int,
+};
+module_param_cb(dl_qack_fault_mode, &dl_qack_fault_mode_ops,
+		&mxfs_dl_qack_fault_mode, 0644);
+MODULE_PARM_DESC(dl_qack_fault_mode,
+		 "TEST ONLY: what dl_qack_fault_ino does to that inode's receipts: "
+		 "1 = each counts dl_qack_fault_delay_ms late, 2 = the first counts "
+		 "and every later one is dropped, 0 = nothing");
+module_param_named(dl_qack_fault_delay_ms, mxfs_dl_qack_fault_delay_ms, uint, 0644);
+MODULE_PARM_DESC(dl_qack_fault_delay_ms,
+		 "TEST ONLY: how long dl_qack_fault_mode 1 holds each receipt (ms)");
+module_param_named(dl_qack_seen_n, mxfs_dl_qack_seen_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_qack_seen_n,
+		 "TEST ONLY: receipts for dl_qack_fault_ino received since its knobs were written, in any mode");
+module_param_named(dl_qack_held_n, mxfs_dl_qack_held_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_qack_held_n,
+		 "TEST ONLY: receipts dl_qack_fault_mode 1 held back since its knobs were written");
+module_param_named(dl_qack_released_n, mxfs_dl_qack_released_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_qack_released_n,
+		 "TEST ONLY: held receipts counted late since the dl_qack_fault knobs were written");
+module_param_named(dl_qack_dropped_n, mxfs_dl_qack_dropped_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_qack_dropped_n,
+		 "TEST ONLY: receipts dl_qack_fault_mode 2 dropped since its knobs were written");
+module_param_named(dl_qack_passed_n, mxfs_dl_qack_passed_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_qack_passed_n,
+		 "TEST ONLY: receipts dl_qack_fault_mode 2 let through (its first) since its knobs were written");
+module_param_named(dl_qack_overflow_n, mxfs_dl_qack_overflow_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_qack_overflow_n,
+		 "TEST ONLY: receipts dl_qack_fault_mode 1 dropped for want of a free hold slot (any > 0 voids the arm)");
+
+/*
  * 0.90.12 (D-A-STALLED-PAGE-TRANSITION-IS-AN-UNBOUNDED-WAIT-FOR-A-NON-
  * FALLIBLE-CALLER): a request on a ledger page whose departed authority is a
  * dead node with a BLOCKED recovery is denied -EHOSTDOWN — the recovery-
@@ -864,6 +1602,69 @@ static unsigned int mxfs_dl_takeover_pause_ms;
 module_param_named(dl_takeover_pause_ms, mxfs_dl_takeover_pause_ms, uint, 0644);
 
 /*
+ * dl_takeover_self_direct (0644, default 1): a departed authority's page that
+ * dlm_takeover_page takes over to THIS node is made ACTIVE(self) in one store
+ * commit (mxfs_tauth_ledger_takeover_self) instead of a PREPARE to self and an
+ * ACTIVATE — two serial commits that a second node's clean unmount pays on the
+ * summary key's page (lapq_gbd8w4b f3: 5.1 s each under a 5 s store).  Pages
+ * taken over to another node are prepared to it as before.  0 = the two
+ * transitions, as before (the control).  Read once per page.  Not static: the
+ * user-mode DLM programs set it from DL_TAKEOVER_SELF_DIRECT.
+ */
+int mxfs_dl_takeover_self_direct = 1;
+module_param_named(dl_takeover_self_direct, mxfs_dl_takeover_self_direct, int, 0644);
+MODULE_PARM_DESC(dl_takeover_self_direct,
+		 "1 = a page taken over to this node is activated in one ledger commit (default); "
+		 "0 = PREPARE to self then ACTIVATE (the control)");
+
+/*
+ * dl_umount_takeover_stop (D-2TCP-SURVIVOR-RX-THREAD-HELD-IN-GOODBYE-DRAIN-
+ * UNMOUNT-OVER-30S).  The last node out of a pair starts its own unmount while
+ * its departure worker is still taking the departed peer's ledger pages over,
+ * one store commit a page (mxfs_dlm_handoff_takeover, then the orphan sweep).
+ * Those passes stopped only once the teardown raised shutting_down, between
+ * two pages, so the teardown's join of the worker waited out the commit in
+ * flight: with 5 s store commits, lapq_gbd16w4 a1 test25 'P-SHUTDOWN-JOINS ...
+ * depart=5055' behind 'P-TAUTH-TAKEOVER-INTERRUPTED ... pages_prepared=3
+ * remaining=4634 ... why=unmount', one whole commit of a 30.65 s unmount spent
+ * on a page nobody was left to use.  The pass had 18 s of notice it did not
+ * read: put_super began that long before the teardown.
+ * 1 (default): from put_super's entry (mxfs_dlm_unmount_begun) a bulk pass
+ * starts no further page, and a pass asked for after it is not started, while
+ * no peer is staying (mxfs_dlm_peer_staying: every other member has announced
+ * its departure or left the view).  What the pass does not reach stays under
+ * the departed authority for the next bootstrap node's orphan sweep, which is
+ * what an interruption at the teardown already leaves; nothing is retired or
+ * released differently, and a page a request of this unmount needs is still
+ * taken over on demand (dlm_page_acquire).  With a peer staying the passes run
+ * as before: the survivor's requests are routed to this node's pages until its
+ * GOODBYE.  0: the passes stop at the teardown only, as before: the same-build
+ * control.  dl_umount_takeover_stop_n counts the passes stopped or not started
+ * by it; writing the switch resets it.  One P-TAUTH-TAKEOVER-UMOUNT-STOP line
+ * a pass.
+ */
+static int mxfs_dl_umount_takeover_stop = 1;
+static atomic_t mxfs_dl_umount_takeover_stop_n = ATOMIC_INIT(0);
+static int dl_umount_takeover_stop_set(const char *val, const struct kernel_param *kp)
+{
+	int rc = param_set_int(val, kp);
+
+	if (!rc)
+		atomic_set(&mxfs_dl_umount_takeover_stop_n, 0);
+	return rc;
+}
+static const struct kernel_param_ops dl_umount_takeover_stop_ops = {
+	.set = dl_umount_takeover_stop_set,
+	.get = param_get_int,
+};
+module_param_cb(dl_umount_takeover_stop, &dl_umount_takeover_stop_ops, &mxfs_dl_umount_takeover_stop, 0644);
+MODULE_PARM_DESC(dl_umount_takeover_stop,
+		 "from put_super's entry a bulk takeover of a departed authority's ledger pages starts no further page while no peer is staying (default 1); 0 = it stops at the DLM teardown only (test control); writing it resets dl_umount_takeover_stop_n");
+module_param_named(dl_umount_takeover_stop_n, mxfs_dl_umount_takeover_stop_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_umount_takeover_stop_n,
+		 "count of bulk takeover passes stopped or not started because the unmount had begun with no peer staying (dl_umount_takeover_stop)");
+
+/*
  * TEST ONLY: ignore this many FROZEN hand-off messages from a departing
  * node (MXFS_HANDOFF_F_DEPARTING), leaving each page PREPARED to this node
  * and never consumed — the state a hand-off message lost with the departing
@@ -894,6 +1695,77 @@ module_param_named(dl_pending_complete_delay_ms, mxfs_dl_pending_complete_delay_
 MODULE_PARM_DESC(dl_pending_complete_delay_ms,
 		 "TEST ONLY: hold a grant's completion of a pending entry this many ms "
 		 "after the lookup (0 = off)");
+/*
+ * D-RESV-AHEAD-WITH-HELD-AG-START-ONE-CREATE-PER-RUN-STALLS-1S: two tasks of
+ * this node waiting on one resource (a create's reserve probe and a
+ * reserve-ahead worker) each get their answer from the master, and
+ * pending_signal_resource completed the first entry in the bucket for both:
+ * the second answer arrived before the first waiter had unlinked its entry,
+ * completed it again, and the other wait was never completed and ran out its
+ * whole attempt (measured: P958-ACQ-KEY-COLLIDE, two P74-GRANT matched=1
+ * 12-36 us apart, P-LKTIMEOUT-REMOTE one attempt later, ~1 s a create).
+ * 1: an entry already completed is passed over, so each answer completes a
+ * wait that has none yet.  0: the first entry for the resource, as before:
+ * the same-build control.  dl_pending_skip_done_n counts the entries passed
+ * over; writing the switch resets it.
+ */
+static int mxfs_dl_pending_skip_done = 1;
+static atomic_t mxfs_dl_pending_skip_done_n = ATOMIC_INIT(0);
+static int dl_pending_skip_done_set(const char *val, const struct kernel_param *kp)
+{
+	int rc = param_set_int(val, kp);
+
+	if (!rc)
+		atomic_set(&mxfs_dl_pending_skip_done_n, 0);
+	return rc;
+}
+static const struct kernel_param_ops dl_pending_skip_done_ops = {
+	.set = dl_pending_skip_done_set,
+	.get = param_get_int,
+};
+module_param_cb(dl_pending_skip_done, &dl_pending_skip_done_ops, &mxfs_dl_pending_skip_done, 0644);
+MODULE_PARM_DESC(dl_pending_skip_done,
+		 "an answer passes over a pending entry already completed and completes the next wait for the resource (default 1); 0 = it completes the first entry, done or not (test control); writing it resets dl_pending_skip_done_n");
+module_param_named(dl_pending_skip_done_n, mxfs_dl_pending_skip_done_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_pending_skip_done_n,
+		 "count of completed pending entries an answer passed over (dl_pending_skip_done)");
+/*
+ * The same defect's second form.  A grant this node masters for itself is
+ * delivered by dlm_txn_finalize once durable, and it completed one pending
+ * wait.  Another task of this node that wanted the same resource while that
+ * grant was committing attaches to it (dlm_lock_impl, RETRY reason 5) with a
+ * wait of its own, and was never completed: measured one create a pair run at
+ * ~1 s, P-ACQ-ATTEMPT-SLOW rc=-1000 why=5 local=1.  The grant is the node's,
+ * and every local task the mode satisfies holds it the moment it is installed
+ * (the already-granted shortcut answers them all alike).  1: a delivered local
+ * grant completes every pending wait for the resource that it satisfies and
+ * that has no answer yet, including a grant whose requester committed it in
+ * its own thread (an immediate grant, which signalled nobody).  0: one wait,
+ * and none for an immediate grant, as before: the same-build control.
+ * dl_grant_signal_all_local_n counts the deliveries that answered a wait
+ * beyond their requester's own; writing the switch resets it.  Failures still
+ * answer one wait.
+ */
+static int mxfs_dl_grant_signal_all_local = 1;
+static atomic_t mxfs_dl_grant_signal_all_local_n = ATOMIC_INIT(0);
+static int dl_grant_signal_all_local_set(const char *val, const struct kernel_param *kp)
+{
+	int rc = param_set_int(val, kp);
+
+	if (!rc)
+		atomic_set(&mxfs_dl_grant_signal_all_local_n, 0);
+	return rc;
+}
+static const struct kernel_param_ops dl_grant_signal_all_local_ops = {
+	.set = dl_grant_signal_all_local_set,
+	.get = param_get_int,
+};
+module_param_cb(dl_grant_signal_all_local, &dl_grant_signal_all_local_ops, &mxfs_dl_grant_signal_all_local, 0644);
+MODULE_PARM_DESC(dl_grant_signal_all_local,
+		 "a delivered local grant completes every pending wait for the resource it satisfies (default 1); 0 = one wait (test control); writing it resets dl_grant_signal_all_local_n");
+module_param_named(dl_grant_signal_all_local_n, mxfs_dl_grant_signal_all_local_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_grant_signal_all_local_n,
+		 "count of local grant deliveries that answered a pending wait beyond their requester's own (dl_grant_signal_all_local)");
 /*
  * TEST ONLY (D-TCP-LATE-WOULD-BLOCK-DENY-FAILS-A-BLOCKING-AG-ACQUIRE-AND-SHUTS-
  * THE-MOUNT): as master, hold a would-block deny of an AG lock this long before
@@ -1083,6 +1955,108 @@ MODULE_PARM_DESC(acq_degrade_ms,
 		 "ms a remote lock wait may go unreceipted before it is "
 		 "reported DEGRADED (0 = never)");
 
+/*
+ * How old a master's queue receipt may be and still count as evidence that
+ * the master has this acquire's request.
+ *
+ * Derived, not chosen: a requester re-sends the request every
+ * MXFS_LOCK_ACQUIRE_WAIT_MS (1000 ms) for as long as it is waiting, and the
+ * master answers every re-queue with a receipt, so receipts arrive about once
+ * a second while the wait is healthy.  The window has to absorb a burst of
+ * lost messages and the scheduling and response jitter of both ends: ten
+ * missed sends plus a five-second allowance.  It is NOT derived from how long
+ * a release drain takes — a drain of any length keeps refreshing receipts, so
+ * the two are independent, and tying this to drain duration would blind the
+ * check for exactly as long as the longest drain.
+ *
+ * Defined here, not in the XFS classifier that asks it after a spent budget,
+ * because the early leave below asks the same question of the same wait and
+ * must get the same answer.
+ */
+unsigned int mxfs_acq_receipt_stale_ms = 15000;
+module_param_named(acq_receipt_stale_ms, mxfs_acq_receipt_stale_ms, uint, 0644);
+MODULE_PARM_DESC(acq_receipt_stale_ms,
+	"how old a master's queue receipt may be and still justify waiting on it (ms)");
+
+/*
+ * D-UNRECEIPTED-ACQUIRE-GIVES-UP-AFTER-THREE-LADDERS-184S-OVER-THE-STALL-LIMIT,
+ * part 2: the early leave of a fallible inode wait whose live remote master
+ * has not confirmed it (dlm_acq_unconfirmed_leave).  2 (the default since
+ * lapq_unr1 and lapq_unr2: a dropped request and a master that receipted once
+ * and went silent are both left at ~20.5 s, a master that receipts late or
+ * keeps receipting is never left) = act: the wait's ladder ends with
+ * -ETIMEDOUT at the attempt that meets it; 1 = shadow: evaluated and counted
+ * once per wait, nothing changes; 0 = not evaluated, the control.
+ */
+int mxfs_acq_unconfirmed_leave = 2;
+module_param_named(acq_unconfirmed_leave, mxfs_acq_unconfirmed_leave, int, 0644);
+MODULE_PARM_DESC(acq_unconfirmed_leave,
+	"a fallible inode wait whose live remote master has not confirmed it for acq_unconfirmed_leave_ms: 2 (default) = its ladder ends there, 1 = counted only, 0 = not evaluated");
+/*
+ * F, the unconfirmed age at which it leaves, measured from the same anchor as
+ * the DEGRADED report: the issue time of the attempt the master last
+ * confirmed, or the first submission.  F sits above D (the status allowance)
+ * with margin, because a receipt accepted inside D for the first attempt
+ * leaves the anchor at that attempt's issue time, so F = D would fail a
+ * legitimately slow first receipt.  D + 5 P = 20 s leaves ~9 s of the 30 s
+ * stall limit for the abandonment and the operation's unwind.
+ */
+unsigned int mxfs_acq_unconfirmed_leave_ms =
+    MXFS_DLM_ACQ_STATUS_LATENCY_MS + 5 * MXFS_LOCK_ACQUIRE_WAIT_MS;
+module_param_named(acq_unconfirmed_leave_ms, mxfs_acq_unconfirmed_leave_ms, uint, 0644);
+MODULE_PARM_DESC(acq_unconfirmed_leave_ms,
+	"unconfirmed age (ms, from the last confirmed attempt's issue or the first submission) at which acq_unconfirmed_leave leaves a fallible wait (0 = never)");
+static atomic_t mxfs_acq_unconf_would_n = ATOMIC_INIT(0);
+module_param_named(acq_unconfirmed_would_n, mxfs_acq_unconf_would_n.counter, int, 0444);
+MODULE_PARM_DESC(acq_unconfirmed_would_n,
+	"fallible waits that met the early-leave predicate (once per wait; either mode)");
+static atomic_t mxfs_acq_unconf_false_n = ATOMIC_INIT(0);
+module_param_named(acq_unconfirmed_false_n, mxfs_acq_unconf_false_n.counter, int, 0444);
+MODULE_PARM_DESC(acq_unconfirmed_false_n,
+	"of those, waits their master receipted or granted afterwards: an early leave that would have failed a served operation");
+static atomic_t mxfs_acq_unconf_left_n = ATOMIC_INIT(0);
+module_param_named(acq_unconfirmed_left_n, mxfs_acq_unconf_left_n.counter, int, 0444);
+MODULE_PARM_DESC(acq_unconfirmed_left_n,
+	"ladders ended early by acq_unconfirmed_leave=2 (one per descent that met it)");
+
+/*
+ * D-PARTITION-SURVIVOR-LOOKUP-FAILS-EIO-AT-20S-WHILE-THE-CUT-OFF-MASTER-IS-LIVE.
+ * The early leave above reads a live member's silence as a master that dropped
+ * the request, and membership is its only liveness test.  A master on the far
+ * side of a lock-network cut stays a member until its death is declared (~70 s
+ * after the cut on the default timers: the 25 s TCP notice, then the 40 s
+ * grace), so on the node that went on to keep the filesystem a lookup of a
+ * directory the cut-off node mastered was failed EIO at the leave's bound,
+ * 25.6 s after the cut (lapq_tpn1 lap 6).  Every wait the leave was measured on
+ * (lapq_unr1, lapq_unr2) had its master's kernel acknowledging each re-send; a
+ * cut acknowledges nothing.  With this on, the leave is held back while the
+ * master's link is down at the transport — no connection, or this node's data
+ * to it unacknowledged with its oldest segment retransmitted — for at least
+ * acq_unconfirmed_reach_ms: the death path decides such a wait, and the
+ * operation completes once the dead master's grants are recovered, or fails
+ * with this node's own fence if it is the side that loses.
+ * 0 (the default) = not evaluated, the control; 1 = held back when the master
+ * is the only other live member (at two nodes a cut always ends with one side
+ * keeping the filesystem, after the notice, the grace and the recovery); 2 =
+ * held back at any cluster size.  A held-back wait still counts in
+ * acq_unconfirmed_would_n, and a later receipt or grant counts it in
+ * acq_unconfirmed_false_n as for a shadowed one.  The peer layer takes the
+ * acknowledgement samples this reads only while it is on (dlm/peer.c
+ * mxfs_peer_send), so with it 0 the send path is the code it always was.
+ */
+int mxfs_acq_unconfirmed_reach;
+module_param_named(acq_unconfirmed_reach, mxfs_acq_unconfirmed_reach, int, 0644);
+MODULE_PARM_DESC(acq_unconfirmed_reach,
+	"hold back acq_unconfirmed_leave while the master's lock-network link is down: 0 (default) = never, 1 = when the master is the only other live member, 2 = at any cluster size");
+static unsigned int mxfs_acq_unconfirmed_reach_ms = 5000;
+module_param_named(acq_unconfirmed_reach_ms, mxfs_acq_unconfirmed_reach_ms, uint, 0644);
+MODULE_PARM_DESC(acq_unconfirmed_reach_ms,
+	"how long the master's link must have acknowledged nothing, or been disconnected, for acq_unconfirmed_reach to hold the early leave back (ms)");
+static atomic_t mxfs_acq_unconf_unreach_n = ATOMIC_INIT(0);
+module_param_named(acq_unconfirmed_unreach_n, mxfs_acq_unconf_unreach_n.counter, int, 0444);
+MODULE_PARM_DESC(acq_unconfirmed_unreach_n,
+	"waits whose early leave acq_unconfirmed_reach held back because the master's link was down (once per wait)");
+
 /* holder-side release ACK retry cadence / give-up. */
 #define MXFS_DLM_RELEASE_RETRY_MS   1000
 #define MXFS_DLM_RELEASE_MAX_SENDS  10
@@ -1200,6 +2174,165 @@ extern int mxfs_tauth_unheld_answer;
  * forever (it falls through and the normal grant/retry path runs). */
 #define MXFS_DLM_SETTLE_MAX_WAIT_MS 60000
 
+/*
+ * A member whose beacons renew WITHDRAWN is no evidence about the view either
+ * way (dl_settle_skip_withdrawn).  Its authority is closed: it grants nothing,
+ * answers no page hand-off, and stays in the active view only to keep
+ * mastership until its slice is replayed (v5_refresh_active_nodes).  But it
+ * goes on beaconing the view it had when it withdrew, so after any later
+ * membership change it read as a live member still reporting another view:
+ * the settle gate stayed shut for every non-NL acquire, including the open
+ * EFI obligation's AG lock the recovery of that very node needed to complete
+ * (8/net/mesh/mpath path_peer_withdrawn 2026-10-22T19:58:42Z: test23's
+ * P-OBL-ENGINE AG 6 lock refused twice after 60 s, pending_live=1, the
+ * recovery never completed and every survivor's shared-directory request was
+ * refused by the same gate; D-NETMESH-SHARED-DIR-LOCK-QUEUE-JAMS-60S-AFTER-PEER-WITHDRAWS).
+ * 1: such a member neither holds the gate shut nor is waited for to confirm.
+ * 0: its view counts as any member's, as before: the same-build control arm,
+ * never a production value.
+ */
+int mxfs_dl_settle_skip_withdrawn = 1;
+module_param_named(dl_settle_skip_withdrawn, mxfs_dl_settle_skip_withdrawn, int, 0644);
+MODULE_PARM_DESC(dl_settle_skip_withdrawn,
+		 "a member renewing WITHDRAWN is not counted by the membership-settle gate (1, default); 0 = counted as any member (test control)");
+
+/*
+ * A dead member is kept in the active view, for mastership, until its slice is
+ * replayed (v5_refresh_active_nodes), and a dead member never beacons.  So the
+ * settle gate's convergence proof, which waits for a fresh matching beacon from
+ * every member, never completed after a death: every survivor's acquire waited
+ * out the whole wall-clock window from the change (4/net/mesh/direct
+ * net_partition_minority, lapq_rrc9w2 and lapq_rrc8w2: 13.2-26.1 s per
+ * directory acquire, pending_live=0; 2 nodes, lapq_lfr4: 10.9 and 17.4 s;
+ * D-3PLUS-NODE-SURVIVOR-STALL-OVER-30S-WHEN-THE-REPLAYERS-STORAGE-IS-SLOW).
+ *
+ * A member whose exclusion a durable certificate proves (member_fenced_cb: its
+ * slot's pending recovery is for exactly that node and the certificate is at
+ * SNAPSHOTTING or later) can grant nothing and write nothing: it is not waited
+ * for.  The live members must still confirm, so the mastery mapping the
+ * survivors use is still proven identical among every node that can act on it.
+ * Being declared dead is not enough: at two nodes the side that yields at a TCP
+ * death may itself be the one about to be fenced, and must not end its own
+ * freeze on its belief that the peer is dead.
+ * 1: such a member is not waited for.  0: it is, as before (test control).
+ */
+int mxfs_dl_settle_skip_excluded = 1;
+module_param_named(dl_settle_skip_excluded, mxfs_dl_settle_skip_excluded, int, 0644);
+MODULE_PARM_DESC(dl_settle_skip_excluded,
+		 "a member whose exclusion a durable certificate proves is not waited for by the membership-settle gate (1, default); 0 = waited for (test control)");
+
+/* how often the gate re-asks member_fenced_cb (one platter read per dead
+ * member) while it waits: the peers' view beacons run at ~500 ms */
+#define MXFS_DLM_SETTLE_EXCL_SCAN_MS 500
+
+/* Caller holds active_nodes.lock. */
+static bool dlm_settle_excluded_locked(struct mxfs_dlm_ctx *ctx,
+				       mxfs_node_id_t n)
+{
+	int i;
+
+	if (!READ_ONCE(mxfs_dl_settle_skip_excluded))
+		return false;
+	for (i = 0; i < ctx->settle_excluded_n; i++)
+		if (ctx->settle_excluded[i] == n)
+			return true;
+	return false;
+}
+
+/* Caller holds active_nodes.lock: drop excluded entries the new view
+ * (`nodes`, `count`) no longer contains. */
+static void dlm_settle_excluded_prune_locked(struct mxfs_dlm_ctx *ctx,
+					     const mxfs_node_id_t *nodes,
+					     int count)
+{
+	int i = 0, j;
+
+	while (i < ctx->settle_excluded_n) {
+		bool in = false;
+
+		for (j = 0; j < count; j++)
+			if (nodes[j] == ctx->settle_excluded[i]) {
+				in = true;
+				break;
+			}
+		if (in) {
+			i++;
+			continue;
+		}
+		ctx->settle_excluded[i] =
+			ctx->settle_excluded[ctx->settle_excluded_n - 1];
+		ctx->settle_excluded_n--;
+	}
+}
+
+/*
+ * Called by the settle gate's waiters, never under a lock: asks
+ * member_fenced_cb, which reads the platter, about each member of the view
+ * that has not confirmed it since the change and is not yet known excluded.
+ * At most one waiter asks per MXFS_DLM_SETTLE_EXCL_SCAN_MS.
+ */
+static void dlm_settle_excluded_refresh(struct mxfs_dlm_ctx *ctx)
+{
+	mxfs_node_id_t cand[MXFS_MAX_NODES];
+	int ncand = 0, i, j;
+	uint64_t now, change;
+
+	if (!READ_ONCE(mxfs_dl_settle_skip_excluded) || !ctx->member_fenced_cb)
+		return;
+	now = mxfs_pal_time_ms();
+	mxfs_pal_mutex_lock(ctx->active_nodes.lock);
+	change = ctx->last_memb_change_ms;
+	if (ctx->my_view_hash == 0 || ctx->active_nodes.count <= 1 ||
+	    (ctx->settle_excluded_scan_ms &&
+	     now - ctx->settle_excluded_scan_ms < MXFS_DLM_SETTLE_EXCL_SCAN_MS)) {
+		mxfs_pal_mutex_unlock(ctx->active_nodes.lock);
+		return;
+	}
+	ctx->settle_excluded_scan_ms = now;
+	for (i = 0; i < ctx->active_nodes.count; i++) {
+		mxfs_node_id_t n = ctx->active_nodes.nodes[i];
+		bool fresh = false;
+
+		if (n == ctx->local_node || dlm_settle_excluded_locked(ctx, n))
+			continue;
+		for (j = 0; j < MXFS_MAX_NODES; j++) {
+			if (ctx->peer_views[j].node_id != n)
+				continue;
+			fresh = ctx->peer_views[j].rx_ms >= change;
+			break;
+		}
+		if (!fresh)
+			cand[ncand++] = n;
+	}
+	mxfs_pal_mutex_unlock(ctx->active_nodes.lock);
+
+	for (i = 0; i < ncand; i++) {
+		bool in = false, added = false;
+
+		if (!ctx->member_fenced_cb(ctx->cb_data, cand[i]))
+			continue;
+		mxfs_pal_mutex_lock(ctx->active_nodes.lock);
+		for (j = 0; j < ctx->active_nodes.count; j++)
+			if (ctx->active_nodes.nodes[j] == cand[i]) {
+				in = true;
+				break;
+			}
+		if (in && !dlm_settle_excluded_locked(ctx, cand[i]) &&
+		    ctx->settle_excluded_n < MXFS_MAX_NODES) {
+			ctx->settle_excluded[ctx->settle_excluded_n++] = cand[i];
+			added = true;
+		}
+		mxfs_pal_mutex_unlock(ctx->active_nodes.lock);
+		if (added)
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P-SETTLE-SKIP-EXCLUDED node=%u since_change=%llums -- "
+				     "a durable certificate proves the member excluded; the "
+				     "membership-settle gate no longer waits for its "
+				     "confirmation",
+				     cand[i], (unsigned long long)(now - change));
+	}
+}
+
 /* v0.11.78 (D7): positive convergence proof.  TRUE iff every node in my
  * current active view has reported (via the lease beacon's piggybacked view
  * signature, ~500ms cadence) the SAME {count,hash} as mine, received AFTER
@@ -1223,12 +2356,14 @@ static bool dlm_view_confirmed(struct mxfs_dlm_ctx *ctx)
 		mxfs_node_id_t n = ctx->active_nodes.nodes[i];
 		bool found = false;
 
-		if (n == ctx->local_node)
+		if (n == ctx->local_node || dlm_settle_excluded_locked(ctx, n))
 			continue;
 		for (j = 0; j < MXFS_MAX_NODES; j++) {
 			if (ctx->peer_views[j].node_id != n)
 				continue;
-			found = (ctx->peer_views[j].hash == ctx->my_view_hash &&
+			found = (ctx->peer_views[j].withdrawn &&
+				 READ_ONCE(mxfs_dl_settle_skip_withdrawn)) ||
+				(ctx->peer_views[j].hash == ctx->my_view_hash &&
 				 ctx->peer_views[j].count == ctx->my_view_count &&
 				 ctx->peer_views[j].rx_ms >= ctx->last_memb_change_ms);
 			break;
@@ -1250,12 +2385,20 @@ static bool dlm_view_confirmed(struct mxfs_dlm_ctx *ctx)
  * member that has not beaconed at all since our change proves nothing either
  * way and keeps the wall-clock behaviour below (the lease declares a silent
  * peer dead; that is a membership change and a new window).
+ *
+ * `who`, when given, is set to the first such member, and `who_withdrawn` to
+ * whether its beacons renew WITHDRAWN (the gate's refusal line names it).
  */
-static bool dlm_view_pending_live(struct mxfs_dlm_ctx *ctx)
+static bool dlm_view_pending_live_who(struct mxfs_dlm_ctx *ctx,
+				      mxfs_node_id_t *who, bool *who_withdrawn)
 {
 	bool pending = false;
 	int i, j;
 
+	if (who)
+		*who = 0;
+	if (who_withdrawn)
+		*who_withdrawn = false;
 	mxfs_pal_mutex_lock(ctx->active_nodes.lock);
 	if (ctx->my_view_hash == 0 || ctx->active_nodes.count <= 1) {
 		mxfs_pal_mutex_unlock(ctx->active_nodes.lock);
@@ -1264,20 +2407,33 @@ static bool dlm_view_pending_live(struct mxfs_dlm_ctx *ctx)
 	for (i = 0; i < ctx->active_nodes.count && !pending; i++) {
 		mxfs_node_id_t n = ctx->active_nodes.nodes[i];
 
-		if (n == ctx->local_node)
+		if (n == ctx->local_node || dlm_settle_excluded_locked(ctx, n))
 			continue;
 		for (j = 0; j < MXFS_MAX_NODES; j++) {
 			if (ctx->peer_views[j].node_id != n)
 				continue;
+			if (ctx->peer_views[j].withdrawn &&
+			    READ_ONCE(mxfs_dl_settle_skip_withdrawn))
+				break;
 			if (ctx->peer_views[j].rx_ms >= ctx->last_memb_change_ms &&
 			    (ctx->peer_views[j].hash != ctx->my_view_hash ||
-			     ctx->peer_views[j].count != ctx->my_view_count))
+			     ctx->peer_views[j].count != ctx->my_view_count)) {
 				pending = true;
+				if (who)
+					*who = n;
+				if (who_withdrawn)
+					*who_withdrawn = ctx->peer_views[j].withdrawn;
+			}
 			break;
 		}
 	}
 	mxfs_pal_mutex_unlock(ctx->active_nodes.lock);
 	return pending;
+}
+
+static bool dlm_view_pending_live(struct mxfs_dlm_ctx *ctx)
+{
+	return dlm_view_pending_live_who(ctx, NULL, NULL);
 }
 
 static inline bool dlm_membership_settling(struct mxfs_dlm_ctx *ctx)
@@ -1322,7 +2478,7 @@ uint64_t mxfs_dlm_get_view_sig(struct mxfs_dlm_ctx *ctx, uint32_t *count)
 
 void mxfs_dlm_report_peer_view(struct mxfs_dlm_ctx *ctx,
 			       mxfs_node_id_t node,
-			       uint32_t count, uint64_t hash)
+			       uint32_t count, uint64_t hash, bool withdrawn)
 {
 	int i, free_slot = -1;
 
@@ -1356,6 +2512,7 @@ void mxfs_dlm_report_peer_view(struct mxfs_dlm_ctx *ctx,
 	ctx->peer_views[i].count = count;
 	ctx->peer_views[i].hash = hash;
 	ctx->peer_views[i].rx_ms = mxfs_pal_time_ms();
+	ctx->peer_views[i].withdrawn = withdrawn;
 	mxfs_pal_mutex_unlock(ctx->active_nodes.lock);
 }
 
@@ -1460,6 +2617,23 @@ static uint32_t resource_hash(const struct mxfs_resource_id *res,
 			      uint32_t bucket_count)
 {
 	return resource_hash_raw(res) % bucket_count;
+}
+
+/* The number of a request or a release: one each, whichever task takes it, never 0. */
+static uint32_t dlm_next_id(mxfs_atomic32_t *next)
+{
+	uint32_t id;
+
+	do {
+		id = (uint32_t)mxfs_atomic32_inc(next);
+	} while (id == 0);
+	return id;
+}
+
+/* Was request a made before request b?  0 names no request. */
+static bool dlm_req_older(uint32_t a, uint32_t b)
+{
+	return a && b && (int32_t)(a - b) < 0;
 }
 
 /* ─── Pending remote request hash helpers ─── */
@@ -1658,11 +2832,14 @@ static void pending_remove(struct mxfs_dlm_ctx *ctx,
  * previous epoch's master that arrive after a membership change
  * caused the requester to retry with a new master (Bug 67).
  * Internal callers (promote_waiters, purge_node, etc.) pass 0
- * to match any pending entry regardless of epoch. */
+ * to match any pending entry regardless of epoch.
+ *
+ * req_id: the request a grant answers, 0 when there is none to compare
+ * (mxfs_dl_grant_names_wait). */
 static bool pending_signal_resource(struct mxfs_dlm_ctx *ctx,
 				    const struct mxfs_resource_id *resource,
 				    uint8_t mode, int status,
-				    mxfs_epoch_t epoch)
+				    mxfs_epoch_t epoch, uint32_t req_id)
 {
 	uint32_t ph = pending_hash(resource);
 	struct mxfs_dlm_pending *p;
@@ -1670,6 +2847,38 @@ static bool pending_signal_resource(struct mxfs_dlm_ctx *ctx,
 	mxfs_pal_mutex_lock(ctx->pending_lock);
 	for (p = ctx->pending_buckets[ph]; p; p = p->next) {
 		if (resource_equal(&p->resource, resource)) {
+			/*
+			 * An entry already completed has had its answer; its task
+			 * has not unlinked it yet.  Another answer for the resource
+			 * belongs to another wait (dl_pending_skip_done).  p->done
+			 * is written only under p->lock, taken here in the one order
+			 * the module uses (pending_lock -> p->lock).
+			 */
+			if (READ_ONCE(mxfs_dl_pending_skip_done)) {
+				bool done;
+
+				mxfs_pal_mutex_lock(p->lock);
+				done = p->done;
+				mxfs_pal_mutex_unlock(p->lock);
+				if (done) {
+					atomic_inc_return(&mxfs_dl_pending_skip_done_n);
+					continue;
+				}
+			}
+			if (status == 0 && (READ_ONCE(mxfs_dl_grant_names_wait) & 1) &&
+			    dlm_req_older(req_id, p->first_req)) {
+				int n = atomic_inc_return(&mxfs_dl_grant_older_n);
+
+				if (n <= 200)
+					mxfs_pal_log(MXFS_LOG_DEBUG,
+					    "mxfs: P-GRANT-OLDER-THAN-WAIT type=%u ino=%llu ag=%u "
+					    "mode=%s req_id=%u first_req=%u n=%d -- a grant for an "
+					    "earlier acquisition does not complete this wait",
+					    resource->type, (unsigned long long)resource->ino,
+					    resource->ag_number, mode_name(mode), req_id,
+					    p->first_req, n);
+				continue;
+			}
 			/* If epoch is specified, only discard grants from a HIGHER
 			 * epoch than the request (genuinely stale: the request was
 			 * sent to an old master, and a newer master also granted).
@@ -1764,6 +2973,41 @@ static bool pending_signal_resource(struct mxfs_dlm_ctx *ctx,
 	}
 	mxfs_pal_mutex_unlock(ctx->pending_lock);
 	return false;
+}
+
+/*
+ * A grant of `mode` on `resource` that this node now holds: complete every
+ * pending wait for the resource that the mode satisfies and that has no answer
+ * yet (dl_grant_signal_all_local).  Returns how many it completed.  The same
+ * order as pending_signal_resource: completed under pending_lock, p->lock
+ * inside it.
+ */
+static int pending_signal_resource_granted_all(struct mxfs_dlm_ctx *ctx,
+					       const struct mxfs_resource_id *resource,
+					       uint8_t mode)
+{
+	uint32_t ph = pending_hash(resource);
+	struct mxfs_dlm_pending *p;
+	int n = 0;
+
+	mxfs_pal_mutex_lock(ctx->pending_lock);
+	for (p = ctx->pending_buckets[ph]; p; p = p->next) {
+		bool done;
+
+		if (!resource_equal(&p->resource, resource))
+			continue;
+		if (p->want_mode != MXFS_LOCK_NL && mode < p->want_mode)
+			continue;
+		mxfs_pal_mutex_lock(p->lock);
+		done = p->done;
+		mxfs_pal_mutex_unlock(p->lock);
+		if (done)
+			continue;
+		pending_complete(p, mode, 0);
+		n++;
+	}
+	mxfs_pal_mutex_unlock(ctx->pending_lock);
+	return n;
 }
 
 /*
@@ -1916,12 +3160,57 @@ static void demand_fire(struct mxfs_dlm_ctx *ctx,
 	fire_bast_records(ctx, resource, recs, count);
 }
 
+/*
+ * dl_ag_bast_locked_waiter: 1 = an AG notification carries
+ * MXFS_BAST_MODE_LOCKED_WAITER (include/mxfs/mxfs_dlm.h) when this master's
+ * queue for the AG holds a waiter that is neither a no-queue probe nor
+ * MXFS_LKF_HOLDSNONE, so a holder whose pre-acquire pre-grant hold is waiting
+ * on that waiter's locks releases at once instead of at its bound
+ * (preacq_hold_yield_ms, xfs/xfs_mxfs_ag_unlock.c, says why).  Read from the
+ * queue at the moment of firing, whichever request caused the notification.
+ * 0 = never marked (default, the control).
+ */
+static int mxfs_dl_ag_bast_locked_waiter;
+module_param_named(dl_ag_bast_locked_waiter, mxfs_dl_ag_bast_locked_waiter, int, 0644);
+MODULE_PARM_DESC(dl_ag_bast_locked_waiter,
+		 "AG notifications say when a waiter for the AG holds other locks (1), so a holder's pre-grant hold can yield to it; 0 = never (default, the control)");
+
+/* whether the queue for AG `resource` holds a waiter that may hold other locks */
+static bool dlm_ag_locked_waiter(struct mxfs_dlm_ctx *ctx,
+				 const struct mxfs_resource_id *resource)
+{
+	struct mxfs_lock *lk;
+	bool found = false;
+
+	if (resource->type != MXFS_LTYPE_AG ||
+	    !READ_ONCE(mxfs_dl_ag_bast_locked_waiter))
+		return false;
+	mxfs_pal_rwlock_rdlock(ctx->table_rwlock);
+	for (lk = ctx->buckets[resource_hash(resource, ctx->bucket_count)]; lk;
+	     lk = lk->next) {
+		if (!resource_equal(&lk->resource, resource))
+			continue;
+		if (lk->state != MXFS_LSTATE_WAITING &&
+		    lk->state != MXFS_LSTATE_BLOCKED)
+			continue;
+		if (lk->flags & (MXFS_LKF_NOQUEUE | MXFS_LKF_HOLDSNONE))
+			continue;
+		found = true;
+		break;
+	}
+	mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+	return found;
+}
+
 static void fire_bast_records(struct mxfs_dlm_ctx *ctx,
 			      const struct mxfs_resource_id *resource,
 			      struct mxfs_bast_record *recs, int count)
 {
+	uint8_t mark = 0;
 	int i;
 
+	if (count > 0 && ctx->bast_cb && dlm_ag_locked_waiter(ctx, resource))
+		mark = MXFS_BAST_MODE_LOCKED_WAITER;
 	if (!ctx->bast_cb) {
 		if (count > 0)
 			mxfs_pal_log(MXFS_LOG_ERR,
@@ -1960,7 +3249,7 @@ static void fire_bast_records(struct mxfs_dlm_ctx *ctx,
 					mode_name(recs[i].requested_mode));
 		}
 		ctx->bast_cb(ctx, resource,
-			     recs[i].owner, recs[i].requested_mode);
+			     recs[i].owner, recs[i].requested_mode | mark);
 	}
 }
 
@@ -2401,6 +3690,8 @@ static void dg_release_owner(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t owner);
 static void dg_release_volume(struct mxfs_dlm_ctx *ctx);
 extern int mxfs_dl_dg_purge_releases;
 extern int mxfs_dl_dg_destroy_releases;
+static int dlm_send_failed_resend(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t target,
+				  const void *msg, size_t len, int ret);
 
 /* the durable grant id + lineage + request id ride on the grant. */
 struct dlm_grant_ids {
@@ -2408,6 +3699,7 @@ struct dlm_grant_ids {
 	uint64_t grant_seq;
 	uint64_t lineage;
 	uint32_t req_id;
+	uint64_t acq_seq;
 	uint64_t open_holders;  /* 0.89.0: the record's open-holder marks at the decision */
 };
 
@@ -2444,6 +3736,7 @@ static void send_grant(struct mxfs_dlm_ctx *ctx,
 		resp.grant_seq64 = ids->grant_seq;
 		resp.lineage = ids->lineage;
 		resp.req_id = ids->req_id;
+		resp.acq_seq = ids->acq_seq;
 		resp.open_holders = ids->open_holders;
 	}
 
@@ -2491,8 +3784,7 @@ static void send_grant(struct mxfs_dlm_ctx *ctx,
 
 	ret = ctx->send_cb(ctx, target, &resp, sizeof(resp));
 	if (ret < 0) {
-		mxfs_pal_sleep_ms(10);
-		ret = ctx->send_cb(ctx, target, &resp, sizeof(resp));
+		ret = dlm_send_failed_resend(ctx, target, &resp, sizeof(resp), ret);
 		if (ret < 0)
 			mxfs_pal_log(MXFS_LOG_WARN,
 				     "mxfs: lock grant to node %u failed (retried), "
@@ -2550,15 +3842,271 @@ static inline uint32_t dlm_res_page(struct mxfs_dlm_ctx *ctx,
 							  ctx->hash_version), np);
 }
 
+/*
+ * dl_page_master_hrw (default 1; 0 is the same-build control): which member of
+ * a node list masters a ledger page.
+ *
+ * 0: nodes[page % n].  Removing one member from the sorted list
+ * re-homes every page whose index moves, about (n-1)/n of them, most of them
+ * from one LIVE survivor to another.  Each such page is a durable hand-off
+ * (the old master's PREPARED commit, the new master's ACTIVATE), and a request
+ * on it parks until both have landed.  After one death of four
+ * (D-3PLUS-NODE-SURVIVOR-STALL-OVER-30S-WHEN-THE-REPLAYERS-STORAGE-IS-SLOW,
+ * lapq_rrc3w2 laps 7-14 at a 450 MiB/s competing write load) each survivor ran
+ * 25-45 view-change hand-offs and 150-210 activations over 1-6 s after it saw
+ * the recovery complete, and its requests met 100-350 'status=12' retries.  In
+ * lap 7 test4's own request waited 3 s on page 1256, a page test4 itself had
+ * mastered before the death and handed to another survivor at the view change.
+ *
+ * 1: rendezvous (highest-random-weight) choice: the member with the greatest
+ * dlm_hrw_weight(page, node).  A pure function of the list, as the
+ * modulo is, so every member that holds the same list routes alike; but
+ * removing a member moves only the pages it mastered, spread evenly over the
+ * rest, and adding one moves about 1/(n+1) of the pages, all to the newcomer.
+ * The dead node's pages still go through the certified takeover; the
+ * survivors' own pages stay where they are.
+ *
+ * Why it is the default (D-16NETMESH-WHOLE-CLUSTER-UNMOUNT-LEAVES-VOLUME-
+ * REFUSED): when a whole cluster unmounts, each departure that leaves the view
+ * re-homes most pages again under the modulo, so the last members hand thousands
+ * of pages back and forth while the departing ones wait for their releases on
+ * those pages to be applied.  Measured on 16/net/mesh/mpath, jdr16 lap 10: page
+ * 68332 was ACTIVE at staying test9 at 12:13:02, its view-change pass gave it to
+ * the other staying member at 12:13:05 and got it back at 12:13:08; test8's
+ * release barrier ended at 12:13:07 with eight releases on it refused, test8
+ * departed unclean, and the row failed.
+ *
+ * Every member must use the same choice.  The view signature mixes it in
+ * (mxfs_dlm_update_active_nodes), so members that differ never confirm each
+ * other's view and the settle gate stays shut for EX grants instead of two
+ * members deciding one page.  The ledger's per-page authority commits refuse a
+ * writer that is not the page's authority in either case.  Read once per
+ * context (mxfs_dlm_create): set it at module load, the same on every node.
+ * Not static: tests/tauth sets it for a whole process (dlm_mesh.h), so every
+ * context there, its scratch routing contexts included, maps alike.
+ */
+int mxfs_dl_page_master_hrw = 1;
+#ifdef __KERNEL__
+module_param_named(dl_page_master_hrw, mxfs_dl_page_master_hrw, int, 0444);
+MODULE_PARM_DESC(dl_page_master_hrw,
+		 "1 (default): a ledger page's master is chosen by rendezvous hashing, "
+		 "so a member leaving moves only its own pages; 0: the member "
+		 "at page modulo the view size (the control).  Must be the same on "
+		 "every node; read at mount");
+#endif
+
+/* splitmix64's finalizer: every input bit reaches every output bit */
+static inline uint64_t dlm_hrw_mix(uint64_t x)
+{
+	x += 0x9E3779B97F4A7C15ULL;
+	x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+	x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+	return x ^ (x >> 31);
+}
+
+/* No per-volume seed: the page index is already the seeded home-page hash,
+ * and ctx->hash_seed moves from 0 to the region's at ledger attach, which
+ * would re-route a view that has not changed. */
+static inline uint64_t dlm_hrw_weight(uint32_t page, mxfs_node_id_t node)
+{
+	return dlm_hrw_mix(dlm_hrw_mix(0x4D58465348525731ULL ^ (uint64_t)page) ^
+			   (uint64_t)node);
+}
+
+/* the member of nodes[0..n) that masters `page` (see dl_page_master_hrw);
+ * 0 when the list is empty */
+static mxfs_node_id_t dlm_pick_master(const struct mxfs_dlm_ctx *ctx,
+				      uint32_t page,
+				      const mxfs_node_id_t *nodes, int n)
+{
+	mxfs_node_id_t best;
+	uint64_t bw, w;
+	int i;
+
+	if (n <= 0)
+		return 0;
+	if (!ctx->page_master_hrw)
+		return nodes[page % (uint32_t)n];
+	best = nodes[0];
+	bw = dlm_hrw_weight(page, best);
+	for (i = 1; i < n; i++) {
+		w = dlm_hrw_weight(page, nodes[i]);
+		if (w > bw || (w == bw && nodes[i] > best)) {
+			bw = w;
+			best = nodes[i];
+		}
+	}
+	return best;
+}
+
+/*
+ * D-BLOCKED-RECOVERY-DEAD-MASTERED-FILES-EIO-ON-NON-PROVER-SURVIVORS-AT-3-NODES
+ * and D-BLOCKED-RECOVERY-REALIGN-ROUTES-LIVE-PAGES-TO-THE-DEAD-MEMBER: the
+ * routing pin.
+ *
+ * A dead member stays in the view while its recovery is blocked, and the view
+ * maps pages by dlm_pick_master.  With members[page % n] (dl_page_master_hrw=0)
+ * any later view change re-maps most pages.  Pages the dead node owns then move onto live
+ * masters, which may not take them over while the block stands, so every
+ * request on them fails (P-RBLK-DENY-DEAD-AUTHORITY: after the prover's clean
+ * departure on 3 nodes a survivor got EIO on the 16 files of page 439, lapq_snc2
+ * lap 3).  And pages live members own move onto the dead node: their writes are
+ * refused although their owner is alive, and their reads are answered by
+ * read-only grants checked against a writer set read once at the block, which
+ * does not hold the exclusive grants their live owner made since, so a reader
+ * could read under an unrecorded grant beside a live writer.
+ *
+ * rblk_route_pin=1 (default): for every member whose recovery is blocked or
+ * refused, every node reads the ledger once and keeps the pages whose header
+ * names that member: its authority, or the target of a PREPARED image
+ * (mxfs_dlm_rblk_pin_scan).  Nothing moves such a page while the block stands:
+ * its takeover is refused, a dead node hands nothing off, the take-back of a
+ * page prepared to it is refused, and a write it submitted before its death can
+ * only leave the page naming it.  So every node reads the same set.  Routing
+ * sends those pages to the dead member, and every other page by the view,
+ * re-picked over the members that are not pinned whenever the view lands it on
+ * a pinned one (dlm_pick_master_pin); while the view is the one the death left,
+ * that is today's mapping.  A read-only grant is made only for a page pinned to
+ * the dead master it stands for (dlm_rblk_shadow_verdict), so none is made
+ * before this node has read the ledger.  The pin goes when the verdict does,
+ * and the recovery then routes as it always did.  0: the view alone routes and
+ * read-only grants need no pin, as before (the control).
+ */
+int mxfs_rblk_route_pin = 1;
+module_param_named(rblk_route_pin, mxfs_rblk_route_pin, int, 0644);
+MODULE_PARM_DESC(rblk_route_pin,
+		 "1 (default): while a member's recovery is blocked, the pages its ledger header names stay routed to it and no other page is routed to it, and a read-only grant is made only for a page pinned to its dead master; 0: the view alone routes, as before (the control)");
+
+/* members pinned at once: every member but this node, so no blocked member is
+ * ever left routed by the view alone for want of room */
+#define DLM_RBLK_PIN_MAX        MXFS_MAX_NODES
+
+struct dlm_rblk_pin {
+	struct dlm_rblk_pin     *retired;       /* on ctx->rblk_pin_retired */
+	uint32_t                npages;
+	int                     n;
+	mxfs_node_id_t          node[DLM_RBLK_PIN_MAX];
+	uint32_t                pages[DLM_RBLK_PIN_MAX];
+	uint8_t                 *bits[DLM_RBLK_PIN_MAX];  /* into data[] */
+	uint8_t                 data[];
+};
+
+/* the pinned member `page` belongs to, or 0 */
+static mxfs_node_id_t dlm_rblk_pin_owner(const struct dlm_rblk_pin *pin,
+					 uint32_t page)
+{
+	int i;
+
+	if (!pin || page >= pin->npages)
+		return 0;
+	for (i = 0; i < pin->n; i++)
+		if (pin->bits[i][page >> 3] & (1u << (page & 7)))
+			return pin->node[i];
+	return 0;
+}
+
+static bool dlm_rblk_pin_has(const struct dlm_rblk_pin *pin,
+			     mxfs_node_id_t node)
+{
+	int i;
+
+	for (i = 0; pin && i < pin->n; i++)
+		if (pin->node[i] == node)
+			return true;
+	return false;
+}
+
+/* dlm_pick_master under the routing pin `pin` (NULL: none; see rblk_route_pin):
+ * a pinned page goes to its member while that member is in nodes[]; any other
+ * page goes where the plain mapping puts it, re-picked over the members that
+ * are not pinned when that is a pinned one */
+static mxfs_node_id_t dlm_pick_master_pin(const struct mxfs_dlm_ctx *ctx,
+					  const struct dlm_rblk_pin *pin,
+					  uint32_t page,
+					  const mxfs_node_id_t *nodes, int n)
+{
+	mxfs_node_id_t m = dlm_pick_master(ctx, page, nodes, n), p;
+	mxfs_node_id_t live[MXFS_MAX_NODES];
+	int i, k = 0;
+
+	if (!pin || n <= 0)
+		return m;
+	p = dlm_rblk_pin_owner(pin, page);
+	for (i = 0; p && i < n; i++)
+		if (nodes[i] == p)
+			return p;
+	if (!dlm_rblk_pin_has(pin, m))
+		return m;
+	for (i = 0; i < n && k < MXFS_MAX_NODES; i++)
+		if (!dlm_rblk_pin_has(pin, nodes[i]))
+			live[k++] = nodes[i];
+	return k ? dlm_pick_master(ctx, page, live, k) : m;
+}
+
+/*
+ * rblk_route_pin, the instrument: what the pin changed at one view change,
+ * against the view alone.  held: pages pinned to a blocked member that the view
+ * alone would move to a live one, where every request on them would be refused
+ * (their takeover is refused while the block stands); held_me: of those, the
+ * ones the view alone gives to this node, the first few listed.  repicked:
+ * pages the view alone would route to a pinned member, re-picked over the live
+ * members; kept_mine: of those, pages this node holds that stay here, the first
+ * few listed.  One line per view change while a pin stands.
+ */
+#define DLM_PIN_VIEW_SAMPLE     4
+
+struct dlm_pin_view {
+	uint32_t        held, repicked, nhm, nkm;
+	uint32_t        held_me[DLM_PIN_VIEW_SAMPLE];
+	uint32_t        kept_mine[DLM_PIN_VIEW_SAMPLE];
+};
+
+static void dlm_pin_view_list(char *buf, size_t len, const uint32_t *pages,
+			      uint32_t n)
+{
+	size_t o = 0;
+	uint32_t i;
+
+	buf[0] = '\0';
+	for (i = 0; i < n && i < DLM_PIN_VIEW_SAMPLE && o < len; i++) {
+		int w = snprintf(buf + o, len - o, "%s%u", i ? "," : "", pages[i]);
+
+		if (w < 0)
+			break;
+		o += (size_t)w;
+	}
+}
+
+static void dlm_rblk_pin_view_log(struct mxfs_dlm_ctx *ctx,
+				  const struct dlm_rblk_pin *pin, int count,
+				  const struct dlm_pin_view *pv)
+{
+	char hm[DLM_PIN_VIEW_SAMPLE * 11 + 1], km[DLM_PIN_VIEW_SAMPLE * 11 + 1];
+
+	dlm_pin_view_list(hm, sizeof(hm), pv->held_me, pv->nhm);
+	dlm_pin_view_list(km, sizeof(km), pv->kept_mine, pv->nkm);
+	mxfs_pal_log(MXFS_LOG_WARN,
+		     "mxfs: P-RBLK-PIN-VIEW local=%u count=%d pinned=%d held=%u "
+		     "held_me=%u pages=[%s] repicked=%u kept_mine=%u pages=[%s] -- "
+		     "at this view change the routing pin kept the blocked member's "
+		     "pages on it and re-picked the pages the view alone would have "
+		     "routed to it",
+		     ctx->local_node, count, pin->n, pv->held, pv->nhm, hm,
+		     pv->repicked, pv->nkm, km);
+}
+
 /* 3a: page-aligned mastership.  page = the resource's home page (
- * seeded hash % npages), master = active_nodes[page % N].  Caller holds
- * active_nodes.lock (or reads racily for a diagnostic). */
+ * seeded hash % npages), master = dlm_pick_master over the view, under the
+ * routing pin.  Caller holds active_nodes.lock (or reads racily for a
+ * diagnostic). */
 static inline mxfs_node_id_t dlm_page_master_locked(struct mxfs_dlm_ctx *ctx,
 						    uint32_t page)
 {
 	if (ctx->active_nodes.count <= 0)
 		return ctx->local_node;
-	return ctx->active_nodes.nodes[page % (uint32_t)ctx->active_nodes.count];
+	return dlm_pick_master_pin(ctx, ctx->rblk_pin, page,
+				   ctx->active_nodes.nodes,
+				   ctx->active_nodes.count);
 }
 
 static bool dlm_owns_page_cb(void *data, uint32_t page)
@@ -2570,6 +4118,111 @@ static bool dlm_owns_page_cb(void *data, uint32_t page)
 	m = dlm_page_master_locked(ctx, page);
 	mxfs_pal_mutex_unlock(ctx->active_nodes.lock);
 	return m == ctx->local_node;
+}
+
+/*
+ * D-TEARDOWN-REQUEST-BACKLOG-DRAINS-AT-8MS-AN-ITEM-AFTER-THE-TRANSPORT-STOPS.
+ * A release acknowledgement or a grant whose send fails is sent again after
+ * 10 ms.  Once this node's teardown has begun, a send that answers -ENOTCONN
+ * meets a transport this node stopped itself (mxfs_peer_stop) or a peer whose
+ * connection is gone, and nothing reconnects it in 10 ms: no connection is
+ * accepted or made once the transport stops.  A request worker draining a
+ * departing peer's backlog paid those 10 ms on every item it acknowledged.
+ * 1 (default) = in the teardown, a send that answered -ENOTCONN is not sent
+ * again; 0 = slept on and sent again, as before (the control).
+ */
+static int mxfs_dl_teardown_send_no_resend = 1;
+module_param_named(dl_teardown_send_no_resend, mxfs_dl_teardown_send_no_resend, int, 0644);
+MODULE_PARM_DESC(dl_teardown_send_no_resend,
+		 "once this node's teardown has begun, a release acknowledgement or grant whose send answered -ENOTCONN is not slept on and sent again (1, default); 0 = sent again after 10 ms, as before (control)");
+
+/* the instrument's adders: several request workers add at once */
+static void td_add(mxfs_atomic32_t *a, uint64_t v)
+{
+	int32_t old;
+
+	if (v > 0x3fffffff)
+		v = 0x3fffffff;
+	do {
+		old = mxfs_atomic32_get(a);
+	} while (mxfs_atomic32_cmpxchg(a, old, old + (int32_t)v) != old);
+}
+
+static void td_max(mxfs_atomic32_t *a, uint64_t v)
+{
+	int32_t old;
+
+	if (v > 0x3fffffff)
+		v = 0x3fffffff;
+	do {
+		old = mxfs_atomic32_get(a);
+		if ((int32_t)v <= old)
+			return;
+	} while (mxfs_atomic32_cmpxchg(a, old, (int32_t)v) != old);
+}
+
+/* a failed first send of an acknowledgement or a grant: send it again unless
+ * the teardown switch says it cannot arrive; returns the resend's result, or
+ * the first one when there was none */
+static int dlm_send_failed_resend(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t target,
+				  const void *msg, size_t len, int ret)
+{
+	bool td = READ_ONCE(ctx->shutting_down);
+	uint64_t t0;
+
+	if (td)
+		mxfs_atomic32_inc(&ctx->td_ack_fail_n);
+	if (td && ret == -ENOTCONN && READ_ONCE(mxfs_dl_teardown_send_no_resend))
+		return ret;
+	t0 = mxfs_pal_time_ms();
+	mxfs_pal_sleep_ms(10);
+	ret = ctx->send_cb(ctx, target, msg, len);
+	if (td) {
+		td_add(&ctx->td_ack_resend_ms, mxfs_pal_time_ms() - t0);
+		if (ret < 0)
+			mxfs_atomic32_inc(&ctx->td_ack_fail2_n);
+	}
+	return ret;
+}
+
+void mxfs_dlm_log_teardown_costs(struct mxfs_dlm_ctx *ctx)
+{
+	int32_t n;
+
+	if (!ctx)
+		return;
+	n = mxfs_atomic32_get(&ctx->td_rrel_n);
+	if (!n && !mxfs_atomic32_get(&ctx->td_ack_fail_n))
+		return;
+	mxfs_pal_log(MXFS_LOG_INFO,
+		     "mxfs: P-RREL-TEARDOWN-COST node=%u releases=%d total_ms=%d max_ms=%d "
+		     "prep_ms=%d lock_ms=%d promote_ms=%d commits=%d commit_ms=%d "
+		     "commit_max_ms=%d send_fail=%d resend_ms=%d resend_fail=%d no_resend=%d "
+		     "prepares=%d ensure_ms=%d ensure_slow=%d import_ms=%d import_slow=%d "
+		     "prep_part_max_ms=%d gen_first=%llu gen_now=%llu -- "
+		     "what peers' releases cost this node's request workers once its teardown "
+		     "had begun; promote_ms holds the commits and the acknowledgements' sends; "
+		     "the prepares (any caller) split into the page's authority check and its import",
+		     ctx->local_node, n, mxfs_atomic32_get(&ctx->td_rrel_ms),
+		     mxfs_atomic32_get(&ctx->td_rrel_max_ms),
+		     mxfs_atomic32_get(&ctx->td_rrel_prep_ms),
+		     mxfs_atomic32_get(&ctx->td_rrel_lock_ms),
+		     mxfs_atomic32_get(&ctx->td_rrel_promote_ms),
+		     mxfs_atomic32_get(&ctx->td_commit_n),
+		     mxfs_atomic32_get(&ctx->td_commit_ms),
+		     mxfs_atomic32_get(&ctx->td_commit_max_ms),
+		     mxfs_atomic32_get(&ctx->td_ack_fail_n),
+		     mxfs_atomic32_get(&ctx->td_ack_resend_ms),
+		     mxfs_atomic32_get(&ctx->td_ack_fail2_n),
+		     READ_ONCE(mxfs_dl_teardown_send_no_resend),
+		     mxfs_atomic32_get(&ctx->td_prep_n),
+		     mxfs_atomic32_get(&ctx->td_prep_ensure_ms),
+		     mxfs_atomic32_get(&ctx->td_prep_ensure_slow_n),
+		     mxfs_atomic32_get(&ctx->td_prep_import_ms),
+		     mxfs_atomic32_get(&ctx->td_prep_import_slow_n),
+		     mxfs_atomic32_get(&ctx->td_prep_max_ms),
+		     (unsigned long long)ctx->td_gen_first,
+		     (unsigned long long)ctx->ledger_gen);
 }
 
 static void send_release_ack(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t target,
@@ -2598,10 +4251,8 @@ static void send_release_ack(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t target,
 	ack.grant_seq64 = grant_seq;
 	ack.status = status;
 	ret = ctx->send_cb(ctx, target, &ack, sizeof(ack));
-	if (ret < 0) {
-		mxfs_pal_sleep_ms(10);
-		ctx->send_cb(ctx, target, &ack, sizeof(ack));
-	}
+	if (ret < 0)
+		(void)dlm_send_failed_resend(ctx, target, &ack, sizeof(ack), ret);
 }
 
 /* ── 3f: ledger-backed blocker import ── */
@@ -2697,6 +4348,7 @@ static bool dlm_owner_mark_purged(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t node,
 	if (!dlm_owner_purged(ctx, node, -1) && ctx->purged_owner_count < MXFS_MAX_NODES) {
 		ctx->purged_owners[ctx->purged_owner_count].node = node;
 		ctx->purged_owners[ctx->purged_owner_count].slot = slot;
+		ctx->purged_owners[ctx->purged_owner_count].walked = false;
 		ctx->purged_owner_count++;
 		added = true;
 	} else if (slot >= 0) {
@@ -2870,11 +4522,61 @@ static void dlm_owner_unseal(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t node)
 #define DLM_SEAL_SETTLE_MS      3000u
 #define DLM_SEAL_POLL_MS        10u
 
+/*
+ * D-READ-ONLY-SHADOW-GRANTS-UNKNOWN-TO-THE-NEW-MASTER-AFTER-A-LIFT-AT-3-NODES.
+ * The read-only grants this node makes for itself on a blocked dead master's
+ * inodes (dlm_rblk_shadow_make) are never in the ledger and never sent, so the
+ * live master a view change gives those inodes once the dead node's recovery
+ * moves on cannot know them, and their give-back is asynchronous
+ * (dlm_rblk_shadow_revoke asks the file layer and returns).  Every path from a
+ * lifted block to a takeover of the dead node's pages passes the owner-seal
+ * barrier (mxfs_dlm_seal_barrier before the manifest collect: a takeover needs
+ * IMAGES_REPLAYED or QUARANTINED, both after it), and every live member answers
+ * that barrier from mxfs_dlm_seal_owner.
+ *
+ * rblk_seal_giveback=1 (default): sealing an owner gives back this node's
+ * read-only grants made for it, and the seal answers 0 only once none is left
+ * in the table (inside the seal's settle budget; otherwise -EBUSY and the
+ * prover retries the snapshot); and no read-only grant is made for a sealed
+ * owner (dlm_rblk_shadow_verdict, under the table lock the seal's insert
+ * takes).  So no member still holds one when the collect, the replay and the
+ * takeover after it run.  0: the seal leaves them, as before (the control).
+ */
+int mxfs_rblk_seal_giveback = 1;
+module_param_named(rblk_seal_giveback, mxfs_rblk_seal_giveback, int, 0644);
+MODULE_PARM_DESC(rblk_seal_giveback,
+		 "1 (default): sealing a dead owner gives back this node's read-only grants made for it before the seal answers, and none is made for a sealed owner; 0: the seal leaves them, as before (the control)");
+
+static void dlm_rblk_shadow_revoke(struct mxfs_dlm_ctx *ctx,
+				   mxfs_node_id_t node, bool moved,
+				   const char *why);
+
+/* this node's read-only grants made for dead master `node`, given back or
+ * not, still in the table */
+static uint32_t dlm_rblk_shadow_count(struct mxfs_dlm_ctx *ctx,
+				      mxfs_node_id_t node)
+{
+	struct mxfs_lock *lk;
+	uint32_t i, n = 0;
+
+	mxfs_pal_rwlock_rdlock(ctx->table_rwlock);
+	if (ctx->rblk_shadow_n) {
+		for (i = 0; i < ctx->bucket_count; i++)
+			for (lk = ctx->buckets[i]; lk; lk = lk->next)
+				if (lk->rblk_shadow &&
+				    lk->owner == ctx->local_node &&
+				    lk->rblk_master == node)
+					n++;
+	}
+	mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+	return n;
+}
+
 int mxfs_dlm_seal_owner(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t node,
 			uint64_t inc)
 {
 	uint64_t t0;
-	uint32_t i;
+	uint32_t i, shadows = 0;
 	int pending;
 
 	if (!ctx || !node)
@@ -2893,6 +4595,17 @@ int mxfs_dlm_seal_owner(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t node,
 		ctx->sealed_owner_count++;
 	}
 	mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+
+	/*
+	 * rblk_seal_giveback: no read-only grant for `node` is made from here on
+	 * (the verdict reads the seal under the lock just released), so ask the
+	 * file layer to give back every one already made, and wait for them below.
+	 */
+	if (READ_ONCE(mxfs_rblk_seal_giveback)) {
+		shadows = dlm_rblk_shadow_count(ctx, node);
+		if (shadows)
+			dlm_rblk_shadow_revoke(ctx, node, false, "owner-seal");
+	}
 
 	/*
 	 * Drain: a release of this owner that was accepted BEFORE the seal may
@@ -2927,6 +4640,35 @@ int mxfs_dlm_seal_owner(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t node,
 		}
 		mxfs_pal_sleep_ms(DLM_SEAL_POLL_MS);
 	}
+	/*
+	 * rblk_seal_giveback: the read-only grants revoked above are unlinked by
+	 * the file layer's release; the seal answers 0 only once none is left, so
+	 * none survives into the collect and the takeover the barrier guards.
+	 */
+	if (shadows) {
+		uint32_t left;
+
+		while ((left = dlm_rblk_shadow_count(ctx, node)) != 0) {
+			if (mxfs_pal_time_ms() - t0 > DLM_SEAL_SETTLE_MS) {
+				mxfs_pal_log(MXFS_LOG_ERR,
+					     "mxfs: P-RBLK-SEAL-GIVEBACK-BUSY node=%u inc=%llu "
+					     "had=%u left=%u ms=%llu -- read-only grants made "
+					     "here for the sealed owner are not all given back; "
+					     "the seal does not answer yet and the snapshot is "
+					     "retried",
+					     node, (unsigned long long)inc, shadows, left,
+					     (unsigned long long)(mxfs_pal_time_ms() - t0));
+				return -EBUSY;
+			}
+			mxfs_pal_sleep_ms(DLM_SEAL_POLL_MS);
+		}
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-RBLK-SEAL-GIVEBACK node=%u inc=%llu had=%u ms=%llu -- "
+			     "every read-only grant made here for the sealed owner is given "
+			     "back and unlinked before the seal answers",
+			     node, (unsigned long long)inc, shadows,
+			     (unsigned long long)(mxfs_pal_time_ms() - t0));
+	}
 	mxfs_pal_log(MXFS_LOG_DEBUG,
 		     "mxfs: P-TAUTH-SEAL node=%u inc=%llu settle_ms=%llu -- owner sealed; "
 		     "its releases are refused until the recovery purge",
@@ -2935,9 +4677,71 @@ int mxfs_dlm_seal_owner(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t node,
 	return 0;
 }
 
+void mxfs_dlm_dbg_unseal_owner(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t node)
+{
+	if (!ctx || !node)
+		return;
+	mxfs_pal_rwlock_wrlock(ctx->table_rwlock);
+	dlm_owner_unseal(ctx, node);
+	mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+}
+
 /* A member answers within its own drain bound plus one request-worker queue
  * wait and the round trip (measured worker waits are milliseconds; 1 s). */
 #define DLM_SEAL_BARRIER_MS     (DLM_SEAL_SETTLE_MS + 1000u)
+
+/*
+ * A member that is itself a sealed victim (fenced, its records collected) or
+ * already purged can commit nothing, so it can retire none of the victim's
+ * records after the collect, which is all the barrier guards against; and it
+ * answers no OWNER_SEAL.  It still sat in the active view, keeping mastership
+ * until its slice was replayed, so the barrier waited out its bound for it on
+ * every retry: at 4/net/mesh/mpath, with W withdrawn and fenced, V's fence
+ * failed the barrier on W four times, about 21 s, and a survivor's directory
+ * read waited 31.3 s for V's recovery (fenced_ledger_rig_lap gty4c,
+ * D-SEAL-BARRIER-WAITS-ON-A-FENCED-MEMBER-SO-A-SECOND-DEATH-STALLS-SURVIVORS-31S).
+ * 1: such a member is not waited for.  0: every active member is, as before:
+ * the same-build control.
+ */
+int mxfs_dl_seal_skip_dead = 1;
+module_param_named(dl_seal_skip_dead, mxfs_dl_seal_skip_dead, int, 0644);
+MODULE_PARM_DESC(dl_seal_skip_dead,
+		 "the owner-seal barrier does not wait for a member that is a sealed or purged victim (1, default); 0 = waits for every active member (test control)");
+
+/*
+ * A member whose own recovery is RECOVERY_BLOCKED is a dead node whose key the
+ * prover read absent from the target before declaring the block (its fence
+ * series ran ~120 s), so every write it issues since is refused and it can
+ * retire none of a later victim's records; it stays in the active view and
+ * answers no OWNER_SEAL.  The barrier waited for it forever: at
+ * 8/net/mesh/direct (rby1b) V's recovery was blocked, a second member died,
+ * its barrier failed on V every 4 s to the end of the lap, its recovery never
+ * completed, and every survivor's lookup of a directory it mastered parked.
+ * A write V queued before its key went and still landing after the collect
+ * would read as a post-seal mutation and is quarantined there, as before.
+ * 1: such a member is not waited for.  0: it is, as before: the same-build
+ * control.
+ */
+int mxfs_dl_seal_skip_blocked = 1;
+module_param_named(dl_seal_skip_blocked, mxfs_dl_seal_skip_blocked, int, 0644);
+MODULE_PARM_DESC(dl_seal_skip_blocked,
+		 "the owner-seal barrier does not wait for a member whose recovery is RECOVERY_BLOCKED (1, default); 0 = waits for it (test control)");
+
+/*
+ * A member whose own recovery already carries a durable certificate of its
+ * incarnation's exclusion (member_fenced_cb) is refused every write at the
+ * target, so, like a sealed or RECOVERY_BLOCKED member, it can retire none of
+ * a later victim's records and answers no OWNER_SEAL.  Two deaths in a row
+ * deadlocked on waiting for one: A died proving B, a survivor certified A, and
+ * A's barrier failed on B six times (backoff 0.5-6.9 s) until B was sealed by
+ * a takeover, 5.3 s after which it passed (lapq_pds2b4 lap 2, 4/net/mesh/
+ * direct); with no takeover it never passed (lapq_pfzd5).  1: such a member is
+ * not waited for.  0 (default): it is, as before.
+ */
+int mxfs_dl_seal_skip_certified;
+module_param_named(dl_seal_skip_certified, mxfs_dl_seal_skip_certified, int, 0644);
+MODULE_PARM_DESC(dl_seal_skip_certified,
+		 "1: the owner-seal barrier does not wait for a member whose exclusion is certified on the platter; 0 (default): waits for it, as before");
 
 static int dlm_send_owner_seal(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t target,
 			       uint16_t type, mxfs_node_id_t victim, uint64_t inc,
@@ -2985,6 +4789,50 @@ int mxfs_dlm_seal_barrier(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t node,
 		members[n++] = m;
 	}
 	mxfs_pal_mutex_unlock(ctx->active_nodes.lock);
+	/* outside active_nodes.lock: dlm_master_sealed takes the table lock */
+	if (READ_ONCE(mxfs_dl_seal_skip_dead)) {
+		int kept = 0;
+
+		for (i = 0; i < n; i++) {
+			if (dlm_master_sealed(ctx, members[i]) ||
+			    mxfs_dlm_owner_purged(ctx, members[i])) {
+				mxfs_pal_log(MXFS_LOG_DEBUG,
+					     "mxfs: P-TAUTH-SEAL-BARRIER-SKIP node=%u inc=%llu member=%u -- a sealed or purged victim commits nothing; not waited for",
+					     node, (unsigned long long)inc, members[i]);
+				continue;
+			}
+			members[kept++] = members[i];
+		}
+		n = kept;
+	}
+	if (READ_ONCE(mxfs_dl_seal_skip_blocked) && ctx->recovery_blocked_cb) {
+		int kept = 0;
+
+		for (i = 0; i < n; i++) {
+			if (ctx->recovery_blocked_cb(ctx->cb_data, members[i])) {
+				mxfs_pal_log(MXFS_LOG_WARN,
+					     "mxfs: P-TAUTH-SEAL-BARRIER-SKIP-BLOCKED node=%u inc=%llu member=%u -- the member's own recovery is RECOVERY_BLOCKED (its key read absent, its writes refused); not waited for",
+					     node, (unsigned long long)inc, members[i]);
+				continue;
+			}
+			members[kept++] = members[i];
+		}
+		n = kept;
+	}
+	if (READ_ONCE(mxfs_dl_seal_skip_certified) && ctx->member_fenced_cb) {
+		int kept = 0;
+
+		for (i = 0; i < n; i++) {
+			if (ctx->member_fenced_cb(ctx->cb_data, members[i])) {
+				mxfs_pal_log(MXFS_LOG_WARN,
+					     "mxfs: P-TAUTH-SEAL-BARRIER-SKIP-CERTIFIED node=%u inc=%llu member=%u -- the member is a dead node whose exclusion is certified on the platter (its writes refused at the target); not waited for",
+					     node, (unsigned long long)inc, members[i]);
+				continue;
+			}
+			members[kept++] = members[i];
+		}
+		n = kept;
+	}
 	if (n == 0)
 		return 0;       /* this node is the only authority: the local seal is the cut */
 
@@ -3082,6 +4930,47 @@ void mxfs_dlm_process_owner_seal(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t sender
 			    msg->victim_inc, msg->seal_id, rc);
 }
 
+/* RECOV_HINT to every live member but this node and the victim (see
+ * MXFS_MSG_RECOV_HINT): best effort and never blocking on an answer; a member
+ * that misses it reads the slot on its next monitor pass, as before.  Returns
+ * how many members it was sent to. */
+int mxfs_dlm_send_recov_hint(struct mxfs_dlm_ctx *ctx, uint32_t slot,
+			     mxfs_node_id_t victim, uint64_t inc, uint32_t phase)
+{
+	mxfs_node_id_t members[MXFS_MAX_NODES];
+	struct mxfs_dlm_recov_hint msg;
+	int n = 0, i, sent = 0;
+
+	if (!ctx || !ctx->send_cb)
+		return 0;
+	mxfs_pal_mutex_lock(ctx->active_nodes.lock);
+	for (i = 0; i < ctx->active_nodes.count && n < MXFS_MAX_NODES; i++) {
+		mxfs_node_id_t m = ctx->active_nodes.nodes[i];
+
+		if (m == 0 || m == ctx->local_node || m == victim)
+			continue;
+		members[n++] = m;
+	}
+	mxfs_pal_mutex_unlock(ctx->active_nodes.lock);
+	for (i = 0; i < n; i++) {
+		memset(&msg, 0, sizeof(msg));
+		msg.hdr.magic = MXFS_DLM_MAGIC;
+		msg.hdr.version = MXFS_DLM_VERSION;
+		msg.hdr.type = MXFS_MSG_RECOV_HINT;
+		msg.hdr.length = sizeof(msg);
+		msg.hdr.sender = ctx->local_node;
+		msg.hdr.target = members[i];
+		msg.hdr.epoch = ctx->current_epoch;
+		msg.victim = victim;
+		msg.victim_inc = inc;
+		msg.slot = slot;
+		msg.phase = phase;
+		if (ctx->send_cb(ctx, members[i], &msg, sizeof(msg)) == 0)
+			sent++;
+	}
+	return sent;
+}
+
 void mxfs_dlm_process_owner_seal_ack(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t sender,
 				     const struct mxfs_dlm_owner_seal *msg)
 {
@@ -3098,6 +4987,95 @@ void mxfs_dlm_process_owner_seal_ack(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t se
 		}
 	}
 	mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+}
+
+/* Caller holds table_rwlock (write), as for the four below.  A membership change
+ * takes lk, a peer's entry, off the table: keep it for the next read of its page
+ * (mxfs_dl_import_keeps_gen)?  view: the new view, n members. */
+static bool dlm_kept_add(struct mxfs_dlm_ctx *ctx, struct mxfs_lock *lk, uint32_t bucket,
+			 const mxfs_node_id_t *view, int n)
+{
+	uint32_t p;
+	int i;
+
+	if (!READ_ONCE(mxfs_dl_import_keeps_gen) || !ctx->kept || !ctx->page_left_n ||
+	    !ctx->page_state || !lk->grant_gen || !lk->owner_inc ||
+	    lk->owner == ctx->local_node ||
+	    (lk->state != MXFS_LSTATE_GRANTED && lk->state != MXFS_LSTATE_CONVERTING))
+		return false;
+	p = dlm_res_page(ctx, &lk->resource);
+	if (p >= ctx->page_count || ctx->page_state[p] != DLM_PS_MINE)
+		return false;
+	for (i = 0; i < n && view[i] != lk->owner; i++)
+		;
+	if (i == n)
+		return false;
+	lk->kept_left = ctx->page_left_n[p];
+	lk->next = ctx->kept[bucket];
+	ctx->kept[bucket] = lk;
+	return true;
+}
+
+/* Forget the kept grants of pages that have been read under `read_gen`, the
+ * generation that ends now, or have left this node since; all of them: 0. */
+static void dlm_kept_prune(struct mxfs_dlm_ctx *ctx, uint64_t read_gen)
+{
+	uint32_t i;
+
+	for (i = 0; ctx->kept && i < ctx->bucket_count; i++) {
+		struct mxfs_lock **pp = &ctx->kept[i], *lk;
+
+		while ((lk = *pp) != NULL) {
+			uint32_t p = dlm_res_page(ctx, &lk->resource);
+
+			if (read_gen && p < ctx->page_count && ctx->page_import_gen &&
+			    ctx->page_import_gen[p] != read_gen &&
+			    ctx->page_left_n[p] == lk->kept_left) {
+				pp = &lk->next;
+				continue;
+			}
+			*pp = lk->next;
+			mxfs_pal_free(lk);
+		}
+	}
+}
+
+/* lk has just been made from a record of its page: give it back what the grant
+ * was known by before the change, if it is the same one. */
+static void dlm_kept_restore(struct mxfs_dlm_ctx *ctx, struct mxfs_lock *lk, uint32_t bucket)
+{
+	uint32_t p = dlm_res_page(ctx, &lk->resource);
+	struct mxfs_lock **pp, *k;
+
+	if (!ctx->kept || !ctx->page_left_n || p >= ctx->page_count)
+		return;
+	for (pp = &ctx->kept[bucket]; (k = *pp) != NULL; pp = &k->next)
+		if (k->owner == lk->owner && resource_equal(&k->resource, &lk->resource))
+			break;
+	if (!k)
+		return;
+	*pp = k->next;
+	if (READ_ONCE(mxfs_dl_import_keeps_gen) && k->kept_left == ctx->page_left_n[p] &&
+	    k->owner_inc == lk->owner_inc && k->mode == lk->mode &&
+	    (dlm_mode_exclusive(lk->mode) ?
+	     (k->auth_epoch == lk->auth_epoch && k->grant_seq == lk->grant_seq) :
+	     (!k->lineage || k->lineage == lk->lineage))) {
+		lk->grant_gen = k->grant_gen;
+		lk->acq_seq = k->acq_seq;
+		lk->name_unsure = k->name_unsure;
+		lk->req_id = k->req_id;
+		lk->granted_at = k->granted_at;
+		atomic_inc_return(&mxfs_dl_import_gen_kept_n);
+	}
+	mxfs_pal_free(k);
+}
+
+/* Page p stops being this node's. */
+static void dlm_page_left(struct mxfs_dlm_ctx *ctx, uint32_t p)
+{
+	if (ctx->page_left_n)
+		ctx->page_left_n[p]++;
+	ctx->peer_sweep_owed = true;
 }
 
 /* Caller holds table_rwlock (write).  Install one imported holder unless a
@@ -3153,6 +5131,7 @@ static void dlm_import_holder(struct mxfs_dlm_ctx *ctx,
 	lk->open_holders = e->open_holders;
 	lk->open_snap = exclusive && dlm_ledger_active(ctx);
 	lk->dir_epoch = (uint32_t)e->dir_epoch;
+	dlm_kept_restore(ctx, lk, bucket);
 	lk->next = ctx->buckets[bucket];
 	ctx->buckets[bucket] = lk;
 	ctx->lock_count++;
@@ -3781,6 +5760,9 @@ static int dlm_settle_attribute(struct mxfs_dlm_ctx *ctx,
 			     (unsigned long long)t->inc);
 		lk->owner = t->node;
 		lk->owner_inc = t->inc;
+		lk->grant_gen = 0;	/* another holder: its names are its own */
+		lk->acq_seq = 0;
+		lk->req_id = 0;
 		ctx->ledger_tenant_attributed++;
 		ctx->ledger_imports_resolved++;
 		n++;
@@ -3805,7 +5787,7 @@ static int dlm_settle_attribute(struct mxfs_dlm_ctx *ctx,
 		int i;
 
 		mxfs_pal_spinlock_lock(ctx->acq_lock);
-		for (i = 0; i < MXFS_DLM_ACQ_SLOTS; i++)
+		for (i = 0; i < ctx->acq_high; i++)
 			if (ctx->acq[i].in_use &&
 			    resource_equal(&ctx->acq[i].resource, &rec->res))
 				ctx->acq[i].bast_ms = 0;
@@ -3899,11 +5881,113 @@ static int dlm_retire_purged_on_page(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t no
  * are left alone: they resolve to live nodes that answer the BAST for a
  * grant they do not hold, or to no node at all (an UNKNOWN blocker until
  * recovery names it, the ruling). */
+/*
+ * INSTRUMENT, log only (H-PURGE-SHARD, see dlm_prep_split): a page import that
+ * found purged owners' records retires them on the page, imports again, then
+ * runs one owner purge per record found -- each a walk of every page this node
+ * masters -- in the importing thread, which for a peer's request is a receive
+ * shard's worker.  One line per import whose retire, re-import or purges took a
+ * second or more (the first 400 a module load); distinct=-1 when not counted.
+ */
+static void dlm_import_purge_note(struct mxfs_dlm_ctx *ctx, uint32_t page_id,
+				  const char *path, int npurge, int distinct,
+				  int walks, int skipped, uint64_t retire_ms,
+				  uint64_t reimport_ms, uint64_t purge_ms)
+{
+	static atomic_t p_note = ATOMIC_INIT(0);
+
+	if (retire_ms + reimport_ms + purge_ms < 1000 ||
+	    atomic_inc_return(&p_note) > 400)
+		return;
+	mxfs_pal_log(MXFS_LOG_WARN,
+		     "mxfs: P-TAUTH-IMPORT-PURGE-SLOW page=%u path=%s records=%d distinct=%d walks=%d skipped=%d retire_ms=%llu reimport_ms=%llu purge_ms=%llu comm=%s local=%u -- a page import's retirement of purged owners and its owner purges, timed in the importing thread",
+		     page_id, path, npurge, distinct, walks, skipped,
+		     (unsigned long long)retire_ms, (unsigned long long)reimport_ms,
+		     (unsigned long long)purge_ms, dlm_cur_comm(), ctx->local_node);
+}
+
+/* one purged owner's record found by a page import */
+struct dlm_import_purge {
+	mxfs_node_id_t node;
+	int slot;
+};
+
+/*
+ * The owner purges a page import makes after it has retired the purged owners'
+ * records on the page itself (see mxfs_dl_import_purge_skip_purged).  Returns
+ * the walks made; *skipped gets the walks not made.
+ */
+static int dlm_import_purge_owners(struct mxfs_dlm_ctx *ctx,
+				   const struct dlm_import_purge *purge, int npurge,
+				   bool page_retired, int *skipped)
+{
+	int i, j, walks = 0, skip = 0;
+	bool walked;
+
+	for (i = 0; i < npurge; i++) {
+		/* only when the page itself was retired first: the lazy branch's
+		 * walks are what retire the records on the page it imported */
+		if (page_retired && READ_ONCE(mxfs_dl_import_purge_skip_purged)) {
+			for (j = 0; j < i; j++)
+				if (purge[j].node == purge[i].node && purge[j].slot == purge[i].slot)
+					break;
+			if (j < i) {
+				skip++;         /* the same owner, already handled */
+				continue;
+			}
+			/* an owner whose own purge walk has begun on this mount:
+			 * done, under way, or queued for re-drive */
+			walked = false;
+			mxfs_pal_rwlock_rdlock(ctx->table_rwlock);
+			for (j = 0; j < ctx->purged_owner_count; j++)
+				if (ctx->purged_owners[j].node == purge[i].node &&
+				    ctx->purged_owners[j].walked)
+					walked = true;
+			mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+			if (walked) {
+				skip++;
+				continue;
+			}
+		}
+		mxfs_dlm_ledger_purge_owner(ctx, purge[i].node, purge[i].slot);
+		walks++;
+	}
+	if (skip)
+		(void)atomic_add_return(skip, &mxfs_dl_import_purge_skipped_n);
+	*skipped = skip;
+	return walks;
+}
+
+/* Give a leftover record of this node back (mxfs_dl_residue_spares_adopted):
+ * 0 released, 1 a request of this node has adopted it as its grant and it stays,
+ * negative the release failed. */
+static int dlm_residue_release(struct mxfs_dlm_ctx *ctx,
+			       const struct mxfs_resource_id *res)
+{
+	unsigned int ms = READ_ONCE(mxfs_dl_inject_residue_delay_ms);
+	int rc;
+
+	if (ms)
+		mxfs_pal_sleep_ms(ms);
+	if (!(READ_ONCE(mxfs_dl_residue_spares_adopted) & 1))
+		return mxfs_dlm_unlock(ctx, res);
+	rc = mxfs_dlm_unlock_unanchored(ctx, res);
+	if (rc != -ESTALE)
+		return rc;
+	if (atomic_inc_return(&mxfs_dl_residue_adopted_n) <= 100)
+		mxfs_pal_log(MXFS_LOG_INFO,
+			     "mxfs: P-TAUTH-RESIDUE-ADOPTED type=%u ino=%llu ag=%u -- a leftover "
+			     "record of this node was adopted by a request before its release; "
+			     "it is a live grant and stays",
+			     res->type, (unsigned long long)res->ino, res->ag_number);
+	return 1;
+}
+
 static int dlm_ledger_import_page_pass(struct mxfs_dlm_ctx *ctx, uint32_t page_id,
 				       uint64_t gen, bool retire_first)
 {
 	struct dlm_import_acc *acc;
-	struct { mxfs_node_id_t node; int slot; } purge[MXFS_TAUTH_ENTRIES_PER_PAGE];
+	struct dlm_import_purge purge[MXFS_TAUTH_ENTRIES_PER_PAGE];
 	struct dlm_import_residue *residue;
 	struct dlm_slot_tenant *tenants;
 	int npurge = 0, nresidue = 0, i, n, rc, absent_kept = 0;
@@ -3985,6 +6069,17 @@ static int dlm_ledger_import_page_pass(struct mxfs_dlm_ctx *ctx, uint32_t page_i
 		   rnode != 0 && rnode != MXFS_DLM_NODE_UNKNOWN && rnode != ctx->local_node &&
 		   rinc != 0;
 	mxfs_pal_rwlock_wrlock(ctx->table_rwlock);
+	/* another reader installed the page meanwhile, and a release may have been
+	 * applied since: the copy in hand is old */
+	if (ctx->ledger_gen != gen ||
+	    (ctx->page_import_gen && ctx->page_import_gen[page_id] == gen)) {
+		n = ctx->ledger_gen != gen ? -ESTALE : 0;
+		mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+		mxfs_pal_free(acc);
+		mxfs_pal_free(residue);
+		mxfs_pal_free(tenants);
+		return n;
+	}
 	if (absent_kept)
 		ctx->settled_scan_owed = true;  /* judged again from the tick */
 	for (i = 0; i < acc->n; i++) {
@@ -4099,7 +6194,7 @@ static int dlm_ledger_import_page_pass(struct mxfs_dlm_ctx *ctx, uint32_t page_i
 			}
 			/*
 			 * 0.75.81 (D-...-0935, measured s570a on 0.75.80,
-			 * tests/evidence/20260909T151428Z_ghost_s570a): a shared holder
+			 * /mxfs/evidence/20260909T151428Z_ghost_s570a): a shared holder
 			 * bit whose slot has NO occupant and whose owner was recovery-
 			 * purged is retired here, not installed.
 			 *
@@ -4253,8 +6348,16 @@ static int dlm_ledger_import_page_pass(struct mxfs_dlm_ctx *ctx, uint32_t page_i
 		 * The second pass releases our slot's residue.  A failed retirement
 		 * leaves the page unmarked, and the next request imports it again.
 		 */
-		int cleared = 0, prc = 0;
+		int cleared = 0, prc = 0, distinct = 0, j;
+		uint64_t rt0 = mxfs_pal_time_ms(), rt1, rt2;
 
+		for (i = 0; i < npurge; i++) {
+			for (j = 0; j < i; j++)
+				if (purge[j].node == purge[i].node && purge[j].slot == purge[i].slot)
+					break;
+			if (j == i)
+				distinct++;
+		}
 		for (i = 0; i < npurge; i++) {
 			prc = dlm_retire_purged_on_page(ctx, purge[i].node, purge[i].slot,
 							page_id, gen);
@@ -4262,6 +6365,7 @@ static int dlm_ledger_import_page_pass(struct mxfs_dlm_ctx *ctx, uint32_t page_i
 				break;
 			cleared += prc;
 		}
+		rt1 = mxfs_pal_time_ms();
 		mxfs_pal_free(residue);
 		mxfs_pal_log(prc < 0 ? MXFS_LOG_WARN : MXFS_LOG_DEBUG,
 			     "mxfs: P-TAUTH-IMPORT-RETIRE-FIRST page=%u owners=%d cleared=%d rc=%d -- "
@@ -4272,12 +6376,21 @@ static int dlm_ledger_import_page_pass(struct mxfs_dlm_ctx *ctx, uint32_t page_i
 			return prc == -ENOMEM ? prc : -ESTALE;
 		atomic_inc_return(&mxfs_dl_import_retire_first_n);
 		rc = dlm_ledger_import_page_pass(ctx, page_id, gen, false);
+		rt2 = mxfs_pal_time_ms();
 		if (rc)
 			return rc;
 		/* the page is marked now; their records on the other pages this
-		 * node masters are retired as before */
-		for (i = 0; i < npurge; i++)
-			mxfs_dlm_ledger_purge_owner(ctx, purge[i].node, purge[i].slot);
+		 * node masters are retired by the owner's own purge, which this
+		 * walks only for an owner not yet marked purged
+		 * (mxfs_dl_import_purge_skip_purged) */
+		{
+			int walks, skipped;
+
+			walks = dlm_import_purge_owners(ctx, purge, npurge, true, &skipped);
+			dlm_import_purge_note(ctx, page_id, "retire-first", npurge, distinct,
+					      walks, skipped, rt1 - rt0, rt2 - rt1,
+					      mxfs_pal_time_ms() - rt2);
+		}
 		return 0;
 	}
 	if (npurge && mxfs_dl_inject_import_lazy_delay_ms) {
@@ -4289,14 +6402,20 @@ static int dlm_ledger_import_page_pass(struct mxfs_dlm_ctx *ctx, uint32_t page_i
 		mxfs_pal_sleep_ms(mxfs_dl_inject_import_lazy_delay_ms);
 	}
 	/* lazy retirement of already-purged owners found on this page */
-	for (i = 0; i < npurge; i++)
-		mxfs_dlm_ledger_purge_owner(ctx, purge[i].node, purge[i].slot);
+	if (npurge) {
+		uint64_t lp0 = mxfs_pal_time_ms();
+		int walks, skipped;
+
+		walks = dlm_import_purge_owners(ctx, purge, npurge, false, &skipped);
+		dlm_import_purge_note(ctx, page_id, "lazy", npurge, -1, walks, skipped,
+				      0, 0, mxfs_pal_time_ms() - lp0);
+	}
 	/* our slot's residue: the local-master release retires the record in
 	 * one ledger transition and promotes whoever waits behind it */
 	for (i = 0; i < nresidue; i++) {
-		int urc = mxfs_dlm_unlock(ctx, &residue[i].res);
+		int urc = dlm_residue_release(ctx, &residue[i].res);
 
-		if (urc)
+		if (urc < 0)
 			mxfs_pal_log(MXFS_LOG_ERR,
 				     "mxfs: P-TAUTH-IMPORT-RESIDUE-RELEASE-FAIL type=%u ino=%llu "
 				     "ag=%u page=%u rc=%d -- the residue stays a blocker",
@@ -4354,7 +6473,7 @@ static bool dlm_node_in_view(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t node)
  * dead but not yet recovered — its pages wait for the recovery, exactly as
  * before); one in this mount's view is alive; anything else is an
  * incarnation of a previous era whose slot has moved on, and its pages are
- * nobody's until taken over.  Measured before this (tests/evidence/
+ * nobody's until taken over.  Measured before this (/mxfs/evidence/
  * 20260908T230313Z_restart_s556, 20260908T231212Z_restart_s557): the pages
  * left PREPARED across a whole-cluster restart were found by the takeover
  * of the settled predecessor and refused as 'a live target consumes it',
@@ -4425,6 +6544,18 @@ static bool dlm_authority_dead(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t node,
  * from the first one the receiver routes hand-offs over the view WITHOUT
  * the departing members — the departer's own mapping. */
 
+/* dl_depart_route_around: see dlm_page_route_master_locked below (not static:
+ * tests/tauth sets it per lap).  1 is the default: with it and
+ * dl_depart_bootstrap_skip and dl_shutdown_wake_workers on, a survivor's
+ * slowest operation through a ~96,000-grant clean departure was 158-259 ms in
+ * four laps. */
+int mxfs_dl_depart_route_around = 1;
+module_param_named(dl_depart_route_around, mxfs_dl_depart_route_around, int, 0644);
+MODULE_PARM_DESC(dl_depart_route_around,
+		 "1 = a clean departure announces itself when its teardown begins, and peers "
+		 "route requests around it and ask it for the pages they need (the default); "
+		 "0 = peers wait for its GOODBYE (the control)");
+
 /* Caller holds active_nodes.lock. */
 static bool dlm_node_departing_locked(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t node)
 {
@@ -4444,6 +6575,237 @@ static bool dlm_node_departing(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t node)
 	d = dlm_node_departing_locked(ctx, node);
 	mxfs_pal_mutex_unlock(ctx->active_nodes.lock);
 	return d;
+}
+
+/*
+ * dl_prepared_departing_target (D-8NETMESH-WHOLE-CLUSTER-UNMOUNT-UNACKED-
+ * DEPARTURES-DIRTY-79S, rfc8 lap 2): a page one departing authority PREPARED
+ * to a member that then announced its own departure is consumed by nobody.
+ * The target is leaving: it never relays a page it did not take
+ * (relay-on-ask is off while shutting down) and its own departure pass hands
+ * only the pages it is the authority of.  Yet the asker routed every request
+ * on the page to that target (it is in the view and not purged), which
+ * answered NOT_OWNER naming the departed authority, and the bootstrap node's
+ * takeover declined the page as "a live target consumes it".  Measured: a
+ * staying master asked the departing target for five such pages 40+ times in
+ * 18 s, could not apply the releases six departing peers sent it on them, and
+ * every one of those departures went unclean; it then fenced the target.
+ * 1 (default): a target that has announced its departure is not a consumer:
+ * the asker routes to the page's authority (a departed one: the on-demand
+ * takeover) and a takeover retargets the page over the view without the
+ * departing members.  Either write is a conditional commit against the
+ * page's sequence, so a late activation by the target and the takeover cannot
+ * both land.  0: the target is asked and waited for (the control).
+ */
+static int mxfs_dl_prepared_departing_target = 1;
+module_param_named(dl_prepared_departing_target, mxfs_dl_prepared_departing_target,
+		   int, 0644);
+MODULE_PARM_DESC(dl_prepared_departing_target,
+		 "1 (default): a page PREPARED to a member that has announced its "
+		 "departure is routed to its authority and taken over; 0: the departing "
+		 "target is asked and waited for (the control)");
+static atomic_t mxfs_dl_prepared_departing_target_n = ATOMIC_INIT(0);
+module_param_named(dl_prepared_departing_target_n,
+		   mxfs_dl_prepared_departing_target_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_prepared_departing_target_n,
+		 "times a page prepared to a departing target was routed past it or "
+		 "taken over from it (dl_prepared_departing_target)");
+
+/*
+ * dl_depart_pass_skip_departing (see mxfs_dlm_handoff_depart): a departure's
+ * hand-off pass leaves out of its targets the members that have announced
+ * their own departure, as the staying peers' mapping does, whenever a member
+ * that stays is left.  1 (default): on.  0: every live member is a target
+ * (the control).
+ */
+static int mxfs_dl_depart_pass_skip_departing = 1;
+module_param_named(dl_depart_pass_skip_departing, mxfs_dl_depart_pass_skip_departing,
+		   int, 0644);
+MODULE_PARM_DESC(dl_depart_pass_skip_departing,
+		 "1 (default): a departure's hand-off pass never targets a member that has "
+		 "announced its own departure while one that stays is left; 0: every live "
+		 "member is a target (the control)");
+static atomic_t mxfs_dl_depart_pass_skip_departing_n = ATOMIC_INIT(0);
+module_param_named(dl_depart_pass_skip_departing_n,
+		   mxfs_dl_depart_pass_skip_departing_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_depart_pass_skip_departing_n,
+		 "departing members left out of departure passes' targets "
+		 "(dl_depart_pass_skip_departing)");
+
+/*
+ * D-8NETMESH-WHOLE-CLUSTER-UNMOUNT-UNACKED-DEPARTURES-DIRTY-79S (rfg8b lap 8,
+ * rff8a lap 8).  dl_prepared_departing_target covers a page whose authority
+ * has departed.  A page whose authority is live was still stranded: a staying
+ * member asks the authority for a page, the authority PREPAREs it to that
+ * member, and the member then announces its own departure.  A leaving mount
+ * never activates a page, so the page waits, prepared to a target that will
+ * never take it, until the authority's own departure pass moves it, which
+ * comes only after the authority's release barrier (12-17 s in an 8-node
+ * whole-cluster unmount).  Every release a departing peer sends on that page
+ * meanwhile is refused as WANTED by the staying owner the view now names, and
+ * the releaser's barrier ends on its stall bound with them unapplied.
+ * Measured: test26 prepared page 5645 to test25 1.4 s into its departure,
+ * test25 announced its own, and test21's releases on the page stayed unacked
+ * to the end of its 10.8 s barrier; three such barriers stalled in one lap,
+ * saved from an unclean departure only because no peer was left.
+ *
+ * dl_prepared_departed_target_route (the asker): a page prepared to a target
+ * that has left the view is asked of its authority, as one prepared to a
+ * departing target already is; before, the ask went to the absent target and
+ * the request parked as on an unreachable authority (P-TAUTH-PAGE-PARKED
+ * state=2 in_view=0).  1 (default); 0 = ask the target, the control.
+ *
+ * dl_authority_retarget_departing (the authority): a FREEZE_REQ from the
+ * page's owner for a page this node prepared to a target that has announced
+ * its departure or left the view is answered by preparing the page to the
+ * asker, as for a purged target; before, it was deferred to that target.  The
+ * retarget and a late activation by the old target are both conditional
+ * commits against the page's sequence, so only one can land.  1 (default);
+ * 0 = defer, the control.
+ */
+static int mxfs_dl_prepared_departed_target_route = 1;
+module_param_named(dl_prepared_departed_target_route, mxfs_dl_prepared_departed_target_route,
+		   int, 0644);
+MODULE_PARM_DESC(dl_prepared_departed_target_route,
+		 "1 (default): a page PREPARED to a target that has left the view is asked of its "
+		 "authority; 0: the absent target is asked (the control)");
+static int mxfs_dl_authority_retarget_departing = 1;
+module_param_named(dl_authority_retarget_departing, mxfs_dl_authority_retarget_departing,
+		   int, 0644);
+MODULE_PARM_DESC(dl_authority_retarget_departing,
+		 "1 (default): the authority retargets to the asking owner a page it prepared to a "
+		 "target that has announced its departure or left the view; 0: the ask is deferred "
+		 "to that target (the control)");
+static atomic_t mxfs_dl_authority_retarget_departing_n = ATOMIC_INIT(0);
+module_param_named(dl_authority_retarget_departing_n,
+		   mxfs_dl_authority_retarget_departing_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_authority_retarget_departing_n,
+		 "pages retargeted from a departing or departed target to the asking owner "
+		 "(dl_authority_retarget_departing)");
+
+/*
+ * D-16NETMESH-WHOLE-CLUSTER-UNMOUNT-LEAVES-VOLUME-REFUSED (jdm16 lap 6).  The
+ * third shape of the same strand: the authority that prepared the page to a
+ * member now leaving is the staying node that masters it.  That member was the
+ * page's owner when this node handed it over and announced its departure about
+ * a second later; the mapping then named this node the owner again.  The asker's
+ * route (dl_prepared_departing_target) and the authority's answer to an ask
+ * (dl_authority_retarget_departing) both need two nodes, and here there is no
+ * one to ask: dlm_page_acquire took the page back only from a target that was
+ * purged or out of the view, so every release on it was refused as WANTED until
+ * that member's GOODBYE.  Measured on 16/net/mesh/mpath: staying test28 prepared
+ * pages 32020, 21343, 34374 and 42196 to three members at 12:07:06-08, they
+ * announced within a second, and test28 refused releases on those pages with no
+ * ledger transition on them for 4-9 s; the barriers of ten departures ended with
+ * releases only test28 could apply, and all ten went unclean.
+ *
+ * 1 (default): the request that needs the page takes it back from a target that
+ * has announced its departure, as from one that has left the view.  The
+ * take-back and a late activation by the target are both conditional commits
+ * against the page's sequence, so only one lands; when the target's does, the
+ * prepare refuses and the next request asks the target for the page.  Never on a
+ * node that is leaving itself, which activates no page.  0 = wait for the target
+ * to leave the view (the control).
+ */
+static int mxfs_dl_take_back_departing = 1;
+module_param_named(dl_take_back_departing, mxfs_dl_take_back_departing, int, 0644);
+MODULE_PARM_DESC(dl_take_back_departing,
+		 "1 (default): a page this node prepared to a member that has since announced its "
+		 "departure is taken back by the request that needs it here; 0: only once that member "
+		 "has left the view (the control)");
+static atomic_t mxfs_dl_take_back_departing_n = ATOMIC_INIT(0);
+module_param_named(dl_take_back_departing_n, mxfs_dl_take_back_departing_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_take_back_departing_n,
+		 "pages taken back from a target that had announced its departure "
+		 "(dl_take_back_departing)");
+
+/*
+ * D-8NETMESH-WHOLE-CLUSTER-UNMOUNT-UNACKED-DEPARTURES-DIRTY-79S (rff8a lap 8,
+ * build A314C585, an unclean lap).  A departure hands its pages to the
+ * members that stay only in its hand-off pass, which ran after its release
+ * barrier.  In an 8-node whole-cluster unmount that barrier lasts 8-17 s while
+ * the peers' releases on those pages wait: test5's barrier ran 11959 ms and
+ * its pass then handed all 87 of its pages in 35 ms, but the staying owner of
+ * its page 1589 (test9) had been refusing departing members' releases on it as
+ * WANTED (hand-off pending) for at least 5 s.  test6, test3 and test4 ended
+ * their barriers on the 3 s silence bound with those releases unapplied while
+ * test9 was still mounted, so the three departed unclean.  In the instrumented
+ * laps that followed (23 laps, rfg8/rfh8) every staying owner's WANTED refusal
+ * lasted up to 5 s.
+ *
+ * 1 = the pass also runs once inside mxfs_dlm_release_all, as soon as this
+ * node's own grants are released (after the wired release, before the
+ * acknowledgement wait), each page's remaining own grants released first as
+ * an ask's are (dlm_depart_release_page).  It does not start the ask budget
+ * (depart_pass_t0), so asks are still served during the barrier, and the pass
+ * after the barrier still runs and hands whatever this one left.  0 = the pass
+ * runs only after the barrier, as before (the control).  Default 1.
+ */
+static int mxfs_dl_depart_pass_early = 1;
+module_param_named(dl_depart_pass_early, mxfs_dl_depart_pass_early, int, 0644);
+MODULE_PARM_DESC(dl_depart_pass_early,
+		 "1 (default): a clean departure hands its ledger pages to the members that stay "
+		 "as soon as its own grants are released, before its release barrier, and again "
+		 "after it for what is left; 0: only after the barrier (the control)");
+static atomic_t mxfs_dl_depart_pass_early_n = ATOMIC_INIT(0);
+module_param_named(dl_depart_pass_early_n, mxfs_dl_depart_pass_early_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_depart_pass_early_n,
+		 "pages handed by departures' early hand-off passes (dl_depart_pass_early)");
+
+/* dl_prepared_departing_target: true when `target` (another member) has
+ * announced its departure and so will never consume a page prepared to it.
+ * Takes active_nodes.lock: never call with it held. */
+static bool dlm_prepared_target_departing(struct mxfs_dlm_ctx *ctx,
+					  mxfs_node_id_t target)
+{
+	if (!READ_ONCE(mxfs_dl_prepared_departing_target) || target == 0 ||
+	    target == ctx->local_node || ctx->departing_count == 0)
+		return false;
+	return dlm_node_departing(ctx, target);
+}
+
+/* Whether `node` is recorded departing here: the receive path asks it before
+ * queueing a departing FROZEN, which marks only a sender not yet marked
+ * (handoff_rx_shards' barrier, dlm/v5_mount.c). */
+bool mxfs_dlm_node_is_departing(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t node)
+{
+	if (!ctx || !ctx->active_nodes.lock || node == 0)
+		return false;
+	return dlm_node_departing(ctx, node);
+}
+
+/*
+ * Whether a hand-off flagged MXFS_HANDOFF_F_DEPARTING from `node` could still
+ * record a departure that changes how this node maps a page to its owner
+ * (handoff_rx_ask_pass_departed, dlm/v5_mount.c).  The record is read by the
+ * owner mappings only for a member of the view: dlm_page_handoff_owner and
+ * dlm_page_route_master_locked take the view's master of the page and ask
+ * whether THAT member is recorded, and the list they fall back to is built
+ * from the view's members.  dlm_node_mark_departing records a node once.  So
+ * the mark is open only for a view member not yet recorded: a node the view
+ * no longer names (its slot was claimed again while its hand-offs were still
+ * queued here) and a member already recorded change neither mapping by being
+ * recorded again.  The view and the record are read in one hold of the view
+ * lock.  Unknown (no view lock) reads as open, which keeps the caller's order.
+ */
+bool mxfs_dlm_departure_mark_open(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t node)
+{
+	bool in = false, recorded;
+	int i;
+
+	if (!ctx || !ctx->active_nodes.lock)
+		return true;
+	if (node == 0 || node == ctx->local_node)
+		return false;           /* dlm_node_mark_departing records neither */
+	mxfs_pal_mutex_lock(ctx->active_nodes.lock);
+	for (i = 0; i < ctx->active_nodes.count; i++)
+		if (ctx->active_nodes.nodes[i] == node) {
+			in = true;
+			break;
+		}
+	recorded = dlm_node_departing_locked(ctx, node);
+	mxfs_pal_mutex_unlock(ctx->active_nodes.lock);
+	return in && !recorded;
 }
 
 /* true = newly recorded */
@@ -4466,6 +6828,105 @@ static bool dlm_node_mark_departing(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t nod
 	return added;
 }
 
+/*
+ * Whether some peer in the view has NOT announced its clean departure
+ * (D-4NETMESH-CLEAN-UNMOUNT-LEAVES-SLICE-ACTIVE-REMOUNT-REFUSED): such a peer
+ * stays, and is the survivor a release-all's unacknowledged releases matter
+ * to.  Unknown (no view lock) reads as staying, today's assumption; with
+ * dl_depart_route_around off no announcement is recorded, so every peer in
+ * the view reads as staying, and a view with no peer left at all reads as
+ * nobody staying.
+ */
+/*
+ * A departing entry is matched by node id, but it was recorded for one
+ * incarnation: a node that departed and rejoined under a new incarnation
+ * without leaving the view in between would still read as departing, and
+ * the guard above would find nobody staying with a survivor present (review
+ * 1113u B-2).  So each departing peer's recorded incarnation is compared
+ * with the one the slot table names now (node_inc_cb, read outside
+ * active_nodes.lock so no lock order is added): a different, known current
+ * incarnation is a member that has not announced its departure, i.e. it
+ * stays.  0 on either side (not recorded, or no slot holds the node now)
+ * cannot show a rejoin and keeps the id match.  The verdict's caller runs
+ * before the disklock teardown, so the slot table is live there.
+ *
+ * The view and the departing incarnations are read in ONE hold of the view
+ * lock, and the callback (which may scan the slot table on disk) runs over
+ * that snapshot.  Reading the view index by index across separate holds
+ * skipped a staying peer whenever a departure compacted the array between
+ * two reads (mxfs_dlm_update_active_nodes replaces it whole), and answered that
+ * nobody stays with a survivor present (review of this change).  Unknown
+ * (no view lock, no memory for the snapshot) reads as staying.
+ */
+bool mxfs_dlm_peer_staying(struct mxfs_dlm_ctx *ctx)
+{
+	struct { mxfs_node_id_t node; uint64_t inc; } *dep;
+	bool staying = false;
+	int i, j, ndep = 0;
+
+	if (!ctx || !ctx->active_nodes.lock)
+		return true;
+	dep = mxfs_pal_alloc(sizeof(*dep) * MXFS_MAX_NODES);
+	if (!dep)
+		return true;
+	mxfs_pal_mutex_lock(ctx->active_nodes.lock);
+	for (i = 0; i < ctx->active_nodes.count && !staying; i++) {
+		mxfs_node_id_t n = ctx->active_nodes.nodes[i];
+		bool departing = false;
+		uint64_t rec_inc = 0;
+
+		if (!n || n == ctx->local_node)
+			continue;
+		for (j = 0; j < ctx->departing_count; j++)
+			if (ctx->departing_nodes[j].node == n) {
+				departing = true;
+				rec_inc = ctx->departing_nodes[j].inc;
+				break;
+			}
+		if (!departing)
+			staying = true;
+		else if (ndep < MXFS_MAX_NODES) {
+			dep[ndep].node = n;
+			dep[ndep].inc = rec_inc;
+			ndep++;
+		}
+	}
+	mxfs_pal_mutex_unlock(ctx->active_nodes.lock);
+	for (i = 0; i < ndep && !staying; i++) {
+		uint64_t cur_inc;
+
+		if (!dep[i].inc || !ctx->node_inc_cb)
+			continue;
+		cur_inc = ctx->node_inc_cb(ctx->cb_data, dep[i].node);
+		if (cur_inc && cur_inc != dep[i].inc) {
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P-DEPART-STAYING-NEW-INC node=%u announced_inc=%llu "
+				     "current_inc=%llu -- a peer recorded departing is in the view "
+				     "under a newer incarnation that has not announced; it counts as "
+				     "staying",
+				     dep[i].node, (unsigned long long)dep[i].inc,
+				     (unsigned long long)cur_inc);
+			staying = true;
+		}
+	}
+	mxfs_pal_free(dep);
+	return staying;
+}
+
+int mxfs_dlm_departing_nodes(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t *out, int max)
+{
+	int i, n = 0;
+
+	if (!ctx || !out || max <= 0 || !ctx->active_nodes.lock ||
+	    !READ_ONCE(mxfs_dl_depart_route_around) || READ_ONCE(ctx->departing_count) == 0)
+		return 0;
+	mxfs_pal_mutex_lock(ctx->active_nodes.lock);
+	for (i = 0; i < ctx->departing_count && n < max; i++)
+		out[n++] = ctx->departing_nodes[i].node;
+	mxfs_pal_mutex_unlock(ctx->active_nodes.lock);
+	return n;
+}
+
 /* Caller holds active_nodes.lock: drop departing entries the new view
  * (`nodes`, `count`) no longer contains. */
 static void dlm_departing_prune_locked(struct mxfs_dlm_ctx *ctx,
@@ -4485,6 +6946,17 @@ static void dlm_departing_prune_locked(struct mxfs_dlm_ctx *ctx,
 			i++;
 			continue;
 		}
+		/* dl_depart_route_around: what routing around it did here, this
+		 * mount's totals (one departure a lap on the rig) */
+		if (READ_ONCE(mxfs_dl_depart_route_around) && ctx->route_rx)
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P-DEPART-ROUTE-DONE node=%u rx=%llu woken=%llu unsent=%llu -- "
+				     "the departed node left the view; requests routed around it "
+				     "until then",
+				     ctx->departing_nodes[i].node,
+				     (unsigned long long)ctx->route_rx,
+				     (unsigned long long)ctx->route_woken,
+				     (unsigned long long)ctx->route_unsent);
 		ctx->departing_nodes[i] = ctx->departing_nodes[ctx->departing_count - 1];
 		ctx->departing_count--;
 	}
@@ -4492,32 +6964,337 @@ static void dlm_departing_prune_locked(struct mxfs_dlm_ctx *ctx,
 
 /* owner of `page` for HAND-OFF routing: the sorted active list WITHOUT the
  * members that have announced their departure.  Equals dlm_page_owner
- * whenever nobody is departing. */
+ * whenever nobody is departing.
+ *
+ * dl_depart_route_around: only a departing member's pages move; every other
+ * page stays with its master under the view, which is where its requests are
+ * routed (dlm_page_route_master_locked).  Dropping the departing member from
+ * the modulo re-homes most of the survivors' own pages as well, and with an
+ * announcement that comes before the whole release of the departure's grants
+ * a hand-off scan in that window handed them to each other against their
+ * requests: on three members a survivor's own page went to the other survivor,
+ * came back for the survivor's next request, and was frozen to go again
+ * (tests/tauth/stale_image_release_test lap 21: P-TAUTH-HANDOFF why=view-change
+ * to the other survivor, then PREPARED back, then FROZEN).  The GOODBYE's view
+ * change moves those pages once, as before. */
 static mxfs_node_id_t dlm_page_handoff_owner(struct mxfs_dlm_ctx *ctx, uint32_t page)
 {
 	mxfs_node_id_t live[MXFS_MAX_NODES];
+	const struct dlm_rblk_pin *pin;
 	mxfs_node_id_t m;
 	int i, n = 0;
 
 	mxfs_pal_mutex_lock(ctx->active_nodes.lock);
-	if (ctx->departing_count == 0) {
-		m = dlm_page_master_locked(ctx, page);
+	m = dlm_page_master_locked(ctx, page);
+	if (ctx->departing_count == 0 ||
+	    (READ_ONCE(mxfs_dl_depart_route_around) && !dlm_node_departing_locked(ctx, m))) {
 		mxfs_pal_mutex_unlock(ctx->active_nodes.lock);
 		return m;
 	}
 	for (i = 0; i < ctx->active_nodes.count; i++)
 		if (!dlm_node_departing_locked(ctx, ctx->active_nodes.nodes[i]))
 			live[n++] = ctx->active_nodes.nodes[i];
+	pin = ctx->rblk_pin;    /* kept until teardown: safe after the unlock */
 	mxfs_pal_mutex_unlock(ctx->active_nodes.lock);
 	if (n == 0)
 		return ctx->local_node;
-	return live[page % (uint32_t)n];
+	return dlm_pick_master_pin(ctx, pin, page, live, n);
 }
+
+/*
+ * D-SURVIVOR-LOCK-REQS-TO-A-DEPARTING-MASTER-WAIT-OUT-ITS-TEARDOWN.  From
+ * "DLM shutting down" to its GOODBYE a departing node drops every LOCK_REQ,
+ * CONVERT and CANCEL (the teardown quiesce in v5_peer_msg_cb_tcp_dispatch), so
+ * a peer's request on a resource it masters went unanswered for the whole of
+ * its teardown, which grows with the grants it holds.  Measured: a survivor
+ * create+stat waited 23 s on the 2-node TCP rig (lapq_rpb1 lap 5, 96,225
+ * grants, 19 requests dropped) and 50.9-64.5 s on the physical DRBD pair, where
+ * two creates failed with ETIMEDOUT after the 60-attempt ladder.
+ *
+ * dl_depart_route_around=1: the departure announces itself when its teardown
+ * begins (MXFS_HANDOFF_DEPARTING, mxfs_dlm_depart_announce).  A peer that is
+ * not leaving itself then routes requests over the view without the members
+ * that announced (dlm_page_route_master_locked), wakes the requests it had
+ * sent to the departing node so they re-route at once, and masters that
+ * node's pages for its new requests: it parks each one and asks the departing
+ * node for the page by FREEZE_REQ, as for any page it masters and does not
+ * hold.  The departing node serves an ask from the page's owner over the view
+ * without it (dlm_page_depart_owner): it releases its own grants on the page
+ * through the release walk's own call, so the page leaves with none of them,
+ * then prepares the page to the asker as every hand-off does.  It still serves
+ * no request: it mints no lock state for anyone but the promotions its own
+ * releases make, which the walk makes too.  0 (the default) is the control:
+ * nothing is announced, and announcements are ignored.  The switch itself is
+ * declared above the departing-members helpers, which read it.
+ */
+
+/* Request routing (mxfs_dlm_resource_master).  A page whose master under the
+ * view is a member that has announced its departure is routed to its owner
+ * over the view without the departing members; every other page keeps its
+ * master.  Only the departing node's pages move: dropping a member from the
+ * modulo mapping would move most of the others' pages too, and with them their
+ * requests, for a teardown that has nothing to do with them.  A node that is
+ * leaving routes a page of a master that stays, and its own pages, by the plain
+ * mapping, so its releases go to the page's master, which serves a
+ * LOCK_RELEASE through its own teardown; a page whose master has announced too
+ * goes where a staying member sends it (dl_depart_release_route_around, below),
+ * and nodes that all unmount at once release to each other as before.  Caller
+ * holds active_nodes.lock. */
+/*
+ * D-8NETMESH-WHOLE-CLUSTER-UNMOUNT-UNACKED-DEPARTURES-DIRTY-79S.  The plain
+ * mapping above sends a leaving node's release to a page master that is
+ * leaving too, and that master has, since its announcement, handed the page
+ * to the staying member that asked for it (the FREEZE_REQ it serves after
+ * announcing).  It cannot have the page back: a staying owner never freezes a
+ * page to a leaving mount.  So it parks the release behind a page ask nobody
+ * will answer, and the releaser's acknowledgement barrier ends on its silence
+ * bound with the release unapplied, which makes the departure unclean while
+ * that staying member is still mounted.  Measured on 8/net/mesh (build
+ * 15C1A16D, both occurrences): every unacknowledged release of the four and
+ * five unclean departures went to a master that had announced its departure
+ * (test30 / test21), each of which then asked the page's staying owner for it
+ * 9 / 44 times (P-HOFF-ASK) until its own barrier ended; the owners announced
+ * 60-80 s later.
+ *
+ * The same holds for the leaving node's own pages, the ones the plain mapping
+ * gives to itself, when it does not hold the page: it cannot pull a page from
+ * its authority once it is leaving, so its own release there is refused as
+ * not this node's page (P-TAUTH-REL-REMASTER-DROP page_state=0) and stays
+ * pending, re-applied locally on every tick.  On a quiet host (uq8 lap 2, the
+ * same build) three of the five departures whose barriers ended with releases
+ * left had their own node as the master of every one listed.
+ *
+ * 1 = on a leaving node, a page whose plain master has announced its
+ * departure, and a page of its own that it does not hold, are routed like a
+ * staying member routes them: to the owner over the view without the members
+ * that announced and without this node, the member the page went to or will
+ * go to; with nobody left there, to the plain master as before (the whole
+ * cluster leaving at once).  Pages of a master that stays, and own pages this
+ * node holds, keep the plain mapping, so nothing changes for a departure among
+ * staying peers that holds its pages.  The default.  0 = a leaving node keeps
+ * the plain mapping for everything, as before (the control).
+ */
+int mxfs_dl_depart_release_route_around = 1;
+module_param_named(dl_depart_release_route_around, mxfs_dl_depart_release_route_around,
+		   int, 0644);
+MODULE_PARM_DESC(dl_depart_release_route_around,
+		 "on a leaving node, releases on a page whose master has announced its own departure, or on an own page this node does not hold, go to the page's owner over the view without the departing members and this node, where a staying member sends them (1, default); 0 = the plain mapping, as before (the control)");
+
+static mxfs_node_id_t dlm_page_route_master_locked(struct mxfs_dlm_ctx *ctx, uint32_t page)
+{
+	mxfs_node_id_t live[MXFS_MAX_NODES];
+	mxfs_node_id_t m = dlm_page_master_locked(ctx, page);
+	bool leaving = READ_ONCE(ctx->shutting_down);
+	bool away;
+	int i, n = 0;
+
+	if (!READ_ONCE(mxfs_dl_depart_route_around))
+		return m;
+	if (!leaving)
+		away = ctx->departing_count != 0 && dlm_node_departing_locked(ctx, m);
+	else if (!READ_ONCE(mxfs_dl_depart_release_route_around))
+		away = false;
+	else if (m == ctx->local_node)
+		away = !(ctx->page_state && page < ctx->page_count &&
+			 ctx->page_state[page] == DLM_PS_MINE);
+	else
+		away = dlm_node_departing_locked(ctx, m);
+	if (!away)
+		return m;
+	for (i = 0; i < ctx->active_nodes.count && n < MXFS_MAX_NODES; i++)
+		if (!dlm_node_departing_locked(ctx, ctx->active_nodes.nodes[i]) &&
+		    !(leaving && ctx->active_nodes.nodes[i] == ctx->local_node))
+			live[n++] = ctx->active_nodes.nodes[i];
+	if (n == 0)
+		return m;
+	return dlm_pick_master_pin(ctx, ctx->rblk_pin, page, live, n);
+}
+
+/* The member that masters `page` for the requests this node decides: the
+ * mapping mxfs_dlm_resource_master routes them by.  A page is decided on where
+ * its requests are routed.  Judged by the plain view mapping instead, a peer
+ * that routed a departing node's page to itself parked every request on it
+ * (P960-PARK-NOT-OWNER owner=<the departing node>) before the ask that would
+ * have brought the page, and the requests waited out the whole teardown as
+ * before (tests/tauth/stale_image_release_test lap 19).  Equals dlm_page_owner
+ * whenever no member has announced its departure, or the switch is off. */
+static mxfs_node_id_t dlm_page_request_owner(struct mxfs_dlm_ctx *ctx, uint32_t page)
+{
+	mxfs_node_id_t m;
+
+	mxfs_pal_mutex_lock(ctx->active_nodes.lock);
+	m = dlm_page_route_master_locked(ctx, page);
+	mxfs_pal_mutex_unlock(ctx->active_nodes.lock);
+	return m;
+}
+
+/* On a departing node: the member that masters `page` for the peers once they
+ * have this node's announcement -- the view without this node and without the
+ * peers it knows are leaving, the mapping dlm_page_route_master_locked gives
+ * them.  0 when no such member is left. */
+static mxfs_node_id_t dlm_page_depart_owner(struct mxfs_dlm_ctx *ctx, uint32_t page)
+{
+	mxfs_node_id_t live[MXFS_MAX_NODES];
+	const struct dlm_rblk_pin *pin;
+	int i, n = 0;
+
+	mxfs_pal_mutex_lock(ctx->active_nodes.lock);
+	for (i = 0; i < ctx->active_nodes.count && n < MXFS_MAX_NODES; i++) {
+		mxfs_node_id_t m = ctx->active_nodes.nodes[i];
+
+		if (m != ctx->local_node && !dlm_node_departing_locked(ctx, m))
+			live[n++] = m;
+	}
+	pin = ctx->rblk_pin;    /* kept until teardown: safe after the unlock */
+	mxfs_pal_mutex_unlock(ctx->active_nodes.lock);
+	return n ? dlm_pick_master_pin(ctx, pin, page, live, n) : 0;
+}
+
+/* A peer's announcement arrived: every request still waiting on an answer
+ * from it -- a resource the plain view mapping gives to it -- is woken with
+ * RETRY, because the departing node drops it, and re-routes over the view
+ * without it at once.  The count woken. */
+static int dlm_wake_pending_for_master(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t node)
+{
+	mxfs_node_id_t view[MXFS_MAX_NODES];
+	const struct dlm_rblk_pin *pin;
+	uint32_t n = 0;
+	int woken = 0, i;
+
+	mxfs_pal_mutex_lock(ctx->active_nodes.lock);
+	for (i = 0; i < ctx->active_nodes.count && n < MXFS_MAX_NODES; i++)
+		view[n++] = ctx->active_nodes.nodes[i];
+	pin = ctx->rblk_pin;    /* kept until teardown: safe after the unlock */
+	mxfs_pal_mutex_unlock(ctx->active_nodes.lock);
+	if (n == 0)
+		return 0;
+	mxfs_pal_mutex_lock(ctx->pending_lock);
+	for (i = 0; i < MXFS_DLM_PENDING_SIZE; i++) {
+		struct mxfs_dlm_pending *p;
+
+		for (p = ctx->pending_buckets[i]; p; p = p->next) {
+			if (p->done ||
+			    dlm_pick_master_pin(ctx, pin,
+						dlm_res_page(ctx, &p->resource),
+						view, (int)n) != node)
+				continue;
+			pending_complete(p, MXFS_LOCK_NL, MXFS_DLM_RETRY);
+			woken++;
+		}
+	}
+	mxfs_pal_mutex_unlock(ctx->pending_lock);
+	return woken;
+}
+
+/*
+ * (D-HANDOFF-PREPARES-PAGES-TO-A-RECOVERY-BLOCKED-MEMBER-REQUESTS-PARK-FOREVER)
+ * A dead member stays in the view until its recovery completes (mastership
+ * retention), and the hand-off map routes pages to it like to any member.  A
+ * page prepared to it is never consumed: a dead node activates nothing, and
+ * while its recovery is RECOVERY_BLOCKED it is never purged either, so the
+ * take-back that a purged target allows never comes and every request on the
+ * page parks.  Measured (lapq_rb10 r10cf3, 8/net/mesh/direct): after a later
+ * view change the prover prepared 35 of its pages to the blocked node, 133 s
+ * after it died, and three survivors' operations on inodes in them were in
+ * flight 126-268 s.  A page is handed only to a live member (node_live_cb: a
+ * valid lease, not dead, recovery neither blocked nor refused); a page whose
+ * hand-off owner is not live stays with its live authority, which serves it.
+ * 0 = TEST ONLY, the pre-fix routing (the measurement control).
+ */
+static int mxfs_dl_handoff_live_target = 1;
+module_param_named(dl_handoff_live_target, mxfs_dl_handoff_live_target, int, 0644);
+MODULE_PARM_DESC(dl_handoff_live_target,
+		 "1 = a ledger page is handed only to a live member (a dead one held in "
+		 "the view gets none); 0 = TEST ONLY, pages are handed to dead members too");
+
+static bool dlm_handoff_target_live(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t node)
+{
+	if (node == ctx->local_node || !READ_ONCE(mxfs_dl_handoff_live_target) ||
+	    !ctx->node_live_cb)
+		return true;
+	return ctx->node_live_cb(ctx->cb_data, node) != 0;
+}
+
+/*
+ * The other half of the same defect: a page THIS node prepared to a member
+ * that died before consuming it and whose recovery is now BLOCKED (a hand-off
+ * in flight at the death).  It cannot be taken back while the target's
+ * exclusion is unproven (ruling 2: never retarget while the target can
+ * write), so a request on it gets the RECOVERY_BLOCKED deny every other
+ * request entangled with that node gets (dlm_rblk_authority_deny) instead of
+ * parking on a consumption that will never come.  0 = TEST ONLY, the park.
+ */
+static int mxfs_dl_rblk_handed_off_deny = 1;
+module_param_named(dl_rblk_handed_off_deny, mxfs_dl_rblk_handed_off_deny, int, 0644);
+MODULE_PARM_DESC(dl_rblk_handed_off_deny,
+		 "1 = a request on a page this node prepared to a node whose recovery is "
+		 "blocked fails fast (-EHOSTDOWN); 0 = TEST ONLY, it parks on the hand-off");
 
 static inline uint8_t dlm_page_state(struct mxfs_dlm_ctx *ctx, uint32_t page)
 {
 	return (ctx->page_state && page < ctx->page_count) ? ctx->page_state[page] :
 	       DLM_PS_MINE;
+}
+
+/* Caller holds table_rwlock (write).  Drop the entries of other nodes on pages that
+ * are not this node's (mxfs_dl_entry_needs_page bit 2).  A transition in flight is
+ * left to its finalize, which looks at the page itself (dlm_entry_lost_page). */
+static void dlm_sweep_peers(struct mxfs_dlm_ctx *ctx)
+{
+	uint32_t i;
+	int n = 0;
+
+	ctx->peer_sweep_owed = false;
+	for (i = 0; i < ctx->bucket_count; i++) {
+		struct mxfs_lock **pp = &ctx->buckets[i], *lk;
+
+		while ((lk = *pp) != NULL) {
+			if (lk->owner == ctx->local_node ||
+			    lk->state == MXFS_LSTATE_PENDING_DURABLE ||
+			    lk->state == MXFS_LSTATE_PENDING_RELEASE ||
+			    dlm_page_state(ctx, dlm_res_page(ctx, &lk->resource)) == DLM_PS_MINE) {
+				pp = &lk->next;
+				continue;
+			}
+			*pp = lk->next;
+			ctx->lock_count--;
+			lock_free(lk);
+			n++;
+		}
+	}
+	if (n)
+		atomic_add(n, &mxfs_dl_entry_swept_n);
+}
+
+/* Caller holds table_rwlock (write); a transition of lk has just ended.  Is lk
+ * another node's, on a page that has left this node meanwhile, and so to be freed
+ * (mxfs_dl_entry_needs_page bit 1)? */
+static bool dlm_entry_lost_page(struct mxfs_dlm_ctx *ctx, const struct mxfs_lock *lk)
+{
+	if (lk->owner == ctx->local_node || !dlm_ledger_active(ctx) ||
+	    dlm_page_state(ctx, dlm_res_page(ctx, &lk->resource)) == DLM_PS_MINE)
+		return false;
+	ctx->peer_sweep_owed = true;
+	if (!(READ_ONCE(mxfs_dl_entry_needs_page) & 1))
+		return false;
+	atomic_inc_return(&mxfs_dl_entry_late_freed_n);
+	return true;
+}
+
+/* Does the ledger page read under `gen` name `node` a holder of `res` that covers
+ * `mode`?  Caller holds no table lock.  A page that is not at hand names nobody. */
+static bool dlm_record_names(struct mxfs_dlm_ctx *ctx, const struct mxfs_resource_id *res,
+			     mxfs_node_id_t node, uint64_t inc, uint16_t slot, uint8_t mode,
+			     uint64_t gen)
+{
+	struct mxfs_tauth_entry e;
+
+	if (mxfs_tauth_ledger_lookup(ctx->ledger, res, gen, &e) != 0 ||
+	    e.state != MXFS_TAUTH_ST_ACTIVE)
+		return false;
+	if (e.ex_node == node && (!inc || !e.ex_inc || e.ex_inc == inc))
+		return true;
+	return !dlm_mode_exclusive(mode) && slot < 64 && (e.holders & (1ULL << slot));
 }
 
 /* takes table_rwlock (write) */
@@ -4526,6 +7303,11 @@ static void dlm_set_page_state(struct mxfs_dlm_ctx *ctx, uint32_t page, uint8_t 
 	if (!ctx->page_state || page >= ctx->page_count)
 		return;
 	mxfs_pal_rwlock_wrlock(ctx->table_rwlock);
+	if (st == DLM_PS_MINE && ctx->page_state[page] != DLM_PS_MINE && ctx->peer_sweep_owed &&
+	    (READ_ONCE(mxfs_dl_entry_needs_page) & 2))
+		dlm_sweep_peers(ctx);
+	if (ctx->page_state[page] == DLM_PS_MINE && st != DLM_PS_MINE)
+		dlm_page_left(ctx, page);
 	ctx->page_state[page] = st;
 	if (st == DLM_PS_MINE && ctx->page_import_gen)
 		ctx->page_import_gen[page] = ~0ULL;     /* re-import after activation */
@@ -4598,6 +7380,127 @@ static bool dlm_page_freeze_drain(struct mxfs_dlm_ctx *ctx, uint32_t page)
 	return true;
 }
 
+/*
+ * The H-RRD4 instrument's line budget (see dl_hoff_ask_tx_n above).  A count
+ * of first lines would be spent long before the window that is read: a
+ * formation's first-touch asks and a departure's ~2,000 FROZENs come before
+ * the rejoin.  So each group of lines gets at most `per_s` a second and
+ * DLM_HOFF_TRACE_MAX a module load.  The window fields are plain statics
+ * written without a lock: two threads in one group can at worst print a line
+ * or two over the second's share, and the load's total is atomic.  Nothing
+ * here sleeps or takes a lock.
+ */
+#define DLM_HOFF_TRACE_MAX 4000
+
+struct dlm_hoff_trace {
+	uint64_t        win_ms;         /* start of the second being counted */
+	uint32_t        in_win;         /* lines printed in it */
+	atomic_t        total;          /* lines printed since the load */
+};
+
+static struct dlm_hoff_trace dlm_hoff_trace_ask;        /* P-HOFF-ASK, P-HOFF-ANSWER */
+static struct dlm_hoff_trace dlm_hoff_trace_freq;       /* P-HOFF-FREQ-EXIT, -DRAIN-HELD */
+static struct dlm_hoff_trace dlm_hoff_trace_frozen;     /* P-HOFF-FROZEN-RX */
+
+static bool dlm_hoff_trace_ok(struct dlm_hoff_trace *t, uint32_t per_s)
+{
+	uint64_t now = mxfs_pal_time_ms();
+
+	if (now - t->win_ms >= 1000) {
+		t->win_ms = now;
+		t->in_win = 0;
+	}
+	if (t->in_win >= per_s || atomic_read(&t->total) >= DLM_HOFF_TRACE_MAX)
+		return false;
+	t->in_win++;
+	(void)atomic_inc_return(&t->total);
+	return true;
+}
+
+/*
+ * One exit of the FREEZE_REQ handler on the answering node: which exit, what
+ * it returned, the page's state in memory and (when the exit had read it) on
+ * the platter, and how long the handler took.  `a` may be NULL (the exit came
+ * before the platter read); `ask_owner` is the owner the handler had already
+ * computed, 0 where it had not.  Reads only what the caller holds.
+ */
+static void dlm_hoff_freq_exit(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t sender,
+			       const struct mxfs_dlm_page_handoff *msg, const char *how,
+			       atomic_t *count, int rc,
+			       const struct mxfs_tauth_page_auth *a,
+			       mxfs_node_id_t ask_owner, uint64_t t0)
+{
+	int n = atomic_inc_return(count);
+
+	if (!dlm_hoff_trace_ok(&dlm_hoff_trace_freq, 4))
+		return;
+	mxfs_pal_log(MXFS_LOG_WARN,
+		     "mxfs: P-HOFF-FREQ-EXIT page=%u sender=%u/%llu exit=%s rc=%d ps=%u "
+		     "st=%d auth=%u/%llu target=%u/%llu seq=%llu cfg_match=%d ask_owner=%u "
+		     "ms=%llu n=%d rx=%d we=%u/%llu -- one peer's ask for a ledger page, "
+		     "as this node's handler left it",
+		     msg->page, sender, (unsigned long long)msg->target_inc, how, rc,
+		     ctx->page_state[msg->page], a ? (int)a->state : -1,
+		     a ? a->auth_node : 0, (unsigned long long)(a ? a->auth_inc : 0),
+		     a ? a->target_node : 0, (unsigned long long)(a ? a->target_inc : 0),
+		     (unsigned long long)(a ? a->seq : 0),
+		     msg->config_id == ctx->my_view_hash ? 1 : 0, ask_owner,
+		     (unsigned long long)(mxfs_pal_time_ms() - t0), n,
+		     atomic_read(&mxfs_dl_hoff_freq_rx_n),
+		     ctx->local_node, (unsigned long long)ctx->local_inc);
+}
+
+/*
+ * What a freeze drain that did not finish was waiting on: the table entries on
+ * `page` still between decision and finalize, by state, and the first of them.
+ * Walks the table under the read side of table_rwlock exactly as the drain's
+ * own dlm_page_has_pending did every 2 ms until it gave up; called only on
+ * that exit.
+ */
+static void dlm_hoff_drain_held(struct mxfs_dlm_ctx *ctx, uint32_t page,
+				mxfs_node_id_t sender)
+{
+	struct mxfs_resource_id first;
+	mxfs_node_id_t first_owner = 0;
+	uint32_t i, n_durable = 0, n_release = 0;
+	int first_state = -1;
+
+	if (!dlm_hoff_trace_ok(&dlm_hoff_trace_freq, 4))
+		return;
+	memset(&first, 0, sizeof(first));
+	mxfs_pal_rwlock_rdlock(ctx->table_rwlock);
+	for (i = 0; i < ctx->bucket_count; i++) {
+		struct mxfs_lock *lk;
+
+		for (lk = ctx->buckets[i]; lk; lk = lk->next) {
+			if (lk->state != MXFS_LSTATE_PENDING_DURABLE &&
+			    lk->state != MXFS_LSTATE_PENDING_RELEASE)
+				continue;
+			if (dlm_res_page(ctx, &lk->resource) != page)
+				continue;
+			if (lk->state == MXFS_LSTATE_PENDING_DURABLE)
+				n_durable++;
+			else
+				n_release++;
+			if (first_state < 0) {
+				first = lk->resource;
+				first_owner = lk->owner;
+				first_state = (int)lk->state;
+			}
+		}
+	}
+	mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+	mxfs_pal_log(MXFS_LOG_WARN,
+		     "mxfs: P-HOFF-FREQ-DRAIN-HELD page=%u sender=%u pending_durable=%u "
+		     "pending_release=%u first[type=%u ino=%llu ag=%u owner=%u state=%d] "
+		     "bound_ms=%d -- the entries a peer's ask for this page waited on "
+		     "when its freeze drain gave up (read after the drain; 0/0: they "
+		     "finalized in between)",
+		     page, sender, n_durable, n_release, first.type,
+		     (unsigned long long)first.ino, first.ag_number, first_owner,
+		     first_state, DLM_HANDOFF_DRAIN_MS);
+}
+
 static void dlm_send_handoff(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t to,
 			     uint32_t page, uint8_t kind,
 			     mxfs_node_id_t target_node, uint64_t target_inc,
@@ -4626,6 +7529,8 @@ static void dlm_send_handoff(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t to,
 	m.prepared_seq = prepared_seq;
 	m.auth_node = auth_node;
 	m.auth_inc = auth_inc;
+	if (kind == MXFS_HANDOFF_FREEZE_REQ)
+		(void)atomic_inc_return(&mxfs_dl_hoff_ask_tx_n);
 	ctx->send_cb(ctx, to, &m, sizeof(m));
 }
 
@@ -4665,7 +7570,7 @@ static mxfs_node_id_t dlm_bootstrap_node(struct mxfs_dlm_ctx *ctx)
  * every other request on that node's grants already gets (P-RBLK-DENY-*).
  * Without it a caller the fallible oracle does not name parks in
  * mxfs_dlm_lock_retries' transition wait with no exit.  The shape is real:
- * measured 2026-09-28 at 3/tcp (tests/evidence/20260928T185439Z_nftstall_
+ * measured 2026-09-28 at 3/tcp (/mxfs/evidence/20260928T185439Z_nftstall_
  * s4d_3node), a member's clean departure re-aligned page mastership over the
  * shrunken view while the dead member stayed in it, so a live master can find
  * itself deciding on a page the dead incarnation authored.
@@ -4684,6 +7589,34 @@ static bool dlm_rblk_authority_deny(struct mxfs_dlm_ctx *ctx, uint32_t page,
 	    page, node,
 	    (unsigned long long)(node == a->auth_node ? a->auth_inc : a->target_inc),
 	    where, ctx->local_node);
+	return true;
+}
+
+/*
+ * rblk_route_pin: a page a member prepared to this node before it died, its
+ * recovery now blocked, still names that member as its PREPARED image's
+ * authority, so the routing pin every node reads from the ledger keeps it routed
+ * to that member (mxfs_dlm_rblk_pin_scan).  Consumed here, it would name this
+ * node instead, but only for the nodes that read the ledger after the
+ * activation: a node that read it before would go on routing the page to the
+ * dead member and making read-only grants on it beside the grants this node
+ * makes.  The pin holds the same pages on every node only because nothing moves
+ * a page that names a blocked member, so such a page is not consumed while the
+ * block stands: not on demand, not for an asker, not from a FROZEN.  True:
+ * refuse it.
+ */
+static bool dlm_rblk_prepared_by_blocked(struct mxfs_dlm_ctx *ctx, uint32_t page,
+					 const struct mxfs_tauth_page_auth *a,
+					 const char *via)
+{
+	if (!READ_ONCE(mxfs_rblk_route_pin) || !ctx->recovery_blocked_cb ||
+	    !a->auth_node || a->auth_node == ctx->local_node ||
+	    !ctx->recovery_blocked_cb(ctx->cb_data, a->auth_node))
+		return false;
+	pr_warn_ratelimited(
+	    "mxfs: P-RBLK-PREPARED-BY-BLOCKED page=%u auth=%u/%llu via=%s we=%u -- a page the blocked member prepared to this node is not consumed while its block stands\n",
+	    page, a->auth_node, (unsigned long long)a->auth_inc, via,
+	    ctx->local_node);
 	return true;
 }
 
@@ -4748,6 +7681,10 @@ static int dlm_page_acquire(struct mxfs_dlm_ctx *ctx, uint32_t page, uint64_t ge
 	}
 	if (a.state == MXFS_TAUTH_PG_PREPARED && a.target_node == ctx->local_node &&
 	    a.target_inc == ctx->local_inc) {
+		/* rblk_route_pin: not a page a member whose recovery is blocked
+		 * prepared here (dlm_rblk_prepared_by_blocked) */
+		if (dlm_rblk_prepared_by_blocked(ctx, page, &a, "prepared"))
+			return -EHOSTDOWN;
 		/* 0.75.8: a takeover's PREPARED image (written by the successor,
 		 * not the authority) can be read here before its FROZEN arrives */
 		dlm_page_departed_authority(ctx, page, a.auth_node, a.auth_inc,
@@ -4788,10 +7725,14 @@ static int dlm_page_acquire(struct mxfs_dlm_ctx *ctx, uint32_t page, uint64_t ge
 		bool departed = a.target_node != ctx->local_node &&
 				!dlm_node_in_view(ctx, a.target_node);
 		bool purged = dlm_owner_purged(ctx, a.target_node, -1);
+		/* dl_take_back_departing: in the view still, and leaving */
+		bool leaving = !purged && !departed && READ_ONCE(mxfs_dl_take_back_departing) &&
+			       !READ_ONCE(ctx->shutting_down) &&
+			       dlm_prepared_target_departing(ctx, a.target_node);
 		int prc = -ENODATA, brc = -ENODATA, arc = -ENODATA;
 		static atomic_t p_take_back = ATOMIC_INIT(0);
 
-		if (purged || departed) {
+		if (purged || departed || leaving) {
 			rc = mxfs_tauth_ledger_prepare(ctx->ledger, page, gen, ctx->local_node,
 						       ctx->local_inc, 0, 0, true, NULL);
 			prc = rc;
@@ -4811,6 +7752,20 @@ static int dlm_page_acquire(struct mxfs_dlm_ctx *ctx, uint32_t page, uint64_t ge
 						    (unsigned long long)a.target_inc,
 						    (unsigned long long)ctx->handoff_retarget_departed);
 					}
+					if (leaving) {
+						int ln = atomic_inc_return(&mxfs_dl_take_back_departing_n);
+
+						if (ln <= 64 || (ln % 256) == 0)
+							mxfs_pal_log(MXFS_LOG_WARN,
+								     "mxfs: P-TAUTH-TAKE-BACK-DEPARTING page=%u "
+								     "target=%u/%llu seq=%llu n=%d -- a page this node "
+								     "prepared to a member that has announced its "
+								     "departure is taken back for the request that "
+								     "needs it (dl_take_back_departing)",
+								     page, a.target_node,
+								     (unsigned long long)a.target_inc,
+								     (unsigned long long)b.seq, ln);
+					}
 					dlm_page_now_mine(ctx, page, "retarget-self");
 					return 0;
 				}
@@ -4825,15 +7780,21 @@ static int dlm_page_acquire(struct mxfs_dlm_ctx *ctx, uint32_t page, uint64_t ge
 			/* a live target that has not consumed its page yet is the
 			 * ordinary hand-off and says nothing: 300 such lines in
 			 * 150 ms on one node of a passing lap */
-			if ((purged || departed) && (tn <= 300 || (tn % 500) == 0))
-				pr_warn("mxfs: P-TAUTH-TAKE-BACK-PARKED n=%d page=%u seq=%llu target=%u/%llu departed=%d purged=%d prepare_rc=%d reread_rc=%d activate_rc=%d gen=%#llx ledger_gen=%#llx we=%u/%llu\n",
+			if ((purged || departed || leaving) && (tn <= 300 || (tn % 500) == 0))
+				pr_warn("mxfs: P-TAUTH-TAKE-BACK-PARKED n=%d page=%u seq=%llu target=%u/%llu departed=%d purged=%d leaving=%d prepare_rc=%d reread_rc=%d activate_rc=%d gen=%#llx ledger_gen=%#llx we=%u/%llu\n",
 					tn, page, (unsigned long long)a.seq, a.target_node,
 					(unsigned long long)a.target_inc, departed ? 1 : 0,
-					purged ? 1 : 0, prc, brc, arc,
+					purged ? 1 : 0, leaving ? 1 : 0, prc, brc, arc,
 					(unsigned long long)gen,
 					(unsigned long long)ctx->ledger_gen,
 					ctx->local_node, (unsigned long long)ctx->local_inc);
 		}
+		/* prepared to a node whose recovery is blocked: nothing will
+		 * consume it and it may not be taken back (see
+		 * mxfs_dl_rblk_handed_off_deny) */
+		if (!purged && !departed && READ_ONCE(mxfs_dl_rblk_handed_off_deny) &&
+		    dlm_rblk_authority_deny(ctx, page, &a, a.target_node, "handed-off"))
+			return -EHOSTDOWN;
 		dlm_prep_site(site, DLM_PREP_HANDED_OFF);
 		return -EAGAIN;
 	}
@@ -4880,6 +7841,43 @@ static int dlm_page_acquire(struct mxfs_dlm_ctx *ctx, uint32_t page, uint64_t ge
 	/* owned (or prepared) by someone else: ask along the chain */
 	to = (a.state == MXFS_TAUTH_PG_PREPARED &&
 	      !dlm_owner_purged(ctx, a.target_node, -1)) ? a.target_node : a.auth_node;
+	/* dl_prepared_departing_target: a departing target never consumes it;
+	 * route to the authority (a departed one takes the on-demand path) */
+	if (a.state == MXFS_TAUTH_PG_PREPARED && to == a.target_node &&
+	    dlm_prepared_target_departing(ctx, a.target_node)) {
+		static atomic_t p_route = ATOMIC_INIT(0);
+
+		atomic_inc(&mxfs_dl_prepared_departing_target_n);
+		if (atomic_inc_return(&p_route) <= 32)
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P-HOFF-PREPARED-TARGET-DEPARTING page=%u target=%u "
+				     "auth=%u/%llu auth_in_view=%d -- the page is prepared to a "
+				     "member that has announced its departure and will not consume "
+				     "it; routed to its authority (dl_prepared_departing_target)",
+				     page, a.target_node, a.auth_node,
+				     (unsigned long long)a.auth_inc,
+				     dlm_node_in_view(ctx, a.auth_node) ? 1 : 0);
+		to = a.auth_node;
+	}
+	/* dl_prepared_departed_target_route: a target that has left the view
+	 * consumes nothing either; ask the authority, which retargets it
+	 * (dl_authority_retarget_departing) or, departed itself, is taken over */
+	if (a.state == MXFS_TAUTH_PG_PREPARED && to == a.target_node && to != 0 &&
+	    READ_ONCE(mxfs_dl_prepared_departed_target_route) &&
+	    !dlm_node_in_view(ctx, a.target_node) && a.auth_node != 0 &&
+	    a.auth_node != ctx->local_node) {
+		static atomic_t p_gone = ATOMIC_INIT(0);
+
+		if (atomic_inc_return(&p_gone) <= 32)
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P-HOFF-PREPARED-TARGET-GONE page=%u target=%u auth=%u/%llu "
+				     "auth_in_view=%d -- the page is prepared to a member that has left "
+				     "the view; routed to its authority (dl_prepared_departed_target_route)",
+				     page, a.target_node, a.auth_node,
+				     (unsigned long long)a.auth_inc,
+				     dlm_node_in_view(ctx, a.auth_node) ? 1 : 0);
+		to = a.auth_node;
+	}
 	if (to == 0 || to == ctx->local_node || !dlm_node_in_view(ctx, to)) {
 		/*
 		 * 0.75.6 (s510b arm 1): this branch parked every request
@@ -4923,8 +7921,22 @@ static int dlm_page_acquire(struct mxfs_dlm_ctx *ctx, uint32_t page, uint64_t ge
 		    dlm_authority_dead(ctx, a.auth_node, a.auth_inc)) {
 			if (mxfs_dl_no_ondemand_takeover)
 				return -EINPROGRESS;    /* TEST ONLY: wait for the bulk pass */
-			rc = dlm_takeover_page(ctx, page, a.auth_node, a.auth_inc,
-					       "takeover-ondemand", 0, 0);
+			{
+				uint64_t od_t0 = mxfs_pal_time_ms(), od_ms;
+
+				rc = dlm_takeover_page(ctx, page, a.auth_node, a.auth_inc,
+						       "takeover-ondemand", 0, 0);
+				od_ms = mxfs_pal_time_ms() - od_t0;
+				/* the whole on-demand takeover (fresh authority read,
+				 * transition, purge, import); its transition's own split
+				 * is P-TAUTH-TAKEOVER-SELF-SLOW */
+				if (od_ms >= 1000)
+					mxfs_pal_log(MXFS_LOG_WARN,
+						     "mxfs: P-TAUTH-ONDEMAND-SLOW page=%u rc=%d ms=%llu departed=%u/%llu comm=%s -- one on-demand takeover for a request took this long",
+						     page, rc, (unsigned long long)od_ms,
+						     a.auth_node, (unsigned long long)a.auth_inc,
+						     dlm_cur_comm());
+			}
 			ctx->ondemand_last_page = page;
 			ctx->ondemand_last_rc = rc;
 			if (rc == 1 && ctx->page_state[page] == DLM_PS_MINE)
@@ -5076,6 +8088,25 @@ static int dlm_page_acquire(struct mxfs_dlm_ctx *ctx, uint32_t page, uint64_t ge
 		dlm_set_page_state(ctx, page, DLM_PS_WANTED);
 		dlm_send_handoff(ctx, to, page, MXFS_HANDOFF_FREEZE_REQ, ctx->local_node,
 				 ctx->local_inc, 0, a.auth_node, a.auth_inc);
+		/* instrument (H-RRD4): each ask of a page's live owner, with the
+		 * platter image it was decided on */
+		if (dlm_hoff_trace_ok(&dlm_hoff_trace_ask, 4))
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P-HOFF-ASK page=%u to=%u st=%u auth=%u/%llu "
+				     "target=%u/%llu seq=%llu nq_want=%d cfg=%#llx tx=%d "
+				     "ans[frozen=%d defer=%d notowner=%d] we=%u/%llu -- this "
+				     "master asked the page's live owner to hand it over",
+				     page, to, a.state, a.auth_node,
+				     (unsigned long long)a.auth_inc, a.target_node,
+				     (unsigned long long)a.target_inc,
+				     (unsigned long long)a.seq,
+				     (ctx->page_want && READ_ONCE(ctx->page_want[page])) ? 1 : 0,
+				     (unsigned long long)ctx->my_view_hash,
+				     atomic_read(&mxfs_dl_hoff_ask_tx_n),
+				     atomic_read(&mxfs_dl_hoff_ans_frozen_n),
+				     atomic_read(&mxfs_dl_hoff_ans_defer_n),
+				     atomic_read(&mxfs_dl_hoff_ans_notowner_n),
+				     ctx->local_node, (unsigned long long)ctx->local_inc);
 	}
 	dlm_prep_site(site, DLM_PREP_ASK_OWNER);
 	return -EAGAIN;
@@ -5086,6 +8117,8 @@ static int dlm_page_acquire(struct mxfs_dlm_ctx *ctx, uint32_t page, uint64_t ge
 static int dlm_page_ensure_mine(struct mxfs_dlm_ctx *ctx, uint32_t page, uint64_t gen,
 				int *site)
 {
+	mxfs_node_id_t owner;
+
 	if (!ctx->page_state || page >= ctx->page_count)
 		return 0;
 	/*
@@ -5111,14 +8144,15 @@ static int dlm_page_ensure_mine(struct mxfs_dlm_ctx *ctx, uint32_t page, uint64_
 	if (ctx->page_state[page] == DLM_PS_MINE &&
 	    mxfs_tauth_ledger_page_mine(ctx->ledger, page))
 		return 0;
-	if (dlm_page_owner(ctx, page) != ctx->local_node) {
+	owner = dlm_page_request_owner(ctx, page);
+	if (owner != ctx->local_node) {
 		if (ctx->page_state[page] == DLM_PS_MINE)
 			dlm_set_page_state(ctx, page, DLM_PS_FROZEN);
 		/* instrument (D-...-0960, s592e): the silent park — the view no
 		 * longer names us the page's owner */
 		mxfs_probe_ratelimited(
 		    "mxfs: P960-PARK-NOT-OWNER page=%u state=%u owner=%u we=%u -- parked: the view names another owner\n",
-		    page, ctx->page_state[page], dlm_page_owner(ctx, page), ctx->local_node);
+		    page, ctx->page_state[page], owner, ctx->local_node);
 		dlm_prep_site(site, DLM_PREP_NOT_OWNER);
 		return -EAGAIN;
 	}
@@ -5220,17 +8254,28 @@ static int dlm_page_hand_to(struct mxfs_dlm_ctx *ctx, uint32_t page,
 	 * the successor's takeover, every armed rejoin 14 s).  A departing
 	 * node only requires its target to be a live member.
 	 */
-	if (!dlm_node_in_view(ctx, target) ||
+	/* ...and a target that died meanwhile is no target at all: a dead member
+	 * held in the view consumes nothing (dlm_handoff_target_live) */
+	if (!dlm_node_in_view(ctx, target) || !dlm_handoff_target_live(ctx, target) ||
 	    (!departing && (dlm_node_departing(ctx, target) ||
 			    dlm_page_handoff_owner(ctx, page) != target))) {
 		ctx->handoff_stale_targets++;
 		mxfs_pal_log(MXFS_LOG_DEBUG,
 			     "mxfs: P-TAUTH-HANDOFF-STALE-TARGET page=%u to=%u/%llu why=%s "
-			     "in_view=%d departing=%d -- the view moved during the freeze "
-			     "drain; not prepared, re-routed on the next pass",
+			     "in_view=%d departing=%d live=%d -- the view moved during the "
+			     "freeze drain; not prepared, re-routed on the next pass",
 			     page, target, (unsigned long long)target_inc, why,
 			     dlm_node_in_view(ctx, target) ? 1 : 0,
-			     dlm_node_departing(ctx, target) ? 1 : 0);
+			     dlm_node_departing(ctx, target) ? 1 : 0,
+			     dlm_handoff_target_live(ctx, target) ? 1 : 0);
+		/* A target that is not live is handed nothing on a later pass either
+		 * (dlm_handoff_target_live), so serve the page here again now: the
+		 * drain froze it in memory only, nothing was prepared, and its durable
+		 * state is still ACTIVE here.  Left frozen, it waited for the next pass
+		 * to reach it, and a pass moves every page it hands at ~36 ms each
+		 * (1303 pages held a stop 45 s on the physical pair). */
+		if (!departing && !dlm_handoff_target_live(ctx, target))
+			dlm_page_now_mine(ctx, page, "dead-target");
 		ctx->handoff_scan = true;
 		return -ESTALE;
 	}
@@ -5264,6 +8309,18 @@ static int dlm_frozen_activate(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t sender,
 	uint32_t page = msg->page;
 	int rc;
 
+	/* rblk_route_pin: a FROZEN from a member whose recovery is blocked is not
+	 * consumed (dlm_rblk_prepared_by_blocked); its page stays prepared here,
+	 * naming that member, as the pin every node read holds it */
+	if (READ_ONCE(mxfs_rblk_route_pin) && msg->auth_node == sender &&
+	    ctx->recovery_blocked_cb &&
+	    ctx->recovery_blocked_cb(ctx->cb_data, sender)) {
+		pr_warn_ratelimited(
+		    "mxfs: P-RBLK-PREPARED-BY-BLOCKED page=%u auth=%u/%llu via=frozen-msg we=%u -- a page the blocked member prepared to this node is not consumed while its block stands\n",
+		    page, sender, (unsigned long long)msg->auth_inc,
+		    ctx->local_node);
+		return -EHOSTDOWN;
+	}
 	if (dlm_page_handoff_owner(ctx, page) != ctx->local_node) {
 		/* ruling 2: complete the exact chain as a NON-serving relay —
 		 * activate, then hand onward on the next tick */
@@ -5289,11 +8346,269 @@ static int dlm_frozen_activate(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t sender,
 	return rc;
 }
 
+/*
+ * dl_depart_route_around, on the departing node: before `page` is prepared to
+ * the peer that asked for it, this node's own grants on it are released with
+ * the release walk's own call (mxfs_dlm_unlock: a grant is claimed once, under
+ * the table lock, by whichever of this and a walk thread reaches it first), so
+ * the page leaves with none of them and the asker has nothing of ours to wait
+ * for.  A grant a walk thread claimed first is waited for here, until its
+ * commit has retired it (state PENDING_RELEASE until then), and only then does
+ * the caller's freeze drain mark the page FROZEN: a walk release that met the
+ * FROZEN page would park and leave its record on it for the asker to import.
+ * That wait is bounded by the drain's own bound.  A release that fails leaves
+ * its record on the page; the GOODBYE purge, which runs under the view
+ * without us, retires it.  Nothing is released once the departure is
+ * poisoned: then the slice may be replayed.  *waited_ms: the wait for walk
+ * releases in flight.
+ */
+/* 16 resource ids (32 bytes each) on the stack: 32 made the frame 1160 bytes,
+ * over the kernel's 1024-byte limit (-Wframe-larger-than, the 0.90.138 build of
+ * 2026-11-06).  A departing node holds ~13 grants per page it masters, so one
+ * round still takes a page's own grants; the rounds bound allows 16384. */
+#define DLM_DEPART_REL_BATCH 16
+#define DLM_DEPART_REL_ROUNDS 1024
+
+static void dlm_depart_release_page(struct mxfs_dlm_ctx *ctx, uint32_t page,
+				    mxfs_node_id_t asker, uint32_t *released, uint32_t *failed,
+				    uint32_t *inflight_left, uint64_t *waited_ms)
+{
+	struct mxfs_resource_id res[DLM_DEPART_REL_BATCH];
+	uint64_t t0 = mxfs_pal_time_ms(), tw = 0;
+	uint32_t n, i, inflight, rounds = 0;
+	bool more;
+
+	*released = *failed = *inflight_left = 0;
+	*waited_ms = 0;
+	if (ctx->local_poisoned_cb && ctx->local_poisoned_cb(ctx->cb_data))
+		return;
+	for (;;) {
+		n = 0;
+		inflight = 0;
+		more = false;
+		mxfs_pal_rwlock_rdlock(ctx->table_rwlock);
+		for (i = 0; i < ctx->bucket_count; i++) {
+			struct mxfs_lock *lk;
+
+			for (lk = ctx->buckets[i]; lk; lk = lk->next) {
+				if (lk->owner != ctx->local_node ||
+				    dlm_res_page(ctx, &lk->resource) != page)
+					continue;
+				if (lk->state == MXFS_LSTATE_PENDING_RELEASE) {
+					inflight++;
+					continue;
+				}
+				if (lk->state != MXFS_LSTATE_GRANTED &&
+				    lk->state != MXFS_LSTATE_CONVERTING)
+					continue;
+				if (n < DLM_DEPART_REL_BATCH)
+					res[n++] = lk->resource;
+				else
+					more = true;
+			}
+		}
+		mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+		for (i = 0; i < n; i++) {
+			int rc = mxfs_dlm_unlock(ctx, &res[i]);
+
+			if (rc == 0)
+				(*released)++;
+			else if (rc != -ENOENT)
+				(*failed)++;
+		}
+		if (n == 0 && !more && inflight == 0)
+			break;                  /* nothing of ours left on the page */
+		if (++rounds >= DLM_DEPART_REL_ROUNDS)
+			break;
+		if (n == 0 && inflight) {
+			/* only walk releases in flight: let them commit first */
+			if (!tw)
+				tw = mxfs_pal_time_ms();
+			if (mxfs_pal_time_ms() - t0 >= DLM_HANDOFF_DRAIN_MS) {
+				*inflight_left = inflight;
+				break;
+			}
+			mxfs_pal_sleep_ms(2);
+		}
+	}
+	if (tw)
+		*waited_ms = mxfs_pal_time_ms() - tw;
+	if (*failed || *inflight_left)
+		pr_warn_ratelimited(
+		    "mxfs: P-DEPART-ROUTE-RELEASE-FAIL page=%u asker=%u released=%u failed=%u inflight_left=%u -- a grant of ours on a page handed to the asker was not released before the hand-off; its record waits for the GOODBYE purge\n",
+		    page, asker, *released, *failed, *inflight_left);
+}
+
+/*
+ * dl_depart_route_around: called for a clean departure once its teardown has
+ * joined its workers, just before its release of its grants (the point from
+ * which they may be released).  Every peer in the view is told this node is
+ * leaving (MXFS_HANDOFF_DEPARTING), and from here this node serves the asks
+ * that follow (the FREEZE_REQ handler).  Its FROZENs carry the departing flag
+ * from here as well.  The number of peers told.
+ */
+int mxfs_dlm_depart_announce(struct mxfs_dlm_ctx *ctx, uint64_t since_shutdown_ms)
+{
+	mxfs_node_id_t to[MXFS_MAX_NODES];
+	int n = 0, i;
+
+	if (!ctx || !READ_ONCE(mxfs_dl_depart_route_around) || !dlm_ledger_active(ctx) ||
+	    !ctx->page_state || !ctx->send_cb)
+		return 0;
+	if (ctx->local_poisoned_cb && ctx->local_poisoned_cb(ctx->cb_data))
+		return 0;
+	mxfs_pal_mutex_lock(ctx->active_nodes.lock);
+	for (i = 0; i < ctx->active_nodes.count && n < MXFS_MAX_NODES; i++)
+		if (ctx->active_nodes.nodes[i] != ctx->local_node &&
+		    ctx->active_nodes.nodes[i] != 0)
+			to[n++] = ctx->active_nodes.nodes[i];
+	mxfs_pal_mutex_unlock(ctx->active_nodes.lock);
+	if (n == 0)
+		return 0;       /* the last node: nobody routes around it */
+	ctx->depart_route_t0 = mxfs_pal_time_ms();
+	ctx->departing = true;
+	WRITE_ONCE(ctx->depart_route, true);
+	for (i = 0; i < n; i++)
+		dlm_send_handoff(ctx, to[i], 0, MXFS_HANDOFF_DEPARTING, ctx->local_node,
+				 ctx->local_inc, 0, ctx->local_node, ctx->local_inc);
+	mxfs_pal_log(MXFS_LOG_WARN,
+		     "mxfs: P-DEPART-ROUTE-ANNOUNCE node=%u/%llu peers=%d since_shutdown_ms=%llu -- "
+		     "this clean departure told its peers to route around it; it serves their "
+		     "asks for its pages until its GOODBYE",
+		     ctx->local_node, (unsigned long long)ctx->local_inc, n,
+		     (unsigned long long)since_shutdown_ms);
+	return n;
+}
+
+/* The departure's asks served so far, printed once its hand-off pass ends. */
+static void dlm_depart_route_report(struct mxfs_dlm_ctx *ctx)
+{
+	if (!READ_ONCE(ctx->depart_route))
+		return;
+	mxfs_pal_log(MXFS_LOG_WARN,
+		     "mxfs: P-DEPART-ROUTE-SERVED node=%u asks=%llu released=%llu release_fail=%llu "
+		     "ask_max_ms=%llu since_announce_ms=%llu -- the pages peers asked this departure "
+		     "for, and its grants released on them first",
+		     ctx->local_node, (unsigned long long)ctx->depart_asks_served,
+		     (unsigned long long)ctx->depart_ask_released,
+		     (unsigned long long)ctx->depart_ask_release_fail,
+		     (unsigned long long)ctx->depart_ask_max_ms,
+		     (unsigned long long)(mxfs_pal_time_ms() - ctx->depart_route_t0));
+}
+
+/* defined with the departure's hand-off pass, below */
+static unsigned int mxfs_dl_depart_budget_ms;
+
+/*
+ * D-2TCP-SURVIVOR-RX-THREAD-HELD-IN-GOODBYE-DRAIN-UNMOUNT-OVER-30S.  A
+ * departure serves its peers' asks for its pages until its GOODBYE
+ * (dl_depart_route_around), and an ask begun just before the GOODBYE runs on
+ * after it: the teardown joins the hand-off worker, so the departer's slot
+ * release and PR retire wait that prepare's whole commit out, and the
+ * survivor's GOODBYE takeover meets a record still ACTIVE and must skip every
+ * page (under judgement), each then taken over on demand by the request that
+ * needs it.  Measured at the 5 s commit stand-in (lapq_rsw1 r1-r3): the
+ * survivor's runtime summary cover asked the departer for page 7691 during its
+ * unmount, the prepare held the departer's hand-off worker 6047 ms, its GOODBYE
+ * went at since_shutdown_ms=5104, its retire reached the survivor 6.1-6.6 s
+ * after the GOODBYE (0.2-1.5 s with no ask in flight), and the survivor's
+ * unmount took 30.7-31.1 s against 20.8-26.0 s.  The departure's own hand-off
+ * pass already leaves a page it cannot finish inside tauth_depart_budget_ms to
+ * the takeover (tauth_depart_budget_fit); an ask is the same work.
+ * 1 = after the announcement, an ask whose prepare cannot end inside the
+ * budget at this unmount's slowest measured commit (the estimate the budget
+ * fit uses) is not answered: the asker asks again on its cadence and, after
+ * the GOODBYE, its takeover moves the page, as for every page the pass left.
+ * 0 = served as before (the control).  Default 1 since lapq_rsw3: the late
+ * ask's three control checks ran the survivor to 31.1 s, its two declined ones
+ * to 25.9 s.
+ */
+static int mxfs_dl_depart_ask_fit = 1;
+module_param_named(dl_depart_ask_fit, mxfs_dl_depart_ask_fit, int, 0644);
+MODULE_PARM_DESC(dl_depart_ask_fit,
+    "a departing node leaves unanswered a peer's ask for its page that cannot be prepared inside its departure budget at its slowest measured commit (1, default); 0 = every ask served, as before (the control)");
+
+/*
+ * D-8NETMESH-WHOLE-CLUSTER-UNMOUNT-UNACKED-DEPARTURES-DIRTY-79S.  The budget
+ * above was counted from the announcement, but the announcement comes before
+ * the release-all and its acknowledgement barrier, which can run 3-30 s, and
+ * the GOODBYE comes only after the hand-off pass that follows them.  So from
+ * 2 s after announcing, a departure declined every ask, however cheap, while
+ * its GOODBYE was still a whole barrier away.  In an 8-node whole-cluster
+ * unmount (uq8 lap 8, 15C1A16D) the departing owner of the superblock summary
+ * key's page declined the last nodes' asks for 7 s (P-DEPART-ASK-DECLINED
+ * est_ms=10 left_ms=-4609 to -7209); the asker's final sync ran its 60 quick
+ * retries out waiting for a GOODBYE takeover and departed dirty.
+ * 1 = the budget counts from the start of the departure's own hand-off pass
+ * (mxfs_dlm_handoff_depart), the work the GOODBYE waits on; before that pass an
+ * ask is declined only if its prepare alone could not fit the budget.  0 = from
+ * the announcement, as before (the control).  Default 1.
+ */
+static int mxfs_dl_depart_ask_fit_from_pass = 1;
+module_param_named(dl_depart_ask_fit_from_pass, mxfs_dl_depart_ask_fit_from_pass, int, 0644);
+MODULE_PARM_DESC(dl_depart_ask_fit_from_pass,
+    "dl_depart_ask_fit counts the departure budget from the start of the departure's own hand-off pass, so asks are served during its release barrier (1, default); 0 = from the announcement, as before (the control)");
+
+/*
+ * D-16NETMESH-WHOLE-CLUSTER-UNMOUNT-LEAVES-VOLUME-REFUSED.  An ask for a page
+ * was deferred whenever the asker's view cookie differed from ours, even when
+ * our own view named the asker the page's owner.  In a whole-cluster unmount
+ * at 16 nodes the departures leave the view one at a time, in a different
+ * order and seconds apart on each member, so two members almost never hold
+ * the same intermediate view: on rel138bs1 (16/net/mesh/mpath, E8F4DC1A) the
+ * staying node's asks were answered defer-view 66 times in 40 s by five
+ * leaving authorities that each named it the owner (P-TAUTH-HANDOFF-DEFER
+ * my_owner=<the asker> cfg_match=0), its WANTED pages refused nine
+ * departures' releases, and all nine left unclean.  The cookie is a
+ * rendezvous aid, not a safety check: authority over a page moves only by a
+ * durable PREPARED record that this node, the authority, writes from its own
+ * view, as the hand-off tick already does for every page that moved away at a
+ * view change, and the target activates a FROZEN sent under a view it no
+ * longer holds (stale_view=1).  1 = an ask whose cookie differs is served when
+ * this node's own view names the asker the page's owner and the asker asks
+ * for itself; 0 = deferred until the views match, as before (the control).
+ */
+static int mxfs_dl_ask_judge_own_view = 1;
+module_param_named(dl_ask_judge_own_view, mxfs_dl_ask_judge_own_view, int, 0644);
+MODULE_PARM_DESC(dl_ask_judge_own_view,
+    "serve a peer's ask for a ledger page sent under another view when this node's own view names the asker the page's owner (1, default); 0 = deferred until the views match, as before (the control)");
+
+static atomic_t mxfs_dl_ask_judge_own_view_n = ATOMIC_INIT(0);
+module_param_named(dl_ask_judge_own_view_n, mxfs_dl_ask_judge_own_view_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_ask_judge_own_view_n,
+    "asks sent under another view that were served because this node's own view names the asker the owner (dl_ask_judge_own_view)");
+
+/*
+ * D-16NETMESH-CLUSTER-UNMOUNT-STRANDS-RELEASES-JOURNALS-UNREPLAYED.  The rule
+ * above misses one kind of page: the ones a leaving node still serves.  Its own
+ * mapping names the node itself for them, never the asker, and the test for a
+ * departure's own page (depart_ask, in the FREEZE_REQ handler) took an ask only
+ * under equal view cookies.  Measured (16/net/mesh, 498A629B, every node
+ * unmounting after a devtree load): the two staying members applied the
+ * others' GOODBYEs up to 3.6 s after the leaving ones did, and in 10 s 34 asks
+ * for such pages were answered defer-view, each page's until the cookies
+ * happened to agree, when the same ask was served in 3-4 ms.  28 releases of
+ * three departures waited for five of those pages past their barriers' silence
+ * bound: the three left unclean and were fenced.  A departure hands these pages
+ * to the same owner in its own pass, from its own view and with no cookie to
+ * compare.  1 = the ask is judged by that view too; 0 = served only under equal
+ * cookies, as before (the control).
+ */
+int mxfs_dl_depart_ask_own_view = 1;
+module_param_named(dl_depart_ask_own_view, mxfs_dl_depart_ask_own_view, int, 0644);
+MODULE_PARM_DESC(dl_depart_ask_own_view,
+    "a departing node serves a staying peer's ask for a ledger page it still owns when its own view names that peer the page's next owner, whatever view the ask was sent under (1, default); 0 = only when the two views are the same, as before (the control)");
+atomic_t mxfs_dl_depart_ask_own_view_n = ATOMIC_INIT(0);
+module_param_named(dl_depart_ask_own_view_n, mxfs_dl_depart_ask_own_view_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_depart_ask_own_view_n,
+    "asks sent under another view that a departing node served for a page it still owned (dl_depart_ask_own_view)");
+
 int mxfs_dlm_process_page_handoff(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t sender,
 				  const struct mxfs_dlm_page_handoff *msg)
 {
 	struct mxfs_tauth_page_auth a;
 	uint32_t page;
+	uint64_t hoff_t0;       /* instrument (H-RRD4): when the handler was entered */
 	int rc;
 
 	if (!ctx || !msg || !dlm_ledger_active(ctx) || !ctx->page_state)
@@ -5301,6 +8616,9 @@ int mxfs_dlm_process_page_handoff(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t sende
 	page = msg->page;
 	if (page >= ctx->page_count)
 		return -EINVAL;
+	hoff_t0 = mxfs_pal_time_ms();
+	if (msg->kind == MXFS_HANDOFF_FREEZE_REQ)
+		(void)atomic_inc_return(&mxfs_dl_hoff_freq_rx_n);
 	/*
 	 * A FREEZE_REQ prepares a page away and a FROZEN activates one here, and
 	 * each is a ledger write the target refuses once this incarnation's
@@ -5317,38 +8635,94 @@ int mxfs_dlm_process_page_handoff(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t sende
 		    "mxfs: P-TAUTH-HANDOFF-AUTH-CLOSED kind=%u page=%u from=%u total=%llu -- this incarnation's authority over the LUN is closed: no page is prepared or activated here\n",
 		    msg->kind, page, sender,
 		    (unsigned long long)ctx->handoff_auth_closed);
+		if (msg->kind == MXFS_HANDOFF_FREEZE_REQ)
+			dlm_hoff_freq_exit(ctx, sender, msg, "auth-closed",
+					   &mxfs_dl_hoff_freq_silent_n, -ESHUTDOWN, NULL, 0,
+					   hoff_t0);
 		return -ESHUTDOWN;
 	}
 
 	switch (msg->kind) {
 	case MXFS_HANDOFF_FREEZE_REQ: {
 		uint64_t seq = 0;
+		uint64_t ask_t0 = 0, ask_wait = 0;
+		uint32_t ask_rel = 0, ask_fail = 0, ask_left = 0;
+		bool same_view = msg->config_id == ctx->my_view_hash;
+		/*
+		 * dl_depart_route_around: once this departure has announced itself
+		 * a peer masters our pages over the view without us, and asks for
+		 * the ones it needs.  dl_depart_ask_own_view: that peer is the one
+		 * this node's own view names; the two views differ while somebody
+		 * else's GOODBYE has reached only one of us.
+		 */
+		bool depart_ask = READ_ONCE(ctx->depart_route) &&
+				  (same_view || READ_ONCE(mxfs_dl_depart_ask_own_view)) &&
+				  msg->target_node == sender &&
+				  dlm_page_owner(ctx, page) == ctx->local_node &&
+				  dlm_page_depart_owner(ctx, page) == sender;
+		/*
+		 * The asker must own the page where its requests are routed
+		 * (dlm_page_request_owner).  dl_depart_route_around: a departing
+		 * member's page belongs to its owner over the view without it, and
+		 * judged by the plain mapping a third member (the bootstrap node, for
+		 * a page nobody had touched) deferred that owner's every ask until
+		 * the GOODBYE (tests/tauth/stale_image_release_test lap 23:
+		 * P-TAUTH-HANDOFF-DEFER my_owner=<the departing node>).  Equals
+		 * dlm_page_owner with the switch off and with no member announced.
+		 * On a departing node it equals dlm_page_owner too, except for a page
+		 * whose plain master has announced as well: with
+		 * dl_depart_release_route_around that page's owner is the one over
+		 * the view without the departing members and this node, so an ask
+		 * from that staying member is served here, and the departing
+		 * master's own ask is deferred, as no page is handed to a leaving
+		 * mount.
+		 */
+		mxfs_node_id_t ask_owner = dlm_page_request_owner(ctx, page);
+		/* dl_ask_judge_own_view: the owner is judged by this node's view */
+		bool view_ok = same_view ||
+			       (READ_ONCE(mxfs_dl_ask_judge_own_view) &&
+				ask_owner == sender && msg->target_node == sender);
 
-		if (msg->config_id != ctx->my_view_hash ||
-		    dlm_page_owner(ctx, page) != sender ||
-		    msg->target_node != sender) {
+		if (!depart_ask &&
+		    (!view_ok ||
+		     ask_owner != sender ||
+		     msg->target_node != sender)) {
 			ctx->handoff_defers++;
 			/* (D-0345 instrumented): a DEFER that repeats forever is a
 			 * view disagreement — name both sides' cookies and our owner */
 			mxfs_probe_ratelimited(
 			    "mxfs: P-TAUTH-HANDOFF-DEFER page=%u sender=%u my_owner=%u "
 			    "cfg_match=%d my_view=%#llx/%u sender_cfg=%#llx\n",
-			    page, sender, dlm_page_owner(ctx, page),
+			    page, sender, ask_owner,
 			    msg->config_id == ctx->my_view_hash ? 1 : 0,
 			    (unsigned long long)ctx->my_view_hash, ctx->my_view_count,
 			    (unsigned long long)msg->config_id);
 			dlm_send_handoff(ctx, sender, page, MXFS_HANDOFF_DEFER, sender,
 					 msg->target_inc, 0, 0, 0);
+			dlm_hoff_freq_exit(ctx, sender, msg,
+					   msg->config_id != ctx->my_view_hash ? "defer-view" :
+					   ask_owner != sender ? "defer-owner" : "defer-target",
+					   &mxfs_dl_hoff_freq_defer_n, 0, NULL, ask_owner, hoff_t0);
 			return 0;
 		}
+		if (!same_view)
+			(void)atomic_inc_return(depart_ask ? &mxfs_dl_depart_ask_own_view_n :
+						&mxfs_dl_ask_judge_own_view_n);
 		rc = mxfs_tauth_ledger_page_auth(ctx->ledger, page, true, &a);
-		if (rc)
+		if (rc) {
+			dlm_hoff_freq_exit(ctx, sender, msg, "auth-unreadable",
+					   &mxfs_dl_hoff_freq_silent_n, rc, NULL, ask_owner,
+					   hoff_t0);
 			return rc;      /* unreadable: nothing to say (fail closed) */
+		}
 		if (a.state == MXFS_TAUTH_PG_UNOWNED) {
 			if (dlm_bootstrap_node(ctx) != ctx->local_node) {
 				ctx->handoff_not_owner++;
 				dlm_send_handoff(ctx, sender, page, MXFS_HANDOFF_NOT_OWNER, sender,
 						 msg->target_inc, 0, 0, 0);
+				dlm_hoff_freq_exit(ctx, sender, msg, "unowned-not-bootstrap",
+						   &mxfs_dl_hoff_freq_notowner_n, 0, &a,
+						   ask_owner, hoff_t0);
 				return 0;
 			}
 			/*
@@ -5364,15 +8738,25 @@ int mxfs_dlm_process_page_handoff(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t sende
 				ctx->handoff_not_owner++;
 				dlm_send_handoff(ctx, sender, page, MXFS_HANDOFF_NOT_OWNER, sender,
 						 msg->target_inc, 0, 0, 0);
+				dlm_hoff_freq_exit(ctx, sender, msg, "unowned-prepare-eperm",
+						   &mxfs_dl_hoff_freq_notowner_n, rc, &a,
+						   ask_owner, hoff_t0);
 				return 0;
 			}
-			if (rc)
+			if (rc) {
+				dlm_hoff_freq_exit(ctx, sender, msg, "unowned-prepare-error",
+						   &mxfs_dl_hoff_freq_silent_n, rc, &a,
+						   ask_owner, hoff_t0);
 				return rc;
+			}
 			ctx->handoff_prepares++;
 			dlm_set_page_state(ctx, page, DLM_PS_FROZEN);
 			ctx->handoff_frozen++;
 			dlm_send_handoff(ctx, sender, page, MXFS_HANDOFF_FROZEN, sender,
 					 msg->target_inc, seq, ctx->local_node, ctx->local_inc);
+			dlm_hoff_freq_exit(ctx, sender, msg, "frozen-unowned",
+					   &mxfs_dl_hoff_freq_frozen_n, 0, &a, ask_owner,
+					   hoff_t0);
 			return 0;
 		}
 		/*
@@ -5398,6 +8782,22 @@ int mxfs_dlm_process_page_handoff(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t sende
 		if (a.state == MXFS_TAUTH_PG_PREPARED &&
 		    a.target_node == ctx->local_node && a.target_inc == ctx->local_inc &&
 		    (a.auth_node != ctx->local_node || a.auth_inc != ctx->local_inc) &&
+		    !ctx->shutting_down &&
+		    dlm_rblk_prepared_by_blocked(ctx, page, &a, "relay-on-ask")) {
+			/* rblk_route_pin: not consumed for the asker either; it
+			 * asks again on its cadence, by when its own pin routes
+			 * the page to the member that prepared it */
+			ctx->handoff_defers++;
+			dlm_send_handoff(ctx, sender, page, MXFS_HANDOFF_DEFER, sender,
+					 msg->target_inc, 0, 0, 0);
+			dlm_hoff_freq_exit(ctx, sender, msg, "defer-prepared-by-blocked",
+					   &mxfs_dl_hoff_freq_defer_n, 0, &a, ask_owner,
+					   hoff_t0);
+			return 0;
+		}
+		if (a.state == MXFS_TAUTH_PG_PREPARED &&
+		    a.target_node == ctx->local_node && a.target_inc == ctx->local_inc &&
+		    (a.auth_node != ctx->local_node || a.auth_inc != ctx->local_inc) &&
 		    !ctx->shutting_down) {
 			dlm_page_departed_authority(ctx, page, a.auth_node, a.auth_inc,
 						    a.writer_node, "freeze-req");
@@ -5413,6 +8813,9 @@ int mxfs_dlm_process_page_handoff(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t sende
 				dlm_set_page_state(ctx, page, DLM_PS_FROZEN);
 				ctx->handoff_scan = true;
 			}
+			dlm_hoff_freq_exit(ctx, sender, msg, "relay-on-ask",
+					   &mxfs_dl_hoff_freq_silent_n, rc, &a, ask_owner,
+					   hoff_t0);
 			/* the asker asks again on its cadence; by then the pass has
 			 * prepared the page to it, or the image moved and it re-routes */
 			return 0;
@@ -5439,8 +8842,14 @@ int mxfs_dlm_process_page_handoff(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t sende
 				     dlm_takeover_page(ctx, page, a.auth_node, a.auth_inc,
 						       "takeover-request", sender,
 						       msg->target_inc) : -ENOENT;
-				if (rc == 1)
+				if (rc == 1) {
+					/* the takeover prepared the page to the asker and
+					 * sent its FROZEN itself */
+					dlm_hoff_freq_exit(ctx, sender, msg, "frozen-takeover",
+							   &mxfs_dl_hoff_freq_frozen_n, rc, &a,
+							   ask_owner, hoff_t0);
 					return 0;
+				}
 				/*
 				 * 0.84.5 (D-...-0960): a dead authority this node could not
 				 * (or was told not to) take over on demand is one the bulk
@@ -5467,6 +8876,9 @@ int mxfs_dlm_process_page_handoff(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t sende
 					dlm_send_handoff(ctx, sender, page, MXFS_HANDOFF_NOT_OWNER, sender,
 							 msg->target_inc, ctx->takeover_pages_done,
 							 a.auth_node, a.auth_inc);
+					dlm_hoff_freq_exit(ctx, sender, msg, "notowner-dead-authority",
+							   &mxfs_dl_hoff_freq_notowner_n, rc, &a,
+							   ask_owner, hoff_t0);
 					return 0;
 				}
 				/* instrument (D-...-0907, s513aa1): the joiner parked ~2 s
@@ -5483,14 +8895,44 @@ int mxfs_dlm_process_page_handoff(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t sende
 			ctx->handoff_not_owner++;
 			dlm_send_handoff(ctx, sender, page, MXFS_HANDOFF_NOT_OWNER, sender,
 					 msg->target_inc, 0, a.auth_node, a.auth_inc);
+			dlm_hoff_freq_exit(ctx, sender, msg, "notowner-other-authority",
+					   &mxfs_dl_hoff_freq_notowner_n, 0, &a, ask_owner,
+					   hoff_t0);
 			return 0;
 		}
 		if (a.state == MXFS_TAUTH_PG_PREPARED &&
 		    (a.target_node != sender || a.target_inc != msg->target_inc)) {
-			if (!dlm_owner_purged(ctx, a.target_node, -1)) {
+			/* dl_authority_retarget_departing: a target that has announced
+			 * its departure, or left the view, will never consume the page;
+			 * the owner asking for it gets it, as from a purged target */
+			bool gone = READ_ONCE(mxfs_dl_authority_retarget_departing) &&
+				    a.target_node != sender &&
+				    !dlm_owner_purged(ctx, a.target_node, -1) &&
+				    (!dlm_node_in_view(ctx, a.target_node) ||
+				     dlm_prepared_target_departing(ctx, a.target_node)) &&
+				    !dlm_prepared_target_departing(ctx, sender);
+
+			if (gone) {
+				int gn = atomic_inc_return(&mxfs_dl_authority_retarget_departing_n);
+
+				if (gn <= 64 || (gn % 256) == 0)
+					mxfs_pal_log(MXFS_LOG_WARN,
+						     "mxfs: P-HOFF-RETARGET-DEPARTING page=%u from=%u/%llu "
+						     "to=%u/%llu target_in_view=%d seq=%llu n=%d -- a page "
+						     "prepared to a member that is leaving or gone is prepared "
+						     "to the owner asking for it (dl_authority_retarget_departing)",
+						     page, a.target_node, (unsigned long long)a.target_inc,
+						     sender, (unsigned long long)msg->target_inc,
+						     dlm_node_in_view(ctx, a.target_node) ? 1 : 0,
+						     (unsigned long long)a.seq, gn);
+			}
+			if (!gone && !dlm_owner_purged(ctx, a.target_node, -1)) {
 				ctx->handoff_defers++;
 				dlm_send_handoff(ctx, sender, page, MXFS_HANDOFF_DEFER, sender,
 						 msg->target_inc, 0, a.target_node, a.target_inc);
+				dlm_hoff_freq_exit(ctx, sender, msg, "defer-prepared-elsewhere",
+						   &mxfs_dl_hoff_freq_defer_n, 0, &a, ask_owner,
+						   hoff_t0);
 				return 0;
 			}
 			rc = mxfs_tauth_ledger_prepare(ctx->ledger, page, ctx->ledger_gen, sender,
@@ -5501,8 +8943,58 @@ int mxfs_dlm_process_page_handoff(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t sende
 			seq = a.seq;    /* already prepared to the requester */
 			rc = 0;
 		} else {
-			if (!dlm_page_freeze_drain(ctx, page))
+			/* dl_depart_ask_fit: an ask this departure cannot finish inside
+			 * its budget is left to the successor's takeover, unanswered */
+			if (depart_ask && READ_ONCE(mxfs_dl_depart_ask_fit) &&
+			    READ_ONCE(mxfs_dl_depart_budget_ms) && ctx->ledger &&
+			    ctx->ledger->um_marked && ctx->ledger->um_ms_max) {
+				uint64_t now = mxfs_pal_time_ms();
+				uint64_t pass_t0 = READ_ONCE(ctx->depart_pass_t0);
+				uint64_t base = ctx->depart_route_t0;
+				uint64_t end;
+
+				/* dl_depart_ask_fit_from_pass: before the hand-off pass the
+				 * GOODBYE is a whole release barrier away; count from now */
+				if (READ_ONCE(mxfs_dl_depart_ask_fit_from_pass))
+					base = pass_t0 ? pass_t0 : now;
+				end = base + READ_ONCE(mxfs_dl_depart_budget_ms);
+
+				if (now + ctx->ledger->um_ms_max >= end) {
+					uint64_t nd = ++ctx->depart_asks_declined;
+
+					if (nd <= 64 || (nd % 256) == 0)
+						mxfs_pal_log(MXFS_LOG_WARN,
+							     "mxfs: P-DEPART-ASK-DECLINED page=%u asker=%u "
+							     "est_ms=%llu left_ms=%lld since_announce_ms=%llu "
+							     "n=%llu -- this departure cannot prepare the page "
+							     "inside its budget; the asker's GOODBYE takeover "
+							     "moves it (dl_depart_ask_fit)",
+							     page, sender,
+							     (unsigned long long)ctx->ledger->um_ms_max,
+							     (long long)end - (long long)now,
+							     (unsigned long long)(now - ctx->depart_route_t0),
+							     (unsigned long long)nd);
+					dlm_hoff_freq_exit(ctx, sender, msg, "depart-ask-declined-fit",
+							   &mxfs_dl_hoff_freq_defer_n, 0, &a,
+							   ask_owner, hoff_t0);
+					return 0;
+				}
+			}
+			/* a departure's page leaves with none of its own grants
+			 * (dlm_depart_release_page), released before the drain marks
+			 * the page FROZEN, after which a release on it would park */
+			if (depart_ask) {
+				ask_t0 = mxfs_pal_time_ms();
+				dlm_depart_release_page(ctx, page, sender, &ask_rel, &ask_fail,
+							&ask_left, &ask_wait);
+			}
+			if (!dlm_page_freeze_drain(ctx, page)) {
+				dlm_hoff_freq_exit(ctx, sender, msg, "drain-timeout",
+						   &mxfs_dl_hoff_freq_drain_n, -EAGAIN, &a,
+						   ask_owner, hoff_t0);
+				dlm_hoff_drain_held(ctx, page, sender);
 				return -EAGAIN;
+			}
 			rc = mxfs_tauth_ledger_prepare(ctx->ledger, page, ctx->ledger_gen, sender,
 						       msg->target_inc, 0, 0, false, &seq);
 			if (rc == 0)
@@ -5512,14 +9004,90 @@ int mxfs_dlm_process_page_handoff(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t sende
 			ctx->handoff_not_owner++;
 			dlm_send_handoff(ctx, sender, page, MXFS_HANDOFF_NOT_OWNER, sender,
 					 msg->target_inc, 0, 0, 0);
+			dlm_hoff_freq_exit(ctx, sender, msg, "prepare-eperm",
+					   &mxfs_dl_hoff_freq_notowner_n, rc, &a, ask_owner,
+					   hoff_t0);
 			return 0;
 		}
-		if (rc)
+		if (rc) {
+			dlm_hoff_freq_exit(ctx, sender, msg, "prepare-error",
+					   &mxfs_dl_hoff_freq_silent_n, rc, &a, ask_owner,
+					   hoff_t0);
 			return rc;      /* uncertain / refused: no FROZEN (fail closed) */
+		}
 		dlm_set_page_state(ctx, page, DLM_PS_FROZEN);
 		ctx->handoff_frozen++;
 		dlm_send_handoff(ctx, sender, page, MXFS_HANDOFF_FROZEN, sender, msg->target_inc,
 				 seq, ctx->local_node, ctx->local_inc);
+		dlm_hoff_freq_exit(ctx, sender, msg,
+				   a.state != MXFS_TAUTH_PG_PREPARED ? "frozen-prepared" :
+				   seq == a.seq ? "frozen-already-prepared" :
+				   "frozen-retargeted",
+				   &mxfs_dl_hoff_freq_frozen_n, 0, &a, ask_owner, hoff_t0);
+		if (depart_ask) {
+			uint64_t ms = ask_t0 ? mxfs_pal_time_ms() - ask_t0 : 0;
+			uint64_t n_ask = ++ctx->depart_asks_served;
+
+			ctx->depart_ask_released += ask_rel;
+			ctx->depart_ask_release_fail += ask_fail + ask_left;
+			if (ms > ctx->depart_ask_max_ms)
+				ctx->depart_ask_max_ms = ms;
+			if (n_ask <= 64 || (n_ask % 256) == 0 || ms >= 500)
+				mxfs_pal_log(MXFS_LOG_WARN,
+					     "mxfs: P-DEPART-ROUTE-ASK page=%u asker=%u released=%u "
+					     "failed=%u inflight_left=%u walk_wait_ms=%llu ms=%llu "
+					     "since_announce_ms=%llu n=%llu -- a page of this departure "
+					     "handed to the peer that masters it without us, our grants "
+					     "on it released first",
+					     page, sender, ask_rel, ask_fail, ask_left,
+					     (unsigned long long)ask_wait,
+					     (unsigned long long)ms,
+					     (unsigned long long)(mxfs_pal_time_ms() -
+								  ctx->depart_route_t0),
+					     (unsigned long long)n_ask);
+		}
+		return 0;
+	}
+	case MXFS_HANDOFF_DEPARTING: {
+		/*
+		 * dl_depart_route_around: a peer is leaving.  From here requests
+		 * route over the view without it (dlm_page_route_master_locked) and
+		 * hand-offs as after its first departing FROZEN; what was already
+		 * sent to it, which it drops, is woken to re-route.  A node that
+		 * is leaving itself only notes it (it routes nothing around it).
+		 */
+		bool added;
+		int woken = 0;
+
+		if (!READ_ONCE(mxfs_dl_depart_route_around) || sender == ctx->local_node ||
+		    sender == 0)
+			return 0;
+		/* an announcement names its incarnation: one from an incarnation
+		 * the slot map no longer names (a late message from before a
+		 * rejoin) would route every request around a live member, whose
+		 * pages it would then never hand over */
+		if (ctx->node_inc_cb && msg->auth_inc) {
+			uint64_t cur = ctx->node_inc_cb(ctx->cb_data, sender);
+
+			if (cur && cur != msg->auth_inc) {
+				pr_warn_ratelimited(
+				    "mxfs: P-DEPART-ROUTE-RX-STALE node=%u announced_inc=%llu current_inc=%llu -- an announcement from an incarnation that is no longer the node's; ignored\n",
+				    sender, (unsigned long long)msg->auth_inc,
+				    (unsigned long long)cur);
+				return 0;
+			}
+		}
+		added = dlm_node_mark_departing(ctx, sender, msg->auth_inc);
+		ctx->route_rx++;
+		if (!READ_ONCE(ctx->shutting_down))
+			woken = dlm_wake_pending_for_master(ctx, sender);
+		ctx->route_woken += woken;
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-DEPART-ROUTE-RX node=%u/%llu new=%d woken=%d leaving_here=%d -- "
+			     "the sender announced its clean departure; requests now route over "
+			     "the view without it, and the ones sent to it were woken to re-route",
+			     sender, (unsigned long long)msg->auth_inc, added ? 1 : 0, woken,
+			     READ_ONCE(ctx->shutting_down) ? 1 : 0);
 		return 0;
 	}
 	case MXFS_HANDOFF_FROZEN:
@@ -5571,12 +9139,79 @@ int mxfs_dlm_process_page_handoff(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t sende
 					     "now maps over the view without it",
 					     sender, (unsigned long long)msg->auth_inc, page);
 		}
-		return dlm_frozen_activate(ctx, sender, msg);
+		{
+			/* instrument (H-RRD4): every FROZEN this incarnation
+			 * activates.  A page this master was waiting for (asked for,
+			 * or marked by a no-queue request) is printed from the asker's
+			 * budget, so the bulk cannot crowd it out; the rest from their
+			 * own.  `stale`: sent under a view that is no longer ours. */
+			uint8_t ps0 = ctx->page_state[page];
+			bool nq_want = ctx->page_want && READ_ONCE(ctx->page_want[page]);
+			bool stale = msg->config_id != ctx->my_view_hash;
+			int n_ans = atomic_inc_return(&mxfs_dl_hoff_ans_frozen_n);
+			int n_stale = stale ? atomic_inc_return(&mxfs_dl_hoff_frozen_stale_n) :
+				      atomic_read(&mxfs_dl_hoff_frozen_stale_n);
+
+			rc = dlm_frozen_activate(ctx, sender, msg);
+			if ((ps0 == DLM_PS_WANTED || nq_want) ?
+			    dlm_hoff_trace_ok(&dlm_hoff_trace_ask, 4) :
+			    dlm_hoff_trace_ok(&dlm_hoff_trace_frozen, 2))
+				mxfs_pal_log(MXFS_LOG_WARN,
+					     "mxfs: P-HOFF-FROZEN-RX page=%u from=%u auth=%u/%llu "
+					     "seq=%llu departing=%d stale_view=%d ps_before=%u "
+					     "ps_after=%u nq_want=%d rc=%d ms=%llu n=%d stale_n=%d "
+					     "freq_rx=%d we=%u/%llu -- one page hand-off activated "
+					     "here, on the hand-off worker",
+					     page, sender, msg->auth_node,
+					     (unsigned long long)msg->auth_inc,
+					     (unsigned long long)msg->prepared_seq,
+					     (msg->flags & MXFS_HANDOFF_F_DEPARTING) ? 1 : 0,
+					     stale ? 1 : 0, ps0, ctx->page_state[page],
+					     nq_want ? 1 : 0, rc,
+					     (unsigned long long)(mxfs_pal_time_ms() - hoff_t0),
+					     n_ans, n_stale,
+					     atomic_read(&mxfs_dl_hoff_freq_rx_n),
+					     ctx->local_node, (unsigned long long)ctx->local_inc);
+			return rc;
+		}
 	case MXFS_HANDOFF_DEFER:
 		ctx->handoff_defers++;
+		(void)atomic_inc_return(&mxfs_dl_hoff_ans_defer_n);
+		/* instrument (H-RRD4): an answer to this master's ask */
+		if (dlm_hoff_trace_ok(&dlm_hoff_trace_ask, 4))
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P-HOFF-ANSWER kind=defer page=%u from=%u ps=%u "
+				     "nq_want=%d names=%u/%llu cfg_match=%d ans[frozen=%d defer=%d "
+				     "notowner=%d] tx=%d -- the answer to this master's ask for "
+				     "a ledger page",
+				     page, sender, ctx->page_state[page],
+				     (ctx->page_want && READ_ONCE(ctx->page_want[page])) ? 1 : 0,
+				     msg->auth_node, (unsigned long long)msg->auth_inc,
+				     msg->config_id == ctx->my_view_hash ? 1 : 0,
+				     atomic_read(&mxfs_dl_hoff_ans_frozen_n),
+				     atomic_read(&mxfs_dl_hoff_ans_defer_n),
+				     atomic_read(&mxfs_dl_hoff_ans_notowner_n),
+				     atomic_read(&mxfs_dl_hoff_ask_tx_n));
 		return 0;
 	case MXFS_HANDOFF_NOT_OWNER:
 		ctx->handoff_not_owner++;
+		(void)atomic_inc_return(&mxfs_dl_hoff_ans_notowner_n);
+		/* instrument (H-RRD4): an answer to this master's ask */
+		if (dlm_hoff_trace_ok(&dlm_hoff_trace_ask, 4))
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P-HOFF-ANSWER kind=notowner page=%u from=%u ps=%u "
+				     "nq_want=%d names=%u/%llu progress=%llu cfg_match=%d "
+				     "ans[frozen=%d defer=%d notowner=%d] tx=%d -- the answer to "
+				     "this master's ask for a ledger page",
+				     page, sender, ctx->page_state[page],
+				     (ctx->page_want && READ_ONCE(ctx->page_want[page])) ? 1 : 0,
+				     msg->auth_node, (unsigned long long)msg->auth_inc,
+				     (unsigned long long)msg->prepared_seq,
+				     msg->config_id == ctx->my_view_hash ? 1 : 0,
+				     atomic_read(&mxfs_dl_hoff_ans_frozen_n),
+				     atomic_read(&mxfs_dl_hoff_ans_defer_n),
+				     atomic_read(&mxfs_dl_hoff_ans_notowner_n),
+				     atomic_read(&mxfs_dl_hoff_ask_tx_n));
 		/* 0.84.5 (D-...-0960): a decline naming a dead authority relays
 		 * the bootstrap's takeover count in prepared_seq */
 		if (msg->prepared_seq > ctx->transition_progress_rx)
@@ -5637,6 +9272,23 @@ void mxfs_dlm_handoff_tick(struct mxfs_dlm_ctx *ctx)
 					dlm_page_now_mine(ctx, p, "view-returned");
 				continue;
 			}
+			/* the view routes the page to a member that is not live: it
+			 * stays here and is served here (a relay that activated it
+			 * serves it too); counted as left, so the pass comes back to
+			 * it when the member's lease is valid or the view moves on */
+			if (!dlm_handoff_target_live(ctx, owner)) {
+				ctx->handoff_skip_dead++;
+				mxfs_probe_ratelimited(
+				    "mxfs: P-HANDOFF-SKIP-DEAD-TARGET page=%u owner=%u blocked=%d total=%llu -- the page's hand-off owner is not a live member; it stays with this authority\n",
+				    p, owner,
+				    ctx->recovery_blocked_cb ?
+					(ctx->recovery_blocked_cb(ctx->cb_data, owner) ? 1 : 0) : -1,
+				    (unsigned long long)ctx->handoff_skip_dead);
+				if (ctx->page_state[p] != DLM_PS_MINE)
+					dlm_page_now_mine(ctx, p, "dead-owner");
+				left++;
+				continue;
+			}
 			rc = dlm_page_hand_to(ctx, p, owner,
 					      ctx->node_inc_cb ? ctx->node_inc_cb(ctx->cb_data, owner) : 0,
 					      "view-change", false, NULL);
@@ -5649,8 +9301,10 @@ void mxfs_dlm_handoff_tick(struct mxfs_dlm_ctx *ctx)
 			/* our PREPARED aims at a recovery-purged target, or (0.75.18,
 			 * D-...-0909) at a node no longer in the view — a departed
 			 * identity nothing will consume from: retarget now, not after
-			 * the departure purge has marked it */
-			if (owner == ctx->local_node) {
+			 * the departure purge has marked it.  A view owner that is not
+			 * live gets nothing (dlm_handoff_target_live): the page comes
+			 * back to this node instead. */
+			if (owner == ctx->local_node || !dlm_handoff_target_live(ctx, owner)) {
 				rc = mxfs_tauth_ledger_prepare(ctx->ledger, p, ctx->ledger_gen,
 							       ctx->local_node, ctx->local_inc, 0, 0,
 							       true, NULL);
@@ -5746,8 +9400,10 @@ static int dlm_takeover_page(struct mxfs_dlm_ctx *ctx, uint32_t p, mxfs_node_id_
 {
 	struct mxfs_tauth_page_auth a;
 	mxfs_node_id_t owner;
-	uint64_t seq = 0, tinc;
+	uint64_t seq = 0, tinc = 0;
 	bool retarget, to_self = false, hand_on = false;
+	bool departing_target = false;  /* dl_prepared_departing_target */
+	bool direct = false;    /* dl_takeover_self_direct made it ACTIVE(self) */
 	int rc;
 
 	rc = mxfs_tauth_ledger_page_auth(ctx->ledger, p, true, &a);
@@ -5794,7 +9450,7 @@ static int dlm_takeover_page(struct mxfs_dlm_ctx *ctx, uint32_t p, mxfs_node_id_
 	 * successor's takeover of its settled predecessor found them all
 	 * (cand=29) and prepared none, and the page carrying AG 0 stayed
 	 * under a dead authority for good — both nodes' fourth-era mounts
-	 * parked on it and hung (tests/evidence/20260908T230313Z_restart_s556).
+	 * parked on it and hung (/mxfs/evidence/20260908T230313Z_restart_s556).
 	 */
 	/*
 	 * 0.75.69: 0.75.68's test (in view and not purged) still left a target
@@ -5803,8 +9459,20 @@ static int dlm_takeover_page(struct mxfs_dlm_ctx *ctx, uint32_t p, mxfs_node_id_
 	 */
 	if (retarget && a.target_node != node &&
 	    !dlm_authority_dead(ctx, a.target_node, a.target_inc)) {
-		if (a.target_node != ctx->local_node || a.target_inc != ctx->local_inc)
+		/* dl_prepared_departing_target: a live target that has announced
+		 * its departure consumes nothing; retarget the page as for a dead
+		 * one (below), over the view without the departing members */
+		if (dlm_prepared_target_departing(ctx, a.target_node)) {
+			departing_target = true;
+			atomic_inc(&mxfs_dl_prepared_departing_target_n);
+			mxfs_probe_ratelimited(
+			    "mxfs: P-TAUTH-TAKEOVER-DEPARTING-TARGET page=%u auth=%u/%llu target=%u/%llu via=%s -- a page prepared to a member that has announced its departure is taken over (dl_prepared_departing_target)\n",
+			    p, node, (unsigned long long)inc, a.target_node,
+			    (unsigned long long)a.target_inc, how);
+		} else if (a.target_node != ctx->local_node ||
+			   a.target_inc != ctx->local_inc) {
 			return 0;       /* a live target consumes it */
+		} else {
 		/*
 		 * The live target is this mount.  A departing node prepares its
 		 * pages to us and sends one FROZEN per page; when it closes its
@@ -5823,13 +9491,14 @@ static int dlm_takeover_page(struct mxfs_dlm_ctx *ctx, uint32_t p, mxfs_node_id_
 		 * page taken over; the hand-off tick passes it on if the view
 		 * names another owner.
 		 */
-		to_self = true;
+			to_self = true;
+		}
 	}
 	/* A page one departed incarnation PREPARED to another that died before
 	 * consuming it: both ends dead.  Left PREPARED by a recovery takeover,
 	 * which takes only the departed authority's pages, until a sweep that
 	 * judges every authority ran (physical pair, 0.90.113: 4 such pages). */
-	if (retarget && !to_self && a.target_node != node)
+	if (retarget && !to_self && !departing_target && a.target_node != node)
 		mxfs_probe_ratelimited(
 		    "mxfs: P-TAUTH-TAKEOVER-DEAD-TARGET page=%u auth=%u/%llu target=%u/%llu via=%s -- a page prepared to a target that died before consuming it is taken over\n",
 		    p, node, (unsigned long long)inc, a.target_node,
@@ -5873,14 +9542,70 @@ static int dlm_takeover_page(struct mxfs_dlm_ctx *ctx, uint32_t p, mxfs_node_id_
 			tinc = ctx->local_inc;
 			hand_on = true;
 		}
-		rc = mxfs_tauth_ledger_prepare(ctx->ledger, p, ctx->ledger_gen, owner, tinc,
-					       node, inc, retarget, &seq);
+		/* the view owner is a member that is not live (a dead one held in
+		 * the view, D-HANDOFF-PREPARES-PAGES-TO-A-RECOVERY-BLOCKED-MEMBER-
+		 * REQUESTS-PARK-FOREVER): nothing prepared to it is ever consumed.
+		 * Take the page over to this node, as for an owner the slot map
+		 * cannot name yet. */
+		if (owner != ctx->local_node && !dlm_handoff_target_live(ctx, owner)) {
+			ctx->handoff_skip_dead++;
+			mxfs_probe_ratelimited(
+			    "mxfs: P-TAKEOVER-SKIP-DEAD-OWNER page=%u departed=%u/%llu owner=%u via=%s -- the view owner is not a live member; taken over to this node\n",
+			    p, node, (unsigned long long)inc, owner, how);
+			owner = ctx->local_node;
+			tinc = ctx->local_inc;
+			hand_on = true;
+		}
+		/* dl_takeover_self_direct: to this node in one transition (the
+		 * argument is at mxfs_tauth_ledger_takeover_self) */
+		direct = owner == ctx->local_node && mxfs_dl_takeover_self_direct;
+		if (direct) {
+			rc = mxfs_tauth_ledger_takeover_self(ctx->ledger, p, ctx->ledger_gen,
+							     node, inc, retarget, &seq);
+			/* already ACTIVE(self), nothing written: another takeover on
+			 * this node got there between our read and its, and makes the
+			 * purge and import itself — as the re-read at the top answers
+			 * a page no longer the departed authority's */
+			if (rc == 1)
+				return 0;
+			/*
+			 * An uncertain write (neither done nor refused) was reconciled
+			 * by the ledger, and the platter may show it landed.  The two-
+			 * transition path recovers a landed PREPARE through to_self on
+			 * the next pass, but a landed ACTIVE(self) would read as "not
+			 * the departed authority's page" there and never be purged or
+			 * imported.  So the fresh read decides here: ours = carry on
+			 * with the purge and import as for a write that answered.
+			 */
+			if (rc && rc != -ESTALE && rc != -EBUSY) {
+				struct mxfs_tauth_page_auth b;
+
+				if (mxfs_tauth_ledger_page_auth(ctx->ledger, p, true, &b) == 0 &&
+				    b.state == MXFS_TAUTH_PG_ACTIVE &&
+				    b.auth_node == ctx->local_node && b.auth_inc == ctx->local_inc) {
+					seq = b.seq;
+					rc = 0;
+				}
+			}
+		} else {
+			rc = mxfs_tauth_ledger_prepare(ctx->ledger, p, ctx->ledger_gen, owner,
+						       tinc, node, inc, retarget, &seq);
+		}
 		if (rc == -ESTALE || rc == -EBUSY) {
 			if (mxfs_tauth_ledger_page_auth(ctx->ledger, p, true, &a) == 0 &&
 			    (a.auth_node != node || a.auth_inc != inc))
 				return 0;   /* taken over by the other path meanwhile */
 			return rc;
 		}
+		if (rc && direct)
+			/* the one transition is this path's activation: refused, the
+			 * page stays under the departed authority, as a refused
+			 * ACTIVATE leaves it (the same line, for the same readers) */
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P-TAUTH-TAKEOVER-NOTACTIVE page=%u departed=%u/%llu "
+				     "seq=0 rc=%d via=%s-direct -- not activated; the page stays "
+				     "under the departed authority and is NOT counted as taken over",
+				     p, node, (unsigned long long)inc, rc, how);
 		if (rc)
 			return rc;
 	}
@@ -5893,7 +9618,9 @@ static int dlm_takeover_page(struct mxfs_dlm_ctx *ctx, uint32_t p, mxfs_node_id_
 			     p, node, (unsigned long long)inc, owner, how);
 	}
 	if (owner == ctx->local_node) {
-		int arc = mxfs_tauth_ledger_activate(ctx->ledger, p, ctx->ledger_gen,
+		/* direct: the one transition above already made it ACTIVE(self) */
+		int arc = direct ? 0 :
+			  mxfs_tauth_ledger_activate(ctx->ledger, p, ctx->ledger_gen,
 						     seq, false);
 
 		/*
@@ -6028,13 +9755,98 @@ static void dlm_takeover_pause(struct mxfs_dlm_ctx *ctx)
 	}
 }
 
+void mxfs_dlm_unmount_begun(struct mxfs_dlm_ctx *ctx)
+{
+	if (!ctx)
+		return;
+	ctx->unmount_begun_ms = mxfs_pal_time_ms();
+	ctx->unmount_begun = true;
+}
+
+/*
+ * dl_umount_takeover_stop: does a bulk pass stop before its next page?  The
+ * unmount has begun, the teardown has not (its stop has its own reason on the
+ * pass's line), and nobody is staying to use what the pass would move.
+ * mxfs_dlm_peer_staying answers "staying" whenever it cannot tell, so an
+ * unknown view keeps the pass running, as before.
+ */
+static bool dlm_umount_takeover_stop_now(struct mxfs_dlm_ctx *ctx)
+{
+	return READ_ONCE(mxfs_dl_umount_takeover_stop) && ctx->unmount_begun &&
+	       !ctx->shutting_down && !mxfs_dlm_peer_staying(ctx);
+}
+
+/* The switch's one line and its count.  started=0: the pass was asked for
+ * after the unmount began and wrote nothing (remaining=-1: not scanned). */
+static void dlm_umount_takeover_stop_note(struct mxfs_dlm_ctx *ctx, const char *pass,
+					  mxfs_node_id_t node, uint64_t inc, int started,
+					  uint32_t at_page, int prepared, int remaining)
+{
+	int n = atomic_inc_return(&mxfs_dl_umount_takeover_stop_n);
+
+	mxfs_pal_log(MXFS_LOG_WARN,
+		     "mxfs: P-TAUTH-TAKEOVER-UMOUNT-STOP pass=%s departed=%u/%llu started=%d "
+		     "at_page=%u pages_prepared=%d remaining=%d since_begun_ms=%llu n=%d -- "
+		     "this mount's unmount has begun and no peer is staying; the pass "
+		     "starts no further page, and what it has not reached stays under "
+		     "the departed authority for the next bootstrap node's orphan sweep "
+		     "(dl_umount_takeover_stop)",
+		     pass, node, (unsigned long long)inc, started, at_page, prepared,
+		     remaining,
+		     (unsigned long long)(mxfs_pal_time_ms() - ctx->unmount_begun_ms), n);
+}
+
+/*
+ * dl_takeover_hot_first (D-2TCP-SURVIVOR-RX-THREAD-HELD-IN-GOODBYE-DRAIN-
+ * UNMOUNT-OVER-30S, D-2TCP-REMOUNT-ROOT-INODE-EIO-AT-25S-DEADLINE).  A takeover
+ * pass moves a departed authority's pages one store commit each, in page-index
+ * order, and a request on a page the pass has not reached takes that page over
+ * on demand: one more commit in front of its own grant.  The requests that
+ * meet this at the worst moment are always on the same few resources: the
+ * superblock summary key (the last node out's put_super: lapq_gbd17, an
+ * on-demand takeover plus the grant, 9.0-13.7 s at the 5 s store stand-in), the
+ * root inode and AG 0 (a joining mount's root lookup, bounded at 25 s:
+ * lapq_gbd17 a1, AG 0's page 9415 taken over on demand at +21 s of the joiner's
+ * mount and the mount failed).  1 = the pass moves the home pages of the
+ * resources mxfs_dlm_set_takeover_hot named (the summary key, the root inode,
+ * the first AGs) first, then the rest in index order.  Only the order changes:
+ * every page still takes the same takeover, with the same checks between
+ * pages.  0 = index order, as before (the control).  Default 1.
+ */
+static int mxfs_dl_takeover_hot_first = 1;
+module_param_named(dl_takeover_hot_first, mxfs_dl_takeover_hot_first, int, 0644);
+MODULE_PARM_DESC(dl_takeover_hot_first,
+		 "1 = a takeover pass moves the summary key's, the root inode's and the first AGs' pages first (default); "
+		 "0 = page-index order, as before (the control)");
+
+int mxfs_dlm_set_takeover_hot(struct mxfs_dlm_ctx *ctx,
+			      const struct mxfs_resource_id *res, uint32_t n)
+{
+	struct mxfs_resource_id *copy;
+
+	if (!ctx || !res || !n || ctx->takeover_hot)
+		return -EINVAL;
+	copy = mxfs_pal_alloc(sizeof(*copy) * n);
+	if (!copy)
+		return -ENOMEM;
+	memcpy(copy, res, sizeof(*copy) * n);
+	ctx->takeover_hot = copy;
+	ctx->takeover_hot_n = n;
+	return 0;
+}
+
 int mxfs_dlm_handoff_takeover(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t node,
 			      uint64_t inc)
 {
 	struct dlm_takeover_scan sc;
 	uint32_t p, scanned = 0;
+	/* dl_takeover_hot_first: steps below 0 are the hot pages, in their order */
+	int64_t step, hot_steps = 0;
+	int hot_done = 0;
 	uint64_t t0, scan_ms, refused0, noinc0;
+	uint64_t ph0[6];	/* the store's phase totals (us) and commits at the pass's start */
 	int done = 0, skipped = 0, rc;
+	bool umount_stop = false;	/* dl_umount_takeover_stop ended the pass */
 
 	if (!ctx || !dlm_ledger_active(ctx) || !ctx->page_state)
 		return -EINVAL;
@@ -6046,6 +9858,15 @@ int mxfs_dlm_handoff_takeover(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t node,
 	/* 0.84.5 (D-...-0960): from here on a request on one of this
 	 * incarnation's pages is served on demand, ahead of the pass */
 	dlm_authority_settle_record(ctx, node, inc);
+	/* dl_umount_takeover_stop: asked for after the unmount began with nobody
+	 * staying.  After the settle record above, never before it: that record
+	 * is what lets this unmount's own requests take the departed
+	 * incarnation's pages over on demand.  No scan and no write here. */
+	if (dlm_umount_takeover_stop_now(ctx)) {
+		ctx->handoff_takeover_interrupted++;
+		dlm_umount_takeover_stop_note(ctx, "takeover", node, inc, 0, 0, 0, -1);
+		return -ESHUTDOWN;
+	}
 	memset(&sc, 0, sizeof(sc));
 	sc.node = node;
 	sc.inc = inc;
@@ -6069,7 +9890,31 @@ int mxfs_dlm_handoff_takeover(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t node,
 	}
 	mxfs_tauth_pass_quiet = mxfs_dl_takeover_quiet ? 1 : 0;
 	refused0 = ctx->ledger->store.target_refused;
-	for (p = 0; p < ctx->page_count; p++) {
+	/*
+	 * D-TAUTH-RECOVERY-SCANS-SCALE-WITH-LUN-SIZE-NOT-LEDGER-USE, step 1: a page
+	 * takeover costs ~9 ms, about three conditional commits.  The store's
+	 * phase totals over the pass (P-TAUTH-TAKEOVER store_us:) split the pass's
+	 * total into the scan, each commit phase, and the rest (page locks, the
+	 * per-page checks, logging).
+	 */
+	ph0[0] = ctx->ledger->store.ph_read_us;
+	ph0[1] = ctx->ledger->store.ph_ticket_us;
+	ph0[2] = ctx->ledger->store.ph_body_us;
+	ph0[3] = ctx->ledger->store.ph_publish_us;
+	ph0[4] = ctx->ledger->store.ph_flush_us;
+	ph0[5] = ctx->ledger->store.ph_commits;
+	if (mxfs_dl_takeover_hot_first && ctx->takeover_hot)
+		hot_steps = ctx->takeover_hot_n;
+	for (step = -hot_steps; step < (int64_t)ctx->page_count; step++) {
+		if (step < 0) {
+			p = dlm_res_page(ctx, &ctx->takeover_hot[hot_steps + step]);
+			if (p >= ctx->page_count)
+				continue;
+		} else {
+			p = (uint32_t)step;
+		}
+		/* a page taken is cleared below, so a hot page is not taken
+		 * twice and the index walk skips it */
 		if (!(sc.cand[p >> 3] & (1u << (p & 7))))
 			continue;
 		/*
@@ -6096,13 +9941,22 @@ int mxfs_dlm_handoff_takeover(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t node,
 		 * authority closure that says so comes from the heartbeat seconds
 		 * later — 287 refused pages in the 3.5 s between a fenced node's
 		 * thaw and its closure (fenced_takeover_stop, 0.90.52). */
-		if (ctx->shutting_down || dlm_authority_lost(ctx) ||
+		/* ... or this mount's unmount has begun with no peer staying
+		 * (dl_umount_takeover_stop): the same stop, between the same two
+		 * pages, taken at put_super's entry instead of at the teardown, so
+		 * the teardown's join does not wait out a page's commits. */
+		umount_stop = dlm_umount_takeover_stop_now(ctx);
+		if (umount_stop || ctx->shutting_down || dlm_authority_lost(ctx) ||
 		    ctx->ledger->store.target_refused != refused0) {
 			uint32_t q, remaining = 0;
 
-			for (q = p; q < ctx->page_count; q++)
+			/* during the hot steps every candidate is still ahead */
+			for (q = step < 0 ? 0 : p; q < ctx->page_count; q++)
 				if (sc.cand[q >> 3] & (1u << (q & 7)))
 					remaining++;
+			if (umount_stop)
+				dlm_umount_takeover_stop_note(ctx, "takeover", node, inc, 1, p,
+							      done, (int)remaining);
 			ctx->handoff_takeover_interrupted++;
 			mxfs_pal_log(MXFS_LOG_WARN,
 				     "mxfs: P-TAUTH-TAKEOVER-INTERRUPTED departed=%u/%llu "
@@ -6113,6 +9967,7 @@ int mxfs_dlm_handoff_takeover(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t node,
 				     node, (unsigned long long)inc, p, done, skipped,
 				     remaining, sc.ncand,
 				     (unsigned long long)(mxfs_pal_time_ms() - t0),
+				     umount_stop ? "unmount-begun" :
 				     ctx->shutting_down ? "unmount" :
 				     ctx->ledger->store.target_refused != refused0 ?
 				     "target-refused" : "authority-closed");
@@ -6139,7 +9994,7 @@ int mxfs_dlm_handoff_takeover(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t node,
 			mxfs_node_id_t bn = ctx->bootstrap_node_cb ?
 				ctx->bootstrap_node_cb(ctx->cb_data, NULL) : 0;
 
-			for (q = p; q < ctx->page_count; q++)
+			for (q = step < 0 ? 0 : p; q < ctx->page_count; q++)
 				if (sc.cand[q >> 3] & (1u << (q & 7)))
 					remaining++;
 			ctx->handoff_decertified++;
@@ -6163,21 +10018,37 @@ int mxfs_dlm_handoff_takeover(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t node,
 			return -EAGAIN;
 		}
 		dlm_takeover_pause(ctx);
+		sc.cand[p >> 3] &= (uint8_t)~(1u << (p & 7));
 		rc = dlm_takeover_page(ctx, p, node, inc, "takeover", 0, 0);
 		if (rc == 1)
 			done++;
 		else if (rc < 0)
 			skipped++;
+		if (step < 0 && rc == 1)
+			hot_done++;
 	}
 	ctx->handoff_takeovers += done;
 	mxfs_tauth_pass_quiet = 0;
+	if (hot_steps > 0)
+		mxfs_pal_log(MXFS_LOG_DEBUG,
+			     "mxfs: P-TAUTH-TAKEOVER-HOT departed=%u/%llu hot=%lld taken=%d -- the "
+			     "named resources' pages moved ahead of the index walk "
+			     "(dl_takeover_hot_first)",
+			     node, (unsigned long long)inc, (long long)hot_steps, hot_done);
 	mxfs_pal_log(MXFS_LOG_DEBUG,
 		     "mxfs: P-TAUTH-TAKEOVER departed=%u/%llu pages_prepared=%d skipped=%d by=%u "
-		     "scanned=%u cand=%u bad=%u scan_ms=%llu total_ms=%llu self_consumed_total=%llu",
+		     "scanned=%u cand=%u bad=%u scan_ms=%llu total_ms=%llu self_consumed_total=%llu "
+		     "store_us: read=%llu ticket=%llu body=%llu publish=%llu flush=%llu commits=%llu",
 		     node, (unsigned long long)inc, done, skipped, ctx->local_node,
 		     scanned, sc.ncand, sc.bad, (unsigned long long)scan_ms,
 		     (unsigned long long)(mxfs_pal_time_ms() - t0),
-		     (unsigned long long)ctx->handoff_self_consumed);
+		     (unsigned long long)ctx->handoff_self_consumed,
+		     (unsigned long long)(ctx->ledger->store.ph_read_us - ph0[0]),
+		     (unsigned long long)(ctx->ledger->store.ph_ticket_us - ph0[1]),
+		     (unsigned long long)(ctx->ledger->store.ph_body_us - ph0[2]),
+		     (unsigned long long)(ctx->ledger->store.ph_publish_us - ph0[3]),
+		     (unsigned long long)(ctx->ledger->store.ph_flush_us - ph0[4]),
+		     (unsigned long long)(ctx->ledger->store.ph_commits - ph0[5]));
 	/*
 	 * A skipped page stays under the departed authority and this pass does
 	 * not come back to it: name how many.  noinc counts the pages taken to
@@ -6279,22 +10150,184 @@ static void dlm_orphan_scan_cb(void *data, uint32_t page_id,
 	s->ncand++;
 }
 
+/*
+ * D-2TCP-SURVIVOR-RX-THREAD-HELD-IN-GOODBYE-DRAIN-UNMOUNT-OVER-30S.  The sweep
+ * took its candidate pages one after another, each a whole store commit, and a
+ * request needing one of them takes it over on demand meanwhile.  When both
+ * reach the same page, the sweep waits that page's commit out in its lock and
+ * every page behind it waits too.  Measured at the 5 s commit stand-in
+ * (lapq_rsw1 r1, the last node out): the resweep queued at the departer's
+ * settle reached page 2493 as umount's root stat took it on demand, and only
+ * after that commit went on to page 7691, which put_super's summary-key
+ * acquire was by then waiting for: 14.6 s for two pages, no gain.  Pages are
+ * independent (each its own ledger lock and on-disk copies), and a takeover of
+ * one already runs beside other pages' on-demand takeovers, so N workers take
+ * the candidates at once, each checking the sweep's stop conditions before
+ * every page it starts, as the single loop does.  1 (default) = one page at a
+ * time, as before (the control); at most DLM_SWEEP_WORKERS_MAX.
+ */
+static int mxfs_dl_orphan_sweep_workers = 1;
+module_param_named(dl_orphan_sweep_workers, mxfs_dl_orphan_sweep_workers, int, 0644);
+MODULE_PARM_DESC(dl_orphan_sweep_workers,
+    "pages the orphan sweep takes over at once (1, default = one at a time, as before; at most 8)");
+
+#define DLM_SWEEP_WORKERS_MAX	8
+
+enum {
+	DLM_SWEEP_RUN = 0,
+	DLM_SWEEP_STOP_UMOUNT,		/* dl_umount_takeover_stop */
+	DLM_SWEEP_STOP_SHUTDOWN,
+	DLM_SWEEP_STOP_REFUSED,		/* the target refused one of our writes */
+	DLM_SWEEP_STOP_AUTH,		/* this incarnation's authority closed */
+	DLM_SWEEP_STOP_DECERT,		/* no longer the certified node */
+};
+
+struct dlm_sweep_job {
+	struct mxfs_dlm_ctx	*ctx;
+	struct dlm_orphan_scan	*s;
+	const uint32_t		*cand;
+	int32_t			ncand;
+	uint64_t		refused0;
+	mxfs_atomic32_t		next;		/* the next candidate index to take */
+	mxfs_atomic32_t		started;	/* candidates a worker began */
+	mxfs_atomic32_t		done, skipped;
+	mxfs_atomic32_t		stop;		/* DLM_SWEEP_*; the first stop wins */
+	mxfs_atomic32_t		stop_page;	/* the page the first stop was met at */
+};
+
+static void dlm_sweep_worker(void *arg)
+{
+	struct dlm_sweep_job *j = arg;
+	struct mxfs_dlm_ctx *ctx = j->ctx;
+	int32_t k;
+
+	while (mxfs_atomic32_get(&j->stop) == DLM_SWEEP_RUN &&
+	       (k = mxfs_atomic32_inc(&j->next) - 1) < j->ncand) {
+		uint32_t p = j->cand[k];
+		int why = DLM_SWEEP_RUN, i, rc;
+
+		/* the single loop's stop-between-pages rules, in its order */
+		if (dlm_umount_takeover_stop_now(ctx))
+			why = DLM_SWEEP_STOP_UMOUNT;
+		else if (ctx->shutting_down)
+			why = DLM_SWEEP_STOP_SHUTDOWN;
+		else if (dlm_authority_lost(ctx))
+			why = DLM_SWEEP_STOP_AUTH;
+		else if (ctx->ledger->store.target_refused != j->refused0)
+			why = DLM_SWEEP_STOP_REFUSED;
+		else if (dlm_bootstrap_node(ctx) != ctx->local_node)
+			why = DLM_SWEEP_STOP_DECERT;
+		if (why != DLM_SWEEP_RUN) {
+			if (mxfs_atomic32_cmpxchg(&j->stop, DLM_SWEEP_RUN, why) ==
+			    DLM_SWEEP_RUN)
+				mxfs_atomic32_set(&j->stop_page, (int32_t)p);
+			break;
+		}
+		mxfs_atomic32_inc(&j->started);
+		i = j->s->idx[p] - 1;
+		dlm_takeover_pause(ctx);
+		rc = dlm_takeover_page(ctx, p, j->s->auth[i].node, j->s->auth[i].inc,
+				       "orphan-sweep", 0, 0);
+		if (rc == 1)
+			mxfs_atomic32_inc(&j->done);
+		else if (rc < 0)
+			mxfs_atomic32_inc(&j->skipped);
+	}
+}
+
+/*
+ * The sweep's candidates on nw workers (the caller among them).  Returns the
+ * stop that ended it (DLM_SWEEP_RUN when every candidate was started) and
+ * fills done, skipped, the pages never started and the page the stop met.
+ */
+static int dlm_sweep_concurrent(struct mxfs_dlm_ctx *ctx, struct dlm_orphan_scan *s,
+				uint64_t refused0, int nw, int *done, int *skipped,
+				uint32_t *remaining, uint32_t *stop_page)
+{
+	mxfs_thread_t *workers[DLM_SWEEP_WORKERS_MAX - 1];
+	struct dlm_sweep_job job;
+	uint32_t *cand, p;
+	int32_t n = 0;
+	int i, started = 0, stop;
+
+	*done = *skipped = 0;
+	*remaining = 0;
+	*stop_page = 0;
+	for (p = 0; p < ctx->page_count; p++)
+		if (s->idx[p])
+			n++;
+	if (n == 0)
+		return DLM_SWEEP_RUN;
+	cand = mxfs_pal_alloc(sizeof(*cand) * (size_t)n);
+	if (!cand)
+		return -ENOMEM;
+	n = 0;
+	for (p = 0; p < ctx->page_count; p++)
+		if (s->idx[p])
+			cand[n++] = p;
+	memset(&job, 0, sizeof(job));
+	job.ctx = ctx;
+	job.s = s;
+	job.cand = cand;
+	job.ncand = n;
+	job.refused0 = refused0;
+	mxfs_atomic32_set(&job.next, 0);
+	mxfs_atomic32_set(&job.started, 0);
+	mxfs_atomic32_set(&job.done, 0);
+	mxfs_atomic32_set(&job.skipped, 0);
+	mxfs_atomic32_set(&job.stop, DLM_SWEEP_RUN);
+	mxfs_atomic32_set(&job.stop_page, 0);
+	if (nw > n)
+		nw = n;
+	if (nw > DLM_SWEEP_WORKERS_MAX)
+		nw = DLM_SWEEP_WORKERS_MAX;
+	/* a thread that cannot be created leaves its share to the others */
+	for (i = 0; i < nw - 1; i++) {
+		workers[started] = mxfs_pal_thread_create(dlm_sweep_worker, &job);
+		if (workers[started])
+			started++;
+	}
+	dlm_sweep_worker(&job);
+	for (i = 0; i < started; i++)
+		mxfs_pal_thread_join(workers[i]);
+	*done = mxfs_atomic32_get(&job.done);
+	*skipped = mxfs_atomic32_get(&job.skipped);
+	*remaining = (uint32_t)(n - mxfs_atomic32_get(&job.started));
+	*stop_page = (uint32_t)mxfs_atomic32_get(&job.stop_page);
+	stop = mxfs_atomic32_get(&job.stop);
+	mxfs_pal_free(cand);
+	return stop;
+}
+
 int mxfs_dlm_takeover_orphans(struct mxfs_dlm_ctx *ctx)
 {
 	struct dlm_orphan_scan *s;
 	uint32_t p, scanned = 0;
 	uint64_t t0, scan_ms, refused0;
 	int rc, done = 0, skipped = 0, waited = 0, i, ndead = 0;
+	bool umount_stop = false;	/* dl_umount_takeover_stop ended the sweep */
+	int nw = READ_ONCE(mxfs_dl_orphan_sweep_workers);
 
 	if (!ctx || !dlm_ledger_active(ctx) || !ctx->page_state)
 		return -EINVAL;
+	dlm_settle_excluded_refresh(ctx);
 	while (dlm_membership_settling(ctx) && !ctx->shutting_down &&
 	       waited < MXFS_DLM_SETTLE_MAX_WAIT_MS) {
 		mxfs_pal_sleep_ms(100);
 		waited += 100;
+		dlm_settle_excluded_refresh(ctx);
 	}
 	if (ctx->shutting_down)
 		return -ESHUTDOWN;
+	/* dl_umount_takeover_stop: every departure this node processes ends by
+	 * queueing this sweep, so a named pass that stopped for the unmount would
+	 * be followed by a sweep over the very pages it left.  Not started, for
+	 * the same reason and under the same condition. */
+	if (dlm_umount_takeover_stop_now(ctx)) {
+		ctx->handoff_takeover_interrupted++;
+		dlm_umount_takeover_stop_note(ctx, "orphan-sweep", 0, 0, 0, 0, 0, -1);
+		return -ESHUTDOWN;
+	}
 	if (dlm_bootstrap_node(ctx) != ctx->local_node)
 		return -EPERM;      /* only the certified successor writes here */
 	s = mxfs_pal_alloc(sizeof(*s));
@@ -6337,6 +10370,55 @@ int mxfs_dlm_takeover_orphans(struct mxfs_dlm_ctx *ctx)
 					       s->auth[i].inc) ? 1 : 0) : -1);
 	}
 	refused0 = ctx->ledger->store.target_refused;
+	/* dl_orphan_sweep_workers: the candidates on that many workers at once */
+	if (nw > 1 && s->ncand > 1) {
+		uint32_t remaining = 0, stop_page = 0;
+		int stop = dlm_sweep_concurrent(ctx, s, refused0, nw, &done, &skipped,
+						&remaining, &stop_page);
+
+		if (stop < 0) {
+			/* no memory for the candidate list: one page at a time */
+			done = skipped = 0;
+			goto sequential;
+		}
+		if (stop == DLM_SWEEP_STOP_DECERT) {
+			ctx->handoff_decertified++;
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P-TAUTH-ORPHAN-SWEEP-DECERTIFIED at_page=%u "
+				     "prepared=%d skipped=%d remaining=%u cand=%u elapsed_ms=%llu "
+				     "workers=%d -- this mount no longer holds the lowest live "
+				     "slot; the remaining pages are the certified node's to move",
+				     stop_page, done, skipped, remaining, s->ncand,
+				     (unsigned long long)(mxfs_pal_time_ms() - t0), nw);
+			ctx->handoff_takeovers += done;
+			mxfs_pal_free(s->idx);
+			mxfs_pal_free(s);
+			return -EAGAIN;
+		}
+		if (stop != DLM_SWEEP_RUN) {
+			if (stop == DLM_SWEEP_STOP_UMOUNT)
+				dlm_umount_takeover_stop_note(ctx, "orphan-sweep", 0, 0, 1,
+							      stop_page, done, (int)remaining);
+			ctx->handoff_takeover_interrupted++;
+			mxfs_pal_log(MXFS_LOG_DEBUG,
+				     "mxfs: P-TAUTH-ORPHAN-SWEEP-INTERRUPTED at_page=%u "
+				     "prepared=%d skipped=%d remaining=%u cand=%u "
+				     "elapsed_ms=%llu why=%s workers=%d -- this mount is leaving; "
+				     "the remaining pages wait for the next bootstrap node's sweep",
+				     stop_page, done, skipped, remaining, s->ncand,
+				     (unsigned long long)(mxfs_pal_time_ms() - t0),
+				     stop == DLM_SWEEP_STOP_UMOUNT ? "unmount-begun" :
+				     stop == DLM_SWEEP_STOP_SHUTDOWN ? "unmount" :
+				     stop == DLM_SWEEP_STOP_REFUSED ? "target-refused" :
+				     "authority-closed", nw);
+			ctx->handoff_takeovers += done;
+			mxfs_pal_free(s->idx);
+			mxfs_pal_free(s);
+			return -EINTR;
+		}
+		goto swept;
+	}
+sequential:
 	for (p = 0; p < ctx->page_count; p++) {
 		if (!s->idx[p])
 			continue;
@@ -6348,13 +10430,19 @@ int mxfs_dlm_takeover_orphans(struct mxfs_dlm_ctx *ctx)
 		 * sent one refused command per page (measured: 9270 in 68 s from
 		 * one shut-down node of eight).  The target refusing one of this
 		 * sweep's writes says so before the heartbeat closes the authority. */
-		if (ctx->shutting_down || dlm_authority_lost(ctx) ||
+		/* ... or the unmount has begun with no peer staying
+		 * (dl_umount_takeover_stop), as in the named pass. */
+		umount_stop = dlm_umount_takeover_stop_now(ctx);
+		if (umount_stop || ctx->shutting_down || dlm_authority_lost(ctx) ||
 		    ctx->ledger->store.target_refused != refused0) {
 			uint32_t q, remaining = 0;
 
 			for (q = p; q < ctx->page_count; q++)
 				if (s->idx[q])
 					remaining++;
+			if (umount_stop)
+				dlm_umount_takeover_stop_note(ctx, "orphan-sweep", 0, 0, 1, p,
+							      done, (int)remaining);
 			ctx->handoff_takeover_interrupted++;
 			mxfs_pal_log(MXFS_LOG_DEBUG,
 				     "mxfs: P-TAUTH-ORPHAN-SWEEP-INTERRUPTED at_page=%u "
@@ -6363,6 +10451,7 @@ int mxfs_dlm_takeover_orphans(struct mxfs_dlm_ctx *ctx)
 				     "remaining pages wait for the next bootstrap node's sweep",
 				     p, done, skipped, remaining, s->ncand,
 				     (unsigned long long)(mxfs_pal_time_ms() - t0),
+				     umount_stop ? "unmount-begun" :
 				     ctx->shutting_down ? "unmount" :
 				     ctx->ledger->store.target_refused != refused0 ?
 				     "target-refused" : "authority-closed");
@@ -6402,15 +10491,18 @@ int mxfs_dlm_takeover_orphans(struct mxfs_dlm_ctx *ctx)
 		else if (rc < 0)
 			skipped++;
 	}
+	nw = 1;
+swept:
 	ctx->handoff_takeovers += done;
 	mxfs_pal_log(MXFS_LOG_DEBUG,
 		     "mxfs: P-TAUTH-ORPHAN-SWEEP by=%u scanned=%u authorities=%d dead=%d "
 		     "cand=%u live_pages=%u judging_pages=%u prepared=%d skipped=%d "
-		     "bad=%u overflow=%u settle_wait_ms=%d scan_ms=%llu total_ms=%llu",
+		     "bad=%u overflow=%u settle_wait_ms=%d scan_ms=%llu total_ms=%llu "
+		     "workers=%d",
 		     ctx->local_node, scanned, s->nauth, ndead, s->ncand, s->live_pages,
 		     s->judging_pages, done, skipped, s->bad, s->overflow, waited,
 		     (unsigned long long)scan_ms,
-		     (unsigned long long)(mxfs_pal_time_ms() - t0));
+		     (unsigned long long)(mxfs_pal_time_ms() - t0), nw);
 	mxfs_pal_free(s->idx);
 	mxfs_pal_free(s);
 	return skipped ? -EAGAIN : done;
@@ -6452,11 +10544,35 @@ module_param_named(tauth_depart_budget_ms, mxfs_dl_depart_budget_ms, uint, 0644)
 MODULE_PARM_DESC(tauth_depart_budget_ms,
     "longest a clean departure spends handing its ledger pages to the survivor before it leaves the rest to the survivor's takeover (ms; 0 = no bound; default 2000)");
 
+/*
+ * tauth_depart_budget_fit (D-2TCP-SURVIVOR-RX-THREAD-HELD-IN-GOODBYE-DRAIN-
+ * UNMOUNT-OVER-30S).  The budget above is checked before a page is started, so
+ * a hand-off begun inside it runs to the end of its commit: with 5 s store
+ * commits every departure's pass took one whole commit past a 2 s budget
+ * (lapq_uph2, the departer's 'P-GOODBYE-SENT ... handoff_ms=5131-5453' in all
+ * eight arms, one serial commit of a 26-32 s unmount) to hand a few pages of
+ * thousands, the rest going to the survivor's takeover anyway.  1 = a worker
+ * starts a page only while the budget still has room for one commit at this
+ * unmount's slowest measured commit (the ledger's um_ms_max, the estimate the
+ * release barrier uses); a page not started stays under this node's authority
+ * and the survivor's takeover moves it, exactly as for a page the budget never
+ * reached.  0 = the budget checked at the start of each page only (the
+ * control).  Default 1.
+ */
+static int mxfs_dl_depart_budget_fit = 1;
+module_param_named(tauth_depart_budget_fit, mxfs_dl_depart_budget_fit, int, 0644);
+MODULE_PARM_DESC(tauth_depart_budget_fit,
+    "a clean departure starts handing a ledger page only while its budget still holds one commit at this unmount's slowest measured commit (1, default); 0 = checks the budget before each page only (the control)");
+
 struct dlm_depart_job {
 	struct mxfs_dlm_ctx	*ctx;
 	const mxfs_node_id_t	*others;
 	int			n;
+	const struct dlm_rblk_pin *pin;	/* the routing pin, read with others */
 	uint64_t		deadline;	/* ms; 0 = none */
+	uint64_t		est_ms;		/* tauth_depart_budget_fit: one commit */
+	bool			early;		/* dl_depart_pass_early: before the barrier */
+	mxfs_atomic32_t		handed;		/* pages prepared to a target */
 	mxfs_atomic32_t		next;	/* the next page to take */
 	mxfs_atomic32_t		left;	/* pages not handed */
 	/* where the pass's time goes: per worker, ms in the freeze drain, the
@@ -6466,6 +10582,80 @@ struct dlm_depart_job {
 	uint64_t		ph[DLM_DEPART_WORKERS][4];
 };
 
+/*
+ * D-16NETMESH-WHOLE-CLUSTER-UNMOUNT-LEAVES-VOLUME-REFUSED.  The early pass
+ * hands a page to a member that is staying at that instant, and in a
+ * whole-cluster unmount that member often announces its own departure a second
+ * later.  It never consumes the page, and this node's final pass skipped it
+ * (the page is no longer ACTIVE here), so the GOODBYE left it PREPARED to a
+ * leaving target; the staying owner that next needed it waited for the
+ * on-demand takeover after the GOODBYE, refusing departures' releases on it as
+ * WANTED meanwhile.  On jov16c lap 2 (16/net/mesh/mpath, 30656CF1) test26
+ * prepared page 38587 to test17 at 11:14:12 (why=depart-early), test17
+ * announced at 11:14:13, test26's GOODBYE went at 11:14:18, and test28 refused
+ * test27's releases on the page for 3.1 s until its takeover at 11:14:22;
+ * test27's barrier ended on its silence bound and it departed unclean.
+ * 1 = the final pass prepares such a page again to the owner over the members
+ * that stay, as the ask path does for a page whose target is leaving
+ * (dl_authority_retarget_departing); 0 = left prepared to the leaving member,
+ * as before (the control).
+ */
+static int mxfs_dl_depart_retarget_departed = 1;
+module_param_named(dl_depart_retarget_departed, mxfs_dl_depart_retarget_departed, int, 0644);
+MODULE_PARM_DESC(dl_depart_retarget_departed,
+    "a departure's final hand-off pass prepares again, to an owner that stays, each page it had prepared to a member that has since announced its own departure or left (1, default); 0 = left as it was, as before (the control)");
+
+static atomic_t mxfs_dl_depart_retarget_departed_n = ATOMIC_INIT(0);
+module_param_named(dl_depart_retarget_departed_n, mxfs_dl_depart_retarget_departed_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_depart_retarget_departed_n,
+    "pages a departure's final pass prepared again because their target was leaving (dl_depart_retarget_departed)");
+
+/* dl_depart_retarget_departed: page p, prepared by this incarnation to a
+ * member that has since announced its departure or left the view, prepared
+ * again to target.  Returns 1 when it was. */
+static int dlm_depart_retarget_page(struct mxfs_dlm_ctx *ctx, uint32_t p,
+				    mxfs_node_id_t target)
+{
+	struct mxfs_tauth_page_auth a;
+	uint64_t tinc, seq = 0;
+	int rc, n;
+
+	if (ctx->page_state[p] != DLM_PS_FROZEN)
+		return 0;
+	if (mxfs_tauth_ledger_page_auth(ctx->ledger, p, false, &a))
+		return 0;
+	if (a.state != MXFS_TAUTH_PG_PREPARED ||
+	    a.auth_node != ctx->local_node || a.auth_inc != ctx->local_inc ||
+	    a.target_node == target || dlm_owner_purged(ctx, a.target_node, -1) ||
+	    (dlm_node_in_view(ctx, a.target_node) &&
+	     !dlm_node_departing(ctx, a.target_node)))
+		return 0;
+	tinc = ctx->node_inc_cb ? ctx->node_inc_cb(ctx->cb_data, target) : 0;
+	if (!tinc || !dlm_node_in_view(ctx, target) || dlm_node_departing(ctx, target) ||
+	    !dlm_handoff_target_live(ctx, target))
+		return 0;
+	/* prepared from a fresh two-copy read: a target that consumed the page
+	 * meanwhile left it ACTIVE there, and the prepare refuses */
+	rc = mxfs_tauth_ledger_prepare(ctx->ledger, p, ctx->ledger_gen, target, tinc,
+				       0, 0, true, &seq);
+	if (rc)
+		return 0;
+	ctx->handoff_retargets++;
+	n = atomic_inc_return(&mxfs_dl_depart_retarget_departed_n);
+	if (n <= 64 || (n % 256) == 0)
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-DEPART-RETARGET-DEPARTED page=%u from=%u/%llu to=%u/%llu "
+			     "seq=%llu target_in_view=%d n=%d -- a page this departure had "
+			     "prepared to a member that is leaving too is prepared to one that "
+			     "stays (dl_depart_retarget_departed)",
+			     p, a.target_node, (unsigned long long)a.target_inc, target,
+			     (unsigned long long)tinc, (unsigned long long)seq,
+			     dlm_node_in_view(ctx, a.target_node) ? 1 : 0, n);
+	dlm_send_handoff(ctx, target, p, MXFS_HANDOFF_FROZEN, target, tinc, seq,
+			 ctx->local_node, ctx->local_inc);
+	return 1;
+}
+
 static void dlm_depart_worker(void *arg)
 {
 	struct dlm_depart_job *j = arg;
@@ -6474,43 +10664,137 @@ static void dlm_depart_worker(void *arg)
 	uint64_t *ph = (me >= 0 && me < DLM_DEPART_WORKERS) ? j->ph[me] : NULL;
 
 	while ((p = mxfs_atomic32_inc(&j->next) - 1) < (int32_t)ctx->page_count) {
-		mxfs_node_id_t target = j->others[(uint32_t)p % (uint32_t)j->n];
+		/* the owner over the view without this node (dl_page_master_hrw),
+		 * under the routing pin */
+		mxfs_node_id_t target = dlm_pick_master_pin(ctx, j->pin, (uint32_t)p,
+							    j->others, j->n);
 		int32_t in, pk;
 
-		if (j->deadline && mxfs_pal_time_ms() >= j->deadline)
+		if (j->deadline && mxfs_pal_time_ms() + j->est_ms >= j->deadline)
 			break;
-		if (!mxfs_tauth_ledger_page_mine(ctx->ledger, (uint32_t)p))
+		if (!mxfs_tauth_ledger_page_mine(ctx->ledger, (uint32_t)p)) {
+			if (!j->early && READ_ONCE(mxfs_dl_depart_retarget_departed) &&
+			    !dlm_rblk_pin_has(j->pin, target) &&
+			    dlm_depart_retarget_page(ctx, (uint32_t)p, target))
+				mxfs_atomic32_inc(&j->handed);
+			continue;
+		}
+		/* never a pinned member: a page of ours the pin names is not one
+		 * the re-pick can send elsewhere, so it stays ours */
+		if (dlm_rblk_pin_has(j->pin, target))
 			continue;
 		in = mxfs_atomic32_inc(&j->inflight);
 		while ((pk = mxfs_atomic32_get(&j->peak)) < in &&
 		       mxfs_atomic32_cmpxchg(&j->peak, pk, in) != pk)
 			;
+		/* dl_depart_pass_early: before the barrier a grant of ours on the
+		 * page may still be held or in its commit; the page leaves with
+		 * none of them, as an ask's page does */
+		if (j->early) {
+			uint32_t rel, fail, ileft;
+			uint64_t waited;
+
+			dlm_depart_release_page(ctx, (uint32_t)p, target, &rel, &fail,
+						&ileft, &waited);
+		}
 		if (dlm_page_hand_to(ctx, (uint32_t)p, target,
 				     ctx->node_inc_cb ? ctx->node_inc_cb(ctx->cb_data, target) : 0,
-				     "depart", true, ph))
+				     j->early ? "depart-early" : "depart", true, ph))
 			mxfs_atomic32_inc(&j->left);
+		else
+			mxfs_atomic32_inc(&j->handed);
 		mxfs_atomic32_dec(&j->inflight);
 		if (ph)
 			ph[3]++;
 	}
 }
 
-int mxfs_dlm_handoff_depart(struct mxfs_dlm_ctx *ctx)
+/* The departure's hand-off pass.  `early` (dl_depart_pass_early): the run
+ * inside the release-all, before its barrier; it leaves the ask budget alone
+ * and prints no served-asks report.  The pages still ours when it ends. */
+static int dlm_handoff_depart_pass(struct mxfs_dlm_ctx *ctx, bool early)
 {
 	mxfs_node_id_t others[MXFS_MAX_NODES];
 	mxfs_thread_t *workers[DLM_DEPART_WORKERS - 1];
+	const struct dlm_rblk_pin *pin;
 	struct dlm_depart_job job;
-	int n = 0, i, nw = 0, left = 0;
+	int n = 0, i, nw = 0, left = 0, nlive = 0;
 	uint64_t t0;
 
 	if (!ctx || !dlm_ledger_active(ctx) || !ctx->page_state)
 		return 0;
+	/* dl_depart_ask_fit_from_pass: the ask budget counts from the pass
+	 * the GOODBYE waits on, never from the early one */
+	if (!early)
+		WRITE_ONCE(ctx->depart_pass_t0, mxfs_pal_time_ms());
 	mxfs_pal_mutex_lock(ctx->active_nodes.lock);
 	for (i = 0; i < ctx->active_nodes.count; i++)
 		if (ctx->active_nodes.nodes[i] != ctx->local_node)
 			others[n++] = ctx->active_nodes.nodes[i];
+	pin = ctx->rblk_pin;    /* kept until teardown: safe after the unlock */
 	mxfs_pal_mutex_unlock(ctx->active_nodes.lock);
-	if (n == 0)
+	/* a dead member held in the view consumes nothing it is handed
+	 * (dlm_handoff_target_live); asked outside the lock, which the
+	 * liveness oracle does not need.  A member the routing pin names stays
+	 * in the list: dlm_pick_master_pin hands it nothing and re-picks the
+	 * page over the others, which is where the peers' route-around sends
+	 * its requests (dlm_page_route_master_locked); dropping it here would
+	 * pick over a different list under page % n */
+	{
+		int k = 0;
+
+		for (i = 0; i < n; i++) {
+			if (dlm_rblk_pin_has(pin, others[i])) {
+				others[k++] = others[i];
+			} else if (dlm_handoff_target_live(ctx, others[i])) {
+				others[k++] = others[i];
+				nlive++;
+			} else {
+				ctx->handoff_skip_dead++;
+			}
+		}
+		n = k;
+	}
+	/*
+	 * dl_depart_pass_skip_departing: the members that have announced their
+	 * own departure leave the list too, whenever one that stays is left.
+	 * The staying peers map a page over the view without every departing
+	 * member (dlm_page_handoff_owner) and route their requests there; a pass
+	 * over a list that still held departing members prepared pages to them,
+	 * and they consume nothing (D-8NETMESH-WHOLE-CLUSTER-UNMOUNT-UNACKED-
+	 * DEPARTURES-DIRTY-79S, rfd8b lap 12: a departing node's pass PREPARED
+	 * pages 2783 and 10221 to two peers that had announced 5-10 s before;
+	 * the staying master's releases on them waited for the on-demand
+	 * takeover after this node's GOODBYE, and three departures went
+	 * unclean).  When every other member is departing too the list is left
+	 * as it was.
+	 */
+	if (READ_ONCE(mxfs_dl_depart_pass_skip_departing) && ctx->departing_count) {
+		mxfs_node_id_t staying[MXFS_MAX_NODES];
+		int k = 0, ks = 0, skipped = 0;
+
+		for (i = 0; i < n; i++) {
+			if (dlm_node_departing(ctx, others[i])) {
+				skipped++;
+				continue;
+			}
+			staying[k++] = others[i];
+			if (!dlm_rblk_pin_has(pin, others[i]))
+				ks++;
+		}
+		if (skipped && ks > 0) {
+			memcpy(others, staying, sizeof(staying[0]) * k);
+			n = k;
+			nlive = ks;
+			atomic_add(skipped, &mxfs_dl_depart_pass_skip_departing_n);
+			mxfs_pal_log(MXFS_LOG_INFO,
+				     "mxfs: P-DEPART-PASS-SKIP-DEPARTING node=%u skipped=%d targets=%d -- "
+				     "members that announced their own departure are left out of this "
+				     "departure's hand-off targets (dl_depart_pass_skip_departing)",
+				     ctx->local_node, skipped, n);
+		}
+	}
+	if (nlive == 0)
 		return 0;           /* last node: the pages stay ours; the next
 							 * mount's bootstrap/takeover claims them */
 	ctx->departing = true;  /* 0.75.20: every FROZEN from here carries the
@@ -6520,10 +10804,16 @@ int mxfs_dlm_handoff_depart(struct mxfs_dlm_ctx *ctx)
 	job.ctx = ctx;
 	job.others = others;
 	job.n = n;
+	job.pin = pin;
+	job.early = early;
 	if (READ_ONCE(mxfs_dl_depart_budget_ms))
 		job.deadline = t0 + READ_ONCE(mxfs_dl_depart_budget_ms);
+	if (job.deadline && READ_ONCE(mxfs_dl_depart_budget_fit) &&
+	    ctx->ledger && ctx->ledger->um_marked)
+		job.est_ms = ctx->ledger->um_ms_max;
 	mxfs_atomic32_set(&job.next, 0);
 	mxfs_atomic32_set(&job.left, 0);
+	mxfs_atomic32_set(&job.handed, 0);
 	mxfs_atomic32_set(&job.slot, 0);
 	mxfs_atomic32_set(&job.inflight, 0);
 	mxfs_atomic32_set(&job.peak, 0);
@@ -6556,16 +10846,40 @@ int mxfs_dlm_handoff_depart(struct mxfs_dlm_ctx *ctx)
 				sum[k] += job.ph[i][k];
 		mxfs_pal_log(MXFS_LOG_DEBUG,
 			     "mxfs: P-TAUTH-DEPART node=%u pages_left=%d workers=%d ms=%llu "
-			     "pages=%llu peak_inflight=%d budget_ms=%u worker_ms: drain=%llu "
-			     "prepare=%llu send=%llu",
+			     "pages=%llu peak_inflight=%d budget_ms=%u fit_est_ms=%llu worker_ms: drain=%llu "
+			     "prepare=%llu send=%llu pass=%s handed=%d",
 			     ctx->local_node, left, nw + 1,
 			     (unsigned long long)(mxfs_pal_time_ms() - t0),
 			     (unsigned long long)sum[3], mxfs_atomic32_get(&job.peak),
 			     READ_ONCE(mxfs_dl_depart_budget_ms),
+			     (unsigned long long)job.est_ms,
 			     (unsigned long long)sum[0], (unsigned long long)sum[1],
-			     (unsigned long long)sum[2]);
+			     (unsigned long long)sum[2], early ? "early" : "final",
+			     mxfs_atomic32_get(&job.handed));
 	}
+	if (early)
+		atomic_add(mxfs_atomic32_get(&job.handed), &mxfs_dl_depart_pass_early_n);
+	else
+		dlm_depart_route_report(ctx);
 	return left;
+}
+
+int mxfs_dlm_handoff_depart(struct mxfs_dlm_ctx *ctx)
+{
+	return dlm_handoff_depart_pass(ctx, false);
+}
+
+/* dl_depart_pass_early, from mxfs_dlm_release_all: only on a clean departure
+ * that has announced itself (its peers route around it and will take the
+ * pages), and never once the departure is poisoned (its slice may be
+ * replayed, so nothing of it may move). */
+static void dlm_handoff_depart_early(struct mxfs_dlm_ctx *ctx)
+{
+	if (!READ_ONCE(mxfs_dl_depart_pass_early) || !READ_ONCE(ctx->depart_route))
+		return;
+	if (ctx->local_poisoned_cb && ctx->local_poisoned_cb(ctx->cb_data))
+		return;
+	(void)dlm_handoff_depart_pass(ctx, true);
 }
 
 /* Before any decision on `resource`: the page must be current and imported
@@ -6574,11 +10888,46 @@ int mxfs_dlm_handoff_depart(struct mxfs_dlm_ctx *ctx)
  * request that asked not to queue): -EAGAIN instead of any ledger I/O or page
  * lock wait, unless the page is already ready; the page is marked for
  * mxfs_dlm_prepare_wanted. */
+/*
+ * INSTRUMENT, log only (D-3PLUS-NODE-SURVIVOR-STALL-OVER-30S-WHEN-THE-
+ * REPLAYERS-STORAGE-IS-SLOW, H-PURGE-SHARD): where a remote request's decide
+ * spends its wall.  lapq_vfr1 lap 2: a request on a shared directory spent
+ * 44.3 s being decided on its new master with 94 messages behind it in one
+ * receive shard, its page's last park at the view change and its table entry
+ * allocated 20 us after the departed owner's purge returned.  The page ensure,
+ * the page import and the table lock are each timed here; the import's own
+ * retire and purge loops log their walls in dlm_ledger_import_page_pass.
+ */
+struct dlm_prep_split {
+	uint64_t ensure_ms;
+	uint64_t import_ms;
+};
+
+/* `nowait` values: 0 prepares as needed; 1 answers -EAGAIN on an unready page
+ * and marks it for the hand-off worker; DLM_PREPARE_READY_ONLY answers -EAGAIN
+ * on an unready page and marks nothing (MXFS_LKF_PAGEREADY: the request sets
+ * off no page bootstrap at all). */
+#define DLM_PREPARE_READY_ONLY	2
+
+static int dlm_ledger_prepare_split(struct mxfs_dlm_ctx *ctx,
+				    const struct mxfs_resource_id *resource,
+				    uint64_t *gen_out, int nowait, int *site,
+				    struct dlm_prep_split *sp);
+
 static int dlm_ledger_prepare(struct mxfs_dlm_ctx *ctx,
 			      const struct mxfs_resource_id *resource,
-			      uint64_t *gen_out, bool nowait, int *site)
+			      uint64_t *gen_out, int nowait, int *site)
+{
+	return dlm_ledger_prepare_split(ctx, resource, gen_out, nowait, site, NULL);
+}
+
+static int dlm_ledger_prepare_split(struct mxfs_dlm_ctx *ctx,
+				    const struct mxfs_resource_id *resource,
+				    uint64_t *gen_out, int nowait, int *site,
+				    struct dlm_prep_split *sp)
 {
 	uint64_t gen;
+	bool td;
 	int rc;
 
 	if (dlm_ledger_refuses(ctx)) {
@@ -6624,6 +10973,11 @@ static int dlm_ledger_prepare(struct mxfs_dlm_ctx *ctx,
 				ready = mxfs_tauth_ledger_page_ready_nowait(ctx->ledger, page, gen);
 			if (ready == 1)
 				return 0;
+			if (nowait == DLM_PREPARE_READY_ONLY) {
+				(void)atomic_inc_return(&mxfs_dl_pageready_deny_n);
+				dlm_prep_site(site, DLM_PREP_NOWAIT);
+				return -EAGAIN;
+			}
 			if (ctx->page_want) {
 				WRITE_ONCE(ctx->page_want[page], 1);
 				WRITE_ONCE(ctx->page_want_any, 1);
@@ -6640,10 +10994,24 @@ static int dlm_ledger_prepare(struct mxfs_dlm_ctx *ctx,
 	/* (step 4): the page's durable authority must be THIS node
 	 * before anything is imported or decided; otherwise the decision is
 	 * parked (the requester retries / re-routes) while the handoff runs */
+	td = READ_ONCE(ctx->shutting_down);
+	if (td && mxfs_atomic32_inc(&ctx->td_prep_n) == 1)
+		ctx->td_gen_first = gen;
 	{
 		uint64_t od0 = ctx->handoff_ondemand;
+		uint64_t te = (td || sp) ? mxfs_pal_time_ms() : 0;
 
 		rc = dlm_page_ensure_mine(ctx, dlm_res_page(ctx, resource), gen, site);
+		if (sp)
+			sp->ensure_ms = mxfs_pal_time_ms() - te;
+		if (td) {
+			uint64_t de = mxfs_pal_time_ms() - te;
+
+			td_add(&ctx->td_prep_ensure_ms, de);
+			td_max(&ctx->td_prep_max_ms, de);
+			if (de >= 5)
+				mxfs_atomic32_inc(&ctx->td_prep_ensure_slow_n);
+		}
 		/* 0.84.5 (D-...-0960): names the resource an on-demand takeover
 		 * served, so a lap can tell whether a joiner's root request met
 		 * the transition HERE (this node masters its page) or at the
@@ -6658,9 +11026,24 @@ static int dlm_ledger_prepare(struct mxfs_dlm_ctx *ctx,
 	}
 	if (rc) {
 		ctx->handoff_parked++;
+		(void)atomic_inc_return(&mxfs_dl_handoff_parked_n);
 		return rc == -EAGAIN ? -EAGAIN : rc;
 	}
-	rc = dlm_ledger_import_page(ctx, dlm_res_page(ctx, resource), gen);
+	{
+		uint64_t ti = (td || sp) ? mxfs_pal_time_ms() : 0;
+
+		rc = dlm_ledger_import_page(ctx, dlm_res_page(ctx, resource), gen);
+		if (sp)
+			sp->import_ms = mxfs_pal_time_ms() - ti;
+		if (td) {
+			uint64_t di = mxfs_pal_time_ms() - ti;
+
+			td_add(&ctx->td_prep_import_ms, di);
+			td_max(&ctx->td_prep_max_ms, di);
+			if (di >= 5)
+				mxfs_atomic32_inc(&ctx->td_prep_import_slow_n);
+		}
+	}
 	if (rc == -ESTALE) {
 		/* instrument (D-...-0960, s592e): the third silent park */
 		mxfs_probe_ratelimited(
@@ -6685,13 +11068,126 @@ static int dlm_ledger_prepare(struct mxfs_dlm_ctx *ctx,
  * or the next; a page that is still not ready is marked again by the next
  * no-queue request on it, so nothing here needs to keep a failed page.
  */
+/*
+ * D-2TCP-NOINO-SOAK-OPS-STALL-OVER-30S-WITH-LOCK-TIMEOUTS-ON-THE-SHARED-DIR:
+ * after a mount (and after every membership change, which moves the ledger
+ * generation) an AG's home page is not ready on its master until the first
+ * request for that AG prepares it.  A create's inode allocation walks AGs with
+ * the directory pinned, and every AG it touches first pays for that: on the
+ * master itself a no-queue ask answers would-block
+ * (P-ACQ-NOQUEUE-LEDGER-NOTREADY), and a peer master prepares the page on its
+ * request worker (P-RREQ-NOQUEUE-SLOW prepare_ms 366-513 ms under a host write
+ * storm), so the asker's attempt runs out at 1 s (P-ACQ-NOQUEUE-UNANSWERED).
+ * Measured, lapq_ppl1 lap 4: one create's walk over AGs 1, 5, 9, 13, 17 spent
+ * ~4.5 s that way while its directory stayed pinned, and the peer's next names
+ * operation waited 13.9 s for that directory.
+ *
+ * 1 = the hand-off worker also walks the resources mxfs_dlm_set_takeover_hot
+ * named (the summary key, the root inode, the AGs) and marks for preparation,
+ * at most DLM_WARM_HOT_PER_PASS a pass, the home pages this node masters that
+ * are not ready under the current generation; the pass below prepares them
+ * exactly as it prepares a page a no-queue request marked.  0 = pages are
+ * prepared only when a request first needs them (the control arm).
+ */
+static int mxfs_dl_warm_hot_pages;
+module_param_named(dl_warm_hot_pages, mxfs_dl_warm_hot_pages, int, 0644);
+MODULE_PARM_DESC(dl_warm_hot_pages,
+		 "the hand-off worker prepares the AG / root / summary ledger pages this node masters before a request needs them, a few a pass (1); 0 = prepared on first request (default, the control)");
+
+/* bounds the ledger I/O one hand-off pass adds, so the pass's own tick (the
+ * takeover and death decisions on the same thread) is never held long */
+#define DLM_WARM_HOT_PER_PASS	4
+
+/*
+ * dl_warm_hot_rewalk (only read while dl_warm_hot_pages is on): a joining node's
+ * marks answer -EAGAIN while the page's previous owner still holds it (the
+ * FREEZE_REQ hand-off), the page then becomes this node's (DLM_PS_MINE) but stays
+ * unimported under the generation, and a walk that has already passed it leaves it
+ * so until a request pays for the import.  Measured, lapq_wrm3 lap 3 (B, the
+ * joiner): 14 marks, 14 failed at mount, then ten no-queue AG asks met their pages
+ * not ready (state=1) at +0, +106 and +322 s.  1 = any pass with a failed
+ * preparation restarts the walk, so the next pass marks whatever is still not
+ * ready (a page already ready costs only the check); the hand-off ask behind a
+ * -EAGAIN is rate-limited (DLM_HANDOFF_REQ_INTERVAL_MS).  0 = one walk a
+ * generation (the control).
+ */
+static int mxfs_dl_warm_hot_rewalk = 1;
+module_param_named(dl_warm_hot_rewalk, mxfs_dl_warm_hot_rewalk, int, 0644);
+MODULE_PARM_DESC(dl_warm_hot_rewalk,
+		 "with dl_warm_hot_pages on: a hand-off pass with a failed preparation restarts the hot-page walk, so pages a peer hands over later are imported before a request needs them (1, default); 0 = one walk a generation (the control)");
+
+static void dlm_warm_hot_mark(struct mxfs_dlm_ctx *ctx)
+{
+	uint64_t gen = ctx->ledger_gen;
+	uint32_t marked = 0;
+
+	if (!READ_ONCE(mxfs_dl_warm_hot_pages) || !ctx->takeover_hot)
+		return;
+	if (!ctx->page_state || !ctx->page_import_gen || !dlm_ledger_active(ctx)) {
+		ctx->warm_hot_inactive++;
+		return;
+	}
+	if (ctx->warm_hot_gen != gen) {
+		ctx->warm_hot_gen = gen;
+		ctx->warm_hot_next = 0;
+		ctx->warm_hot_remote = 0;
+		ctx->warm_hot_ready = 0;
+		ctx->warm_hot_gen_marked = 0;
+	}
+	if (ctx->warm_hot_next >= ctx->takeover_hot_n)
+		return;
+	if (ctx->warm_hot_next == 0) {
+		/* a walk starts (first of the generation, or a rewalk): the census
+		 * describes this walk alone */
+		ctx->warm_hot_remote = 0;
+		ctx->warm_hot_ready = 0;
+	}
+	while (ctx->warm_hot_next < ctx->takeover_hot_n &&
+	       marked < DLM_WARM_HOT_PER_PASS) {
+		const struct mxfs_resource_id *r = &ctx->takeover_hot[ctx->warm_hot_next++];
+		uint32_t p = dlm_res_page(ctx, r);
+		mxfs_node_id_t master;
+
+		if (p >= ctx->page_count)
+			continue;
+		mxfs_pal_mutex_lock(ctx->active_nodes.lock);
+		master = dlm_page_route_master_locked(ctx, p);
+		mxfs_pal_mutex_unlock(ctx->active_nodes.lock);
+		if (master != ctx->local_node) {
+			ctx->warm_hot_remote++;
+			continue;
+		}
+		if (ctx->page_state[p] == DLM_PS_MINE && ctx->page_import_gen[p] == gen &&
+		    mxfs_tauth_ledger_page_ready_nowait(ctx->ledger, p, gen) == 1) {
+			ctx->warm_hot_ready++;
+			continue;
+		}
+		WRITE_ONCE(ctx->page_want[p], 1);
+		marked++;
+	}
+	if (marked) {
+		WRITE_ONCE(ctx->page_want_any, 1);
+		ctx->warm_hot_marked += marked;
+		ctx->warm_hot_gen_marked += marked;
+	}
+	if (ctx->warm_hot_next >= ctx->takeover_hot_n)
+		mxfs_probe_ratelimited(
+		    "mxfs: P-WARM-HOT-WALK gen=%llu hot=%u remote=%u ready=%u marked=%u inactive_passes=%llu local=%u -- the hot-page warm walk finished for this ledger generation\n",
+		    (unsigned long long)gen, ctx->takeover_hot_n, ctx->warm_hot_remote,
+		    ctx->warm_hot_ready, ctx->warm_hot_gen_marked,
+		    (unsigned long long)ctx->warm_hot_inactive, ctx->local_node);
+}
+
 void mxfs_dlm_prepare_wanted(struct mxfs_dlm_ctx *ctx)
 {
 	uint32_t p, done = 0, failed = 0;
 	uint64_t t0;
 	int last_rc = 0;
 
-	if (!ctx || !ctx->page_want || !READ_ONCE(ctx->page_want_any))
+	if (!ctx || !ctx->page_want)
+		return;
+	dlm_warm_hot_mark(ctx);
+	if (!READ_ONCE(ctx->page_want_any))
 		return;
 	WRITE_ONCE(ctx->page_want_any, 0);
 	t0 = mxfs_pal_time_ms();
@@ -6718,13 +11214,16 @@ void mxfs_dlm_prepare_wanted(struct mxfs_dlm_ctx *ctx)
 	}
 	ctx->prepare_wanted_pages += done;
 	ctx->prepare_wanted_failed += failed;
+	if (failed && READ_ONCE(mxfs_dl_warm_hot_pages) && READ_ONCE(mxfs_dl_warm_hot_rewalk))
+		ctx->warm_hot_next = 0;
 	if (done || failed)
 		mxfs_probe_ratelimited(
-		    "mxfs: P-PREPARE-WANTED prepared=%u failed=%u last_rc=%d ms=%llu total=%llu/%llu -- ledger pages no-queue requests met not ready, prepared on the hand-off worker\n",
+		    "mxfs: P-PREPARE-WANTED prepared=%u failed=%u last_rc=%d ms=%llu total=%llu/%llu warm_marked=%llu -- ledger pages no-queue requests met not ready (or dl_warm_hot_pages marked), prepared on the hand-off worker\n",
 		    done, failed, last_rc,
 		    (unsigned long long)(mxfs_pal_time_ms() - t0),
 		    (unsigned long long)ctx->prepare_wanted_pages,
-		    (unsigned long long)ctx->prepare_wanted_failed);
+		    (unsigned long long)ctx->prepare_wanted_failed,
+		    (unsigned long long)ctx->warm_hot_marked);
 }
 
 /* ── 3d/3e: the transition ── */
@@ -6814,6 +11313,7 @@ static struct dlm_txn_item *dlm_txn_add_grant(struct dlm_txn *txn,
 	it->dir_epoch = lk->dir_epoch;
 	it->signal_local = signal_local;
 	it->ids.req_id = lk->req_id;
+	it->ids.acq_seq = lk->acq_seq;
 	it->rc = -EINPROGRESS;
 	return it;
 }
@@ -6856,43 +11356,57 @@ static struct dlm_txn_item *dlm_txn_add_release(struct dlm_txn *txn,
  * incarnation, a remote release and a shared mode are left as they are.
  * Called outside table_rwlock (the lookup takes the page lock).
  */
+static mxfs_atomic32_t dlm_own_release_resync_logged;
+
+/* One master-local exclusive release of `owner`/`inc` (tenure `egen`):
+ * *rel_auth / *rel_seq, its grant id, become the record's when the record is
+ * that holder's and names another id.  Caller holds no table lock. */
+static void dlm_own_release_resync_one(struct mxfs_dlm_ctx *ctx,
+				       const struct mxfs_resource_id *res, uint64_t gen,
+				       mxfs_node_id_t owner, uint64_t inc, uint32_t egen,
+				       uint64_t *rel_auth, uint64_t *rel_seq)
+{
+	struct mxfs_tauth_entry ent;
+	int32_t k;
+
+	if (mxfs_tauth_ledger_lookup(ctx->ledger, res, gen, &ent))
+		return;
+	if (ent.state != MXFS_TAUTH_ST_ACTIVE || ent.ex_node != owner ||
+	    ent.ex_inc != inc ||
+	    (ent.authority_epoch == *rel_auth && ent.grant_seq64 == *rel_seq))
+		return;
+	atomic_inc_return(&mxfs_dl_own_release_resync_n);
+	k = mxfs_atomic32_inc(&dlm_own_release_resync_logged);
+	if (k <= 64)
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-TAUTH-OWN-REL-RESYNC n=%d type=%u ino=%llu ag=%u page=%u "
+			     "owner=%u inc=%llu gen=%u entry_id={%llu,%llu} record_id={%llu,%llu} "
+			     "-- this master's release of its own EX names the page record's "
+			     "grant id, not the entry's",
+			     k, res->type, (unsigned long long)res->ino,
+			     res->ag_number, dlm_res_page(ctx, res),
+			     owner, (unsigned long long)inc, egen,
+			     (unsigned long long)*rel_auth, (unsigned long long)*rel_seq,
+			     (unsigned long long)ent.authority_epoch,
+			     (unsigned long long)ent.grant_seq64);
+	*rel_auth = ent.authority_epoch;
+	*rel_seq = ent.grant_seq64;
+}
+
 static void dlm_own_release_resync(struct mxfs_dlm_ctx *ctx, struct dlm_txn *txn)
 {
-	static mxfs_atomic32_t logged;
 	int i;
 
 	if (!mxfs_dl_own_release_resync)
 		return;
 	for (i = 0; i < txn->n; i++) {
 		struct dlm_txn_item *it = &txn->it[i];
-		struct mxfs_tauth_entry ent;
-		int32_t k;
 
 		if (!it->release || it->remote_rel || it->owner != ctx->local_node ||
 		    !dlm_mode_exclusive(it->mode))
 			continue;
-		if (mxfs_tauth_ledger_lookup(ctx->ledger, &txn->resource, txn->gen, &ent))
-			continue;
-		if (ent.state != MXFS_TAUTH_ST_ACTIVE || ent.ex_node != it->owner ||
-		    ent.ex_inc != it->inc ||
-		    (ent.authority_epoch == it->rel_auth && ent.grant_seq64 == it->rel_seq))
-			continue;
-		atomic_inc_return(&mxfs_dl_own_release_resync_n);
-		k = mxfs_atomic32_inc(&logged);
-		if (k <= 64)
-			mxfs_pal_log(MXFS_LOG_WARN,
-				     "mxfs: P-TAUTH-OWN-REL-RESYNC n=%d type=%u ino=%llu ag=%u page=%u "
-				     "owner=%u inc=%llu gen=%u entry_id={%llu,%llu} record_id={%llu,%llu} "
-				     "-- this master's release of its own EX names the page record's "
-				     "grant id, not the entry's",
-				     k, txn->resource.type, (unsigned long long)txn->resource.ino,
-				     txn->resource.ag_number, dlm_res_page(ctx, &txn->resource),
-				     it->owner, (unsigned long long)it->inc, it->gen,
-				     (unsigned long long)it->rel_auth, (unsigned long long)it->rel_seq,
-				     (unsigned long long)ent.authority_epoch,
-				     (unsigned long long)ent.grant_seq64);
-		it->rel_auth = ent.authority_epoch;
-		it->rel_seq = ent.grant_seq64;
+		dlm_own_release_resync_one(ctx, &txn->resource, txn->gen, it->owner, it->inc,
+					   it->gen, &it->rel_auth, &it->rel_seq);
 	}
 }
 
@@ -6979,6 +11493,7 @@ static int dlm_txn_commit(struct mxfs_dlm_ctx *ctx, struct dlm_txn *txn)
 	int i, rc = 0, attempt;
 	bool stale_retried = false;
 	uint64_t refused0;
+	uint64_t txn_t0 = mxfs_pal_time_us();
 
 	if (txn->n == 0)
 		return 0;
@@ -7039,8 +11554,20 @@ static int dlm_txn_commit(struct mxfs_dlm_ctx *ctx, struct dlm_txn *txn)
 				op->dir_epoch = it->dir_epoch;
 			}
 		}
-		rc = mxfs_tauth_ledger_commit(ctx->ledger, ops, txn->n, txn->gen,
-					      (uint64_t)ctx->current_epoch);
+		{
+			bool td = READ_ONCE(ctx->shutting_down);
+			uint64_t tc = td ? mxfs_pal_time_ms() : 0;
+
+			rc = mxfs_tauth_ledger_commit(ctx->ledger, ops, txn->n, txn->gen,
+						      (uint64_t)ctx->current_epoch);
+			if (td) {
+				uint64_t dc = mxfs_pal_time_ms() - tc;
+
+				mxfs_atomic32_inc(&ctx->td_commit_n);
+				td_add(&ctx->td_commit_ms, dc);
+				td_max(&ctx->td_commit_max_ms, dc);
+			}
+		}
 		/*
 		 * 0.90.18: the ledger answers -ESTALE for two different things: a
 		 * page image loaded under an OLDER ownership generation (every
@@ -7152,6 +11679,35 @@ static int dlm_txn_commit(struct mxfs_dlm_ctx *ctx, struct dlm_txn *txn)
 		ctx->ledger_grants++;
 	else
 		ctx->ledger_denies++;
+	/* one line per inode transition: what it carried (releases, grants and
+	 * whose), so a lap can count the transitions one hand-off costs -- a
+	 * release that grants its successor in the same commit, or a release
+	 * followed by a commit of its own for the grant
+	 * (D-2TCP-NOINO-SOAK-OPS-STALL-OVER-30S-WITH-LOCK-TIMEOUTS-ON-THE-SHARED-DIR) */
+	if (txn->resource.type == MXFS_LTYPE_INODE) {
+		int nrel = 0, ngr = 0;
+		mxfs_node_id_t rel_owner = 0, gr_owner = 0;
+		uint8_t gr_mode = MXFS_LOCK_NL;
+
+		for (i = 0; i < txn->n; i++) {
+			if (txn->it[i].release) {
+				nrel++;
+				rel_owner = txn->it[i].owner;
+			} else {
+				ngr++;
+				gr_owner = txn->it[i].owner;
+				gr_mode = txn->it[i].mode;
+			}
+		}
+		mxfs_pal_log(MXFS_LOG_DEBUG,
+			     "mxfs: P-TXN-COMMIT ino=%llu items=%d rel=%d grant=%d rel_owner=%u "
+			     "grant_owner=%u grant_mode=%u self=%u rc=%d us=%llu attempts=%d",
+			     (unsigned long long)txn->resource.ino, txn->n, nrel, ngr,
+			     (unsigned)rel_owner, (unsigned)gr_owner, (unsigned)gr_mode,
+			     (unsigned)ctx->local_node, rc,
+			     (unsigned long long)(mxfs_pal_time_us() - txn_t0),
+			     attempt + 1);
+	}
 	mxfs_pal_free(ops);
 	return rc;
 }
@@ -7183,12 +11739,16 @@ static int dlm_open_mark_only(struct mxfs_dlm_ctx *ctx,
 	op.inc = rel->owner_inc;
 	op.slot = rel->owner_slot;
 	op.mode = rel->mode;
-	op.open_op = rel->open_op;
+	/* "nobody has it open" is for the grant it was said under; here it is the sender's
+	 * word for itself, and unsaid, its mark would stay on the freed inode's number */
+	op.open_op = rel->open_op == MXFS_TAUTH_OPEN_ZERO ? MXFS_TAUTH_OPEN_CLEAR : rel->open_op;
 	rc = mxfs_tauth_ledger_commit(ctx->ledger, &op, 1, gen,
 				      (uint64_t)ctx->current_epoch);
-	if (rc == -EPERM)
-		rc = -ESTALE;
-	if (rc == 0 && op.rc == -ESTALE)
+	/* refused whole: not this node's page, or another view by now.  That is no
+	 * "no record": the page's next reading finds one, and the mark must reach it. */
+	if (rc == -EPERM || rc == -ESTALE)
+		rc = -EAGAIN;
+	else if (rc == 0 && op.rc == -ESTALE)
 		rc = -ESTALE;
 	ctx->open_mark_only++;
 	mxfs_pal_log(MXFS_LOG_DEBUG,
@@ -7250,6 +11810,7 @@ static void dlm_retire_cancelled_grant(struct mxfs_dlm_ctx *ctx,
 	if (!txn)
 		return;
 	dlm_txn_init(txn, res, ctx->ledger_gen);
+	dlm_inject_gap(&mxfs_dl_inject_txn_gap_ms);
 	mxfs_pal_rwlock_wrlock(ctx->table_rwlock);
 	for (lk = ctx->buckets[bucket]; lk; lk = lk->next)
 		if (lk->owner == owner && lk->state == MXFS_LSTATE_GRANTED &&
@@ -7261,7 +11822,7 @@ static void dlm_retire_cancelled_grant(struct mxfs_dlm_ctx *ctx,
 		lk->state = MXFS_LSTATE_PENDING_RELEASE;
 		lk->pend_waiter = NULL;
 		dg_release(res, owner);
-		dlm_txn_add_release(txn, lk, ++ctx->rel_id_next, false);
+		dlm_txn_add_release(txn, lk, dlm_next_id(&ctx->rel_id_next), false);
 		ctx->cancel_grants_retired++;
 	}
 	mxfs_pal_rwlock_unlock(ctx->table_rwlock);
@@ -7296,7 +11857,7 @@ static void dlm_release_local_orphan(struct mxfs_dlm_ctx *ctx,
 		lk->state = MXFS_LSTATE_PENDING_RELEASE;
 		lk->pend_waiter = NULL;
 		dg_release(res, ctx->local_node);
-		dlm_txn_add_release(txn, lk, ++ctx->rel_id_next, false);
+		dlm_txn_add_release(txn, lk, dlm_next_id(&ctx->rel_id_next), false);
 		ctx->ledger_local_orphans++;
 	}
 	mxfs_pal_rwlock_unlock(ctx->table_rwlock);
@@ -7357,6 +11918,15 @@ static void dlm_note_own_release_stale(struct mxfs_dlm_ctx *ctx,
 		     (unsigned long long)ctx->ledger_gen, (unsigned long long)txn->gen);
 }
 
+static uint64_t dlm_acq_over(struct mxfs_dlm_ctx *ctx, const struct mxfs_resource_id *res,
+			     bool *waits);
+static bool dlm_rel_pending_add(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t to,
+				const struct mxfs_resource_id *res,
+				uint32_t rel_id, uint32_t gen, uint64_t auth,
+				uint64_t seq, uint64_t lineage, uint8_t mode,
+				int *open_op, bool tenure, uint64_t name, uint64_t upto,
+				struct mxfs_dlm_pending_release **mine);
+
 static int dlm_txn_finalize(struct mxfs_dlm_ctx *ctx, struct dlm_txn *txn,
 			    int commit_rc)
 {
@@ -7406,19 +11976,91 @@ static int dlm_txn_finalize(struct mxfs_dlm_ctx *ctx, struct dlm_txn *txn,
 			if (commit_rc == 0 && it->rc == -ESTALE && !it->remote_rel &&
 			    it->owner == ctx->local_node)
 				dlm_note_own_release_stale(ctx, txn, it, lk);
+			/*
+			 * Instrument, no behaviour
+			 * (D-2TCP-CLEAN-UNMOUNT-LEAVES-A-SHARED-HOLDER-AND-AG-LOCK-
+			 * RECORDS-ON-THE-LEDGER, H-PREP-REMASTER): a release whose
+			 * commit the ledger refused as not this node's page.  Its
+			 * table entry is freed below and the record is left for
+			 * the page's next authority; in a clean unmount of every
+			 * node there is none, and the census finds the bit.  One
+			 * line per such release, with the page's state here, so a
+			 * census record can be matched to the release that left it.
+			 */
+			if (remaster)
+				mxfs_pal_log(MXFS_LOG_DEBUG,
+					     "mxfs: P-TAUTH-REL-REMASTER-DROP type=%u ino=%llu ag=%u "
+					     "page=%u owner=%u slot=%u mode=%s entry=%d page_state=%d "
+					     "txn_gen=%llu ledger_gen=%llu shutting_down=%d -- a release "
+					     "the ledger refused as not this node's page; the entry is "
+					     "freed, the record left for the page's next authority",
+					     txn->resource.type, (unsigned long long)txn->resource.ino,
+					     txn->resource.ag_number, dlm_res_page(ctx, &txn->resource),
+					     it->owner, (unsigned)it->slot, mode_name(it->mode), lk ? 1 : 0,
+					     ctx->page_state ?
+					     (int)ctx->page_state[dlm_res_page(ctx, &txn->resource)] : -1,
+					     (unsigned long long)txn->gen,
+					     (unsigned long long)ctx->ledger_gen,
+					     READ_ONCE(ctx->shutting_down) ? 1 : 0);
 			/* durable (or superseded: the releaser holds nothing) -> retire
 			 * the table entry; refused -> keep PENDING_RELEASE (blocker),
 			 * the releaser retries */
 			if (commit_rc == 0 || remaster) {
+				uint32_t p = dlm_res_page(ctx, &txn->resource);
+
+				/* the record stands, and the page may have been read under
+				 * the new view while this entry still stood for it: read
+				 * it again */
+				if (commit_rc != 0 && ctx->page_import_gen &&
+				    ctx->page_import_gen[p] == ctx->ledger_gen)
+					ctx->page_import_gen[p] = ~0ULL;
 				if (lk) {
 					*pp = lk->next;
 					ctx->lock_count--;
 					P_LKT("RELEASE-DURABLE", &txn->resource, it->owner, it->mode);
+					/* This node's own release: nobody sends it again, and the
+					 * page's next master, which finds the record, would be told
+					 * "not held" without the open mark.  Listed like a release to
+					 * another node, it reaches that master with the mark. */
+					if (commit_rc != 0 && !it->remote_rel &&
+					    it->owner == ctx->local_node &&
+					    lk->open_op != MXFS_TAUTH_OPEN_NONE &&
+					    !ctx->relall_active && !READ_ONCE(ctx->shutting_down)) {
+						int op = lk->open_op;
+
+						atomic_inc_return(&mxfs_dl_rel_kept_mark_n);
+						(void)dlm_rel_pending_add(ctx, ctx->local_node,
+								&txn->resource, it->rel_id, lk->grant_gen,
+								lk->auth_epoch, lk->grant_seq, lk->lineage,
+								lk->mode, &op, true, lk->acq_seq,
+								dlm_acq_over(ctx, &txn->resource, NULL),
+								NULL);
+					}
 					lock_free(lk);
 				}
 				it->rc = remaster && commit_rc != 0 ? -EAGAIN : 0;
 			} else {
+				static atomic_t n_kept = ATOMIC_INIT(0);
+				int nk = atomic_inc_return(&n_kept);
+
 				it->rc = commit_rc;
+				/* instrument (D-8NETMESH-WHOLE-CLUSTER-UNMOUNT-UNACKED-
+				 * DEPARTURES-DIRTY-79S): the entry stays PENDING_RELEASE;
+				 * whether anything marks it for a re-drive is the question */
+				if (nk <= 200 || (nk % 1000) == 0)
+					mxfs_pal_log(MXFS_LOG_WARN,
+						     "mxfs: P-TAUTH-REL-REFUSED-KEPT type=%u ino=%llu ag=%u "
+						     "owner=%u rel_id=%u rc=%d remote=%d entry=%d "
+						     "rel_failed=%d page_state=%d n=%d -- a release commit "
+						     "refused; its entry stays PENDING_RELEASE",
+						     txn->resource.type,
+						     (unsigned long long)txn->resource.ino,
+						     txn->resource.ag_number, it->owner, it->rel_id,
+						     commit_rc, it->remote_rel ? 1 : 0, lk ? 1 : 0,
+						     lk && lk->rel_failed_ms ? 1 : 0,
+						     ctx->page_state ?
+						     (int)ctx->page_state[dlm_res_page(ctx, &txn->resource)] : -1,
+						     nk);
 			}
 			continue;
 		}
@@ -7462,6 +12104,12 @@ static int dlm_txn_finalize(struct mxfs_dlm_ctx *ctx, struct dlm_txn *txn,
 			    collect_grantee_bast_if_waiters(ctx->buckets[bucket], &txn->resource,
 							    it->owner, it->mode, &basts[nbast]))
 				nbast++;
+			/* a cancelled one is retired below, and goes with its release */
+			if (dlm_entry_lost_page(ctx, lk) && !it->cancelled) {
+				*pp = lk->next;
+				ctx->lock_count--;
+				lock_free(lk);
+			}
 			continue;
 		}
 		/* refused / remastered: undo the decision */
@@ -7508,6 +12156,12 @@ static int dlm_txn_finalize(struct mxfs_dlm_ctx *ctx, struct dlm_txn *txn,
 			ctx->lock_count--;
 			P_LKT("GRANT-REFUSED", &txn->resource, it->owner, it->mode);
 			lock_free(lk);
+			lk = NULL;
+		}
+		if (lk && dlm_entry_lost_page(ctx, lk)) {
+			*pp = lk->next;
+			ctx->lock_count--;
+			lock_free(lk);
 		}
 		it->rc = remaster ? -EAGAIN : (commit_rc ? commit_rc : -EIO);
 		/* a grant refused because the target fenced this node: -ESHUTDOWN
@@ -7549,9 +12203,32 @@ static int dlm_txn_finalize(struct mxfs_dlm_ctx *ctx, struct dlm_txn *txn,
 				dlm_retire_cancelled_grant(ctx, &txn->resource, it->gen,
 							   it->owner);
 			} else if (it->owner == ctx->local_node) {
-				if (it->signal_local &&
-				    !pending_signal_resource(ctx, &txn->resource, it->mode, 0, 0))
-					dlm_release_local_orphan(ctx, &txn->resource, it->gen);
+				if (it->signal_local) {
+					int nsig;
+
+					if (READ_ONCE(mxfs_dl_grant_signal_all_local)) {
+						nsig = pending_signal_resource_granted_all(
+							ctx, &txn->resource, it->mode);
+						if (nsig > 1)
+							atomic_inc_return(&mxfs_dl_grant_signal_all_local_n);
+					} else {
+						nsig = pending_signal_resource(ctx, &txn->resource,
+									       it->mode, 0, 0, 0) ? 1 : 0;
+					}
+					if (!nsig)
+						dlm_release_local_orphan(ctx, &txn->resource, it->gen);
+				} else if (READ_ONCE(mxfs_dl_grant_signal_all_local)) {
+					/*
+					 * An immediate local grant: its requester commits it
+					 * in its own thread and reads the result from the
+					 * return, so nothing was signalled.  A task that
+					 * attached while it committed (RETRY reason 5) waits
+					 * here for its answer.
+					 */
+					if (pending_signal_resource_granted_all(
+						ctx, &txn->resource, it->mode) > 0)
+						atomic_inc_return(&mxfs_dl_grant_signal_all_local_n);
+				}
 			} else {
 				send_grant(ctx, it->owner, &txn->resource, it->mode, MXFS_OK,
 					   MXFS_MSG_LOCK_GRANT, it->request_epoch, it->gen,
@@ -7567,7 +12244,7 @@ static int dlm_txn_finalize(struct mxfs_dlm_ctx *ctx, struct dlm_txn *txn,
 							(it->rc == -EAGAIN || it->rc == -EBUSY ||
 							 it->rc == -EDQUOT) ?
 										MXFS_DLM_RETRY :
-							it->rc == -ESHUTDOWN ? -ESHUTDOWN : -EIO, 0);
+							it->rc == -ESHUTDOWN ? -ESHUTDOWN : -EIO, 0, 0);
 		} else {
 			struct dlm_grant_ids ids = { 0, 0, 0, it->req_id };
 
@@ -7697,6 +12374,8 @@ static int dlm_promote_txn(struct mxfs_dlm_ctx *ctx, struct dlm_txn *txn)
 		for (i = 0; i < txn->n; i++)
 			if (txn->it[i].release)
 				nrel++;
+		if (ngrant)
+			dlm_inject_gap(&mxfs_dl_inject_txn_gap_ms);
 		rc = dlm_txn_commit(ctx, txn);
 		if (rc != 0 && rc != -ESTALE && nrel && ngrant) {
 			/* the bundle was refused for a grant reason (-EBUSY
@@ -7752,35 +12431,502 @@ static int dlm_grant_txn(struct mxfs_dlm_ctx *ctx, struct dlm_txn *txn)
 
 /* ── holder side: un-ACKed releases ── */
 
-static void dlm_rel_pending_add(struct mxfs_dlm_ctx *ctx,
+static struct mxfs_lock *dlm_own_tenure(struct mxfs_dlm_ctx *ctx,
+					const struct mxfs_resource_id *res);
+
+/*
+ * What this node may state about *res (mxfs_dl_rel_names): every acquisition of
+ * it up to the returned name is over.  One that begins later gets a higher name,
+ * for names are given out under acq_lock.  A try that gave up and a wait nobody
+ * has come back to for MXFS_DLM_ACQ_IDLE_MS end here.  *waits: one still stands.
+ * The caller holds the table lock and knows that no tenure stands.
+ */
+static uint64_t dlm_acq_over(struct mxfs_dlm_ctx *ctx, const struct mxfs_resource_id *res,
+			     bool *waits)
+{
+	uint64_t now = mxfs_pal_time_ms(), over;
+	bool own;
+	int i;
+
+	if (waits)
+		*waits = false;
+	if (!ctx->acq_lock)
+		return 0;
+	own = dlm_own_tenure(ctx, res) != NULL;
+	mxfs_pal_spinlock_lock(ctx->acq_lock);
+	over = ctx->acq_seq_next;
+	for (i = 0; i < ctx->acq_high; i++) {
+		if (!ctx->acq[i].in_use || !resource_equal(&ctx->acq[i].resource, res))
+			continue;
+		/* a grant kept for the wait went with its entry; kept on, it would make
+		 * a wait nobody comes back to stand, and this node silent, for good */
+		if (!own && ctx->acq[i].grant.have)
+			memset(&ctx->acq[i].grant, 0, sizeof(ctx->acq[i].grant));
+		if (!ctx->acq[i].grant.have &&
+		    (ctx->acq[i].gave_up ||
+		     (now >= ctx->acq[i].last_ms &&
+		      now - ctx->acq[i].last_ms > MXFS_DLM_ACQ_IDLE_MS))) {
+			if (ctx->acq[i].gave_up)
+				ctx->acq_gave_up_retired++;
+			ctx->acq[i].in_use = 0;
+			ctx->acq_retired++;
+			continue;
+		}
+		if (waits)
+			*waits = true;
+		if (ctx->acq[i].acq_seq <= over)
+			over = ctx->acq[i].acq_seq - 1;
+	}
+	mxfs_pal_spinlock_unlock(ctx->acq_lock);
+	return over;
+}
+
+/* Does a wait stand that a grant for acquisition `name` answers?  Every statement
+ * made since that wait began stopped short of its name, so such a grant is not
+ * one the master has been told to end. */
+static bool dlm_grant_wanted(struct mxfs_dlm_ctx *ctx, const struct mxfs_resource_id *res,
+			     uint64_t name)
+{
+	bool wanted = false;
+	int i;
+
+	if (!ctx->acq_lock)
+		return true;
+	mxfs_pal_spinlock_lock(ctx->acq_lock);
+	for (i = 0; i < ctx->acq_high && !wanted; i++)
+		wanted = ctx->acq[i].in_use && ctx->acq[i].acq_seq <= name &&
+			 resource_equal(&ctx->acq[i].resource, res);
+	/* nor one of an acquisition this node had and gave up */
+	for (i = 0; i < MXFS_DLM_ACQ_ENDED && wanted; i++)
+		wanted = ctx->acq_ended[i] != name;
+	mxfs_pal_spinlock_unlock(ctx->acq_lock);
+	return wanted;
+}
+
+/*
+ * A tenure has ended while an older wait of this node stands: its release says only that
+ * the names below that wait's are over, and the master ends the entry by its generation.
+ * A late grant for the ended name (a former master's, or one sent twice) would then
+ * answer the older wait, on a resource the master has given away.  Not noted while a wait
+ * of that very name stands: it asks on under the name.
+ */
+static void dlm_acq_name_ended(struct mxfs_dlm_ctx *ctx, const struct mxfs_resource_id *res,
+			       uint64_t name)
+{
+	int i;
+
+	if (!ctx->acq_lock)
+		return;
+	mxfs_pal_spinlock_lock(ctx->acq_lock);
+	for (i = 0; i < ctx->acq_high; i++)
+		if (ctx->acq[i].in_use && ctx->acq[i].acq_seq == name &&
+		    resource_equal(&ctx->acq[i].resource, res))
+			break;
+	if (i >= ctx->acq_high)
+		ctx->acq_ended[ctx->acq_ended_next++ % MXFS_DLM_ACQ_ENDED] = name;
+	mxfs_pal_spinlock_unlock(ctx->acq_lock);
+}
+
+/*
+ * A grant named `name` is refused while an older wait of the resource stands: that acquisition
+ * was served first and is over, which no release can say as long as the wait has the lower
+ * name.  The master answers each re-send of the wait under that name and with a new generation,
+ * so with answers later than the re-sends every grant given back named an old one, and the
+ * entry stood with no task behind it.  The wait takes a new name, and what is given back covers
+ * the ended one.  Its attempt runs out, and the next one asks under the new name.
+ */
+static atomic_t mxfs_dl_acq_renamed_n = ATOMIC_INIT(0);
+module_param_named(dl_acq_renamed_n, mxfs_dl_acq_renamed_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_acq_renamed_n, "waits that took a new name because a grant for a later, ended acquisition was refused");
+static void dlm_acq_rename_older(struct mxfs_dlm_ctx *ctx, const struct mxfs_resource_id *res,
+				 uint64_t name)
+{
+	int i;
+
+	if (!ctx->acq_lock)
+		return;
+	mxfs_pal_spinlock_lock(ctx->acq_lock);
+	for (i = 0; i < ctx->acq_high; i++)
+		if (ctx->acq[i].in_use && !ctx->acq[i].grant.have &&
+		    ctx->acq[i].acq_seq <= name &&
+		    resource_equal(&ctx->acq[i].resource, res)) {
+			ctx->acq[i].acq_seq = ++ctx->acq_seq_next;
+			atomic_inc_return(&mxfs_dl_acq_renamed_n);
+		}
+	mxfs_pal_spinlock_unlock(ctx->acq_lock);
+}
+
+/* Caller holds rel_lock: the tail an append goes after (see rel_pending_tailp) */
+static struct mxfs_dlm_pending_release **dlm_rel_pending_tail(struct mxfs_dlm_ctx *ctx)
+{
+	if (!ctx->rel_pending_tailp) {
+		struct mxfs_dlm_pending_release **tp = &ctx->rel_pending;
+
+		while (*tp)
+			tp = &(*tp)->next;
+		ctx->rel_pending_tailp = tp;
+	}
+	return ctx->rel_pending_tailp;
+}
+
+/* Caller holds rel_lock: take the record *pp points at off the list */
+static void dlm_rel_pending_unlink(struct mxfs_dlm_ctx *ctx,
+				   struct mxfs_dlm_pending_release **pp)
+{
+	struct mxfs_dlm_pending_release *pr = *pp;
+
+	(void)dlm_rel_pending_tail(ctx);
+	*pp = pr->next;
+	if (ctx->rel_pending_tailp == &pr->next)
+		ctx->rel_pending_tailp = pp;
+	if (ctx->rel_pending_len)
+		ctx->rel_pending_len--;
+	ctx->rel_pending_cnt[resource_hash(&pr->resource, MXFS_DLM_REL_CNT_SLOTS)]--;
+}
+
+/* Caller holds rel_lock: take *pp off the list for good.  Returns the record for
+ * the caller to free, or NULL when the tick has it in hand and frees it. */
+static struct mxfs_dlm_pending_release *dlm_rel_pending_drop(struct mxfs_dlm_ctx *ctx,
+							     struct mxfs_dlm_pending_release **pp)
+{
+	struct mxfs_dlm_pending_release *pr = *pp;
+
+	dlm_rel_pending_unlink(ctx, pp);
+	if (!pr->held)
+		return pr;
+	pr->gone = true;
+	return NULL;
+}
+
+/* Caller holds rel_lock: is a release of *res listed (rel_id 0), or this one? */
+static bool dlm_rel_on_list(struct mxfs_dlm_ctx *ctx, const struct mxfs_resource_id *res,
+			    uint32_t rel_id)
+{
+	struct mxfs_dlm_pending_release *pr;
+
+	if (!ctx->rel_pending_cnt[resource_hash(res, MXFS_DLM_REL_CNT_SLOTS)])
+		return false;
+	for (pr = ctx->rel_pending; pr; pr = pr->next)
+		if (resource_equal(&pr->resource, res) && (!rel_id || pr->rel_id == rel_id))
+			return true;
+	return false;
+}
+
+static void dlm_rel_pending_free(struct mxfs_dlm_pending_release *gone);
+
+/* The record is in this thread's hands no more; taken off the list meanwhile, it is freed. */
+static void dlm_rel_let_go(struct mxfs_dlm_ctx *ctx, struct mxfs_dlm_pending_release *pr)
+{
+	bool gone;
+
+	mxfs_pal_mutex_lock(ctx->rel_lock);
+	pr->sending = false;
+	pr->held = false;
+	gone = pr->gone;
+	mxfs_pal_mutex_unlock(ctx->rel_lock);
+	if (gone)
+		mxfs_pal_free(pr);
+}
+
+/* A release listed only for its open mark: its master is dead, and nobody answers it
+ * until another node masters the resource.  Nothing is sent now. */
+static void dlm_rel_mark_kept(struct mxfs_dlm_ctx *ctx, struct mxfs_dlm_pending_release *pr)
+{
+	mxfs_pal_mutex_lock(ctx->rel_lock);
+	pr->kept = true;
+	mxfs_pal_mutex_unlock(ctx->rel_lock);
+	dlm_rel_let_go(ctx, pr);
+}
+
+/* This node departs and has nothing open any more: what was kept for a dead master's
+ * successor is dropped.  Waited for, it held the departure back, no goodbye was sent, and
+ * the other nodes recovered this one as if it had crashed. */
+static void dlm_rel_drop_kept(struct mxfs_dlm_ctx *ctx)
+{
+	struct mxfs_dlm_pending_release **pp, *pr, *gone = NULL;
+
+	mxfs_pal_mutex_lock(ctx->rel_lock);
+	pp = &ctx->rel_pending;
+	while (*pp) {
+		if (!(*pp)->kept) {
+			pp = &(*pp)->next;
+			continue;
+		}
+		pr = dlm_rel_pending_drop(ctx, pp);
+		if (pr) {
+			pr->next = gone;
+			gone = pr;
+		}
+	}
+	mxfs_pal_mutex_unlock(ctx->rel_lock);
+	dlm_rel_pending_free(gone);
+}
+
+static void dlm_rel_pending_free(struct mxfs_dlm_pending_release *gone)
+{
+	struct mxfs_dlm_pending_release *pr;
+
+	while ((pr = gone) != NULL) {
+		gone = pr->next;
+		mxfs_pal_free(pr);
+	}
+}
+
+/*
+ * Caller holds rel_lock.  A tenure of *res has ended and its release, of order
+ * `order`, is about to be listed: the listed releases of earlier tenures come off
+ * the list, for the master's record was the later tenure's by then, and their
+ * newest open mark goes with this one if it states none (*op).  The order is
+ * taken as a tenure's entry leaves the table, so it follows the tenures.  name:
+ * the acquisition that ended (0: none, or not known); upto: every acquisition up to
+ * this one is over; tenure: this node held the resource until then.  False: a later
+ * release that speaks for this one is listed already, and this one must not be sent.
+ */
+static bool dlm_rel_newest(struct mxfs_dlm_ctx *ctx, const struct mxfs_resource_id *res,
+			   uint32_t order, uint64_t name, uint64_t upto, bool tenure, int *op,
+			   struct mxfs_dlm_pending_release **gone)
+{
+	struct mxfs_dlm_pending_release **pp = &ctx->rel_pending, *pr, *later = NULL;
+	uint64_t key = name ? name : upto, cover = tenure ? ~0ULL : upto;
+	bool stated = *op != MXFS_TAUTH_OPEN_NONE, ruled = false;
+	uint32_t op_order = 0;
+
+	while ((pr = *pp) != NULL) {
+		if (!resource_equal(&pr->resource, res)) {
+			pp = &pr->next;
+			continue;
+		}
+		if ((int32_t)(pr->order - order) > 0) {
+			/* a later statement speaks for this one once it covers its name;
+			 * for one that has none, by what it says of the open mark */
+			if (key ? pr->upto >= key :
+				  pr->open_op != MXFS_TAUTH_OPEN_NONE || !stated) {
+				if (!later || (int32_t)(pr->order - later->order) > 0)
+					later = pr;
+				if (pr->open_op != MXFS_TAUTH_OPEN_NONE)
+					ruled = true;
+			}
+			pp = &pr->next;
+			continue;
+		}
+		if (pr->name > cover) {
+			/* It stays, for this statement does not cover its name.  The master
+			 * can still end that tenure's entry by this one's generation (a late
+			 * grant given back), so the mark goes with both. */
+			if (!stated && pr->open_op != MXFS_TAUTH_OPEN_NONE &&
+			    (*op == MXFS_TAUTH_OPEN_NONE || (int32_t)(pr->order - op_order) > 0)) {
+				*op = pr->open_op == MXFS_TAUTH_OPEN_ZERO ? MXFS_TAUTH_OPEN_CLEAR :
+									    pr->open_op;
+				op_order = pr->order;
+			}
+			pp = &pr->next;
+			continue;
+		}
+		if (!stated && pr->open_op != MXFS_TAUTH_OPEN_NONE &&
+		    (*op == MXFS_TAUTH_OPEN_NONE || (int32_t)(pr->order - op_order) > 0)) {
+			/* "freed, nobody has it open" speaks for the life of the inode
+			 * that ended then; of a later one this node may only say that
+			 * it has it closed itself */
+			*op = pr->open_op == MXFS_TAUTH_OPEN_ZERO ? MXFS_TAUTH_OPEN_CLEAR :
+								   pr->open_op;
+			op_order = pr->order;
+		}
+		pr = dlm_rel_pending_drop(ctx, pp);
+		if (pr) {
+			pr->next = *gone;
+			*gone = pr;
+		}
+	}
+	/* a later release that states a mark says what holds now */
+	if (later && *op != MXFS_TAUTH_OPEN_NONE && !ruled) {
+		later->open_op = (int8_t)*op;
+		later->rel_id = dlm_next_id(&ctx->rel_id_next);	/* not acknowledged by its first copy's answer */
+		later->sent_ms = 0;
+		ctx->rel_refused_some = true;
+	}
+	return !later;
+}
+
+/* tenure: this node held the resource until now, against a grant given back
+ * unused.  *open_op: the mark the release states, or the one it takes over from an
+ * earlier release (dlm_rel_newest).  mine: the caller sends it (dlm_rel_first_send) and has
+ * the record in hand until dlm_rel_let_go; NULL there: no memory for a record, send it
+ * unlisted.  False: not listed, do not send it. */
+static bool dlm_rel_pending_add(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t to,
 				const struct mxfs_resource_id *res,
 				uint32_t rel_id, uint32_t gen, uint64_t auth,
 				uint64_t seq, uint64_t lineage, uint8_t mode,
-				int open_op)
+				int *open_op, bool tenure, uint64_t name, uint64_t upto,
+				struct mxfs_dlm_pending_release **mine)
 {
-	struct mxfs_dlm_pending_release *pr = mxfs_pal_alloc(sizeof(*pr));
+	struct mxfs_dlm_pending_release *gone = NULL;
+	/* may be called with the table lock held */
+	struct mxfs_dlm_pending_release *pr = mxfs_pal_alloc_io(sizeof(*pr));
+	/* the release-all's remote phase: its records' waits for rel_lock */
+	bool relall = ctx->relall_active;
+	uint64_t w0;
 
+	if (mine)
+		*mine = NULL;
 	if (!pr || !ctx->rel_lock) {
 		if (pr)
 			mxfs_pal_free(pr);
-		return;
+		return true;
 	}
 	memset(pr, 0, sizeof(*pr));
 	pr->resource = *res;
+	pr->page = dlm_res_page(ctx, res);
 	pr->rel_id = rel_id;
+	pr->order = rel_id;
 	pr->grant_gen = gen;
 	pr->auth_epoch = auth;
 	pr->grant_seq = seq;
 	pr->lineage = lineage;
 	pr->mode = mode;
-	pr->open_op = (int8_t)open_op;
+	pr->name = name;
+	pr->upto = upto;
 	pr->sends = 1;
-	pr->sent_ms = mxfs_pal_time_ms();
-	pr->first_ms = pr->sent_ms;
+	pr->sent_to = to;
+	pr->first_ms = mxfs_pal_time_ms();
+	pr->sent_ms = pr->first_ms;
+	w0 = relall ? mxfs_pal_time_us() : 0;
 	mxfs_pal_mutex_lock(ctx->rel_lock);
-	pr->next = ctx->rel_pending;
-	ctx->rel_pending = pr;
+	if (relall)
+		ctx->relall_lockwait_us += mxfs_pal_time_us() - w0;
+	/* a departure takes nothing again, so its releases have no earlier ones */
+	if ((tenure || (READ_ONCE(mxfs_dl_rel_names) && upto)) && !relall &&
+	    (READ_ONCE(mxfs_dl_rel_superseded) & 1) &&
+	    ctx->rel_pending_cnt[resource_hash(res, MXFS_DLM_REL_CNT_SLOTS)] &&
+	    !dlm_rel_newest(ctx, res, rel_id, name, upto, tenure, open_op, &gone)) {
+		mxfs_pal_mutex_unlock(ctx->rel_lock);
+		pr->next = gone;
+		dlm_rel_pending_free(pr);
+		return false;
+	}
+	pr->open_op = (int8_t)*open_op;
+	pr->seq = ++ctx->rel_seq;
+	if (mine) {
+		pr->held = true;
+		*mine = pr;
+	}
+	if (READ_ONCE(mxfs_dl_rel_pending_fifo)) {
+		struct mxfs_dlm_pending_release **tp = dlm_rel_pending_tail(ctx);
+
+		pr->next = NULL;
+		*tp = pr;
+		ctx->rel_pending_tailp = &pr->next;
+	} else {
+		pr->next = ctx->rel_pending;
+		ctx->rel_pending = pr;
+		if (!pr->next)
+			ctx->rel_pending_tailp = &pr->next;
+	}
+	if (++ctx->rel_pending_len > ctx->rel_pending_len_max)
+		ctx->rel_pending_len_max = ctx->rel_pending_len;
+	ctx->rel_pending_cnt[resource_hash(&pr->resource, MXFS_DLM_REL_CNT_SLOTS)]++;
 	mxfs_pal_mutex_unlock(ctx->rel_lock);
+	dlm_rel_pending_free(gone);
+	return true;
+}
+
+/*
+ * An acquire of *res has returned a grant: the releases of *res on the list are
+ * earlier tenures' and are not sent again (mxfs_dl_rel_superseded bit 1).
+ *
+ * While this node's own entry stands in the table that is true of every one of
+ * them, for a tenure's release takes the entry off the table before it goes on
+ * the list; so the list is looked at with the table held, the one place that
+ * nests the two locks.  No entry, and another task has given the grant back
+ * already: nothing is dropped.  Nor for a read grant made here for a dead
+ * master (rblk_shadow), which the resource's master knows nothing of.  Their
+ * newest mark goes on the entry (bit 8).  One that the tick is sending at this
+ * moment is waited for, so that it cannot reach the master after the release of
+ * the tenure that begins here.
+ */
+#define MXFS_DLM_REL_SENDING_WAIT_MS 1000
+static struct mxfs_lock *dlm_own_tenure(struct mxfs_dlm_ctx *ctx,
+					const struct mxfs_resource_id *res)
+{
+	struct mxfs_lock *lk;
+
+	for (lk = ctx->buckets[resource_hash(res, ctx->bucket_count)]; lk; lk = lk->next)
+		/* a record of this node's own that was read from the ledger and that no
+		 * task has taken is no tenure: its release is still to be carried out */
+		if (lk->owner == ctx->local_node && !lk->rblk_shadow &&
+		    (!lk->imported || lk->grant_gen) &&
+		    (lk->state == MXFS_LSTATE_GRANTED || lk->state == MXFS_LSTATE_CONVERTING) &&
+		    resource_equal(&lk->resource, res))
+			return lk;
+	return NULL;
+}
+
+/* Caller holds the table lock: a tenure of this node stands, is being made or is
+ * being given up here, so nothing may be stated about *res now */
+static bool dlm_own_stands(struct mxfs_dlm_ctx *ctx, const struct mxfs_resource_id *res)
+{
+	struct mxfs_lock *lk;
+
+	if (dlm_own_tenure(ctx, res))
+		return true;
+	for (lk = ctx->buckets[resource_hash(res, ctx->bucket_count)]; lk; lk = lk->next)
+		if (lk->owner == ctx->local_node && !lk->rblk_shadow &&
+		    (lk->state == MXFS_LSTATE_PENDING_DURABLE ||
+		     lk->state == MXFS_LSTATE_PENDING_RELEASE) &&
+		    resource_equal(&lk->resource, res))
+			return true;
+	return false;
+}
+
+static void dlm_rel_pending_supersede(struct mxfs_dlm_ctx *ctx,
+				      const struct mxfs_resource_id *res)
+{
+	uint32_t slot = resource_hash(res, MXFS_DLM_REL_CNT_SLOTS);
+	int sw = READ_ONCE(mxfs_dl_rel_superseded);
+	uint64_t t0 = 0, now;
+
+	if (!(sw & 1) || !ctx->rel_lock)
+		return;
+	while (READ_ONCE(ctx->rel_pending_cnt[slot])) {
+		struct mxfs_dlm_pending_release *pr, *gone = NULL;
+		int op = MXFS_TAUTH_OPEN_NONE, n = 0;
+		bool sending = false;
+		struct mxfs_lock *lk;
+
+		now = mxfs_pal_time_ms();
+		if (!t0)
+			t0 = now;
+		mxfs_pal_rwlock_wrlock(ctx->table_rwlock);
+		lk = dlm_own_tenure(ctx, res);
+		if (lk) {
+			mxfs_pal_mutex_lock(ctx->rel_lock);
+			for (pr = ctx->rel_pending; pr; pr = pr->next)
+				if (resource_equal(&pr->resource, res)) {
+					n++;
+					sending = sending || pr->sending;
+				}
+			sending = sending && now - t0 < MXFS_DLM_REL_SENDING_WAIT_MS;
+			if (n && !sending)
+				(void)dlm_rel_newest(ctx, res,
+						     (uint32_t)mxfs_atomic32_get(&ctx->rel_id_next),
+						     0, 0, true, &op, &gone);
+			mxfs_pal_mutex_unlock(ctx->rel_lock);
+			if ((sw & 8) && op != MXFS_TAUTH_OPEN_NONE) {
+				lk->open_owed = (int8_t)op;
+				atomic_inc_return(&mxfs_dl_rel_mark_owed_n);
+			}
+		}
+		mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+		dlm_rel_pending_free(gone);
+		if (n && !sending && atomic_inc_return(&mxfs_dl_rel_superseded_n) <= 200)
+			mxfs_pal_log(MXFS_LOG_DEBUG,
+				     "mxfs: P-TAUTH-RELEASE-SUPERSEDED type=%u ino=%llu ag=%u n=%d "
+				     "open_op=%d -- this node has the resource again; its "
+				     "unacknowledged releases of earlier tenures are not sent any more",
+				     res->type, (unsigned long long)res->ino, res->ag_number, n, op);
+		if (!sending)
+			return;
+		mxfs_pal_sleep_ms(1);
+	}
 }
 
 static int dlm_acq_live(struct mxfs_dlm_ctx *ctx,
@@ -7789,7 +12935,8 @@ static int dlm_acq_live(struct mxfs_dlm_ctx *ctx,
 static int dlm_send_release_msg(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t master,
 				const struct mxfs_resource_id *res, uint32_t gen,
 				uint32_t rel_id, uint64_t auth, uint64_t seq,
-				uint64_t lineage, uint8_t mode, int open_op)
+				uint64_t lineage, uint8_t mode, int open_op,
+				uint64_t upto, uint64_t view)
 {
 	struct mxfs_dlm_lock_release rel;
 	int ret;
@@ -7814,6 +12961,8 @@ static int dlm_send_release_msg(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t master,
 	rel.lineage = lineage;
 	rel.mode = mode;
 	rel.open_op = (int8_t)open_op;     /* 0.89.0 (D-0977): the mark change rides here */
+	rel.acq_upto = upto;
+	rel.acq_view = view;
 	/*
 	 * 0.84.13: tell the master whether the acquisition that took this grant
 	 * is OVER.  A live record for the same resource and mode means a wait
@@ -7849,36 +12998,170 @@ static int dlm_send_release_msg(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t master,
 	return ret;
 }
 
+/*
+ * Caller holds rel_lock.  One acknowledged release: fold its first-send to
+ * acknowledgement time into the current 60 s window's maximum, rolling the
+ * windows first (a window older than two periods leaves nothing behind).
+ * Read by dlm_relall_stall_ms (dl_relall_stall_measured).
+ */
+#define MXFS_DLM_REL_RTT_WINDOW_MS 60000
+/* Caller holds rel_lock.  Windows are aligned: [win, win+W) is current and
+ * prev is exactly [win-W, win), so nothing read is older than 2W. */
+static void dlm_rel_ack_rtt_roll(struct mxfs_dlm_ctx *ctx, uint64_t now)
+{
+	uint64_t k;
+
+	if (now < ctx->rel_ack_rtt_win_ms + MXFS_DLM_REL_RTT_WINDOW_MS)
+		return;
+	k = (now - ctx->rel_ack_rtt_win_ms) / MXFS_DLM_REL_RTT_WINDOW_MS;
+	ctx->rel_ack_rtt_prev = k == 1 ? ctx->rel_ack_rtt_cur : 0;
+	ctx->rel_ack_rtt_cur = 0;
+	ctx->rel_ack_rtt_win_ms += k * MXFS_DLM_REL_RTT_WINDOW_MS;
+}
+
+/*
+ * A release sent more than once is not sampled: its acknowledgement may answer
+ * any of the copies, and its first send may have waited out a remaster or a
+ * recovery, which says nothing about how long this master takes to apply one.
+ */
+static void dlm_rel_ack_rtt_note(struct mxfs_dlm_ctx *ctx,
+				 const struct mxfs_dlm_pending_release *pr)
+{
+	uint64_t now = mxfs_pal_time_ms();
+
+	dlm_rel_ack_rtt_roll(ctx, now);
+	if (pr->sends != 1 || !pr->first_ms || now <= pr->first_ms)
+		return;
+	if (now - pr->first_ms > ctx->rel_ack_rtt_cur)
+		ctx->rel_ack_rtt_cur = now - pr->first_ms;
+}
+
+/* Caller holds acq_lock: roll the remote-grant windows (dl_relall_est_grant_rtt)
+ * exactly as dlm_rel_ack_rtt_roll rolls the release windows */
+static void dlm_grant_rtt_roll(struct mxfs_dlm_ctx *ctx, uint64_t now)
+{
+	uint64_t k;
+
+	if (now < ctx->grant_rtt_win_ms + MXFS_DLM_REL_RTT_WINDOW_MS)
+		return;
+	k = (now - ctx->grant_rtt_win_ms) / MXFS_DLM_REL_RTT_WINDOW_MS;
+	ctx->grant_rtt_prev = k == 1 ? ctx->grant_rtt_cur : 0;
+	ctx->grant_rtt_cur = 0;
+	ctx->grant_rtt_win_ms += k * MXFS_DLM_REL_RTT_WINDOW_MS;
+}
+
+/* one queued acquire granted by a remote master, `ms` from its start */
+static void dlm_grant_rtt_note(struct mxfs_dlm_ctx *ctx, uint64_t ms)
+{
+	uint64_t now = mxfs_pal_time_ms();
+
+	if (!ctx->acq_lock || !ms)
+		return;
+	mxfs_pal_spinlock_lock(ctx->acq_lock);
+	dlm_grant_rtt_roll(ctx, now);
+	if (ms > ctx->grant_rtt_cur)
+		ctx->grant_rtt_cur = ms;
+	mxfs_pal_spinlock_unlock(ctx->acq_lock);
+}
+
+/* the longest remote grant in the current and the previous window */
+static uint64_t dlm_grant_rtt_ms(struct mxfs_dlm_ctx *ctx)
+{
+	uint64_t now = mxfs_pal_time_ms(), ms;
+
+	if (!ctx->acq_lock)
+		return 0;
+	mxfs_pal_spinlock_lock(ctx->acq_lock);
+	dlm_grant_rtt_roll(ctx, now);
+	ms = ctx->grant_rtt_cur > ctx->grant_rtt_prev ?
+		ctx->grant_rtt_cur : ctx->grant_rtt_prev;
+	mxfs_pal_spinlock_unlock(ctx->acq_lock);
+	return ms;
+}
+
+static void dlm_rel_restate(struct mxfs_dlm_ctx *ctx, const struct mxfs_dlm_release_ack *ack);
+
+/* dl_relall_refused_by_page: a refused page is asked for again after this long; a release
+ * that asks and gets no answer leaves the asking to the next of its page after
+ * MXFS_DLM_RELEASE_RETRY_MS (the master holds a departing node's release back for the rest
+ * of its burst, lock_rx_depart_gather_quiet_ms, and each further one makes that longer) */
+#define MXFS_DLM_REL_PAGE_PROBE_MS      250
+#define MXFS_DLM_REL_PAGE_HERE          (~0ULL)
+
+/* Caller holds rel_lock: what the departure's wait keeps of the release's ledger page; NULL
+ * outside that wait. */
+static uint64_t *dlm_rel_page_due(struct mxfs_dlm_ctx *ctx,
+				  const struct mxfs_dlm_pending_release *pr)
+{
+	return ctx->rel_page_due && pr->page < ctx->rel_page_n ?
+	       &ctx->rel_page_due[pr->page] : NULL;
+}
+
+/* Caller holds rel_lock: a release has been answered.  With its page at the master the
+ * page's refused ones go now; without, one of them asks again a little later. */
+static void dlm_rel_page_answered(struct mxfs_dlm_ctx *ctx,
+				  const struct mxfs_dlm_pending_release *pr, bool here)
+{
+	uint64_t *due = dlm_rel_page_due(ctx, pr);
+
+	if (due)
+		*due = here ? MXFS_DLM_REL_PAGE_HERE :
+			      mxfs_pal_time_ms() + MXFS_DLM_REL_PAGE_PROBE_MS;
+}
+
 int mxfs_dlm_process_release_ack(struct mxfs_dlm_ctx *ctx,
 				 const struct mxfs_dlm_release_ack *ack)
 {
 	struct mxfs_dlm_pending_release **pp, *found = NULL;
+	bool acked = false;
+	bool again = false;
+	uint64_t steps = 0;
 
 	if (!ctx || !ack || !ctx->rel_lock)
 		return -EINVAL;
 	mxfs_pal_mutex_lock(ctx->rel_lock);
 	for (pp = &ctx->rel_pending; *pp; pp = &(*pp)->next) {
+		steps++;
 		if ((*pp)->rel_id == ack->rel_id &&
 		    resource_equal(&(*pp)->resource, &ack->resource)) {
 			found = *pp;
+			/* a master that asks for its value to be echoed has the page */
+			dlm_rel_page_answered(ctx, found, ack->status == MXFS_OK || ack->view);
 			if (ack->status == MXFS_OK) {
-				*pp = found->next;
+				dlm_rel_ack_rtt_note(ctx, found);
+				acked = true;
+				found = dlm_rel_pending_drop(ctx, pp);
 			} else {
 				/* the master could not retire it: retry from the tick
 				 * (REMASTER: the tick recomputes the master) */
 				found->sent_ms = 0;
+				ctx->rel_refused_some = true;
+				if (ctx->rel_page_due)
+					found->refused_sends = found->sends;
+				if (ack->status == MXFS_ERR_REMASTER)
+					ctx->rel_refusals++;
+				if (ack->view) {
+					found->view = ack->view;
+					again = true;
+				}
 				found = NULL;
 			}
 			break;
 		}
 	}
+	ctx->rel_ack_searches++;
+	ctx->rel_ack_steps += steps;
+	if (steps > ctx->rel_ack_steps_max)
+		ctx->rel_ack_steps_max = steps;
 	mxfs_pal_mutex_unlock(ctx->rel_lock);
-	if (found) {
-		ctx->release_acks++;
+	if (found)
 		mxfs_pal_free(found);
-		return 0;
-	}
-	return -ENOENT;
+	if (again)
+		dlm_rel_restate(ctx, ack);
+	if (!acked)
+		return -ENOENT;
+	ctx->release_acks++;
+	return 0;
 }
 
 /* master side — re-drive every stuck retirement (see
@@ -8272,35 +13555,231 @@ static void dlm_rel_pending_retire_local(struct mxfs_dlm_ctx *ctx,
 	mxfs_pal_mutex_lock(ctx->rel_lock);
 	for (pp = &ctx->rel_pending; *pp; pp = &(*pp)->next) {
 		if ((*pp)->rel_id == rel_id && resource_equal(&(*pp)->resource, res)) {
-			found = *pp;
-			*pp = found->next;
+			dlm_rel_page_answered(ctx, *pp, true);
+			found = dlm_rel_pending_drop(ctx, pp);
+			ctx->release_acks++;
 			break;
 		}
 	}
 	mxfs_pal_mutex_unlock(ctx->rel_lock);
-	if (found) {
-		ctx->release_acks++;
+	if (found)
 		mxfs_pal_free(found);
+}
+
+/* Send one pending release, as recorded, to the resource's master of now. */
+static void dlm_rel_pending_send(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t master,
+				 const struct mxfs_dlm_pending_release *pr)
+{
+	struct mxfs_dlm_lock_release rel;
+	int rc;
+
+	ctx->release_resends++;
+	if (master != ctx->local_node) {
+		dlm_send_release_msg(ctx, master, &pr->resource, pr->grant_gen, pr->rel_id,
+				     pr->auth_epoch, pr->grant_seq, pr->lineage, pr->mode,
+				     pr->open_op, pr->upto, pr->view);
+		return;
+	}
+	/* remastered onto us: the imported record is ours to retire */
+	memset(&rel, 0, sizeof(rel));
+	rel.resource = pr->resource;
+	rel.grant_gen = pr->grant_gen;
+	rel.rel_id = pr->rel_id;
+	rel.authority_epoch = pr->auth_epoch;
+	rel.grant_seq64 = pr->grant_seq;
+	rel.owner_inc = ctx->local_inc;
+	rel.owner_slot = ctx->local_slot;
+	rel.lineage = pr->lineage;
+	rel.mode = pr->mode;
+	rel.open_op = pr->open_op;
+	rel.acq_upto = pr->upto;
+	rel.acq_view = pr->view;
+	rc = mxfs_dlm_process_remote_release(ctx, ctx->local_node, &rel);
+	if (rc == 0 || rc == -ENOENT || rc == -EPERM)
+		dlm_rel_pending_retire_local(ctx, &pr->resource, pr->rel_id);
+}
+
+/* The master knows this node's lock from the ledger only and asks for the release
+ * again with its value echoed.  Stated afresh: nothing goes out while the resource
+ * is held or waited for, and the tick comes back to it. */
+static void dlm_rel_restate(struct mxfs_dlm_ctx *ctx, const struct mxfs_dlm_release_ack *ack)
+{
+	mxfs_node_id_t master = mxfs_dlm_resource_master(ctx, &ack->resource);
+	struct mxfs_dlm_pending_release *pr, one;
+	bool stands, waits;
+	uint64_t upto;
+
+	if (master != ack->hdr.sender || master == ctx->local_node ||
+	    dlm_refuse_release_while_poisoned(ctx, "release_restate", &ack->resource))
+		return;
+	mxfs_pal_rwlock_rdlock(ctx->table_rwlock);
+	stands = dlm_own_stands(ctx, &ack->resource);
+	upto = dlm_acq_over(ctx, &ack->resource, &waits);
+	mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+	if (stands || waits || dlm_pending_exists(ctx, &ack->resource))
+		return;
+	mxfs_pal_mutex_lock(ctx->rel_lock);
+	for (pr = ctx->rel_pending; pr; pr = pr->next)
+		if (pr->rel_id == ack->rel_id && resource_equal(&pr->resource, &ack->resource))
+			break;
+	if (pr && !pr->held) {
+		pr->sends++;
+		pr->sent_ms = mxfs_pal_time_ms();
+		if (upto > pr->upto)
+			pr->upto = upto;
+		pr->held = true;
+		pr->sending = true;
+		one = *pr;
+		one.next = NULL;
+	} else {
+		pr = NULL;
+	}
+	mxfs_pal_mutex_unlock(ctx->rel_lock);
+	if (pr) {
+		dlm_rel_pending_send(ctx, master, &one);
+		dlm_rel_let_go(ctx, pr);
 	}
 }
 
-void mxfs_dlm_release_retry_tick(struct mxfs_dlm_ctx *ctx)
+/*
+ * The first send of a release its lister has in hand (dlm_rel_pending_add).  By now, and
+ * more so when it is repeated 100 ms after a failure, a later tenure's statement can have
+ * taken its place: sent behind that one it would undo the open mark it states.  A later
+ * tenure waits while it is being sent (dlm_rel_pending_supersede).
+ */
+static int dlm_rel_first_send(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t master,
+			      struct mxfs_dlm_pending_release *pr)
 {
-	struct mxfs_dlm_pending_release *resend;
-	struct mxfs_dlm_pending_release **pp;
+	struct mxfs_dlm_pending_release one;
+	int rc;
+
+	mxfs_pal_mutex_lock(ctx->rel_lock);
+	pr->sending = !pr->gone;
+	one = *pr;
+	mxfs_pal_mutex_unlock(ctx->rel_lock);
+	if (one.gone)
+		return 0;
+	rc = dlm_send_release_msg(ctx, master, &one.resource, one.grant_gen, one.rel_id,
+				  one.auth_epoch, one.grant_seq, one.lineage, one.mode,
+				  one.open_op, one.upto, 0);
+	mxfs_pal_mutex_lock(ctx->rel_lock);
+	pr->sending = false;
+	mxfs_pal_mutex_unlock(ctx->rel_lock);
+	return rc;
+}
+
+/* A release that ends no tenure of this node's: a grant not taken, or "nothing held".
+ * Listed, sent once, and repeated by the tick. */
+static int dlm_rel_state(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t master,
+			 const struct mxfs_resource_id *res, uint32_t rel_id, uint32_t gen,
+			 uint64_t auth, uint64_t seq, uint64_t lineage, uint8_t mode, int op,
+			 uint64_t upto)
+{
+	struct mxfs_dlm_pending_release *mine;
+	int rc;
+
+	if (!dlm_rel_pending_add(ctx, master, res, rel_id, gen, auth, seq, lineage, mode, &op,
+				 false, 0, upto, &mine))
+		return 0;
+	if (!mine)
+		return dlm_send_release_msg(ctx, master, res, gen, rel_id, auth, seq, lineage,
+					    mode, op, upto, 0);
+	rc = dlm_rel_first_send(ctx, master, mine);
+	dlm_rel_let_go(ctx, mine);
+	return rc;
+}
+
+static void dlm_acq_release_grant(struct mxfs_dlm_ctx *ctx,
+				  const struct mxfs_resource_id *resource,
+				  const struct mxfs_dlm_acq_grant *g,
+				  const char *why);
+
+/*
+ * A grant kept for a try that gave up, or for a wait nobody has come back to, is given
+ * back by the node's next acquire from another master (dlm_acq_begin).  On a node that
+ * makes none nobody gave it back, and a file lock had no other way to go.
+ */
+static void dlm_acq_idle_tick(struct mxfs_dlm_ctx *ctx, uint64_t now)
+{
+	struct mxfs_dlm_acq_grant g;
+	struct mxfs_resource_id res;
+	int i, n;
+
+	for (n = 0; n < 16 && ctx->acq_lock; n++) {
+		bool have = false;
+
+		mxfs_pal_spinlock_lock(ctx->acq_lock);
+		for (i = 0; i < ctx->acq_high && !have; i++) {
+			if (!ctx->acq[i].in_use || !ctx->acq[i].grant.have ||
+			    now < ctx->acq[i].last_ms ||
+			    now - ctx->acq[i].last_ms <= MXFS_DLM_ACQ_IDLE_MS)
+				continue;
+			g = ctx->acq[i].grant;
+			res = ctx->acq[i].resource;
+			if (ctx->acq[i].gave_up)
+				ctx->acq_gave_up_retired++;
+			ctx->acq[i].in_use = 0;
+			ctx->acq_retired++;
+			have = true;
+		}
+		mxfs_pal_spinlock_unlock(ctx->acq_lock);
+		if (!have)
+			return;
+		dlm_acq_release_grant(ctx, &res, &g, "idle");
+	}
+}
+
+/*
+ * D-16NETMESH-CLUSTER-UNMOUNT-STRANDS-RELEASES-JOURNALS-UNREPLAYED, the pace of a clean
+ * departure's re-sends.  A release whose ledger page is still on its way to the master is
+ * refused, and the master has nothing of it queued; the wait treated it like one that is
+ * queued there.  It went only when no acknowledgement had come for quiet_ms, so every
+ * batch of 16 that was acknowledged closed the re-sends for a second; and a batch was
+ * taken from the head of the list, where the releases of one late page hid all others.
+ * 16 nodes unmounting together sent about 50 a second that way: waits of 7-18 s for
+ * 250-850 refused releases whose pages were there long before.  1,500 would have met the
+ * 30 s ceiling, and the node would have left unclean.
+ *
+ * 1 = in that wait the refused releases go by ledger page, and do not wait for the quiet
+ * interval, which is there for the unanswered ones (queued at the master, or lost).  One
+ * release of a page goes, MXFS_DLM_REL_PAGE_PROBE_MS after the last refusal, to ask whether
+ * the page has come: a refusal costs the master a read of the page's authority from the
+ * shared disk, so that load goes with the pages and not with the releases, and no more than
+ * 16 ask in one pass.  Once one is acknowledged, the page's others go at once.  0 = as
+ * before (the control).
+ */
+int mxfs_dl_relall_refused_by_page = 1;
+module_param_named(dl_relall_refused_by_page, mxfs_dl_relall_refused_by_page, int, 0644);
+MODULE_PARM_DESC(dl_relall_refused_by_page,
+		 "a clean departure's acknowledgement wait re-sends the releases a master refused because their ledger page was still on its way by page: one of each page every 250 ms, and a page's others as soon as one is acknowledged (1, default); 0 = with all others, 16 at a time and only after a second without an acknowledgement, as before (the control)");
+
+/* one pass starts no further round of releases of pages that have come after this long: the
+ * wait looks at its own limits between two passes */
+#define MXFS_DLM_REL_PAGE_PASS_MS       100
+
+/* refused_only: the departure's wait, inside its quiet interval */
+static void dlm_rel_tick(struct mxfs_dlm_ctx *ctx, bool refused_only)
+{
+	/* The records themselves: one that is held is not freed by whoever takes it
+	 * off the list (dlm_rel_pending_drop). */
+	struct mxfs_dlm_pending_release *held[MXFS_DLM_RELEASE_RESEND_BATCH], *pr;
 	struct mxfs_resource_id first;
-	bool any;
-	uint64_t now;
-	int n = 0, i;
+	bool any, look, by_page, some;
+	uint64_t now, begun = 0;
+	int n, i, turn, nasked = 0, went = 0, round = 0, nkept = 0;
 
 	if (!ctx || !ctx->rel_lock)
 		return;
 	now = mxfs_pal_time_ms();
-	dlm_release_redrive_tick(ctx, now);
-	dlm_purge_redrive_tick(ctx, now);
-	dlm_settled_rejudge_tick(ctx, now);
-	dlm_cancel_retry_tick(ctx, now);
-	if (!ctx->rel_pending)
+	if (!refused_only) {
+		dlm_release_redrive_tick(ctx, now);
+		dlm_purge_redrive_tick(ctx, now);
+		dlm_settled_rejudge_tick(ctx, now);
+		dlm_cancel_retry_tick(ctx, now);
+		if (!ctx->relall_active && !READ_ONCE(ctx->shutting_down))
+			dlm_acq_idle_tick(ctx, now);
+	}
+	if (!ctx->rel_pending || (refused_only && !READ_ONCE(ctx->rel_refused_some)))
 		return;
 	/* The head's resource is copied under rel_lock: the ACK that frees the
 	 * record (or empties the list) can land between the check above and the
@@ -8316,17 +13795,58 @@ void mxfs_dlm_release_retry_tick(struct mxfs_dlm_ctx *ctx)
 	 * manifest evidence now, and the recovery purge retires them. */
 	if (dlm_refuse_release_while_poisoned(ctx, "release_retry", &first))
 		return;
-	resend = mxfs_pal_alloc(sizeof(*resend) * MXFS_DLM_RELEASE_RESEND_BATCH);
-	if (!resend)
-		return;
+	look = (READ_ONCE(mxfs_dl_rel_superseded) & 4) && !ctx->relall_active &&
+	       !READ_ONCE(ctx->shutting_down);
+again:
+	n = 0;
+	some = false;
 	mxfs_pal_mutex_lock(ctx->rel_lock);
-	pp = &ctx->rel_pending;
-	while (*pp && n < MXFS_DLM_RELEASE_RESEND_BATCH) {
-		struct mxfs_dlm_pending_release *pr = *pp;
+	now = mxfs_pal_time_ms();       /* the steps above can take seconds */
+	if (!begun)
+		begun = now;
+	by_page = ctx->rel_page_due != NULL;
+	/* The pages that are asked for take turns: with more of them late than a pass may
+	 * ask for, those at the head of the list would be asked for each time and the others
+	 * never.  turn 0: those behind the last release that asked; 1: the others.  Of one page
+	 * the first on the list asks, so its releases keep their order. */
+	for (turn = by_page && ctx->rel_refused_some ? 0 : 1, pr = ctx->rel_pending;
+	     n < MXFS_DLM_RELEASE_RESEND_BATCH; pr = pr->next) {
+		uint64_t *due, *ask = NULL;
 
-		pp = &pr->next;
-		if (now - pr->sent_ms < dlm_release_resend_interval(pr->sends))
+		if (!pr) {
+			if (turn++)
+				break;
+			pr = ctx->rel_pending;
+			if (!pr)
+				break;
+		}
+		if (!pr->sent_ms)
+			some = true;
+		if (pr->held)
 			continue;
+		due = pr->sent_ms ? NULL : dlm_rel_page_due(ctx, pr);
+		if (due && *due != MXFS_DLM_REL_PAGE_HERE) {
+			if (now + turn < *due || nasked >= MXFS_DLM_RELEASE_RESEND_BATCH)
+				continue;
+			if (!turn && (int32_t)(pr->seq - ctx->rel_probe_from) <= 0) {
+				*due = now + 1; /* left to turn 1, not to a later one of the page */
+				continue;
+			}
+			ask = due;
+		} else if (!due && (refused_only || now - pr->sent_ms <
+				    dlm_release_resend_interval(pr->sends - pr->refused_sends))) {
+			continue;
+		}
+		/* those for a dead master get no answer; they must not take the places of
+		 * releases that others wait for */
+		if (pr->kept && ++nkept > MXFS_DLM_RELEASE_RESEND_BATCH / 4)
+			continue;
+		if (ask) {      /* for its page's others too, which wait for the answer */
+			*ask = now + MXFS_DLM_RELEASE_RETRY_MS;
+			ctx->rel_probe_from = pr->seq;
+			ctx->rel_probes++;
+			nasked++;
+		}
 		if (!pr->warned && now - pr->first_ms >= MXFS_DLM_RELEASE_WARN_MS) {
 			pr->warned = true;
 			ctx->release_unacked++;
@@ -8343,44 +13863,101 @@ void mxfs_dlm_release_retry_tick(struct mxfs_dlm_ctx *ctx)
 					       (unsigned long long)(now - pr->first_ms),
 					       (unsigned long long)dlm_release_resend_interval(pr->sends + 1));
 		}
-		pr->sends++;
-		pr->sent_ms = now;
-		resend[n] = *pr;
-		resend[n].next = NULL;
-		n++;
+		pr->held = true;
+		held[n++] = pr;
 	}
+	if (n < MXFS_DLM_RELEASE_RESEND_BATCH && !some)
+		ctx->rel_refused_some = false;  /* the whole list has been looked at */
 	mxfs_pal_mutex_unlock(ctx->rel_lock);
+	/*
+	 * One at a time, each judged again as its turn comes: the acknowledgement
+	 * may have come, or the resource may have been granted anew.  The master is
+	 * read before the table: a grant taken after that read is of a request this
+	 * master, or the same one, answered (mxfs_dl_rel_superseded bit 4).
+	 */
 	for (i = 0; i < n; i++) {
-		const struct mxfs_dlm_pending_release *pr = &resend[i];
-		mxfs_node_id_t master = mxfs_dlm_resource_master(ctx, &pr->resource);
+		struct mxfs_dlm_pending_release one;
+		mxfs_node_id_t master = mxfs_dlm_resource_master(ctx, &held[i]->resource);
+		bool go, stay = false, waits = false, clear;
+		uint64_t upto;
 
-		ctx->release_resends++;
-		if (master == ctx->local_node) {
-			/* remastered onto us: the imported record is ours to retire */
-			struct mxfs_dlm_lock_release rel;
-			int rc;
-
-			memset(&rel, 0, sizeof(rel));
-			rel.resource = pr->resource;
-			rel.grant_gen = pr->grant_gen;
-			rel.rel_id = pr->rel_id;
-			rel.authority_epoch = pr->auth_epoch;
-			rel.grant_seq64 = pr->grant_seq;
-			rel.owner_inc = ctx->local_inc;
-			rel.owner_slot = ctx->local_slot;
-			rel.lineage = pr->lineage;
-			rel.mode = pr->mode;
-			rel.open_op = pr->open_op;
-			rc = mxfs_dlm_process_remote_release(ctx, ctx->local_node, &rel);
-			if (rc == 0 || rc == -ENOENT || rc == -EPERM)
-				dlm_rel_pending_retire_local(ctx, &pr->resource, pr->rel_id);
-		} else {
-			dlm_send_release_msg(ctx, master, &pr->resource, pr->grant_gen,
-					     pr->rel_id, pr->auth_epoch, pr->grant_seq,
-					     pr->lineage, pr->mode, pr->open_op);
+		pr = held[i];
+		if (look) {
+			dlm_rel_pending_supersede(ctx, &pr->resource);
 		}
+		/* what a value the master asked to have echoed vouches for: at this
+		 * moment nothing of this node's stands on the resource.  Without that
+		 * the release goes as it was listed and the value stays here. */
+		mxfs_pal_rwlock_rdlock(ctx->table_rwlock);
+		clear = !dlm_own_stands(ctx, &pr->resource);
+		upto = dlm_acq_over(ctx, &pr->resource, &waits);
+		mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+		clear = clear && !waits && !dlm_pending_exists(ctx, &pr->resource);
+		stay = look && !clear;
+		mxfs_pal_mutex_lock(ctx->rel_lock);
+		go = !pr->gone && !stay;
+		if (go) {
+			pr->sends++;
+			pr->sent_ms = mxfs_pal_time_ms();
+			pr->sent_to = master;
+			pr->sending = true;
+			if (clear && upto > pr->upto)
+				pr->upto = upto;
+			went++;
+			one = *pr;
+			one.next = NULL;
+			if (!clear)
+				one.view = 0;
+			else if (master == ctx->local_node)
+				one.view = ctx->ledger_gen;
+		} else if (!pr->gone) {
+			atomic_inc_return(&mxfs_dl_rel_held_back_n);
+			pr->sent_ms = mxfs_pal_time_ms();	/* looked at; not first in line again */
+		}
+		mxfs_pal_mutex_unlock(ctx->rel_lock);
+		if (go)
+			dlm_rel_pending_send(ctx, master, &one);
+		dlm_rel_let_go(ctx, pr);
 	}
-	mxfs_pal_free(resend);
+	if (n < MXFS_DLM_RELEASE_RESEND_BATCH)
+		return;
+	/* all releases of the pages that have come go now, like first sends; those that are
+	 * unanswered 16 a pass, for the master may have them queued */
+	if (by_page && READ_ONCE(ctx->rel_refused_some) &&
+	    mxfs_pal_time_ms() - begun < MXFS_DLM_REL_PAGE_PASS_MS) {
+		refused_only = true;
+		goto again;
+	}
+	/* the ones held back must not keep the others from being sent */
+	if (!by_page && went < n && ++round < 16)
+		goto again;
+}
+
+void mxfs_dlm_release_retry_tick(struct mxfs_dlm_ctx *ctx)
+{
+	dlm_rel_tick(ctx, false);
+}
+
+/* A wait for acknowledgements ended with `left` releases unacknowledged after
+ * `ms`: say so, and name the first eight. */
+static void dlm_release_wait_log_left(struct mxfs_dlm_ctx *ctx, int left, uint64_t ms)
+{
+	struct mxfs_dlm_pending_release *pr;
+	int shown = 0;
+
+	mxfs_pal_log(MXFS_LOG_ERR,
+		     "mxfs: P-TAUTH-RELEASE-WAIT unacked=%d after %llums", left,
+		     (unsigned long long)ms);
+	/* 0.75.17: name them — which resource, which master, how often sent */
+	mxfs_pal_mutex_lock(ctx->rel_lock);
+	for (pr = ctx->rel_pending; pr && shown < 8; pr = pr->next, shown++)
+		mxfs_pal_log(MXFS_LOG_ERR,
+			     "mxfs: P-TAUTH-RELEASE-WAIT-ENTRY type=%u ino=%llu ag=%u "
+			     "rel_id=%u sends=%d master=%u",
+			     pr->resource.type, (unsigned long long)pr->resource.ino,
+			     pr->resource.ag_number, pr->rel_id, pr->sends,
+			     mxfs_dlm_resource_master(ctx, &pr->resource));
+	mxfs_pal_mutex_unlock(ctx->rel_lock);
 }
 
 int mxfs_dlm_wait_release_acks(struct mxfs_dlm_ctx *ctx, uint64_t timeout_ms)
@@ -8404,24 +13981,493 @@ int mxfs_dlm_wait_release_acks(struct mxfs_dlm_ctx *ctx, uint64_t timeout_ms)
 		mxfs_dlm_release_retry_tick(ctx);
 		mxfs_pal_sleep_ms(20);
 	}
-	if (left) {
-		struct mxfs_dlm_pending_release *pr;
-		int shown = 0;
+	if (left)
+		dlm_release_wait_log_left(ctx, left, timeout_ms);
+	return left;
+}
 
-		mxfs_pal_log(MXFS_LOG_ERR,
-			     "mxfs: P-TAUTH-RELEASE-WAIT unacked=%d after %llums", left,
-			     (unsigned long long)timeout_ms);
-		/* 0.75.17: name them — which resource, which master, how often sent */
-		mxfs_pal_mutex_lock(ctx->rel_lock);
-		for (pr = ctx->rel_pending; pr && shown < 8; pr = pr->next, shown++)
-			mxfs_pal_log(MXFS_LOG_ERR,
-				     "mxfs: P-TAUTH-RELEASE-WAIT-ENTRY type=%u ino=%llu ag=%u "
-				     "rel_id=%u sends=%d master=%u",
-				     pr->resource.type, (unsigned long long)pr->resource.ino,
-				     pr->resource.ag_number, pr->rel_id, pr->sends,
-				     mxfs_dlm_resource_master(ctx, &pr->resource));
-		mxfs_pal_mutex_unlock(ctx->rel_lock);
+/*
+ * (D-RELALL-PAGE-BATCH-GOODBYE-OVERTAKES-ITS-RELEASES-SURVIVOR-PURGES-THEM) A
+ * clean departure waits 3 s for the acknowledgements of the releases it has
+ * sent, then hands its pages, says GOODBYE and releases its heartbeat slot
+ * whatever is still unacknowledged.  A survivor takes the departure up from
+ * whichever reaches it first: the GOODBYE, which drains the sender's queued
+ * releases before its purge, or the slot's clean release seen by its
+ * heartbeat monitor, which does not.  So releases this node sent can still be
+ * queued at their master when that master purges this node's records:
+ * lapq_hrb1, every batch lap, 3,073-7,606 of the departer's releases queued on
+ * the survivor as its purge began and 2,130-2,983 of them then finding no
+ * record; none in the laps whose releases were all acknowledged inside the
+ * 3 s.  1 = each of the departure's two waits (for releases sent before
+ * release-all, then for release-all's own) ends only when every release is
+ * acknowledged, when none has been acknowledged for 3 s (the old bound, kept
+ * as the bound on a master that answers nothing), or at 30 s in all (the
+ * release policy's stall limit for a file operation); what is left then is
+ * logged and left to the masters' purge, as before (the default, 1).  0 = 3 s
+ * from the wait's start, as before: the same-build control.  Each wait logs
+ * P-RELALL-ACK-BARRIER in both arms.
+ */
+/*
+ * lapq_hlk1 D2's 30.0 / 41.6 s unmounts were not this barrier: its own
+ * P-RELALL-ACK-BARRIER lines waited 0-354 ms; they are ledger commits of
+ * 10-22 s and the survivor's GOODBYE drain on its receive thread
+ * (D-2TCP-SURVIVOR-RX-THREAD-HELD-IN-GOODBYE-DRAIN-UNMOUNT-OVER-30S).
+ */
+int mxfs_dl_relall_ack_barrier = 1;	/* lapq_hlk2: the batching does not leave the holder residue */
+module_param_named(dl_relall_ack_barrier, mxfs_dl_relall_ack_barrier, int, 0644);
+MODULE_PARM_DESC(dl_relall_ack_barrier,
+		 "a clean departure waits until every release it sent is acknowledged, while acknowledgements keep coming: 3 s without one ends the wait, 30 s in all (1, default); 0 = 3 s from the wait's start, as before (the control)");
+
+#define MXFS_DLM_RELALL_ACK_WAIT_MS     3000
+#define MXFS_DLM_RELALL_ACK_CEILING_MS  30000
+
+/*
+ * D-CLEAN-UNMOUNT-RELEASES-EVERY-GRANT-ONE-AT-A-TIME-61S-FOR-96K, the design
+ * consult of 2026-11-09: inside the barrier's wait the release retry tick
+ * re-sent every release whose interval had passed, although the master was
+ * applying them in order on a live connection; lapq_rab2's barrier laps re-sent
+ * 6,347-8,649 releases while 23,400-27,900 were outstanding, and every re-send
+ * of a release still queued at the master is one more ledger page commit
+ * there, applied after the original and finding no record.  1 = while an
+ * acknowledgement has come in the last second the wait does not run the
+ * retry tick; once none has for a second it runs again (a master that dropped
+ * a release still gets it re-sent, and the 3 s stall bound is unchanged); the
+ * default.  0 = the tick every 20 ms, as before (the control).
+ */
+static int mxfs_dl_relall_quiet_resend = 1;	/* lapq_hlk2: the batching does not leave the holder residue */
+module_param_named(dl_relall_quiet_resend, mxfs_dl_relall_quiet_resend, int, 0644);
+MODULE_PARM_DESC(dl_relall_quiet_resend,
+		 "inside the clean departure's acknowledgement barrier, re-send releases only once no acknowledgement has come for 1 s (1, default); 0 = the retry tick every 20 ms, as before (the control)");
+
+/*
+ * The same consult: a barrier that ends by its stall or ceiling bound with
+ * releases unacknowledged must mean the clean departure failed, not that the
+ * GOODBYE goes out anyway.  A GOODBYE (or the clean slot release) with
+ * releases still unapplied at the master is exactly what let the survivor's
+ * purge overtake them (D-RELALL-PAGE-BATCH-GOODBYE-OVERTAKES-ITS-RELEASES-
+ * SURVIVOR-PURGES-THEM).  1 = such a departure is not clean: no GOODBYE, the
+ * heartbeat record stays ACTIVE, and the peers fence, replay and purge it as
+ * for a death (mxfs_dlm_relall_unclean, read by the v5 teardown), the default
+ * (lapq_rbx4: with the survivor's request workers held through the barrier,
+ * 1 took the departure unclean, fenced, replayed and purged; 0 departed
+ * cleanly and the survivor's purge cleared 21,442 records of releases still
+ * queued); 0 = it departs cleanly as before (the control).  Acts only with
+ * dl_relall_ack_barrier=1.
+ */
+static int mxfs_dl_relall_barrier_expiry_unclean = 1;	/* lapq_hlk2: the batching does not leave the holder residue */
+module_param_named(dl_relall_barrier_expiry_unclean, mxfs_dl_relall_barrier_expiry_unclean, int, 0644);
+MODULE_PARM_DESC(dl_relall_barrier_expiry_unclean,
+		 "with dl_relall_ack_barrier=1, a clean departure whose acknowledgement wait ended with releases unacknowledged is not clean: no GOODBYE, its record stays for the peers' recovery (1, default); 0 = it departs cleanly as before (the control)");
+
+/*
+ * D-2TCP-SURVIVOR-RX-THREAD-HELD-IN-GOODBYE-DRAIN-UNMOUNT-OVER-30S, fix part B.
+ * The barrier's 3 s "no acknowledgement" bound and the re-send's 1 s quiet
+ * interval are fixed numbers that assume a master applies a release in well
+ * under a second.  Each acknowledgement is one ledger commit at the master, so
+ * when the shared store is slow they are wrong: lapq_gbd3w4 (2026-11-16,
+ * dbg_tauth_store_delay_ms=5000, every commit ~5.1 s) ended the post-release
+ * wait by its stall bound in c1 and f1 (unacked_end=20 and 25, acks=0, 3.0 s),
+ * re-sent every pending release (one more commit each at the master), and with
+ * dl_relall_barrier_expiry_unclean the departures went UNCLEAN: the surviving
+ * node fenced and replayed a node that was leaving cleanly, inside its own
+ * unmount (f1: 47.3 s survivor wall against 20.2 s in f2, whose departure stayed
+ * clean).  The master was alive and applying; it was the bound that was short.
+ *
+ * 1 = the bound is derived from what the store is measured to take now, and
+ * re-derived whenever an acknowledgement arrives during the wait:
+ *   est   = max(the longest first-send-to-acknowledgement of a release sent
+ *               once, in the current and previous aligned 60 s windows
+ *               (dlm_rel_ack_rtt_note), the longest single ledger commit this
+ *               node has made since its unmount began (tauth um_ms_max: the
+ *               same store, read on this side));
+ *   stall = 2 * est + 1000 ms, at least the old 3000 ms, at most 15000 ms
+ *           (half the 30 s ceiling: the departure makes two such waits).  Two
+ *           commit times, because a release can find its master's page worker
+ *           one commit into other work before its own commit starts; 1000 ms
+ *           for the message round trip and scheduling, the old quiet margin.
+ *   quiet = est + 500 ms, at least the old 1000 ms, at most stall / 2: the
+ *           retry tick re-sends only after the master has been silent for
+ *           longer than one measured apply, so a slow master is not handed a
+ *           second copy of releases it is still committing.
+ * The 30 s ceiling (the release policy's stall limit) is unchanged and still
+ * ends each wait; a master that answers nothing is bounded by `stall`.
+ * 0 = 3000 / 1000 ms as before: the same-build control.  Both arms print
+ * stall_ms= and est_ms= on P-RELALL-ACK-BARRIER.
+ *
+ * The estimate's first term is a release's whole time from its first send to
+ * its acknowledgement, so with a backlog queued at the master it is that
+ * backlog's queueing time, not one apply (lapq_dpf2 f1-f3: est_ms 30-32 s from
+ * the round trips while the longest own commit was 5.3 s; the silence bound
+ * then sits at its 15 s cap).
+ *
+ * Default 1 since D-2TCP-SURVIVOR-FENCES-A-CLEANLY-DEPARTED-PEER-AS-DEAD-
+ * DURING-ITS-UNMOUNT: under the host write storm (lapq_ua1 lap 6) the master's
+ * commits took up to 5 s, the departer's barrier ended on the fixed 3 s silence
+ * with 33 releases still being applied, went unclean, and the survivor fenced
+ * and replayed a node that was leaving cleanly.  Same build, every commit
+ * delayed 5 s (dbg_tauth_store_delay_ms=5000, lapq_dpf2): at 0 every departure
+ * went unclean and was fenced (3 of 3); at 1 every one ended with nothing
+ * unacknowledged, sent its GOODBYE and was not fenced (3 of 3), and a departer
+ * destroyed after announcing, before its GOODBYE, was still fenced and
+ * recovered (2 of 2).  The switch acts only inside the departer's own wait
+ * (dlm_relall_wait_acks); what counts as clean is unchanged.
+ */
+static int mxfs_dl_relall_stall_measured = 1;
+module_param_named(dl_relall_stall_measured, mxfs_dl_relall_stall_measured, int, 0644);
+MODULE_PARM_DESC(dl_relall_stall_measured,
+		 "the clean departure's acknowledgement barrier ends on silence only after 2 x the measured release round trip (or own commit) + 1 s (3 s to 15 s), and re-sends only after one measured round trip + 0.5 s (at least 1 s) (1, default); 0 = 3 s / 1 s fixed, as before (the control)");
+
+/*
+ * A release-all that failed to reach a master (three sends refused) marks it
+ * unreachable and sends it nothing more (dl_relall_skip_unreachable): those
+ * releases are never sent and never pending, so the barrier cannot wait for
+ * them, and a departure whose one pending release to that master is later
+ * acknowledged (a re-send that got through) would read as clean with them
+ * left for the GOODBYE's purge -- exactly what the barrier exists to prevent
+ * ("a clean departure leaves nothing for the purge").  A longer measured
+ * silence bound makes that late acknowledgement likelier (review
+ * /mxfs/evidence/review_departed_peer_fence.txt NH-1).  1 = a release-all that
+ * skipped any release is not clean while a peer stays (the same verdict as
+ * releases left unacknowledged), the default; 0 = skips do not count, as
+ * before (the control).
+ */
+static int mxfs_dl_relall_skip_unclean = 1;
+module_param_named(dl_relall_skip_unclean, mxfs_dl_relall_skip_unclean, int, 0644);
+MODULE_PARM_DESC(dl_relall_skip_unclean,
+		 "a clean departure whose release-all skipped releases to an unreachable master is not clean while a peer stays (1, default); 0 = skips do not count, as before (the control)");
+
+/*
+ * D-2TCP-SURVIVOR-RX-THREAD-HELD-IN-GOODBYE-DRAIN-UNMOUNT-OVER-30S, fix part E.
+ * mxfs_dlm_release_all waits for its earlier releases' acknowledgements (the
+ * pre wait), then releases every grant it still holds (dlm_wire_release_all:
+ * the sends to peer masters, then this node's own ledger page commits), then
+ * waits again (the post wait).  The post wait counts rel_pending_len, every
+ * release still unacknowledged, so it already covers the pre wait's releases;
+ * the pre wait only puts one more master round trip in series in front of the
+ * wired release.  lapq_gbd4w4 (dbg_tauth_store_delay_ms=5000) measured it at
+ * 4.86-4.88 s on every fix-arm departer (each acknowledgement is one ~5.1 s
+ * commit at the master), the third of six serial commit latencies in f2's
+ * 31.4 s departer unmount.
+ *
+ * 1 = when the wired release runs (depart_wire_release), the pre wait is not
+ * made; the post wait, made whether or not anything was wired, waits for the
+ * earlier releases together with the wired ones, while the masters apply both
+ * at once.  When nothing is held the deferred wait is made by itself after the
+ * census, so the departure never ends with a release it did not wait for.
+ * What the departure requires is unchanged: the GOODBYE and the clean slot
+ * release still follow a wait that saw every release acknowledged, or the
+ * departure is unclean (relall_left, dl_relall_barrier_expiry_unclean).  A
+ * wired release of a resource whose earlier release is still pending reaches
+ * its master after that one on the same connection, as any release does at any
+ * time; the old order never excluded that case either, because its pre wait
+ * could end on its silence bound with releases still pending.  One cost: an
+ * earlier release whose send was lost is re-sent only once the post wait's
+ * retry tick runs (after its quiet interval), not during the wired release,
+ * because the only other caller of the retry tick, the TCP death thread, is
+ * already stopped; that delays its acknowledgement and changes no outcome.
+ * 0 = the pre wait, then the wired release and the post wait, as before (the
+ * control).  Default 1.  P-RELALL-ACK-BARRIER phase=pre is absent at 1 unless
+ * nothing was held.
+ */
+/*
+ * dl_relall_expiry_survivor_only: see the departure verdict in
+ * mxfs_v5_dlm_shutdown_defer_release (dlm/v5_mount.c), which consumes it.
+ * Default 1 since the 8/net/mesh/pass A/B (lapq_w8ab1): with 0, every node
+ * leaving together while their release-all barriers expired left slices
+ * ACTIVE that no one recovered, and the remount was refused; with 1 those
+ * departures stayed clean and nothing they left blocked a later acquire.
+ * Defined here because the release barrier below reads it too.
+ */
+int mxfs_dl_relall_expiry_survivor_only = 1;
+module_param_named(dl_relall_expiry_survivor_only, mxfs_dl_relall_expiry_survivor_only, int, 0644);
+MODULE_PARM_DESC(dl_relall_expiry_survivor_only,
+		 "with dl_relall_barrier_expiry_unclean, a barrier that expired makes the departure unclean only while some peer stays mounted and is not departing (1, default); 0 = always, as before (the control)");
+
+/*
+ * D-8NETMESH-WHOLE-CLUSTER-UNMOUNT-UNACKED-DEPARTURES-DIRTY-79S (lapq_rfj8,
+ * build DE5284EE, 36 laps).  The last nodes out of an 8-node whole-cluster
+ * unmount waited in this barrier for releases no survivor needs: once every
+ * peer has announced its departure, the releases still pending go to the
+ * releaser itself or to departing masters that no longer hold the page, so
+ * they are never applied, and acknowledgements of the others kept trickling
+ * in often enough that the silence bound never ended the wait.  10 of 277
+ * departures waited out the 30 s ceiling or close to it (barrier 25-30 s,
+ * unmount 30.7-35.6 s), every one ending clean through the survivor-only rule
+ * (P-DEPART-UNACKED-NO-SURVIVOR), which already holds that with no peer
+ * staying no master will purge or grant after this GOODBYE, so what is left
+ * unapplied changes nothing.
+ *
+ * 1 = while dl_relall_expiry_survivor_only holds, the wait checks (every
+ * 500 ms) whether any peer still stays; once none does, it ends as soon as
+ * the pending count has not fallen for the quiet interval, and at the latest
+ * one silence bound after it found nobody staying.  The departure's verdict is
+ * unchanged: releases left with no peer staying keep it clean, exactly as when
+ * the silence bound or the ceiling ended the wait.  0 = the wait ends only on
+ * its silence bound or ceiling, as before (the control).  Default 1.
+ */
+static int mxfs_dl_relall_nosurvivor_end = 1;
+module_param_named(dl_relall_nosurvivor_end, mxfs_dl_relall_nosurvivor_end, int, 0644);
+MODULE_PARM_DESC(dl_relall_nosurvivor_end,
+		 "1 (default): a clean departure's release barrier ends early once no peer stays (its leftovers keep the departure clean under dl_relall_expiry_survivor_only); 0: only its silence bound or ceiling ends it (the control)");
+
+/*
+ * D-16NETMESH-CLUSTER-UNMOUNT-STRANDS-RELEASES-JOURNALS-UNREPLAYED.  The
+ * barrier's silence bound is "the bound on a master that answers nothing"
+ * (dl_relall_ack_barrier), but it counted acknowledgements only.  A staying
+ * master whose ledger page is still on its way to it answers every re-send at
+ * once with a refusal, and three departures of a 16-node unmount gave up on such
+ * a master after 3 s, with 2, 18 and 8 releases left; two of them had their
+ * pages handed over within 0.4 s of that.  They left unclean and were fenced,
+ * and the nodes that would have replayed them were leaving too.
+ *
+ * 1 = while a refusal has come within the silence bound, silence does not end
+ * the wait; what ends it then is 15 s without an acknowledgement (half the 30 s
+ * ceiling, the most the measured bound allows), or the ceiling.  A master that
+ * answers nothing is bounded as before.  0 = refusals do not count, as before
+ * (the control).
+ */
+int mxfs_dl_relall_refused_waits = 1;
+module_param_named(dl_relall_refused_waits, mxfs_dl_relall_refused_waits, int, 0644);
+MODULE_PARM_DESC(dl_relall_refused_waits,
+		 "a clean departure's acknowledgement wait goes on, up to 15 s after the last acknowledgement, while its masters answer that a release's page is still on its way to them (1, default); 0 = the silence bound ends it whatever they answer, as before (the control)");
+
+static int mxfs_dl_relall_pre_defer = 1;
+module_param_named(dl_relall_pre_defer, mxfs_dl_relall_pre_defer, int, 0644);
+MODULE_PARM_DESC(dl_relall_pre_defer,
+		 "a clean departure that wires its remaining releases waits for its earlier releases in the same wait as the wired ones, after them, instead of before (1, default); 0 = a separate wait before the wired releases, as before (the control)");
+
+/*
+ * D-2TCP-SURVIVOR-RX-THREAD-HELD-IN-GOODBYE-DRAIN-UNMOUNT-OVER-30S.  The
+ * estimate above has two terms, the release round trips of the last two
+ * minutes and this node's own ledger commits during its unmount, and a node
+ * that masters nothing and released nothing lately has neither: est_ms=0, and
+ * the silence bound is the fixed 3 s.  lapq_ldc1 v01 and v02 (5 s store
+ * stand-in): the first node out held nothing, its deferred wait sent 2-3
+ * releases to the master, heard nothing for 3 s while each was one ~5.1 s
+ * commit there (P-RELALL-ACK-BARRIER est_ms=0 / 1 stall=1 unacked_end=3 / 2),
+ * went unclean (P-DEPART-UNCLEAN-UNACKED), kept its PR key, and the survivor
+ * fenced it, waited out the fence horizon and replayed its slice -- the
+ * survivor's unmount 35.8 / 40.9 s, the departer's remount 35.7 s.
+ *
+ * 1 = when both terms are empty, the estimate is the longest wall of a queued
+ * acquire this node had granted by a remote master in the same two windows
+ * (dlm_grant_rtt_note): that wall includes the master's commit, so it says
+ * how long the master takes to apply a release.  It can only lengthen the
+ * silence bound, inside the same 3 s to 15 s limits, and only when there is no
+ * better sample; what counts as clean is unchanged.  0 = no such term (the
+ * control).
+ *
+ * Default 1 since lapq_est3 (the trigger forced in both arms): releases still
+ * unacknowledged at 3 s four times; the one at 0 went unclean and was fenced
+ * (survivor unmount 35.8 s), the three at 1 estimated 8.4-10.4 s, were all
+ * acknowledged at 5.1-5.6 s and left clean.
+ */
+static int mxfs_dl_relall_est_grant_rtt = 1;
+module_param_named(dl_relall_est_grant_rtt, mxfs_dl_relall_est_grant_rtt, int, 0644);
+MODULE_PARM_DESC(dl_relall_est_grant_rtt,
+		 "a clean departure with no release round trip and no own commit to estimate from uses its longest recent remote grant instead (1, default); 0 = none, the fixed 3 s silence bound then applies (the control)");
+
+/*
+ * TEST ONLY (D-2TCP-SURVIVOR-RX-THREAD-HELD-IN-GOODBYE-DRAIN-UNMOUNT-OVER-30S).
+ * 1 = the estimate below ignores its first two terms (release round trips,
+ * this node's own unmount commits), as on a departer that masters nothing and
+ * released nothing lately: the condition lapq_ldc1 met in 7 of 16 checks and
+ * lapq_est2 / lapq_rmt1 in none of 17, so dl_relall_est_grant_rtt's A/B could
+ * not be judged.  0 = both terms read (default).
+ */
+static int mxfs_dbg_relall_est_empty;
+module_param_named(dbg_relall_est_empty, mxfs_dbg_relall_est_empty, int, 0644);
+MODULE_PARM_DESC(dbg_relall_est_empty,
+		 "TEST ONLY: a clean departure's acknowledgement estimate ignores its release round trips and own commits (1); 0 = read them (default)");
+
+static uint64_t dlm_relall_apply_est_ms(struct mxfs_dlm_ctx *ctx)
+{
+	uint64_t now = mxfs_pal_time_ms(), est = 0;
+
+	/* the current aligned window and the one before it: never older than 120 s */
+	mxfs_pal_mutex_lock(ctx->rel_lock);
+	dlm_rel_ack_rtt_roll(ctx, now);
+	est = ctx->rel_ack_rtt_cur > ctx->rel_ack_rtt_prev ?
+		ctx->rel_ack_rtt_cur : ctx->rel_ack_rtt_prev;
+	mxfs_pal_mutex_unlock(ctx->rel_lock);
+	if (ctx->ledger && ctx->ledger->um_marked && ctx->ledger->um_ms_max > est)
+		est = ctx->ledger->um_ms_max;
+	if (READ_ONCE(mxfs_dbg_relall_est_empty))
+		est = 0;
+	if (!est && READ_ONCE(mxfs_dl_relall_est_grant_rtt))
+		est = dlm_grant_rtt_ms(ctx);
+	return est;
+}
+
+/*
+ * The barrier's silence bound and re-send quiet interval for this moment;
+ * returns the estimate they came from.  0 = the fixed 3000 / 1000 ms.  The
+ * silence bound is capped at half the 30 s ceiling: a departure makes up to two
+ * of these waits (pre and post; one with dl_relall_pre_defer), and together
+ * their silences may not pass the release policy's stall limit, however slow
+ * one outlier made the estimate.
+ * The quiet interval is capped at half the silence bound, so the wait's own
+ * retry tick (which also re-drives and re-sends after a non-OK answer) still
+ * runs before the silence ends it.
+ */
+static uint64_t dlm_relall_stall_bounds(struct mxfs_dlm_ctx *ctx, uint64_t *stall_ms,
+					uint64_t *quiet_ms)
+{
+	uint64_t est = dlm_relall_apply_est_ms(ctx);
+
+	*stall_ms = MXFS_DLM_RELALL_ACK_WAIT_MS;
+	*quiet_ms = 1000;
+	if (!READ_ONCE(mxfs_dl_relall_stall_measured))
+		return est;
+	if (2 * est + 1000 > *stall_ms)
+		*stall_ms = 2 * est + 1000;
+	if (*stall_ms > MXFS_DLM_RELALL_ACK_CEILING_MS / 2)
+		*stall_ms = MXFS_DLM_RELALL_ACK_CEILING_MS / 2;
+	if (est + 500 > *quiet_ms)
+		*quiet_ms = est + 500;
+	if (*quiet_ms > *stall_ms / 2)
+		*quiet_ms = *stall_ms / 2;
+	return est;
+}
+
+bool mxfs_dlm_relall_unclean(struct mxfs_dlm_ctx *ctx)
+{
+	return ctx && READ_ONCE(mxfs_dl_relall_ack_barrier) &&
+	       READ_ONCE(mxfs_dl_relall_barrier_expiry_unclean) &&
+	       (ctx->relall_left > 0 ||
+		(READ_ONCE(mxfs_dl_relall_skip_unclean) && ctx->relall_unreachable_skips > 0));
+}
+
+/*
+ * One of the clean departure's waits for its releases' acknowledgements
+ * (mxfs_dlm_release_all), by dl_relall_ack_barrier; `phase` names which.
+ * Returns the releases still unacknowledged.  The instrument line gives, in
+ * both arms, the unacknowledged count at the wait's start, at 3 s (where the
+ * control ends) and at its end, the wait's wall, which bound ended it, and the
+ * acknowledgements and re-sends made during it.
+ */
+static int dlm_relall_wait_acks(struct mxfs_dlm_ctx *ctx, const char *phase)
+{
+	int barrier = READ_ONCE(mxfs_dl_relall_ack_barrier) ? 1 : 0;
+	uint64_t acks0, resends0, start, now, last;
+	/* dl_relall_refused_waits: the refusals counted, and when the last came (0: none) */
+	uint64_t refused0, refused, heard = 0, probes0;
+	uint64_t *page_due = NULL;      /* dl_relall_refused_by_page */
+	uint32_t npages = ctx ? ctx->page_count : 0;
+	uint64_t est_ms, stall_ms = MXFS_DLM_RELALL_ACK_WAIT_MS, quiet_ms = 1000;
+	uint32_t n0, n, nmin, at_wait = 0;
+	bool at_wait_set = false;
+	int stall = 0, ceiling = 0, nosurv = 0;
+	/* dl_relall_nosurvivor_end: when nobody was found staying, and when
+	 * the view was last checked */
+	uint64_t nosurv_since = 0, surv_checked = 0;
+	bool nosurv_end = READ_ONCE(mxfs_dl_relall_nosurvivor_end) &&
+			  READ_ONCE(mxfs_dl_relall_expiry_survivor_only);
+	int left;
+
+	if (!ctx || !ctx->rel_lock)
+		return 0;
+	est_ms = dlm_relall_stall_bounds(ctx, &stall_ms, &quiet_ms);
+	acks0 = ctx->release_acks;
+	resends0 = ctx->release_resends;
+	start = mxfs_pal_time_ms();
+	last = start;
+	dlm_rel_drop_kept(ctx);
+	/* without memory for it the re-sends keep the pace they have at 0 */
+	if (barrier && READ_ONCE(mxfs_dl_relall_refused_by_page) && npages)
+		page_due = mxfs_pal_alloc(sizeof(*page_due) * npages);
+	if (page_due)
+		memset(page_due, 0, sizeof(*page_due) * npages);
+	mxfs_pal_mutex_lock(ctx->rel_lock);
+	n0 = ctx->rel_pending_len;
+	refused0 = refused = ctx->rel_refusals;
+	probes0 = ctx->rel_probes;
+	ctx->rel_page_due = page_due;
+	ctx->rel_page_n = npages;
+	mxfs_pal_mutex_unlock(ctx->rel_lock);
+	if (!barrier) {
+		left = mxfs_dlm_wait_release_acks(ctx, MXFS_DLM_RELALL_ACK_WAIT_MS);
+		n = left > 0 ? (uint32_t)left : 0;
+		at_wait = n;
+	} else {
+		n = n0;
+		nmin = n0;
+		for (;;) {
+			now = mxfs_pal_time_ms();
+			if (!at_wait_set && now - start >= MXFS_DLM_RELALL_ACK_WAIT_MS) {
+				at_wait = n;
+				at_wait_set = true;
+			}
+			if (n == 0)
+				break;
+			if (now - last >= stall_ms &&
+			    (!READ_ONCE(mxfs_dl_relall_refused_waits) ||
+			     now - heard >= stall_ms ||
+			     now - last >= MXFS_DLM_RELALL_ACK_CEILING_MS / 2)) {
+				stall = 1;
+				break;
+			}
+			if (now - start >= MXFS_DLM_RELALL_ACK_CEILING_MS) {
+				ceiling = 1;
+				break;
+			}
+			if (nosurv_end && !nosurv_since && now - surv_checked >= 500) {
+				surv_checked = now;
+				if (!mxfs_dlm_peer_staying(ctx))
+					nosurv_since = now;
+			}
+			if (nosurv_since &&
+			    (now - last >= quiet_ms || now - nosurv_since >= stall_ms)) {
+				nosurv = 1;
+				break;
+			}
+			if (!READ_ONCE(mxfs_dl_relall_quiet_resend) || now - last >= quiet_ms)
+				dlm_rel_tick(ctx, false);
+			else if (page_due)
+				dlm_rel_tick(ctx, true);
+			mxfs_pal_sleep_ms(20);
+			mxfs_pal_mutex_lock(ctx->rel_lock);
+			n = ctx->rel_pending_len;
+			if (ctx->rel_refusals != refused) {
+				refused = ctx->rel_refusals;
+				heard = mxfs_pal_time_ms();
+			}
+			mxfs_pal_mutex_unlock(ctx->rel_lock);
+			if (n < nmin) {
+				nmin = n;
+				last = mxfs_pal_time_ms();
+				/* the acknowledgements just counted are samples too */
+				est_ms = dlm_relall_stall_bounds(ctx, &stall_ms, &quiet_ms);
+			}
+		}
+		if (!at_wait_set)
+			at_wait = n;
+		left = (int)n;
+		if (left)
+			dlm_release_wait_log_left(ctx, left, mxfs_pal_time_ms() - start);
 	}
+	mxfs_pal_mutex_lock(ctx->rel_lock);
+	ctx->rel_page_due = NULL;
+	mxfs_pal_mutex_unlock(ctx->rel_lock);
+	mxfs_pal_free(page_due);
+	mxfs_pal_log(MXFS_LOG_INFO,
+		     "mxfs: P-RELALL-ACK-BARRIER node=%u phase=%s barrier=%d unacked_start=%u "
+		     "unacked_at_3s=%u unacked_end=%u ms=%llu stall=%d ceiling=%d acks=%llu "
+		     "resends=%llu refusals=%llu probes=%llu stall_ms=%llu quiet_ms=%llu est_ms=%llu nosurvivor=%d "
+		     "nosurvivor_ms=%lld -- a clean "
+		     "departure's wait for its releases' acknowledgements "
+		     "(dl_relall_ack_barrier; stall_ms/quiet_ms from est_ms with "
+		     "dl_relall_stall_measured; nosurvivor: ended early with no peer "
+		     "staying, dl_relall_nosurvivor_end)",
+		     ctx->local_node, phase, barrier, n0, at_wait, n,
+		     (unsigned long long)(mxfs_pal_time_ms() - start), stall, ceiling,
+		     (unsigned long long)(ctx->release_acks - acks0),
+		     (unsigned long long)(ctx->release_resends - resends0),
+		     (unsigned long long)(refused - refused0),
+		     (unsigned long long)(ctx->rel_probes - probes0),
+		     (unsigned long long)stall_ms, (unsigned long long)quiet_ms,
+		     (unsigned long long)est_ms, nosurv,
+		     nosurv_since ? (long long)(nosurv_since - start) : -1LL);
 	return left;
 }
 
@@ -8484,6 +14530,12 @@ void mxfs_dlm_attach_ledger(struct mxfs_dlm_ctx *ctx,
 		ctx->page_state = mxfs_pal_alloc(ledger->npages);
 		if (ctx->page_state)
 			memset(ctx->page_state, DLM_PS_UNKNOWN, ledger->npages);
+		ctx->page_left_n = mxfs_pal_alloc(sizeof(uint32_t) * ledger->npages);
+		if (ctx->page_left_n)
+			memset(ctx->page_left_n, 0, sizeof(uint32_t) * ledger->npages);
+		ctx->kept = mxfs_pal_alloc(sizeof(ctx->kept[0]) * ctx->bucket_count);
+		if (ctx->kept)
+			memset(ctx->kept, 0, sizeof(ctx->kept[0]) * ctx->bucket_count);
 		ctx->page_req_ms = mxfs_pal_alloc(sizeof(uint64_t) * ledger->npages);
 		if (ctx->page_req_ms)
 			memset(ctx->page_req_ms, 0, sizeof(uint64_t) * ledger->npages);
@@ -8510,6 +14562,7 @@ int mxfs_dlm_ledger_purge_owner(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t node,
 {
 	uint32_t i;
 	int rc = 0, dropped = 0;
+	uint64_t pw0 = mxfs_pal_time_ms();
 
 	if (!ctx)
 		return -EINVAL;
@@ -8542,6 +14595,13 @@ int mxfs_dlm_ledger_purge_owner(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t node,
 			     node, slot, mxfs_dl_inject_purge_walk_delay_ms);
 		mxfs_pal_sleep_ms(mxfs_dl_inject_purge_walk_delay_ms);
 	}
+	/* this walk covers every page this node masters from here on; one that
+	 * does not complete is queued for the tick's re-drive below */
+	mxfs_pal_rwlock_wrlock(ctx->table_rwlock);
+	for (i = 0; i < (uint32_t)ctx->purged_owner_count; i++)
+		if (ctx->purged_owners[i].node == node)
+			ctx->purged_owners[i].walked = true;
+	mxfs_pal_rwlock_unlock(ctx->table_rwlock);
 	if (dlm_ledger_active(ctx)) {
 		rc = mxfs_tauth_ledger_purge_owner(ctx->ledger, node, slot, ctx->ledger_gen,
 						   (uint64_t)ctx->current_epoch,
@@ -8616,8 +14676,9 @@ int mxfs_dlm_ledger_purge_owner(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t node,
 	}
 	mxfs_pal_rwlock_unlock(ctx->table_rwlock);
 	mxfs_pal_log(MXFS_LOG_DEBUG,
-		     "mxfs: P-TAUTH-PURGE-OWNER node=%u slot=%d ledger_rc=%d imported_dropped=%d",
-		     node, slot, rc, dropped);
+		     "mxfs: P-TAUTH-PURGE-OWNER node=%u slot=%d ledger_rc=%d imported_dropped=%d ms=%llu comm=%s",
+		     node, slot, rc, dropped,
+		     (unsigned long long)(mxfs_pal_time_ms() - pw0), dlm_cur_comm());
 	return rc;
 }
 
@@ -8683,9 +14744,13 @@ int mxfs_dlm_ledger_release_retained_slot(struct mxfs_dlm_ctx *ctx,
 		}
 		mxfs_pal_rwlock_unlock(ctx->table_rwlock);
 		for (i = 0; i < nres; i++) {
-			rc = mxfs_dlm_unlock(ctx, &residue[i]);
+			rc = dlm_residue_release(ctx, &residue[i]);
 			if (rc == 0) {
 				released++;
+				continue;
+			}
+			if (rc > 0) {
+				covered++;
 				continue;
 			}
 			failed++;
@@ -8823,9 +14888,12 @@ struct mxfs_dlm_ctx *mxfs_dlm_create(mxfs_node_id_t local_node)
 		return NULL;
 	}
 
+	ctx->page_master_hrw = READ_ONCE(mxfs_dl_page_master_hrw) != 0;
 	ctx->local_node = local_node;
 	ctx->shutting_down = false;
-	ctx->grant_gen_next = 1;
+	/* a random start: the generations of two masters do not meet by chance */
+	mxfs_pal_get_random_bytes(&ctx->grant_gen_next, sizeof(ctx->grant_gen_next));
+	ctx->grant_gen_next = (ctx->grant_gen_next & 0x3fffffff) + 1;
 	ctx->current_epoch = 1;
 	ctx->epoch_lock = mxfs_pal_mutex_create();
 
@@ -8846,8 +14914,9 @@ struct mxfs_dlm_ctx *mxfs_dlm_create(mxfs_node_id_t local_node)
 
 	/* holder-side un-ACKed release list */
 	ctx->rel_lock = mxfs_pal_mutex_create();
-	ctx->req_id_next = 1;
-	ctx->rel_id_next = 1;
+	ctx->rel_pending_tailp = &ctx->rel_pending;
+	mxfs_atomic32_set(&ctx->req_id_next, 1);
+	mxfs_atomic32_set(&ctx->rel_id_next, 1);
 
 	/* The logical acquisitions this node has in flight.  Its own lock, taken
 	 * innermost, because the local queue path needs a stamp while it already
@@ -8885,8 +14954,31 @@ void mxfs_dlm_destroy(struct mxfs_dlm_ctx *ctx)
 		ctx->buckets[i] = NULL;
 	}
 
+	dlm_kept_prune(ctx, 0);
+	mxfs_pal_free(ctx->kept);
+	ctx->kept = NULL;
+	mxfs_pal_free(ctx->page_left_n);
+	ctx->page_left_n = NULL;
 	ctx->lock_count = 0;
+	ctx->rblk_shadow_n = 0;
+	mxfs_pal_free(ctx->rblk_wset);
+	ctx->rblk_wset = NULL;
 	mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+
+	/* rblk_route_pin: the pin and every one it replaced, now that no router
+	 * is left to read them */
+	{
+		struct dlm_rblk_pin *pn = ctx->rblk_pin_retired, *nx;
+
+		mxfs_pal_free(ctx->rblk_pin);
+		ctx->rblk_pin = NULL;
+		while (pn) {
+			nx = pn->retired;
+			mxfs_pal_free(pn);
+			pn = nx;
+		}
+		ctx->rblk_pin_retired = NULL;
+	}
 
 	mxfs_pal_free(ctx->buckets);
 	ctx->buckets = NULL;
@@ -8922,6 +15014,8 @@ void mxfs_dlm_destroy(struct mxfs_dlm_ctx *ctx)
 	}
 	if (ctx->page_import_gen)
 		mxfs_pal_free(ctx->page_import_gen);
+	if (ctx->takeover_hot)
+		mxfs_pal_free(ctx->takeover_hot);
 	if (ctx->page_state)
 		mxfs_pal_free(ctx->page_state);
 	if (ctx->page_req_ms)
@@ -8982,6 +15076,10 @@ static int dlm_retry(struct mxfs_dlm_ctx *ctx, int why, struct dlm_retry_answer 
 {
 	if (why > 0 && why < 11)
 		ctx->retry_why[why]++;
+	if (why == 2)
+		(void)atomic_inc_return(&mxfs_dl_retry_remaster_n);
+	if (why == 6)	/* dl_reclaim_batch_stats own_retry */
+		(void)atomic_inc_return(&mxfs_dl_rcb_own_retry);
 	if (ans)
 		ans->why = why;
 	return MXFS_DLM_RETRY;
@@ -9030,6 +15128,10 @@ static bool dlm_answer_handoff(const struct dlm_retry_answer *ans)
  * minting one only when the resource has no live acquisition.  dlm_acq_end
  * retires it when the attempt returns anything other than "no answer yet".
  */
+static int dlm_unlock_tenure(struct mxfs_dlm_ctx *ctx,
+			     const struct mxfs_resource_id *resource,
+			     uint32_t expected_gen, int open_op,
+			     bool unanchored, bool unclaimed_only, void *caller);
 static void dlm_acq_release_grant(struct mxfs_dlm_ctx *ctx,
 				  const struct mxfs_resource_id *resource,
 				  const struct mxfs_dlm_acq_grant *g,
@@ -9075,7 +15177,9 @@ static uint64_t dlm_acq_begin(struct mxfs_dlm_ctx *ctx,
 		return 0;
 	}
 	mxfs_pal_spinlock_lock(ctx->acq_lock);
-	for (i = 0; i < MXFS_DLM_ACQ_SLOTS; i++) {
+	while (ctx->acq_high && !ctx->acq[ctx->acq_high - 1].in_use)
+		ctx->acq_high--;
+	for (i = 0; i < ctx->acq_high; i++) {
 		if (!ctx->acq[i].in_use) {
 			if (freeslot < 0)
 				freeslot = i;
@@ -9145,6 +15249,8 @@ static uint64_t dlm_acq_begin(struct mxfs_dlm_ctx *ctx,
 				ctx->acq[i].gave_up = 0;
 				ctx->acq[i].first_ms = now;
 				ctx->acq[i].owner_pid = pid;
+				ctx->acq[i].unconf_ms = 0;
+				ctx->acq[i].unreach_ms = 0;
 			}
 			if (ctx->acq[i].owner_pid != pid) {
 				ctx->acq_key_collide++;
@@ -9164,19 +15270,27 @@ static uint64_t dlm_acq_begin(struct mxfs_dlm_ctx *ctx,
 		     ctx->acq[i].last_ms < ctx->acq[oldest].last_ms))
 			oldest = i;
 	}
+	if (freeslot < 0 && ctx->acq_high < MXFS_DLM_ACQ_SLOTS &&
+	    ctx->acq_high < (int)READ_ONCE(mxfs_dl_acq_slots))
+		freeslot = ctx->acq_high;
 	if (!seq && freeslot < 0 && oldest < 0) {
 		/* Every record holds an adopted grant nobody has claimed yet.  This
-		 * attempt goes out unnamed (acq_seq 0, the pre-table behaviour);
-		 * the next call retires one of them. */
+		 * attempt goes out with a name but without a record, so its grant is
+		 * refused and not taken for another wait; the next call retires one
+		 * of them. */
+		seq = ++ctx->acq_seq_next;
 		mxfs_pal_spinlock_unlock(ctx->acq_lock);
 		if (orphan.have)
 			dlm_acq_release_grant(ctx, &orphan_res, &orphan, "idle");
 		if (first_ms)
 			*first_ms = now;
-		return 0;
+		return seq;
 	}
 	if (!seq) {
 		int slot = freeslot >= 0 ? freeslot : oldest;
+
+		if (slot >= ctx->acq_high)
+			ctx->acq_high = slot + 1;
 
 		/* No free slot: this mint takes a live record away from whoever
 		 * owns it, and that wait silently restarts its age and its
@@ -9198,10 +15312,13 @@ static uint64_t dlm_acq_begin(struct mxfs_dlm_ctx *ctx,
 		ctx->acq[slot].receipt_ms = 0;
 		ctx->acq[slot].confirm_ms = 0;
 		ctx->acq[slot].degraded_ms = 0;
+		ctx->acq[slot].unconf_ms = 0;
+		ctx->acq[slot].unreach_ms = 0;
 		ctx->acq[slot].retx = 0;
 		ctx->acq[slot].rejected = 0;
 		memset(ctx->acq[slot].attempt, 0, sizeof(ctx->acq[slot].attempt));
 		ctx->acq[slot].attempt_next = 0;
+		ctx->acq[slot].first_req = 0;
 		ctx->acq[slot].gave_up = 0;
 		memset(&ctx->acq[slot].grant, 0, sizeof(ctx->acq[slot].grant));
 		ctx->acq[slot].in_use = 1;
@@ -9266,7 +15383,7 @@ static int dlm_acq_bast_due(struct mxfs_dlm_ctx *ctx,
 	if (!ctx->acq_lock)
 		return 1;
 	mxfs_pal_spinlock_lock(ctx->acq_lock);
-	for (i = 0; i < MXFS_DLM_ACQ_SLOTS; i++) {
+	for (i = 0; i < ctx->acq_high; i++) {
 		if (!ctx->acq[i].in_use || ctx->acq[i].mode != mode ||
 		    !resource_equal(&ctx->acq[i].resource, resource))
 			continue;
@@ -9291,21 +15408,47 @@ static int dlm_acq_bast_due(struct mxfs_dlm_ctx *ctx,
  * released here exactly as the unsolicited-grant bounce would have.
  * Returns 1 when a record was retired, 0 when the resource and mode had none.
  */
-static int dlm_acq_end(struct mxfs_dlm_ctx *ctx,
-		       const struct mxfs_resource_id *resource,
-		       uint8_t mode, int claimed)
+/* Caller holds acq_lock: from here on no grant that answers a request already
+ * numbered is taken for the resource (dlm_nak_refuses_grant).  One slot per
+ * resource, the oldest one's overwritten. */
+static void dlm_req_floor_set(struct mxfs_dlm_ctx *ctx, const struct mxfs_resource_id *resource)
+{
+	uint32_t rq = (uint32_t)mxfs_atomic32_get(&ctx->req_id_next) + 1;
+	int i, slot = -1;
+
+	for (i = 0; i < MXFS_DLM_NAK_FLOORS; i++) {
+		if (ctx->nak_floor[i].used && resource_equal(&ctx->nak_floor[i].res, resource)) {
+			slot = i;
+			break;
+		}
+	}
+	if (slot < 0) {
+		slot = (int)(ctx->nak_floor_next++ % MXFS_DLM_NAK_FLOORS);
+		ctx->nak_floor[slot].res = *resource;
+		ctx->nak_floor[slot].used = true;
+	}
+	ctx->nak_floor[slot].req_floor = rq ? rq : 1;
+}
+
+/* Take the wait's record off the table: 1, or 0 when there is none.  *orphan is
+ * the adopted grant it held, the caller's to give back.  floor: refuse the grants
+ * still to come, in the same hold of the lock.  *name and *to (when given): the
+ * acquisition's name, and the master that was asked. */
+static int dlm_acq_take(struct mxfs_dlm_ctx *ctx,
+			const struct mxfs_resource_id *resource, uint8_t mode,
+			struct mxfs_dlm_acq_grant *orphan, bool floor,
+			uint64_t *name, mxfs_node_id_t *to)
 {
 	uint64_t degraded_for = 0, age = 0, seq = 0;
 	uint32_t retx = 0;
 	mxfs_node_id_t master = 0;
-	struct mxfs_dlm_acq_grant orphan;
 	int i, ended = 0;
 
-	memset(&orphan, 0, sizeof(orphan));
+	memset(orphan, 0, sizeof(*orphan));
 	if (!ctx->acq_lock)
 		return 0;
 	mxfs_pal_spinlock_lock(ctx->acq_lock);
-	for (i = 0; i < MXFS_DLM_ACQ_SLOTS; i++) {
+	for (i = 0; i < ctx->acq_high; i++) {
 		if (ctx->acq[i].in_use &&
 		    ctx->acq[i].mode == mode &&
 		    resource_equal(&ctx->acq[i].resource, resource)) {
@@ -9318,8 +15461,15 @@ static int dlm_acq_end(struct mxfs_dlm_ctx *ctx,
 				retx = ctx->acq[i].retx;
 				master = ctx->acq[i].master;
 			}
-			if (!claimed && ctx->acq[i].grant.have)
-				orphan = ctx->acq[i].grant;
+			if (ctx->acq[i].grant.have)
+				*orphan = ctx->acq[i].grant;
+			if (name)
+				*name = ctx->acq[i].acq_seq;
+			if (to && ctx->acq[i].master != MXFS_DLM_NODE_UNKNOWN &&
+			    ctx->acq[i].master != 0)
+				*to = ctx->acq[i].master;
+			if (floor)
+				dlm_req_floor_set(ctx, resource);
 			ctx->acq[i].in_use = 0;
 			ctx->acq_retired++;
 			ended = 1;
@@ -9327,8 +15477,6 @@ static int dlm_acq_end(struct mxfs_dlm_ctx *ctx,
 		}
 	}
 	mxfs_pal_spinlock_unlock(ctx->acq_lock);
-	if (orphan.have)
-		dlm_acq_release_grant(ctx, resource, &orphan, "unclaimed");
 	if (seq)
 		mxfs_pal_log(MXFS_LOG_DEBUG,
 			     "mxfs: P958-ACQ-DEGRADED-END acq=%llu type=%u ino=%llu "
@@ -9341,6 +15489,18 @@ static int dlm_acq_end(struct mxfs_dlm_ctx *ctx,
 			     mode_name(mode), master, retx,
 			     (unsigned long long)age,
 			     (unsigned long long)degraded_for);
+	return ended;
+}
+
+static int dlm_acq_end(struct mxfs_dlm_ctx *ctx,
+		       const struct mxfs_resource_id *resource,
+		       uint8_t mode, int claimed)
+{
+	struct mxfs_dlm_acq_grant orphan;
+	int ended = dlm_acq_take(ctx, resource, mode, &orphan, false, NULL, NULL);
+
+	if (ended && !claimed && orphan.have)
+		dlm_acq_release_grant(ctx, resource, &orphan, "unclaimed");
 	return ended;
 }
 
@@ -9382,7 +15542,7 @@ static void dlm_acq_give_up(struct mxfs_dlm_ctx *ctx,
 	if (!ctx->acq_lock)
 		return;
 	mxfs_pal_spinlock_lock(ctx->acq_lock);
-	for (i = 0; i < MXFS_DLM_ACQ_SLOTS; i++) {
+	for (i = 0; i < ctx->acq_high; i++) {
 		if (ctx->acq[i].in_use && ctx->acq[i].mode == mode &&
 		    resource_equal(&ctx->acq[i].resource, resource)) {
 			ctx->acq[i].gave_up = 1;
@@ -9408,7 +15568,7 @@ static int dlm_acq_adopt_grant(struct mxfs_dlm_ctx *ctx,
 	if (!ctx->acq_lock)
 		return 0;
 	mxfs_pal_spinlock_lock(ctx->acq_lock);
-	for (i = 0; i < MXFS_DLM_ACQ_SLOTS; i++) {
+	for (i = 0; i < ctx->acq_high; i++) {
 		if (!ctx->acq[i].in_use ||
 		    !resource_equal(&ctx->acq[i].resource, &resp->resource))
 			continue;
@@ -9416,6 +15576,11 @@ static int dlm_acq_adopt_grant(struct mxfs_dlm_ctx *ctx,
 			continue;
 		if (resp->mode < ctx->acq[i].mode)
 			continue;      /* the grant does not cover the mode asked for */
+		if ((READ_ONCE(mxfs_dl_grant_names_wait) & 1) &&
+		    dlm_req_older(resp->req_id, ctx->acq[i].first_req)) {
+			atomic_inc_return(&mxfs_dl_grant_older_n);
+			continue;      /* an earlier acquisition asked for it */
+		}
 		ctx->acq[i].grant.have = 1;
 		ctx->acq[i].grant.mode = resp->mode;
 		ctx->acq[i].grant.handoff = resp->handoff;
@@ -9449,7 +15614,7 @@ static int dlm_acq_answered_by(struct mxfs_dlm_ctx *ctx,
 	if (!ctx->acq_lock)
 		return 0;
 	mxfs_pal_spinlock_lock(ctx->acq_lock);
-	for (i = 0; i < MXFS_DLM_ACQ_SLOTS; i++) {
+	for (i = 0; i < ctx->acq_high; i++) {
 		if (!ctx->acq[i].in_use || ctx->acq[i].mode != mode ||
 		    !resource_equal(&ctx->acq[i].resource, resource))
 			continue;
@@ -9472,6 +15637,26 @@ static int dlm_acq_answered_by(struct mxfs_dlm_ctx *ctx,
 	return taken;
 }
 
+/* The master affirmed the lock an adopted grant installed, so its entry has a new
+ * generation: the record follows, or nobody gives the grant back when no wait claims
+ * it.  Caller holds table_rwlock. */
+static void dlm_acq_renew_grant(struct mxfs_dlm_ctx *ctx,
+				const struct mxfs_resource_id *resource,
+				uint32_t old_gen, uint32_t gen)
+{
+	int i;
+
+	if (!ctx->acq_lock || !old_gen)
+		return;
+	mxfs_pal_spinlock_lock(ctx->acq_lock);
+	for (i = 0; i < ctx->acq_high; i++)
+		if (ctx->acq[i].in_use && ctx->acq[i].grant.have &&
+		    ctx->acq[i].grant.grant_gen == old_gen &&
+		    resource_equal(&ctx->acq[i].resource, resource))
+			ctx->acq[i].grant.grant_gen = gen;
+	mxfs_pal_spinlock_unlock(ctx->acq_lock);
+}
+
 /* The adopted grant's mirror is gone (released or purged under the wait):
  * forget the adoption so the next attempt sends. */
 static void dlm_acq_clear_grant(struct mxfs_dlm_ctx *ctx,
@@ -9483,7 +15668,7 @@ static void dlm_acq_clear_grant(struct mxfs_dlm_ctx *ctx,
 	if (!ctx->acq_lock)
 		return;
 	mxfs_pal_spinlock_lock(ctx->acq_lock);
-	for (i = 0; i < MXFS_DLM_ACQ_SLOTS; i++) {
+	for (i = 0; i < ctx->acq_high; i++) {
 		if (ctx->acq[i].in_use && ctx->acq[i].mode == mode &&
 		    resource_equal(&ctx->acq[i].resource, resource)) {
 			memset(&ctx->acq[i].grant, 0, sizeof(ctx->acq[i].grant));
@@ -9506,47 +15691,54 @@ static void dlm_acq_release_grant(struct mxfs_dlm_ctx *ctx,
 {
 	mxfs_node_id_t master = mxfs_dlm_resource_master(ctx, resource);
 	uint32_t bucket = resource_hash(resource, ctx->bucket_count);
-	struct mxfs_lock **pp;
-	int unlinked = 0;
+	struct mxfs_lock *lk;
+	int stands = 0;
 
-	mxfs_pal_rwlock_wrlock(ctx->table_rwlock);
-	pp = &ctx->buckets[bucket];
-	while (*pp) {
-		struct mxfs_lock *lk = *pp;
-
-		if (resource_equal(&lk->resource, resource) &&
-		    lk->owner == ctx->local_node &&
-		    lk->state == MXFS_LSTATE_GRANTED &&
-		    lk->grant_gen == g->grant_gen) {
-			*pp = lk->next;
-			lock_free(lk);
-			ctx->lock_count--;
-			unlinked = 1;
+	/* Given back like any tenure, so that the open mark it owes, a master that
+	 * is this node by now and the waiters behind it are all taken care of.  Only
+	 * while nobody has it: the record follows the entry's generation
+	 * (dlm_acq_renew_grant), so an equal one does not say that the grant is still
+	 * unused.  A task that got its own answer has taken the entry (dlm_own_take);
+	 * the unlock looks again in the hold that unlinks it. */
+	mxfs_pal_rwlock_rdlock(ctx->table_rwlock);
+	for (lk = ctx->buckets[bucket]; lk; lk = lk->next)
+		if (lk->owner == ctx->local_node && lk->state == MXFS_LSTATE_GRANTED &&
+		    lk->unclaimed &&
+		    lk->grant_gen == g->grant_gen && resource_equal(&lk->resource, resource)) {
+			stands = 1;
 			break;
 		}
-		pp = &(*pp)->next;
-	}
 	mxfs_pal_rwlock_unlock(ctx->table_rwlock);
 	ctx->acq_grant_released++;
 	mxfs_probe_ratelimited(
-	    "mxfs: P958-ACQ-GRANT-RELEASED type=%u ino=%llu ag=%u mode=%s gen=%u master=%u why=%s mirror_unlinked=%d total=%llu -- an adopted grant no wait claimed is handed back to its master\n",
+	    "mxfs: P958-ACQ-GRANT-RELEASED type=%u ino=%llu ag=%u mode=%s gen=%u master=%u why=%s stands=%d total=%llu -- an adopted grant no wait claimed is handed back to its master\n",
 	    resource->type, (unsigned long long)resource->ino,
 	    resource->ag_number, mode_name(g->mode), g->grant_gen, master, why,
-	    unlinked, (unsigned long long)ctx->acq_grant_released);
-	if (master != ctx->local_node && ctx->send_cb &&
-	    !dlm_refuse_release_while_poisoned(ctx, "acq_grant_release",
-					       resource)) {
-		uint32_t rel_id = ++ctx->rel_id_next;
+	    stands, (unsigned long long)ctx->acq_grant_released);
+	if (stands && !dlm_refuse_release_while_poisoned(ctx, "acq_grant_release", resource))
+		(void)dlm_unlock_tenure(ctx, resource, g->grant_gen, MXFS_TAUTH_OPEN_NONE,
+					false, true, __builtin_return_address(0));
+}
 
-		if (rel_id == 0)
-			rel_id = ctx->rel_id_next = 1;
-		dlm_rel_pending_add(ctx, resource, rel_id, g->grant_gen,
-				    g->auth_epoch, g->grant_seq, g->lineage, g->mode,
-				    MXFS_TAUTH_OPEN_NONE);
-		dlm_send_release_msg(ctx, master, resource, g->grant_gen, rel_id,
-				     g->auth_epoch, g->grant_seq, g->lineage, g->mode,
-				     MXFS_TAUTH_OPEN_NONE);
-	}
+/* A task has been told that its request is granted.  The lock is the task's once it has
+ * taken the entry: until then a wait that kept an earlier copy of the grant gives the
+ * entry back when it ends, and another task of the node can have given it up.  False:
+ * the entry is gone, and the task asks again. */
+static bool dlm_own_take(struct mxfs_dlm_ctx *ctx, const struct mxfs_resource_id *resource,
+			 uint8_t mode)
+{
+	struct mxfs_lock *lk;
+
+	mxfs_pal_rwlock_wrlock(ctx->table_rwlock);
+	lk = dlm_own_tenure(ctx, resource);
+	if (lk && lk->mode < mode)
+		lk = NULL;
+	if (lk)
+		lk->unclaimed = false;
+	mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+	if (!lk)
+		atomic_inc_return(&mxfs_dl_grant_gone_n);
+	return lk != NULL;
 }
 
 /* ─── Abandonment: LOCK_CANCEL, its tombstones and its acknowledgement ─── */
@@ -9629,7 +15821,7 @@ static int dlm_acq_live(struct mxfs_dlm_ctx *ctx,
 	if (!ctx->acq_lock)
 		return 0;
 	mxfs_pal_spinlock_lock(ctx->acq_lock);
-	for (i = 0; i < MXFS_DLM_ACQ_SLOTS; i++) {
+	for (i = 0; i < ctx->acq_high; i++) {
 		if (ctx->acq[i].in_use && ctx->acq[i].mode == mode &&
 		    resource_equal(&ctx->acq[i].resource, resource)) {
 			live = 1;
@@ -9642,7 +15834,8 @@ static int dlm_acq_live(struct mxfs_dlm_ctx *ctx,
 
 static int dlm_send_cancel_msg(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t master,
 			       const struct mxfs_resource_id *res,
-			       uint64_t acq_seq, uint32_t cancel_id, uint8_t mode)
+			       uint64_t acq_seq, uint64_t upto, uint32_t cancel_id,
+			       uint8_t mode)
 {
 	struct mxfs_dlm_lock_cancel msg;
 
@@ -9659,6 +15852,7 @@ static int dlm_send_cancel_msg(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t master,
 	msg.resource = *res;
 	msg.owner_inc = ctx->local_inc;
 	msg.acq_seq = acq_seq;
+	msg.acq_upto = upto;
 	msg.cancel_id = cancel_id;
 	msg.mode = mode;
 	return ctx->send_cb(ctx, master, &msg, sizeof(msg));
@@ -9700,27 +15894,31 @@ void mxfs_dlm_acq_abandon(struct mxfs_dlm_ctx *ctx,
 			  const struct mxfs_resource_id *resource,
 			  uint8_t mode)
 {
+	struct mxfs_dlm_acq_grant orphan;
+	bool spare = READ_ONCE(mxfs_dl_cancel_spares_held), held;
 	uint64_t seq = 0;
+	uint64_t upto = 0;
 	mxfs_node_id_t master;
-	int i;
 
 	if (!ctx || !resource)
 		return;
 	master = mxfs_dlm_resource_master(ctx, resource);
-	if (ctx->acq_lock) {
-		mxfs_pal_spinlock_lock(ctx->acq_lock);
-		for (i = 0; i < MXFS_DLM_ACQ_SLOTS; i++) {
-			if (ctx->acq[i].in_use && ctx->acq[i].mode == mode &&
-			    resource_equal(&ctx->acq[i].resource, resource)) {
-				seq = ctx->acq[i].acq_seq;
-				if (ctx->acq[i].master != MXFS_DLM_NODE_UNKNOWN &&
-				    ctx->acq[i].master != 0)
-					master = ctx->acq[i].master;
-				break;
-			}
-		}
-		mxfs_pal_spinlock_unlock(ctx->acq_lock);
-	}
+	/* Under the table lock no grant is installed (mxfs_dlm_process_remote_grant),
+	 * so either it stands here now and nothing is cancelled, or it comes later
+	 * and is refused (mxfs_dl_cancel_spares_held). */
+	mxfs_pal_rwlock_rdlock(ctx->table_rwlock);
+	held = (spare || READ_ONCE(mxfs_dl_rel_names)) && dlm_own_tenure(ctx, resource);
+	dlm_acq_take(ctx, resource, mode, &orphan,
+		     spare && !held && master != ctx->local_node, &seq, &master);
+	if (!held)
+		upto = dlm_acq_over(ctx, resource, NULL);
+	/* an older wait of this node stands: the grant may be taken for it, and
+	 * nothing about this one can be stated without it */
+	if (READ_ONCE(mxfs_dl_rel_names) && upto < seq)
+		seq = 0;
+	mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+	if (held)
+		seq = 0;
 	if (unlikely(READ_ONCE(mxfs_dl_no_cancel)) && seq) {
 		mxfs_probe_ratelimited(
 		    "mxfs: P958-ACQ-CANCEL-SUPPRESSED acq=%llu type=%u ino=%llu ag=%u mode=%s master=%u -- TEST ONLY: abandoning without telling the master (control)\n",
@@ -9732,6 +15930,7 @@ void mxfs_dlm_acq_abandon(struct mxfs_dlm_ctx *ctx,
 	if (seq && master != ctx->local_node && ctx->rel_lock) {
 		struct mxfs_dlm_pending_cancel *pc = mxfs_pal_alloc(sizeof(*pc));
 		uint32_t cancel_id = ++ctx->cancel_id_next;
+		bool later = false;     /* from the tick, behind the resource's release */
 
 		if (cancel_id == 0)
 			cancel_id = ctx->cancel_id_next = 1;
@@ -9739,6 +15938,7 @@ void mxfs_dlm_acq_abandon(struct mxfs_dlm_ctx *ctx,
 			memset(pc, 0, sizeof(*pc));
 			pc->resource = *resource;
 			pc->acq_seq = seq;
+			pc->upto = upto;
 			pc->cancel_id = cancel_id;
 			pc->mode = mode;
 			pc->sends = 1;
@@ -9746,6 +15946,7 @@ void mxfs_dlm_acq_abandon(struct mxfs_dlm_ctx *ctx,
 			mxfs_pal_mutex_lock(ctx->rel_lock);
 			pc->next = ctx->cancel_pending;
 			ctx->cancel_pending = pc;
+			later = READ_ONCE(mxfs_dl_rel_names) && dlm_rel_on_list(ctx, resource, 0);
 			mxfs_pal_mutex_unlock(ctx->rel_lock);
 		}
 		ctx->cancel_sent++;
@@ -9755,9 +15956,11 @@ void mxfs_dlm_acq_abandon(struct mxfs_dlm_ctx *ctx,
 		    (unsigned long long)resource->ino, resource->ag_number,
 		    mode_name(mode), master, cancel_id,
 		    (unsigned long long)ctx->cancel_sent);
-		dlm_send_cancel_msg(ctx, master, resource, seq, cancel_id, mode);
+		if (!later)
+			dlm_send_cancel_msg(ctx, master, resource, seq, upto, cancel_id, mode);
 	}
-	dlm_acq_end(ctx, resource, mode, 0);
+	if (orphan.have)
+		dlm_acq_release_grant(ctx, resource, &orphan, "unclaimed");
 }
 
 void mxfs_dlm_process_cancel_ack(struct mxfs_dlm_ctx *ctx,
@@ -9773,6 +15976,10 @@ void mxfs_dlm_process_cancel_ack(struct mxfs_dlm_ctx *ctx,
 
 		if (pc->acq_seq == ack->acq_seq && pc->cancel_id == ack->cancel_id &&
 		    resource_equal(&pc->resource, &ack->resource)) {
+			if (ack->outcome == MXFS_CANCEL_NOT_MASTER) {
+				pc->sent_ms = 0;	/* undecided there: the tick asks again */
+				break;
+			}
 			*pp = pc->next;
 			found = pc;
 			break;
@@ -9834,7 +16041,10 @@ static void dlm_cancel_retry_tick(struct mxfs_dlm_ctx *ctx, uint64_t now)
 	while (*pp && n < 16) {
 		struct mxfs_dlm_pending_cancel *pc = *pp;
 
-		if (now - pc->sent_ms < MXFS_DLM_RELEASE_RETRY_MS) {
+		/* the resource's release goes first: a cancellation ends the entries its names
+		 * cover, and does not carry the open mark that release states */
+		if (now - pc->sent_ms < MXFS_DLM_RELEASE_RETRY_MS ||
+		    (READ_ONCE(mxfs_dl_rel_names) && dlm_rel_on_list(ctx, &pc->resource, 0))) {
 			pp = &pc->next;
 			continue;
 		}
@@ -9869,7 +16079,7 @@ static void dlm_cancel_retry_tick(struct mxfs_dlm_ctx *ctx, uint64_t now)
 			dlm_cancel_pending_retire_local(ctx, pc);
 			continue;
 		}
-		dlm_send_cancel_msg(ctx, master, &pc->resource, pc->acq_seq,
+		dlm_send_cancel_msg(ctx, master, &pc->resource, pc->acq_seq, pc->upto,
 				    pc->cancel_id, pc->mode);
 	}
 	mxfs_pal_free(resend);
@@ -9882,18 +16092,21 @@ static void dlm_cancel_retry_tick(struct mxfs_dlm_ctx *ctx, uint64_t now)
  * the time it was issued — never against the time the answer happened to
  * arrive.
  */
-static void dlm_acq_note_sent(struct mxfs_dlm_ctx *ctx,
-			      const struct mxfs_resource_id *resource,
-			      uint8_t mode, mxfs_node_id_t master,
-			      uint32_t req_id)
+/* Returns the first request of the wait, this one included; 0 when the wait has
+ * no record. */
+static uint32_t dlm_acq_note_sent(struct mxfs_dlm_ctx *ctx,
+				  const struct mxfs_resource_id *resource,
+				  uint8_t mode, mxfs_node_id_t master,
+				  uint32_t req_id)
 {
 	uint64_t now = mxfs_pal_time_ms();
+	uint32_t first = 0;
 	int i;
 
 	if (!ctx->acq_lock)
-		return;
+		return 0;
 	mxfs_pal_spinlock_lock(ctx->acq_lock);
-	for (i = 0; i < MXFS_DLM_ACQ_SLOTS; i++) {
+	for (i = 0; i < ctx->acq_high; i++) {
 		uint8_t n;
 
 		if (!ctx->acq[i].in_use || ctx->acq[i].mode != mode ||
@@ -9904,9 +16117,260 @@ static void dlm_acq_note_sent(struct mxfs_dlm_ctx *ctx,
 		ctx->acq[i].attempt[n].sent_ms = now;
 		ctx->acq[i].attempt_next = (uint8_t)(n + 1);
 		ctx->acq[i].master = master;
+		/* two tasks can share the record, and number their requests in
+		 * one order and come here in the other */
+		if (!ctx->acq[i].first_req || dlm_req_older(req_id, ctx->acq[i].first_req))
+			ctx->acq[i].first_req = req_id;
+		first = ctx->acq[i].first_req;
 		break;
 	}
 	mxfs_pal_spinlock_unlock(ctx->acq_lock);
+	return first;
+}
+
+/*
+ * A wait the early-leave predicate named (dlm_acq_unconfirmed_leave) was then
+ * receipted or granted by its master: leaving it would have failed an
+ * operation the master was serving.  Counted once per would-leave (the caller
+ * cleared the mark), and said, with how long after the predicate first held.
+ */
+static void dlm_acq_unconf_proved_false(const struct mxfs_resource_id *resource,
+					uint64_t seq, uint8_t mode,
+					mxfs_node_id_t master, const char *by,
+					uint64_t after_ms)
+{
+	int n = atomic_inc_return(&mxfs_acq_unconf_false_n);
+
+	mxfs_pal_log(MXFS_LOG_ERR,
+		     "mxfs: P958-ACQ-UNCONFIRMED-FALSE acq=%llu type=%u ino=%llu "
+		     "ag=%u mode=%s master=%u by=%s after_ms=%llu total=%d -- a "
+		     "fallible wait that met the early-leave predicate was then "
+		     "answered by its master; leaving it would have failed an "
+		     "operation that was being served",
+		     (unsigned long long)seq, resource->type,
+		     (unsigned long long)resource->ino, resource->ag_number,
+		     mode_name(mode), master, by, (unsigned long long)after_ms, n);
+}
+
+/* A grant reached this wait: if the early-leave predicate had named it, the
+ * would-leave is proved false.  Called before the record is retired. */
+static void dlm_acq_unconf_granted(struct mxfs_dlm_ctx *ctx,
+				   const struct mxfs_resource_id *resource,
+				   uint8_t mode, mxfs_node_id_t master)
+{
+	uint64_t now = mxfs_pal_time_ms(), seq = 0, after = 0;
+	int i;
+
+	/* with the early leave off no mark is ever set: a grant pays nothing */
+	if (!ctx->acq_lock || READ_ONCE(mxfs_acq_unconfirmed_leave) <= 0 ||
+	    resource->type != MXFS_LTYPE_INODE)
+		return;
+	mxfs_pal_spinlock_lock(ctx->acq_lock);
+	for (i = 0; i < ctx->acq_high; i++) {
+		if (!ctx->acq[i].in_use || ctx->acq[i].mode != mode ||
+		    !resource_equal(&ctx->acq[i].resource, resource))
+			continue;
+		if (ctx->acq[i].unconf_ms) {
+			seq = ctx->acq[i].acq_seq;
+			after = now - ctx->acq[i].unconf_ms;
+			ctx->acq[i].unconf_ms = 0;
+		}
+		ctx->acq[i].unreach_ms = 0;
+		break;
+	}
+	mxfs_pal_spinlock_unlock(ctx->acq_lock);
+	if (seq)
+		dlm_acq_unconf_proved_false(resource, seq, mode, master, "grant",
+					    after);
+}
+
+/*
+ * The early leave held back (acq_unconfirmed_reach): this wait's master's
+ * lock-network link is down, so its silence is a cut or a death, which the
+ * death path decides.  Once the wait has also met the leave's own bound it is
+ * marked as the predicate marks a would-leave (unconf_ms, counted in would_n
+ * if nothing marked it before), so a later receipt or grant counts it in
+ * false_n, and it is said once (unreach_ms).  Never leaves: returns 0.
+ * Takes acq_lock: call it holding none.
+ */
+static int dlm_acq_unconf_unreachable(struct mxfs_dlm_ctx *ctx,
+				      const struct mxfs_resource_id *resource,
+				      uint8_t mode, mxfs_node_id_t master,
+				      uint64_t bound, uint64_t silent,
+				      const char *why, const char *sample)
+{
+	uint64_t now = mxfs_pal_time_ms(), since = 0, seq = 0;
+	uint32_t retx = 0;
+	int i, newly = 0, marked = 0;
+
+	mxfs_pal_spinlock_lock(ctx->acq_lock);
+	for (i = 0; i < ctx->acq_high; i++) {
+		if (!ctx->acq[i].in_use || ctx->acq[i].mode != mode ||
+		    !resource_equal(&ctx->acq[i].resource, resource))
+			continue;
+		since = ctx->acq[i].confirm_ms > ctx->acq[i].first_ms ?
+			ctx->acq[i].confirm_ms : ctx->acq[i].first_ms;
+		if (now >= since && now - since >= bound &&
+		    !ctx->acq[i].unreach_ms) {
+			ctx->acq[i].unreach_ms = now;
+			if (!ctx->acq[i].unconf_ms) {
+				ctx->acq[i].unconf_ms = now;
+				marked = 1;
+			}
+			newly = 1;
+			seq = ctx->acq[i].acq_seq;
+			retx = ctx->acq[i].retx;
+		}
+		break;
+	}
+	mxfs_pal_spinlock_unlock(ctx->acq_lock);
+	if (newly) {
+		int n = atomic_inc_return(&mxfs_acq_unconf_unreach_n);
+
+		if (marked)
+			(void)atomic_inc_return(&mxfs_acq_unconf_would_n);
+		mxfs_pal_log(MXFS_LOG_ERR,
+			     "mxfs: P958-ACQ-UNCONFIRMED-UNREACHABLE acq=%llu type=%u "
+			     "ino=%llu ag=%u mode=%s master=%u why=%s silent_ms=%llu "
+			     "unconfirmed_ms=%llu retx=%u bound_ms=%llu link=[%s] total=%d "
+			     "comm=%s -- the early leave is held back: the master's "
+			     "lock-network link is down, so its silence is a cut or a "
+			     "death, which the death path decides; the wait goes on",
+			     (unsigned long long)seq, resource->type,
+			     (unsigned long long)resource->ino, resource->ag_number,
+			     mode_name(mode), master, why ? why : "",
+			     (unsigned long long)silent,
+			     (unsigned long long)(now - since), retx,
+			     (unsigned long long)bound, sample ? sample : "", n,
+			     dlm_cur_comm());
+	}
+	return 0;
+}
+
+/*
+ * D-UNRECEIPTED-ACQUIRE-GIVES-UP-AFTER-THREE-LADDERS-184S-OVER-THE-STALL-LIMIT,
+ * part 2.  An attempt of an inode wait has gone unanswered: does the wait
+ * leave its ladder now instead of at the end of its budget?
+ *
+ * Only a wait whose operation can fail cleanly — its task registered as
+ * fallible, the same registry the XFS classifier consults (acq_fallible_cb) —
+ * on a REMOTE master that is a live member, which has not receipted this
+ * resource within the classifier's own window (mxfs_dlm_resource_wait_is_
+ * receipted with mxfs_acq_receipt_stale_ms), and whose unconfirmed age — from
+ * the issue time of the attempt the master last confirmed, or the first
+ * submission — has reached F (mxfs_acq_unconfirmed_leave_ms).
+ *
+ * The receipt question is the classifier's, word for word, so the -ETIMEDOUT
+ * this returns reaches a classifier that sees the same silence and abandons
+ * the wait on its first look; an answer that differed would send the wait
+ * round another descent with a fresh budget.  The age is the DEGRADED
+ * report's: the acquisition record outlives every descent, so a second
+ * descent of the same silent wait meets it on its first unanswered attempt.
+ * A receipt that arrives meanwhile moves the anchor and refreshes the window,
+ * and the wait goes on as before.
+ *
+ * Mode 1 counts and says it once per wait and changes nothing; a receipt or a
+ * grant reaching such a wait later counts the would-leave as false
+ * (dlm_acq_unconf_proved_false).  Mode 2 does the same and returns 1.
+ * Takes table_rwlock and the fallible registry's lock: call it holding none.
+ */
+static int dlm_acq_unconfirmed_leave(struct mxfs_dlm_ctx *ctx,
+				     const struct mxfs_resource_id *resource,
+				     uint8_t mode, uint64_t call_t0, int timeouts)
+{
+	int act = READ_ONCE(mxfs_acq_unconfirmed_leave);
+	uint64_t bound = READ_ONCE(mxfs_acq_unconfirmed_leave_ms);
+	uint64_t stale = READ_ONCE(mxfs_acq_receipt_stale_ms);
+	uint64_t now, since = 0, first = 0, seq = 0;
+	mxfs_node_id_t master;
+	uint32_t retx = 0;
+	int i, met = 0, newly = 0;
+	/* what the lock-network oracle read, for the line below (H-UCL2); empty
+	 * when it was not asked (acq_unconfirmed_reach 0), so that line is as it
+	 * always was */
+	char link[96];
+
+	link[0] = '\0';
+	if (act <= 0 || !bound || !ctx->acq_lock ||
+	    resource->type != MXFS_LTYPE_INODE)
+		return 0;
+	master = mxfs_dlm_resource_master(ctx, resource);
+	if (!master || master == ctx->local_node)
+		return 0;
+	if (!ctx->acq_fallible_cb ||
+	    !ctx->acq_fallible_cb(ctx->cb_data, resource))
+		return 0;
+	if (!mxfs_dlm_resource_wait_is_live(ctx, resource) ||
+	    mxfs_dlm_resource_wait_is_receipted(ctx, resource, stale))
+		return 0;
+	if (READ_ONCE(mxfs_acq_unconfirmed_reach) > 0 && ctx->node_link_down_cb) {
+		uint64_t silent = 0;
+		const char *why = "";
+
+		if (ctx->node_link_down_cb(ctx->cb_data, master,
+					   READ_ONCE(mxfs_acq_unconfirmed_reach) >= 2,
+					   &silent, &why, link, sizeof(link)) &&
+		    silent >= READ_ONCE(mxfs_acq_unconfirmed_reach_ms))
+			return dlm_acq_unconf_unreachable(ctx, resource, mode,
+							  master, bound, silent,
+							  why, link);
+		if (!link[0]) {
+			link[0] = '-';
+			link[1] = '\0';
+		}
+		link[sizeof(link) - 1] = '\0';
+	}
+	now = mxfs_pal_time_ms();
+	mxfs_pal_spinlock_lock(ctx->acq_lock);
+	for (i = 0; i < ctx->acq_high; i++) {
+		if (!ctx->acq[i].in_use || ctx->acq[i].mode != mode ||
+		    !resource_equal(&ctx->acq[i].resource, resource))
+			continue;
+		since = ctx->acq[i].confirm_ms > ctx->acq[i].first_ms ?
+			ctx->acq[i].confirm_ms : ctx->acq[i].first_ms;
+		if (now >= since && now - since >= bound) {
+			met = 1;
+			if (!ctx->acq[i].unconf_ms) {
+				ctx->acq[i].unconf_ms = now;
+				newly = 1;
+			}
+			seq = ctx->acq[i].acq_seq;
+			first = ctx->acq[i].first_ms;
+			retx = ctx->acq[i].retx;
+		}
+		break;
+	}
+	mxfs_pal_spinlock_unlock(ctx->acq_lock);
+	if (!met)
+		return 0;
+	if (newly) {
+		int n = atomic_inc_return(&mxfs_acq_unconf_would_n);
+
+		mxfs_pal_log(MXFS_LOG_ERR,
+			     "mxfs: P958-ACQ-UNCONFIRMED-%s acq=%llu type=%u ino=%llu "
+			     "ag=%u mode=%s master=%u retx=%u unconfirmed_ms=%llu "
+			     "age_ms=%llu call_ms=%llu timeouts=%d bound_ms=%llu "
+			     "stale_ms=%llu%s%s%s total=%d comm=%s -- a fallible wait's "
+			     "live master has not confirmed it for the whole bound and "
+			     "has sent no receipt inside the window; %s",
+			     act >= 2 ? "LEAVE" : "WOULD", (unsigned long long)seq,
+			     resource->type, (unsigned long long)resource->ino,
+			     resource->ag_number, mode_name(mode), master, retx,
+			     (unsigned long long)(now - since),
+			     (unsigned long long)(now - first),
+			     (unsigned long long)(now - call_t0), timeouts,
+			     (unsigned long long)bound, (unsigned long long)stale,
+			     link[0] ? " link=[" : "", link, link[0] ? "]" : "", n,
+			     dlm_cur_comm(),
+			     act >= 2 ? "its ladder ends here and the classifier "
+					"fails THIS operation" :
+					"counted only (acq_unconfirmed_leave=1), "
+					"the wait goes on");
+	}
+	if (act < 2)
+		return 0;
+	(void)atomic_inc_return(&mxfs_acq_unconf_left_n);
+	return 1;
 }
 
 /*
@@ -9929,7 +16393,7 @@ static void dlm_acq_note_unanswered(struct mxfs_dlm_ctx *ctx,
 	if (!ctx->acq_lock || !bound)
 		return;
 	mxfs_pal_spinlock_lock(ctx->acq_lock);
-	for (i = 0; i < MXFS_DLM_ACQ_SLOTS; i++) {
+	for (i = 0; i < ctx->acq_high; i++) {
 		if (!ctx->acq[i].in_use || ctx->acq[i].mode != mode ||
 		    !resource_equal(&ctx->acq[i].resource, resource))
 			continue;
@@ -9987,13 +16451,14 @@ static void dlm_acq_note_receipt(struct mxfs_dlm_ctx *ctx,
 {
 	uint64_t now = mxfs_pal_time_ms();
 	uint64_t back_seq = 0, back_for = 0;
+	uint64_t unconf_seq = 0, unconf_for = 0;
 	uint8_t back_mode = 0;
 	int i, k, accepted = 0, rejected = 0;
 
 	if (!ctx->acq_lock)
 		return;
 	mxfs_pal_spinlock_lock(ctx->acq_lock);
-	for (i = 0; i < MXFS_DLM_ACQ_SLOTS; i++) {
+	for (i = 0; i < ctx->acq_high; i++) {
 		uint64_t issued = 0;
 
 		if (!ctx->acq[i].in_use ||
@@ -10024,9 +16489,19 @@ static void dlm_acq_note_receipt(struct mxfs_dlm_ctx *ctx,
 			back_mode = ctx->acq[i].mode;
 			ctx->acq[i].degraded_ms = 0;
 		}
+		if (ctx->acq[i].unconf_ms) {
+			unconf_seq = ctx->acq[i].acq_seq;
+			unconf_for = now - ctx->acq[i].unconf_ms;
+			back_mode = ctx->acq[i].mode;
+			ctx->acq[i].unconf_ms = 0;
+		}
+		ctx->acq[i].unreach_ms = 0;
 		break;
 	}
 	mxfs_pal_spinlock_unlock(ctx->acq_lock);
+	if (unconf_seq)
+		dlm_acq_unconf_proved_false(resource, unconf_seq, back_mode,
+					    sender, "receipt", unconf_for);
 	if (rejected)
 		mxfs_probe_ratelimited(
 		    "mxfs: P958-ACQ-STATUS-REJECTED type=%u ino=%llu ag=%u from=%u "
@@ -10055,7 +16530,7 @@ int mxfs_dlm_acq_degraded_iter(struct mxfs_dlm_ctx *ctx, int prev,
 	if (!ctx || !out || !ctx->acq_lock)
 		return -1;
 	mxfs_pal_spinlock_lock(ctx->acq_lock);
-	for (i = prev + 1; i < MXFS_DLM_ACQ_SLOTS; i++) {
+	for (i = prev + 1; i < ctx->acq_high; i++) {
 		if (!ctx->acq[i].in_use || !ctx->acq[i].degraded_ms)
 			continue;
 		out->resource    = ctx->acq[i].resource;
@@ -10090,7 +16565,7 @@ int mxfs_dlm_acq_degraded_iter(struct mxfs_dlm_ctx *ctx, int prev,
  * authority over the shared LUN has expired — and whose filesystem the
  * withdrawal has already shut down — still runs an acquire loop that sees no
  * reason to stop.  MEASURED (2 nodes, TCP, build 9C1BADD4E8D0DB6A039D23E,
- * tests/evidence/20260920T175325Z_lockreqbh_s88f): with a task blocked on a
+ * /mxfs/evidence/20260920T175325Z_lockreqbh_s88f): with a task blocked on a
  * request the master would never answer, the lease closed and the filesystem
  * shut down inside the same three-second sample, and the task stayed blocked
  * for a further 72 SECONDS, ending only when its own retry budget ran out.
@@ -10155,19 +16630,832 @@ static bool dlm_own_wait_decided(struct mxfs_dlm_ctx *ctx, uint32_t bucket,
  * (mxfs_dl_settle_fallible_wait_ms) none for its no-queue probe and one budget
  * for its blocking acquire.
  */
+/* ms this task's acquire may still wait (acq_deadline_cb), -1 for no deadline */
+static int dlm_acq_deadline_left(struct mxfs_dlm_ctx *ctx,
+				 const struct mxfs_resource_id *resource)
+{
+	if (!ctx->acq_deadline_cb)
+		return -1;
+	return ctx->acq_deadline_cb(ctx->cb_data, resource);
+}
+
 static int dlm_settle_max_wait_ms(struct mxfs_dlm_ctx *ctx,
 				  const struct mxfs_resource_id *resource,
 				  uint32_t flags)
 {
 	int cap = READ_ONCE(mxfs_dl_settle_fallible_wait_ms);
+	int max_wait = MXFS_DLM_SETTLE_MAX_WAIT_MS;
+	int left;
 
-	if (cap <= 0 || resource->type != MXFS_LTYPE_AG ||
-	    !ctx->acq_fallible_cb ||
-	    !ctx->acq_fallible_cb(ctx->cb_data, resource))
-		return MXFS_DLM_SETTLE_MAX_WAIT_MS;
-	if (flags & MXFS_LKF_NOQUEUE)
+	if (cap > 0 && resource->type == MXFS_LTYPE_AG &&
+	    ctx->acq_fallible_cb &&
+	    ctx->acq_fallible_cb(ctx->cb_data, resource)) {
+		if (flags & MXFS_LKF_NOQUEUE)
+			return 0;
+		if (cap < max_wait)
+			max_wait = cap;
+	}
+	/* H-JMB2: nor past the deadline of the boundary it serves, the AG and
+	 * the inode acquires of the mount's root lookup alike */
+	left = dlm_acq_deadline_left(ctx, resource);
+	if (left >= 0 && left < max_wait)
+		max_wait = left;
+	return max_wait;
+}
+
+/*
+ * D-BLOCKED-RECOVERY-DEAD-MASTERED-FILES-EIO-ON-SURVIVORS-ROOT-INCLUDED: an
+ * acquire of a resource whose master is a dead node in RECOVERY_BLOCKED, for
+ * a mode this node's own GRANTED entry already covers, is answered from that
+ * entry instead of denied.  The xfs layer asks again for a grant it holds
+ * whenever its cached-mode fast path declines (a stale mark, a directory not
+ * CACHED), and on this transport every such re-lock goes to the master, whose
+ * re-affirm keeps the entry and is decided only against conflicting GRANTED
+ * holders.  With the master dead nobody answers, and the deny below failed the
+ * operation with EIO although the entry gate had just served it under the same
+ * grant (P-RBLK-DEAD-MASTER-OWN-GRANT own=PR, then P-RBLK-DENY-DEAD-MASTER
+ * req=PR on the same inode: lapq_rbg2 lap 1, A's reads of B's directory after
+ * the death).  The answer is the one the master would give: a GRANTED entry at
+ * PR, PW or EX means no grant that conflicts with it exists, and none can be
+ * made while its master is dead.  A conversion, or an acquire this node holds
+ * nothing for, is still denied.  0 is the old deny, the control.
+ */
+static int mxfs_rblk_relock_own_grant = 1;
+module_param_named(rblk_relock_own_grant, mxfs_rblk_relock_own_grant, int, 0644);
+MODULE_PARM_DESC(rblk_relock_own_grant,
+		 "1 (default): an acquire of a resource whose master is a blocked dead node, for a mode this node's own GRANTED entry already covers, is answered from that entry; 0: it is denied like any other acquire there");
+
+static atomic_t mxfs_rblk_relock_own_n = ATOMIC_INIT(0);
+
+static uint8_t dlm_own_granted_mode(struct mxfs_dlm_ctx *ctx,
+				    const struct mxfs_resource_id *resource);
+
+/* whether holding @held grants everything a request for @want would: the
+ * mode lattice NL < CR < (CW, PR) < PW < EX, where CW and PR do not cover
+ * each other */
+static bool dlm_mode_covers(uint8_t held, uint8_t want)
+{
+	switch (held) {
+	case MXFS_LOCK_EX:
+		return want < MXFS_LOCK_MODE_COUNT;
+	case MXFS_LOCK_PW:
+		return want != MXFS_LOCK_EX && want < MXFS_LOCK_MODE_COUNT;
+	case MXFS_LOCK_PR:
+		return want == MXFS_LOCK_PR || want == MXFS_LOCK_CR ||
+		       want == MXFS_LOCK_NL;
+	case MXFS_LOCK_CW:
+		return want == MXFS_LOCK_CW || want == MXFS_LOCK_CR ||
+		       want == MXFS_LOCK_NL;
+	case MXFS_LOCK_CR:
+		return want == MXFS_LOCK_CR || want == MXFS_LOCK_NL;
+	default:
+		return false;
+	}
+}
+
+/*
+ * D-BLOCKED-RECOVERY-DEAD-MASTERED-FILES-EIO-ON-SURVIVORS-ROOT-INCLUDED: a
+ * survivor reads what a blocked dead master can no longer be writing.
+ *
+ * A dead node stays in the view while its recovery is blocked, so it remains
+ * the master of about 1/N of all resources and nobody can answer for them.  The
+ * file layer gives a clean PR back at the file's last close (close_release), so
+ * a survivor holds almost nothing at a death, and every file whose lock the
+ * dead node mastered failed with EIO: 8 to 24 of 32 files the survivor had just
+ * read, and its whole namespace whenever the root directory hashed to the dead
+ * node (lapq_rbg3, lapq_rsr2).  On a target that does not state that a fence
+ * retires the commands it had accepted (kind 34: LIO), that state lasts until
+ * the survivor unmounts.
+ *
+ * What such a node can still put on the platter is bounded.  Kind 34 means its
+ * registration is verified gone, so the target refuses every new command of
+ * it; what can land is only a write it had already submitted.  It writes a
+ * resource's blocks only under a grant that lets it write, and it drains every
+ * such grant (log force, AIL push, data writeback waited) before it downgrades
+ * or releases it.  Every grant is in the ledger before it is delivered.  So the
+ * resources its late writes can touch are exactly those the ledger shows held
+ * by an exclusive (or other writing) holder, and no new write grant can be
+ * made on its resources: their master is dead and their ledger pages cannot be
+ * taken over without a certified fence.  An inode-cluster write carries only
+ * the slots its writer holds, so a slot the dead node held at PR is written
+ * with the bytes already on the platter.
+ *
+ * The same bound holds on a survivor that did not run the fence, once it has
+ * read the dead node's key absent itself, under a reservation that excludes
+ * non-registrants (v5_mount.c v5_rblk_excl_observe, rblk_shadow_observed): the
+ * ledger read follows that reading.
+ *
+ * rblk_shadow_read=1: once the v5 layer has read, from every ledger page, the
+ * INODE resources a grant may still be writing under, after the dead master's
+ * exclusion was known on this node (its own kind-34 verdict, or its own reading
+ * of the key absent; mxfs_dlm_rblk_wset_install), a PR request for any other
+ * inode the dead node masters is answered by a GRANTED PR entry of this node's
+ * own (dlm_rblk_shadow_make): never recorded in the ledger, never sent,
+ * released locally, carrying a fresh generation and the handoff bit so the file
+ * layer re-reads everything it cached (mxfs_dlm_grant_is_rblk_shadow).  The
+ * entry gate lets such an inode through for the same reason.  A request that
+ * could write is still denied.  When the verdict is lifted, or a view change
+ * gives the resource another master, the file layer is asked to give every
+ * such grant back (dlm_rblk_shadow_revoke).  0: refused as before (the
+ * control).
+ */
+int mxfs_rblk_shadow_read = 1;
+module_param_named(rblk_shadow_read, mxfs_rblk_shadow_read, int, 0644);
+MODULE_PARM_DESC(rblk_shadow_read,
+		 "1 (default): a PR request for an inode whose master is a dead node blocked with its exclusion known here (this node's own kind-34 verdict, or its own reading of the key absent: rblk_shadow_observed) is answered by a local read-only grant when the ledger shows no grant that may still write it; 0: refused unless this node already holds a grant on it, as before");
+
+static atomic_t mxfs_rblk_shadow_made_n = ATOMIC_INIT(0);
+module_param_named(rblk_shadow_made_n, mxfs_rblk_shadow_made_n.counter, int, 0444);
+MODULE_PARM_DESC(rblk_shadow_made_n, "read-only grants made for inodes of a blocked dead master (rblk_shadow_read)");
+static atomic_t mxfs_rblk_shadow_writer_n = ATOMIC_INIT(0);
+module_param_named(rblk_shadow_writer_n, mxfs_rblk_shadow_writer_n.counter, int, 0444);
+MODULE_PARM_DESC(rblk_shadow_writer_n, "PR requests refused one because the ledger shows a grant that may still write the inode");
+static atomic_t mxfs_rblk_shadow_revoked_n = ATOMIC_INIT(0);
+module_param_named(rblk_shadow_revoked_n, mxfs_rblk_shadow_revoked_n.counter, int, 0444);
+MODULE_PARM_DESC(rblk_shadow_revoked_n, "read-only grants the file layer was asked to give back (verdict lifted or master moved)");
+
+/* the resources a grant may still be writing under, for the dead masters the
+ * set covers: open addressing, linear probe, type 0 = empty */
+struct dlm_rblk_wset {
+	uint32_t                cap;            /* a power of two */
+	uint32_t                n;
+	int                     ncovered;
+	mxfs_node_id_t          covered[MXFS_MAX_NODES];
+	struct mxfs_resource_id ent[];
+};
+
+static bool dlm_rblk_wset_has(const struct dlm_rblk_wset *w,
+			      const struct mxfs_resource_id *res)
+{
+	uint32_t i = resource_hash_raw(res) & (w->cap - 1), k;
+
+	for (k = 0; k < w->cap; k++) {
+		const struct mxfs_resource_id *e = &w->ent[i];
+
+		if (e->type == 0)
+			return false;
+		if (resource_equal(e, res))
+			return true;
+		i = (i + 1) & (w->cap - 1);
+	}
+	return false;
+}
+
+static void dlm_rblk_wset_add(struct dlm_rblk_wset *w,
+			      const struct mxfs_resource_id *res)
+{
+	uint32_t i = resource_hash_raw(res) & (w->cap - 1), k;
+
+	for (k = 0; k < w->cap; k++) {
+		struct mxfs_resource_id *e = &w->ent[i];
+
+		if (e->type == 0) {
+			*e = *res;
+			w->n++;
+			return;
+		}
+		if (resource_equal(e, res))
+			return;
+		i = (i + 1) & (w->cap - 1);
+	}
+}
+
+static bool dlm_rblk_wset_covers(const struct dlm_rblk_wset *w,
+				 mxfs_node_id_t node)
+{
+	int i;
+
+	for (i = 0; i < w->ncovered; i++)
+		if (w->covered[i] == node)
+			return true;
+	return false;
+}
+
+/* why a resource a blocked dead node masters gets no read-only grant */
+enum {
+	DLM_RBLK_SHADOW_OK = 0,
+	DLM_RBLK_SHADOW_OFF,            /* rblk_shadow_read=0 */
+	DLM_RBLK_SHADOW_TYPE,           /* not an inode */
+	DLM_RBLK_SHADOW_NOSET,          /* no writer set read yet */
+	DLM_RBLK_SHADOW_UNCOVERED,      /* the set does not cover this master */
+	DLM_RBLK_SHADOW_WRITER,         /* a grant may still be writing it */
+	DLM_RBLK_SHADOW_REVOKING,       /* an earlier one is being given back */
+	DLM_RBLK_SHADOW_MODE,           /* the request could write */
+	DLM_RBLK_SHADOW_NOMEM,
+	DLM_RBLK_SHADOW_SEALED,         /* the dead master is sealed (rblk_seal_giveback) */
+	DLM_RBLK_SHADOW_UNPINNED,       /* its page is not pinned to the dead master (rblk_route_pin) */
+};
+
+static const char *const dlm_rblk_shadow_why[] = {
+	"ok", "off", "type", "noset", "uncovered", "writer", "revoking", "mode",
+	"nomem", "sealed", "unpinned",
+};
+
+/*
+ * rblk_route_pin: is `res`'s ledger page pinned to `master`, a dead member
+ * whose recovery is blocked?  Only such a page is one the dead node owns
+ * (its header names it), so only on such a page does the writer set read once
+ * at the block hold every grant that may write.  Not under table_rwlock.
+ */
+static bool dlm_rblk_res_pinned(struct mxfs_dlm_ctx *ctx,
+				const struct mxfs_resource_id *res,
+				mxfs_node_id_t master)
+{
+	uint32_t page = dlm_res_page(ctx, res);
+	bool pinned;
+
+	mxfs_pal_mutex_lock(ctx->active_nodes.lock);
+	pinned = master && dlm_rblk_pin_owner(ctx->rblk_pin, page) == master;
+	mxfs_pal_mutex_unlock(ctx->active_nodes.lock);
+	return pinned;
+}
+
+static const char *dlm_rblk_shadow_why_name(int why)
+{
+	if (why >= 0 && why < (int)(sizeof(dlm_rblk_shadow_why) /
+				    sizeof(dlm_rblk_shadow_why[0])))
+		return dlm_rblk_shadow_why[why];
+	return "?";
+}
+
+/* Caller holds table_rwlock, either way.  `pinned`: dlm_rblk_res_pinned,
+ * asked before the lock was taken. */
+static int dlm_rblk_shadow_verdict(struct mxfs_dlm_ctx *ctx,
+				   const struct mxfs_resource_id *res,
+				   mxfs_node_id_t master, bool pinned)
+{
+	const struct dlm_rblk_wset *w = ctx->rblk_wset;
+
+	if (!READ_ONCE(mxfs_rblk_shadow_read))
+		return DLM_RBLK_SHADOW_OFF;
+	if (res->type != MXFS_LTYPE_INODE)
+		return DLM_RBLK_SHADOW_TYPE;
+	/* rblk_seal_giveback: a sealed owner's records are being collected for
+	 * the replay and the takeover; its read-only grants were given back at
+	 * the seal and none is made again (the seal's insert takes this lock) */
+	if (READ_ONCE(mxfs_rblk_seal_giveback) && dlm_owner_sealed(ctx, master))
+		return DLM_RBLK_SHADOW_SEALED;
+	/* rblk_route_pin: only a page the dead node owns, since the writer set
+	 * holds every grant that may write only on such a page; a page a live
+	 * member owns that the view routes here (before this node pinned the
+	 * dead node, or with the routing pin off) is refused */
+	if (READ_ONCE(mxfs_rblk_route_pin) && !pinned)
+		return DLM_RBLK_SHADOW_UNPINNED;
+	if (!w)
+		return DLM_RBLK_SHADOW_NOSET;
+	if (!dlm_rblk_wset_covers(w, master))
+		return DLM_RBLK_SHADOW_UNCOVERED;
+	if (dlm_rblk_wset_has(w, res))
+		return DLM_RBLK_SHADOW_WRITER;
+	return DLM_RBLK_SHADOW_OK;
+}
+
+/*
+ * A PR on `resource` for this node, whose master `master` is a blocked dead
+ * node: 1 = held (made now, or a GRANTED entry of this node's own that covers
+ * PR was found, made by a racing acquire), 0 = refused with *why.
+ */
+static int dlm_rblk_shadow_make(struct mxfs_dlm_ctx *ctx,
+				const struct mxfs_resource_id *resource,
+				mxfs_node_id_t master, int *why)
+{
+	uint32_t bucket = resource_hash(resource, ctx->bucket_count);
+	struct mxfs_lock *lk, *newlk;
+	uint32_t gen;
+	int v, n;
+	/* asked before table_rwlock, which the routing pin's lock never nests
+	 * inside; a pin dropped since gives this grant back with the drop's
+	 * revoke (mxfs_dlm_rblk_wset_drop on the same verdict change) */
+	bool pinned = dlm_rblk_res_pinned(ctx, resource, master);
+
+	newlk = lock_alloc(resource, ctx->local_node, MXFS_LOCK_PR,
+			   MXFS_LSTATE_GRANTED, 0);
+	if (!newlk) {
+		*why = DLM_RBLK_SHADOW_NOMEM;
 		return 0;
-	return cap < MXFS_DLM_SETTLE_MAX_WAIT_MS ? cap : MXFS_DLM_SETTLE_MAX_WAIT_MS;
+	}
+	mxfs_pal_rwlock_wrlock(ctx->table_rwlock);
+	for (lk = ctx->buckets[bucket]; lk; lk = lk->next) {
+		if (lk->owner != ctx->local_node ||
+		    lk->state != MXFS_LSTATE_GRANTED ||
+		    !resource_equal(&lk->resource, resource))
+			continue;
+		/* one being given back answers nothing, and a second entry
+		 * beside it would let a generation-less release take the wrong
+		 * one; the request is refused until the file layer has let go */
+		if (lk->rblk_revoked) {
+			mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+			lock_free(newlk);
+			*why = DLM_RBLK_SHADOW_REVOKING;
+			return 0;
+		}
+		if (dlm_mode_covers(lk->mode, MXFS_LOCK_PR)) {
+			mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+			lock_free(newlk);
+			*why = DLM_RBLK_SHADOW_OK;
+			return 1;
+		}
+	}
+	v = dlm_rblk_shadow_verdict(ctx, resource, master, pinned);
+	if (v != DLM_RBLK_SHADOW_OK) {
+		mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+		lock_free(newlk);
+		if (v == DLM_RBLK_SHADOW_WRITER)
+			atomic_inc(&mxfs_rblk_shadow_writer_n);
+		*why = v;
+		return 0;
+	}
+	gen = dlm_next_gen(ctx);
+	newlk->grant_gen = gen;
+	newlk->handoff = true;          /* what is cached here may be any age */
+	newlk->dir_epoch = 0;
+	newlk->owner_inc = ctx->local_inc;
+	newlk->owner_slot = ctx->local_slot;
+	newlk->rblk_shadow = true;
+	newlk->rblk_master = master;
+	newlk->next = ctx->buckets[bucket];
+	ctx->buckets[bucket] = newlk;
+	ctx->lock_count++;
+	ctx->rblk_shadow_n++;
+	n = (int)ctx->rblk_shadow_n;
+	mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+	atomic_inc(&mxfs_rblk_shadow_made_n);
+	mxfs_pal_log_repeating(MXFS_LOG_INFO,
+	    "mxfs: P-RBLK-SHADOW-MADE type=%u ino=%llu ag=%u master=%u page=%u gen=%u held=%d -- "
+	    "the resource's master is a dead node blocked with its exclusion "
+	    "verified, and the ledger shows no grant that may still write it; "
+	    "this node holds it PR on its own, unrecorded, until it gives it back\n",
+	    resource->type, (unsigned long long)resource->ino,
+	    resource->ag_number, master, dlm_res_page(ctx, resource), gen, n);
+	*why = DLM_RBLK_SHADOW_OK;
+	return 1;
+}
+
+/*
+ * Ask the file layer to give back this node's read-only grants: those made
+ * for dead master `node` (0 = every one), or with `moved`, those whose
+ * resource the current view gives to a master other than the dead node they
+ * stand in for.  Each is marked once (it serves nothing more) and notified
+ * once, with no engine lock held; the file layer's release then unlinks it.
+ */
+static void dlm_rblk_shadow_revoke(struct mxfs_dlm_ctx *ctx,
+				   mxfs_node_id_t node, bool moved,
+				   const char *why)
+{
+	struct mxfs_resource_id *cand = NULL;
+	mxfs_node_id_t *cmaster = NULL;
+	uint32_t cap = 0, ncand = 0, nfire = 0, i;
+	struct mxfs_lock *lk;
+
+	for (;;) {
+		uint32_t want;
+
+		mxfs_pal_rwlock_rdlock(ctx->table_rwlock);
+		want = ctx->rblk_shadow_n;
+		if (want && want <= cap) {
+			ncand = 0;
+			for (i = 0; i < ctx->bucket_count && ncand < cap; i++) {
+				for (lk = ctx->buckets[i]; lk && ncand < cap;
+				     lk = lk->next) {
+					if (!lk->rblk_shadow || lk->rblk_revoked ||
+					    lk->owner != ctx->local_node)
+						continue;
+					if (!moved && node && lk->rblk_master != node)
+						continue;
+					cand[ncand] = lk->resource;
+					cmaster[ncand] = lk->rblk_master;
+					ncand++;
+				}
+			}
+		}
+		mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+		if (!want || want <= cap)
+			break;
+		/* the count grew past what was allocated: grow and look again */
+		mxfs_pal_free(cand);
+		mxfs_pal_free(cmaster);
+		cap = want + 16;
+		cand = mxfs_pal_alloc((size_t)cap * sizeof(*cand));
+		cmaster = mxfs_pal_alloc((size_t)cap * sizeof(*cmaster));
+		if (!cand || !cmaster) {
+			mxfs_pal_free(cand);
+			mxfs_pal_free(cmaster);
+			mxfs_pal_log(MXFS_LOG_ERR,
+				     "mxfs: P-RBLK-SHADOW-REVOKE-NOMEM node=%u moved=%d "
+				     "want=%u why=%s -- the read-only grants could not "
+				     "be listed to be given back",
+				     node, moved ? 1 : 0, want, why);
+			return;
+		}
+	}
+	if (moved) {
+		uint32_t k = 0;
+
+		/* the master lookup takes the view lock: no engine lock here */
+		for (i = 0; i < ncand; i++)
+			if (mxfs_dlm_resource_master(ctx, &cand[i]) != cmaster[i])
+				cand[k++] = cand[i];
+		ncand = k;
+	}
+	if (ncand) {
+		mxfs_pal_rwlock_wrlock(ctx->table_rwlock);
+		for (i = 0; i < ncand; i++) {
+			uint32_t b = resource_hash(&cand[i], ctx->bucket_count);
+
+			for (lk = ctx->buckets[b]; lk; lk = lk->next) {
+				if (lk->rblk_shadow && !lk->rblk_revoked &&
+				    lk->owner == ctx->local_node &&
+				    resource_equal(&lk->resource, &cand[i])) {
+					lk->rblk_revoked = true;
+					cand[nfire++] = cand[i];
+					break;
+				}
+			}
+		}
+		mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+	}
+	for (i = 0; i < nfire; i++)
+		if (ctx->bast_cb)
+			ctx->bast_cb(ctx, &cand[i], ctx->local_node, MXFS_LOCK_EX);
+	mxfs_pal_free(cand);
+	mxfs_pal_free(cmaster);
+	if (nfire) {
+		atomic_add(nfire, &mxfs_rblk_shadow_revoked_n);
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-RBLK-SHADOW-REVOKE node=%u moved=%d n=%u why=%s -- "
+			     "read-only grants made for a blocked dead master are being "
+			     "given back; each serves nothing more and is unlinked at its "
+			     "release",
+			     node, moved ? 1 : 0, nfire, why);
+	}
+}
+
+int mxfs_dlm_rblk_wset_install(struct mxfs_dlm_ctx *ctx, uint32_t drop_gen,
+			       const mxfs_node_id_t *covered, int ncovered,
+			       const struct mxfs_resource_id *writers, uint32_t n)
+{
+	struct dlm_rblk_wset *w, *old;
+	uint32_t cap = 64, i;
+
+	if (!ctx || !covered || ncovered <= 0 || ncovered > MXFS_MAX_NODES ||
+	    (n && !writers))
+		return -EINVAL;
+	/* load at most one half, so a probe for an absent key ends early */
+	while (cap < 2 * n + 16) {
+		if (cap >= (1u << 30))
+			return -ENOMEM;
+		cap <<= 1;
+	}
+	w = mxfs_pal_alloc(sizeof(*w) + (size_t)cap * sizeof(w->ent[0]));
+	if (!w)
+		return -ENOMEM;
+	w->cap = cap;
+	for (i = 0; i < n; i++)
+		if (writers[i].type != 0)
+			dlm_rblk_wset_add(w, &writers[i]);
+	memcpy(w->covered, covered, (size_t)ncovered * sizeof(*covered));
+	w->ncovered = ncovered;
+	mxfs_pal_rwlock_wrlock(ctx->table_rwlock);
+	if (ctx->rblk_drop_gen != drop_gen) {
+		mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+		mxfs_pal_free(w);
+		return -EAGAIN;
+	}
+	old = ctx->rblk_wset;
+	ctx->rblk_wset = w;
+	mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+	mxfs_pal_free(old);
+	return 0;
+}
+
+void mxfs_dlm_rblk_wset_drop(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t node,
+			     const char *why)
+{
+	struct dlm_rblk_wset *old = NULL;
+	bool had = false;
+
+	if (!ctx)
+		return;
+	mxfs_pal_rwlock_wrlock(ctx->table_rwlock);
+	ctx->rblk_drop_gen++;
+	if (ctx->rblk_wset) {
+		struct dlm_rblk_wset *w = ctx->rblk_wset;
+		int i, k = 0;
+
+		for (i = 0; i < w->ncovered; i++) {
+			if (!node || w->covered[i] == node) {
+				had = true;
+				continue;
+			}
+			w->covered[k++] = w->covered[i];
+		}
+		w->ncovered = k;
+		if (!k) {
+			old = w;
+			ctx->rblk_wset = NULL;
+		}
+	}
+	mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+	mxfs_pal_free(old);
+	if (had)
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-RBLK-WSET-DROP node=%u why=%s -- no more "
+			     "read-only grants are made for this dead master",
+			     node, why ? why : "-");
+	dlm_rblk_shadow_revoke(ctx, node, false, why ? why : "drop");
+}
+
+uint32_t mxfs_dlm_rblk_drop_gen(struct mxfs_dlm_ctx *ctx)
+{
+	uint32_t g;
+
+	if (!ctx)
+		return 0;
+	mxfs_pal_rwlock_rdlock(ctx->table_rwlock);
+	g = ctx->rblk_drop_gen;
+	mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+	return g;
+}
+
+int mxfs_dlm_rblk_covered(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t *out, int max)
+{
+	int n = 0, i;
+
+	if (!ctx || !out || max <= 0)
+		return 0;
+	mxfs_pal_rwlock_rdlock(ctx->table_rwlock);
+	if (ctx->rblk_wset)
+		for (i = 0; i < ctx->rblk_wset->ncovered && n < max; i++)
+			out[n++] = ctx->rblk_wset->covered[i];
+	mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+	return n;
+}
+
+bool mxfs_dlm_grant_is_rblk_shadow(struct mxfs_dlm_ctx *ctx,
+				   const struct mxfs_resource_id *resource)
+{
+	struct mxfs_lock *lk;
+	bool shadow = false;
+
+	if (!ctx || !resource || !ctx->buckets)
+		return false;
+	mxfs_pal_rwlock_rdlock(ctx->table_rwlock);
+	if (ctx->rblk_shadow_n) {
+		uint32_t bucket = resource_hash(resource, ctx->bucket_count);
+
+		for (lk = ctx->buckets[bucket]; lk; lk = lk->next) {
+			if (lk->owner == ctx->local_node && lk->rblk_shadow &&
+			    lk->state == MXFS_LSTATE_GRANTED &&
+			    resource_equal(&lk->resource, resource)) {
+				shadow = true;
+				break;
+			}
+		}
+	}
+	mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+	return shadow;
+}
+
+/*
+ * rblk_route_pin: the routing changed for the pages a new pin disagrees with
+ * the old one on.  As at a view change (mxfs_dlm_update_active_nodes), a page
+ * this node holds whose owner is now another member stops deciding and goes to
+ * the hand-off pass, which brings it back if it is ours after all
+ * ("view-returned"), and a page this node was waiting for is examined again.
+ * Caller holds table_rwlock for write.  The pages frozen.
+ */
+static uint32_t dlm_rblk_pin_reframe_locked(struct mxfs_dlm_ctx *ctx,
+					    const struct dlm_rblk_pin *pin,
+					    const mxfs_node_id_t *view, int n)
+{
+	uint32_t p, frozen = 0;
+
+	if (!ctx->page_state || n <= 0)
+		return 0;
+	for (p = 0; p < ctx->page_count; p++) {
+		mxfs_node_id_t owner = dlm_pick_master_pin(ctx, pin, p, view, n);
+
+		if (ctx->page_state[p] == DLM_PS_MINE && owner != ctx->local_node) {
+			ctx->page_state[p] = DLM_PS_FROZEN;
+			dlm_page_left(ctx, p);
+			frozen++;
+		} else if (ctx->page_state[p] == DLM_PS_WANTED) {
+			ctx->page_state[p] = DLM_PS_UNKNOWN;
+		}
+	}
+	ctx->handoff_scan = true;
+	return frozen;
+}
+
+/*
+ * rblk_route_pin: put `nw` in place of the current pin (NULL: none), keep the
+ * one it replaces until teardown, and re-frame the pages under it.  Only the
+ * PR worker (v5_rblk_pin_tick) changes a pin, so the pin read here is the one
+ * `nw` was built from.  The pages frozen.
+ */
+static uint32_t dlm_rblk_pin_swap(struct mxfs_dlm_ctx *ctx,
+				  struct dlm_rblk_pin *nw)
+{
+	mxfs_node_id_t view[MXFS_MAX_NODES];
+	struct dlm_rblk_pin *old;
+	uint32_t frozen;
+	int n;
+
+	mxfs_pal_mutex_lock(ctx->active_nodes.lock);
+	old = ctx->rblk_pin;
+	ctx->rblk_pin = nw;
+	if (old) {
+		old->retired = ctx->rblk_pin_retired;
+		ctx->rblk_pin_retired = old;
+	}
+	n = ctx->active_nodes.count;
+	if (n > MXFS_MAX_NODES)
+		n = MXFS_MAX_NODES;
+	if (n > 0)
+		memcpy(view, ctx->active_nodes.nodes, (size_t)n * sizeof(view[0]));
+	mxfs_pal_mutex_unlock(ctx->active_nodes.lock);
+	mxfs_pal_rwlock_wrlock(ctx->table_rwlock);
+	frozen = dlm_rblk_pin_reframe_locked(ctx, nw, view, n);
+	mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+	return frozen;
+}
+
+/* a pin holding `old`'s members but `drop` (0: none) and `add` (0: none) with
+ * `add_bits`; NULL when it would hold none, or on no memory (*nomem) */
+static struct dlm_rblk_pin *dlm_rblk_pin_build(const struct dlm_rblk_pin *old,
+					       uint32_t npages, mxfs_node_id_t drop,
+					       mxfs_node_id_t add,
+					       const uint8_t *add_bits,
+					       uint32_t add_pages, bool *nomem)
+{
+	size_t bytes = ((size_t)npages + 7) / 8;
+	struct dlm_rblk_pin *nw;
+	int i, n = 0, keep = 0;
+
+	*nomem = false;
+	for (i = 0; old && i < old->n; i++)
+		if (old->node[i] != drop && old->node[i] != add &&
+		    old->npages == npages)
+			keep++;
+	if (keep + (add ? 1 : 0) == 0)
+		return NULL;
+	nw = mxfs_pal_alloc(sizeof(*nw) + (size_t)(keep + (add ? 1 : 0)) * bytes);
+	if (!nw) {
+		*nomem = true;
+		return NULL;
+	}
+	nw->npages = npages;
+	for (i = 0; old && i < old->n; i++) {
+		if (old->node[i] == drop || old->node[i] == add ||
+		    old->npages != npages)
+			continue;
+		nw->node[n] = old->node[i];
+		nw->pages[n] = old->pages[i];
+		nw->bits[n] = nw->data + (size_t)n * bytes;
+		memcpy(nw->bits[n], old->bits[i], bytes);
+		n++;
+	}
+	if (add) {
+		nw->node[n] = add;
+		nw->pages[n] = add_pages;
+		nw->bits[n] = nw->data + (size_t)n * bytes;
+		memcpy(nw->bits[n], add_bits, bytes);
+		n++;
+	}
+	nw->n = n;
+	return nw;
+}
+
+struct dlm_rblk_pin_scan {
+	mxfs_node_id_t  node;
+	uint8_t         *bits;          /* over page_count */
+	uint32_t        npages, pages, bad;
+};
+
+static void dlm_rblk_pin_scan_cb(void *data, uint32_t page_id,
+				 const struct mxfs_tauth_page_auth *a, int rc)
+{
+	struct dlm_rblk_pin_scan *s = data;
+
+	if (rc || !a) {
+		s->bad++;
+		return;
+	}
+	if (page_id >= s->npages)
+		return;
+	/* its authority (an ACTIVE image, or one it was preparing to hand off
+	 * when it died), or the target of a PREPARED image it may yet activate */
+	if ((a->state != MXFS_TAUTH_PG_UNOWNED && a->auth_node == s->node) ||
+	    (a->state == MXFS_TAUTH_PG_PREPARED && a->target_node == s->node)) {
+		s->bits[page_id >> 3] |= (uint8_t)(1u << (page_id & 7));
+		s->pages++;
+	}
+}
+
+int mxfs_dlm_rblk_pin_scan(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t node)
+{
+	struct dlm_rblk_pin_scan s;
+	struct dlm_rblk_pin *old, *nw;
+	uint32_t scanned = 0, frozen;
+	uint64_t t0, ms;
+	bool nomem;
+	int rc;
+
+	if (!ctx || !node || node == ctx->local_node || !ctx->ledger ||
+	    !ctx->page_count)
+		return -EINVAL;
+	mxfs_pal_mutex_lock(ctx->active_nodes.lock);
+	old = ctx->rblk_pin;
+	mxfs_pal_mutex_unlock(ctx->active_nodes.lock);
+	if (old && dlm_rblk_pin_has(old, node))
+		return 0;
+	if (old && old->n >= DLM_RBLK_PIN_MAX) {
+		mxfs_pal_log(MXFS_LOG_ERR,
+			     "mxfs: P-RBLK-PIN-FULL node=%u pinned=%d -- the routing "
+			     "pin holds its most members; this one is routed by the "
+			     "view alone and gets no read-only grant",
+			     node, old->n);
+		return -ENOSPC;
+	}
+	memset(&s, 0, sizeof(s));
+	s.node = node;
+	s.npages = ctx->page_count;
+	s.bits = mxfs_pal_alloc(((size_t)s.npages + 7) / 8);
+	if (!s.bits)
+		return -ENOMEM;
+	t0 = mxfs_pal_time_ms();
+	rc = mxfs_tauth_ledger_scan_auth(ctx->ledger, dlm_rblk_pin_scan_cb, &s,
+					 &scanned);
+	ms = mxfs_pal_time_ms() - t0;
+	if (rc == 0 && (s.bad || scanned < s.npages))
+		rc = -EUCLEAN;
+	if (rc) {
+		/* fail closed: no pin, so the view routes as before and no
+		 * read-only grant is made for this node; the caller reads again */
+		mxfs_pal_log(MXFS_LOG_ERR,
+			     "mxfs: P-RBLK-PIN-SCAN-FAIL node=%u rc=%d scanned=%u "
+			     "pages=%u bad=%u ms=%llu -- the ledger could not be read "
+			     "whole, so the blocked member's pages are not pinned yet",
+			     node, rc, scanned, s.npages, s.bad,
+			     (unsigned long long)ms);
+		mxfs_pal_free(s.bits);
+		return rc;
+	}
+	nw = dlm_rblk_pin_build(old, s.npages, 0, node, s.bits, s.pages, &nomem);
+	mxfs_pal_free(s.bits);
+	if (!nw)
+		return nomem ? -ENOMEM : -EINVAL;
+	frozen = dlm_rblk_pin_swap(ctx, nw);
+	mxfs_pal_log(MXFS_LOG_WARN,
+		     "mxfs: P-RBLK-PIN-INSTALL node=%u pages=%u scanned=%u ms=%llu "
+		     "pinned=%d frozen=%u -- the pages whose ledger header names "
+		     "this blocked member stay routed to it, and no other page is "
+		     "routed to it, whatever the view does until its verdict goes",
+		     node, s.pages, scanned, (unsigned long long)ms, nw->n, frozen);
+	return 0;
+}
+
+void mxfs_dlm_rblk_pin_drop(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t node,
+			    const char *why)
+{
+	struct dlm_rblk_pin *old, *nw = NULL;
+	uint32_t frozen;
+	bool nomem = false;
+
+	if (!ctx)
+		return;
+	mxfs_pal_mutex_lock(ctx->active_nodes.lock);
+	old = ctx->rblk_pin;
+	mxfs_pal_mutex_unlock(ctx->active_nodes.lock);
+	if (!old || (node && !dlm_rblk_pin_has(old, node)))
+		return;
+	if (node)
+		nw = dlm_rblk_pin_build(old, old->npages, node, 0, NULL, 0, &nomem);
+	if (nomem) {
+		/* the members it keeps must not be lost to an allocation: every
+		 * pin goes, and the PR worker pins the ones still blocked again */
+		mxfs_pal_log(MXFS_LOG_ERR,
+			     "mxfs: P-RBLK-PIN-DROP-NOMEM node=%u -- every pin is "
+			     "dropped and read again", node);
+	}
+	frozen = dlm_rblk_pin_swap(ctx, nw);
+	mxfs_pal_log(MXFS_LOG_WARN,
+		     "mxfs: P-RBLK-PIN-DROP node=%u why=%s pinned=%d frozen=%u -- the "
+		     "member's pages are routed by the view again",
+		     node, why ? why : "-", nw ? nw->n : 0, frozen);
+}
+
+int mxfs_dlm_rblk_pinned(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t *out, int max)
+{
+	int n = 0, i;
+
+	if (!ctx || !out || max <= 0)
+		return 0;
+	mxfs_pal_mutex_lock(ctx->active_nodes.lock);
+	for (i = 0; ctx->rblk_pin && i < ctx->rblk_pin->n && n < max; i++)
+		out[n++] = ctx->rblk_pin->node[i];
+	mxfs_pal_mutex_unlock(ctx->active_nodes.lock);
+	return n;
 }
 
 static int dlm_lock_impl(struct mxfs_dlm_ctx *ctx,
@@ -10182,7 +17470,7 @@ static int dlm_lock_impl(struct mxfs_dlm_ctx *ctx,
 	int compat;
 	uint64_t ledger_gen = 0;
 	uint64_t cap_since = 0;     /* our parked request's age, carried */
-	uint32_t req_id;
+	uint32_t req_id, first_req;
 
 	if (ctx->shutting_down)
 		return -ESHUTDOWN;
@@ -10196,9 +17484,7 @@ static int dlm_lock_impl(struct mxfs_dlm_ctx *ctx,
 	}
 
 	/* per-request id (idempotent retries return the durable grant) */
-	req_id = ++ctx->req_id_next;
-	if (req_id == 0)
-		req_id = ctx->req_id_next = 1;
+	req_id = dlm_next_id(&ctx->req_id_next);
 
 	/*
 	 * membership-settle gate: do not acquire EX while the active-node
@@ -10232,11 +17518,13 @@ static int dlm_lock_impl(struct mxfs_dlm_ctx *ctx,
 		uint64_t d7_since = mxfs_pal_time_ms() - ctx->last_memb_change_ms;
 		bool still_settling;
 
+		dlm_settle_excluded_refresh(ctx);
 		while (dlm_membership_settling(ctx) && !ctx->shutting_down &&
 		       !dlm_authority_lost(ctx) &&
 		       waited < max_wait) {
 			mxfs_pal_sleep_ms(100);
 			waited += 100;
+			dlm_settle_excluded_refresh(ctx);
 		}
 		still_settling = !ctx->shutting_down && dlm_membership_settling(ctx);
 		if (waited > 0)
@@ -10261,16 +17549,21 @@ static int dlm_lock_impl(struct mxfs_dlm_ctx *ctx,
 			 * as -EAGAIN with nothing else logged, and a blocking AG
 			 * acquire inside a transaction cannot fail.  Name it, so an
 			 * acquire that fails "would block" without asking not to
-			 * queue says which of the two sources it was.
+			 * queue says which of the two sources it was, and which
+			 * member holds it.
 			 */
+			mxfs_node_id_t pnode;
+			bool pwd;
+			bool pl = dlm_view_pending_live_who(ctx, &pnode, &pwd);
+
 			pr_warn_ratelimited(
-			    "mxfs: P-SETTLE-GATE-REFUSED type=%u ino=%llu ag=%u mode=%s flags=%#x waited_ms=%d max_wait_ms=%d since_change_ms=%llu confirmed=%d pending_live=%d comm=%s -- a live member still reports another view; the acquire is refused with -EAGAIN\n",
+			    "mxfs: P-SETTLE-GATE-REFUSED type=%u ino=%llu ag=%u mode=%s flags=%#x waited_ms=%d max_wait_ms=%d since_change_ms=%llu confirmed=%d pending_live=%d pending_node=%u pending_withdrawn=%d comm=%s -- a live member still reports another view; the acquire is refused with -EAGAIN\n",
 			    resource->type, (unsigned long long)resource->ino,
 			    resource->ag_number, mode_name(mode), flags, waited,
 			    max_wait,
 			    (unsigned long long)d7_since,
 			    dlm_view_confirmed(ctx) ? 1 : 0,
-			    dlm_view_pending_live(ctx) ? 1 : 0, dlm_cur_comm());
+			    pl ? 1 : 0, pnode, pwd ? 1 : 0, dlm_cur_comm());
 			return -EAGAIN;
 		}
 	}
@@ -10281,6 +17574,7 @@ static int dlm_lock_impl(struct mxfs_dlm_ctx *ctx,
 	if (master != ctx->local_node) {
 		struct mxfs_dlm_lock_req req;
 		struct mxfs_dlm_pending *pend;
+		bool taken = true;
 		int ret;
 
 		if (!ctx->send_cb)
@@ -10300,11 +17594,41 @@ static int dlm_lock_impl(struct mxfs_dlm_ctx *ctx,
 		 */
 		if (ctx->recovery_blocked_cb &&
 		    ctx->recovery_blocked_cb(ctx->cb_data, master)) {
+			int shadow_why = DLM_RBLK_SHADOW_MODE;
+
+			/* a re-lock of what this node's own grant already covers
+			 * (mxfs_rblk_relock_own_grant, above) */
+			if (READ_ONCE(mxfs_rblk_relock_own_grant)) {
+				uint8_t own = dlm_own_granted_mode(ctx, resource);
+
+				if (dlm_mode_covers(own, mode)) {
+					int n = atomic_inc_return(&mxfs_rblk_relock_own_n);
+
+					mxfs_pal_log_repeating(MXFS_LOG_INFO,
+					    "mxfs: P-RBLK-DEAD-MASTER-RELOCK-OWN type=%u ino=%llu ag=%u master=%u req=%s own=%s n=%d -- "
+					    "the resource's master is a dead node whose recovery is "
+					    "RECOVERY_BLOCKED, and this node's own GRANTED entry "
+					    "already covers the request; answered from that entry, "
+					    "as the master's re-affirm would, instead of denied\n",
+					    resource->type, (unsigned long long)resource->ino,
+					    resource->ag_number, master, mode_name(mode),
+					    mode_name(own), n);
+					*granted_mode = own;
+					return 0;
+				}
+			}
+			/* a read nothing the dead node can still write blocks
+			 * (rblk_shadow_read, above dlm_lock_impl) */
+			if (mode == MXFS_LOCK_PR &&
+			    dlm_rblk_shadow_make(ctx, resource, master, &shadow_why)) {
+				*granted_mode = MXFS_LOCK_PR;
+				return 0;
+			}
 			pr_warn_ratelimited(
-			    "mxfs: P-RBLK-DENY-DEAD-MASTER type=%u ino=%llu ag=%u master=%u req=%s we=%u -- the resource's master is a dead node whose recovery is blocked or terminally refused; failing the acquire instead of sending to it\n",
+			    "mxfs: P-RBLK-DENY-DEAD-MASTER type=%u ino=%llu ag=%u master=%u req=%s we=%u shadow=%s -- the resource's master is a dead node whose recovery is blocked or terminally refused; failing the acquire instead of sending to it\n",
 			    resource->type, (unsigned long long)resource->ino,
 			    resource->ag_number, master, mode_name(mode),
-			    ctx->local_node);
+			    ctx->local_node, dlm_rblk_shadow_why_name(shadow_why));
 			return -EHOSTDOWN;
 		}
 
@@ -10323,7 +17647,8 @@ static int dlm_lock_impl(struct mxfs_dlm_ctx *ctx,
 				if (resource_equal(&hlk->resource, resource) &&
 				    hlk->owner == ctx->local_node &&
 				    hlk->state == MXFS_LSTATE_GRANTED &&
-				    hlk->mode >= MXFS_LOCK_EX) {
+				    /* a grant kept for a wait goes back with that wait */
+				    !hlk->unclaimed && hlk->mode >= MXFS_LOCK_EX) {
 					held = hlk->mode;
 					break;
 				}
@@ -10372,12 +17697,13 @@ static int dlm_lock_impl(struct mxfs_dlm_ctx *ctx,
 				struct mxfs_lock *alk;
 				int live = 0;
 
-				mxfs_pal_rwlock_rdlock(ctx->table_rwlock);
+				mxfs_pal_rwlock_wrlock(ctx->table_rwlock);
 				for (alk = ctx->buckets[abucket]; alk; alk = alk->next) {
 					if (resource_equal(&alk->resource, resource) &&
 					    alk->owner == ctx->local_node &&
 					    alk->state == MXFS_LSTATE_GRANTED &&
 					    alk->grant_gen == adopted.grant_gen) {
+						alk->unclaimed = false;
 						live = 1;
 						break;
 					}
@@ -10394,6 +17720,7 @@ static int dlm_lock_impl(struct mxfs_dlm_ctx *ctx,
 								 adopted.adopted_ms),
 						(unsigned long long)ctx->acq_grant_claimed);
 					*granted_mode = adopted.mode;
+					dlm_acq_unconf_granted(ctx, resource, mode, master);
 					dlm_acq_end(ctx, resource, mode, 1);
 					return 0;
 				}
@@ -10407,7 +17734,13 @@ static int dlm_lock_impl(struct mxfs_dlm_ctx *ctx,
 			}
 		}
 		/* This attempt's nonce and issue time, before anything can stall. */
-		dlm_acq_note_sent(ctx, resource, mode, master, req_id);
+		if (unlikely(READ_ONCE(mxfs_dl_inject_pending_gap_ms))) {
+			unsigned int gap = mxfs_dl_inject_pending_gap_ms;
+
+			mxfs_dl_inject_pending_gap_ms = 0;
+			mxfs_pal_sleep_ms(gap);
+		}
+		first_req = dlm_acq_note_sent(ctx, resource, mode, master, req_id);
 
 		/* Set up pending entry — stamp with current epoch so that
 		 * stale grants from a previous master are rejected (Bug 67) */
@@ -10416,10 +17749,29 @@ static int dlm_lock_impl(struct mxfs_dlm_ctx *ctx,
 			return -ENOMEM;
 		pend->request_epoch = ctx->current_epoch;
 		pend->req_id = req_id;
+		pend->first_req = first_req;
 		pend->want_mode = mode;
 		pend->flags = flags;
 
 		pending_insert(ctx, pend);
+
+		/*
+		 * dl_depart_route_around: the master announced its departure after
+		 * it was read above and before this wait was registered, so the
+		 * announcement's wake-up did not see this wait; the departing node
+		 * would drop the request.  Retry at once, over the view without it.
+		 */
+		if (unlikely(READ_ONCE(ctx->departing_count)) &&
+		    READ_ONCE(mxfs_dl_depart_route_around) &&
+		    !READ_ONCE(ctx->shutting_down) && dlm_node_departing(ctx, master)) {
+			mxfs_pal_mutex_lock(ctx->pending_lock);
+			if (!pend->done)
+				pending_complete(pend, MXFS_LOCK_NL, MXFS_DLM_RETRY);
+			mxfs_pal_mutex_unlock(ctx->pending_lock);
+			ctx->route_unsent++;
+			ret = 0;
+			goto lockreq_sent;
+		}
 
 		/*
 		 * TEST ONLY (dl_drop_lockreq_ino): report the send as successful and
@@ -10517,8 +17869,20 @@ lockreq_sent:
 		 * that may have moved the master — so the name is retired and the
 		 * next attempt mints a fresh one.
 		 */
+		/* a grant to a wait the early-leave predicate had named proves
+		 * that would-leave false (acq_unconfirmed_leave's shadow count) */
+		if (ret == 0 && pend->status == 0) {
+			dlm_acq_unconf_granted(ctx, resource, mode, master);
+			/* before the wait's record ends, which gives back a grant
+			 * kept for it that nobody has taken */
+			taken = dlm_own_take(ctx, resource, mode);
+		}
 		if (ret != -ETIMEDOUT)
 			dlm_acq_end(ctx, resource, mode, 0);
+		if (!taken) {
+			pending_free(pend);
+			return dlm_retry(ctx, 1, ans);
+		}
 
 		if (ret == -ETIMEDOUT) {
 			/* One more unanswered re-send of this wait: past the bound
@@ -10690,6 +18054,66 @@ lockreq_sent:
 	/* ─── Local master path ─── */
 	bucket = resource_hash(resource, ctx->bucket_count);
 
+	/*
+	 * dl_reserve_held_master: a reserve of a number this node already holds
+	 * EX decides nothing, so it needs no page: the shortcut below would hand
+	 * back the same entry's mode and generation without a write.  Same
+	 * conditions as the shortcut's: our own GRANTED EX entry, not an imported
+	 * record (adopting one is a re-grant through the ledger), not unclaimed
+	 * (claiming one goes through the shortcut), and no holder of another
+	 * node in conflict with it.  A ledger that refuses (required and absent,
+	 * or fail-stopped) is left to the preparation below, which refuses: the
+	 * table is not trusted to say what is held once the ledger cannot.
+	 * Shutdown and lost authority were refused at the top of this function.
+	 */
+	if ((flags & MXFS_LKF_RESERVE) && mode == MXFS_LOCK_EX &&
+	    !dlm_ledger_refuses(ctx)) {
+		struct mxfs_lock *hlk, *other;
+		uint8_t held = MXFS_LOCK_NL;
+		uint32_t held_gen = 0;
+
+		mxfs_pal_rwlock_rdlock(ctx->table_rwlock);
+		for (hlk = ctx->buckets[bucket]; hlk; hlk = hlk->next) {
+			if (!resource_equal(&hlk->resource, resource) ||
+			    hlk->owner != ctx->local_node)
+				continue;
+			if (hlk->state == MXFS_LSTATE_GRANTED &&
+			    hlk->mode >= MXFS_LOCK_EX &&
+			    !hlk->imported && !hlk->unclaimed) {
+				held = hlk->mode;
+				held_gen = hlk->grant_gen;
+			}
+			break;
+		}
+		if (held != MXFS_LOCK_NL) {
+			for (other = ctx->buckets[bucket]; other; other = other->next) {
+				if (other == hlk ||
+				    !resource_equal(&other->resource, resource) ||
+				    other->owner == ctx->local_node)
+					continue;
+				if (lk_is_holder(other) &&
+				    !lock_compat[other->mode][held]) {
+					held = MXFS_LOCK_NL;
+					break;
+				}
+			}
+		}
+		mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+		if (held != MXFS_LOCK_NL) {
+			(void)atomic_inc_return(&mxfs_dl_reserve_held_master_seen);
+			if (READ_ONCE(mxfs_dl_reserve_held_master)) {
+				(void)atomic_inc_return(&mxfs_dl_reserve_held_master_n);
+				*granted_mode = held;
+				if (READ_ONCE(mxfs_dl_shortcut_claim))
+					dlm_acq_answered_by(ctx, resource, mode,
+							    held_gen);
+				dlm_local_answered(ctx, resource, mode,
+						   "reserve-held");
+				return 0;
+			}
+		}
+	}
+
 	/* the ledger page must be current + imported before any
 	 * decision on this resource (activation barrier / fail-stop refuse). */
 	{
@@ -10704,12 +18128,23 @@ lockreq_sent:
 		 */
 		bool noqueue = flags & MXFS_LKF_NOQUEUE;
 		bool agtry = noqueue && resource->type == MXFS_LTYPE_AG;
+		/* MXFS_LKF_PAGEREADY (reserve-ahead): decided only on a page
+		 * already ready here; an unready one answers would-block and is
+		 * left alone, so no bootstrap starts for a number nobody asked
+		 * for yet */
+		bool pageready = noqueue && (flags & MXFS_LKF_PAGEREADY);
 		uint64_t pt0 = mxfs_pal_time_ms();
-		int psite = 0;
-		int prc = dlm_ledger_prepare(ctx, resource, &ledger_gen,
-					     agtry && READ_ONCE(mxfs_dl_noqueue_ledger_nowait),
-					     &psite);
-		uint64_t pms = mxfs_pal_time_ms() - pt0;
+		int psite = 0, prc;
+		uint64_t pms;
+
+		prc = dlm_ledger_prepare(ctx, resource, &ledger_gen,
+					 pageready ? DLM_PREPARE_READY_ONLY :
+					 (agtry && READ_ONCE(mxfs_dl_noqueue_ledger_nowait)),
+					 &psite);
+		pms = mxfs_pal_time_ms() - pt0;
+
+		if (prc == -EAGAIN && pageready)
+			return -EAGAIN;
 
 		if (noqueue && pms >= 1000)
 			mxfs_probe_ratelimited(
@@ -10814,6 +18249,8 @@ lockreq_sent:
 					return -ENOMEM;
 				}
 				pend->req_id = lk->req_id;
+				pend->first_req = lk->req_id;
+				pend->want_mode = mode;	/* a lower grant does not answer it */
 				pend->flags = flags;
 				lk->pend_waiter = pend;
 				pending_insert(ctx, pend);
@@ -10829,7 +18266,10 @@ lockreq_sent:
 				}
 				ret = pend->done ? pend->status : MXFS_DLM_RETRY;
 				pending_free(pend);
-				if (ret == MXFS_DLM_RETRY || ret == -ETIMEDOUT || ret == 0)
+				/* a positive status (MXFS_ERR_*) is another master's late answer to a
+				 * request sent there before the page came here; it says nothing of the
+				 * grant being written, and no caller knows it */
+				if (ret == MXFS_DLM_RETRY || ret == -ETIMEDOUT || ret >= 0)
 					return dlm_retry(ctx, 5, ans);
 				dlm_local_answered(ctx, resource, mode, "attach-err");
 				return ret;
@@ -11042,6 +18482,8 @@ lockreq_sent:
 						while (*pp) {
 							if (*pp == lk) {
 								*pp = lk->next;
+								if (lk->rblk_shadow && ctx->rblk_shadow_n)
+									ctx->rblk_shadow_n--;
 								lock_free(lk);
 								ctx->lock_count--;
 								break;
@@ -11051,6 +18493,26 @@ lockreq_sent:
 					}
 					chain = ctx->buckets[bucket];
 					goto check_compat;
+				}
+				/*
+				 * A read-only grant this node made for a dead master
+				 * (rblk_shadow_read) that a view change has since made this
+				 * node's to master was never recorded in the ledger, so it
+				 * is not upgraded in place: -EDEADLK makes the file layer
+				 * give it back and ask afresh, from nothing held, and the
+				 * revoke the view change fired asks the same.
+				 */
+				if (lk->rblk_shadow) {
+					mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+					mxfs_pal_log_repeating(MXFS_LOG_INFO,
+					    "mxfs: P-RBLK-SHADOW-NO-UPGRADE type=%u ino=%llu ag=%u req=%s stood_for=%u revoked=%d -- "
+					    "a read-only grant made for a blocked dead master is not "
+					    "upgraded in place; the request is refused with -EDEADLK "
+					    "so the file layer gives it back first\n",
+					    resource->type, (unsigned long long)resource->ino,
+					    resource->ag_number, mode_name(mode),
+					    lk->rblk_master, lk->rblk_revoked ? 1 : 0);
+					return -EDEADLK;
 				}
 				/* Upgrade: check compat with OTHER holders */
 				{
@@ -11336,6 +18798,8 @@ check_compat:
 		newlk->owner_slot = ctx->local_slot;
 		newlk->req_id = req_id;
 		pend->req_id = req_id;
+		pend->first_req = req_id;
+		pend->want_mode = mode;	/* a lower grant does not answer it */
 		pend->flags = flags;
 		/*
 		 * THIS ENTRY IS USUALLY NOT A NEW WAIT.
@@ -11601,14 +19065,117 @@ check_compat:
 }
 
 /*
+ * D-BLOCKED-RECOVERY-DEAD-MASTERED-FILES-EIO-ON-SURVIVORS-ROOT-INCLUDED: what
+ * the entry gate refuses is what a blocked dead node may still WRITE, not
+ * everything it masters or holds.  Its unretired commands can only target
+ * blocks under a grant that lets it write (CW, PW or EX), and every grant is
+ * drained before it is downgraded or released, so:
+ *   - a resource this node holds GRANTED at PR, PW or EX cannot be held by
+ *     anyone in a mode that writes (none is compatible with them), whoever
+ *     masters it, and what that grant already covers is served as before;
+ *   - a holder in a mode that cannot write leaves nothing in flight.
+ * Anything more than this node holds still needs an acquire, and the DLM
+ * denies that at once for such a resource (P-RBLK-DENY-DEAD-MASTER,
+ * P-RBLK-DENY-LOCAL, P-RBLK-DENY-MASTER): a fallible caller fails with EIO,
+ * and a transaction's backstop refuses an inode left without write authority
+ * (mxfs_quar_gate_locked, rblk_backstop_needs_write).  Before, a dead MASTER
+ * covered every resource it mastered and a dead holder in any mode covered
+ * the resource, so a survivor lost every file on the dead node's pages, its
+ * own included, and the root directory whenever the dead node mastered or
+ * merely read it (lapq_rfb2, lapq_rfb3).  0 is that behaviour, the control.
+ */
+static int mxfs_rblk_gate_own_grant = 1;
+module_param_named(rblk_gate_own_grant, mxfs_rblk_gate_own_grant, int, 0644);
+MODULE_PARM_DESC(rblk_gate_own_grant,
+		 "1 (default): a resource with a blocked dead master or holder is refused at the entry gate only when that node may still write it (this node holds no PR/PW/EX grant on a dead-mastered resource, or the dead holder's mode can write); 0: every resource it masters or holds is refused");
+
+/* this node's own GRANTED mode on @resource (a converting entry carries the
+ * mode it asked for, not one it holds, and counts for nothing here) */
+static uint8_t dlm_own_granted_mode(struct mxfs_dlm_ctx *ctx,
+				    const struct mxfs_resource_id *resource)
+{
+	struct mxfs_lock *lk;
+	uint8_t best = MXFS_LOCK_NL;
+	uint32_t bucket = resource_hash(resource, ctx->bucket_count);
+
+	mxfs_pal_rwlock_rdlock(ctx->table_rwlock);
+	for (lk = ctx->buckets[bucket]; lk; lk = lk->next) {
+		/* a read-only grant being given back serves nothing more
+		 * (dlm_rblk_shadow_revoke) */
+		if (lk->owner != ctx->local_node ||
+		    lk->state != MXFS_LSTATE_GRANTED || lk->rblk_revoked ||
+		    !resource_equal(&lk->resource, resource))
+			continue;
+		if (lk->mode == MXFS_LOCK_EX ||
+		    (lk->mode == MXFS_LOCK_PW && best != MXFS_LOCK_EX) ||
+		    (lk->mode == MXFS_LOCK_PR && best == MXFS_LOCK_NL))
+			best = lk->mode;
+	}
+	mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+	return best;
+}
+
+/* a mode no write-capable grant is compatible with */
+static inline bool dlm_mode_excludes_writers(uint8_t mode)
+{
+	return mode == MXFS_LOCK_PR || mode == MXFS_LOCK_PW || mode == MXFS_LOCK_EX;
+}
+
+/* a mode under which its holder may have writes in flight */
+static inline bool dlm_mode_may_write(uint8_t mode)
+{
+	return mode == MXFS_LOCK_CW || mode == MXFS_LOCK_PW || mode == MXFS_LOCK_EX;
+}
+
+/*
+ * TEST ONLY: dbg_route_log=1 logs, at each entry-gate check below, the
+ * resource's home page, the master its requests are routed to, the master the
+ * view alone would give it and the blocked member its page is pinned to
+ * (P-DBG-ROUTE).  A lap reads from these lines which of its files a view change
+ * moved where (tests/lio_fence_refusal.sh LFR_D_STALE: the files a live writer
+ * holds that the view alone routes to a blocked member).  One line per check,
+ * so it is turned on around the operations it measures and off after them.
+ * 0 (default): nothing is logged.
+ */
+static int mxfs_dbg_route_log;
+module_param_named(dbg_route_log, mxfs_dbg_route_log, int, 0644);
+MODULE_PARM_DESC(dbg_route_log,
+		 "TEST ONLY: 1 logs each entry-gate check's resource, home page, routed master, view-alone master and pin owner (P-DBG-ROUTE); 0 (default): nothing");
+
+static void dlm_route_log(struct mxfs_dlm_ctx *ctx,
+			  const struct mxfs_resource_id *resource,
+			  mxfs_node_id_t routed)
+{
+	uint32_t page = dlm_res_page(ctx, resource);
+	mxfs_node_id_t view, pinned;
+
+	mxfs_pal_mutex_lock(ctx->active_nodes.lock);
+	view = ctx->active_nodes.count > 0 ?
+	       dlm_pick_master(ctx, page, ctx->active_nodes.nodes,
+			       ctx->active_nodes.count) :
+	       ctx->local_node;
+	pinned = dlm_rblk_pin_owner(ctx->rblk_pin, page);
+	mxfs_pal_mutex_unlock(ctx->active_nodes.lock);
+	mxfs_pal_log(MXFS_LOG_INFO,
+		     "mxfs: P-DBG-ROUTE type=%u ino=%llu ag=%u page=%u routed=%u "
+		     "view=%u pinned=%u -- TEST ONLY (dbg_route_log): where this "
+		     "resource's requests go, and where the view alone would send "
+		     "them",
+		     resource->type, (unsigned long long)resource->ino,
+		     resource->ag_number, page, routed, view, pinned);
+}
+
+/*
  * 0.74.0: is this resource, mastered HERE, granted to a dead node whose
  * recovery is RECOVERY_BLOCKED?  The synchronous predicate behind the xfs
  * entry gates: true means the grant will not be released by waiting, so the
  * operation fails now.  A resource mastered by a live peer answers false
  * (the holder table is not visible here; the master denies such a request
  * on the wire instead); one mastered by the blocked dead node answers true
- * (0.75.21).  Cheap when nothing is blocked: the callback answers
- * from an O(1) count before any slot walk, and the walk here is one bucket.
+ * (0.75.21) unless this node's own grant excludes a writer, and a dead holder
+ * here answers true when its mode can write (rblk_gate_own_grant, above).
+ * Cheap when nothing is blocked: the callback answers from an O(1) count
+ * before any slot walk, and the walk here is one bucket.
  */
 int mxfs_dlm_resource_held_by_blocked(struct mxfs_dlm_ctx *ctx,
 				      const struct mxfs_resource_id *resource)
@@ -11617,10 +19184,13 @@ int mxfs_dlm_resource_held_by_blocked(struct mxfs_dlm_ctx *ctx,
 	mxfs_node_id_t master;
 	uint32_t bucket;
 	int hit = 0;
+	bool own_grant = READ_ONCE(mxfs_rblk_gate_own_grant) != 0;
 
 	if (!ctx || !resource || !ctx->recovery_blocked_cb)
 		return 0;
 	master = mxfs_dlm_resource_master(ctx, resource);
+	if (READ_ONCE(mxfs_dbg_route_log))
+		dlm_route_log(ctx, resource, master);
 	if (master != ctx->local_node) {
 		/*
 		 * 0.75.21 (D-TCP-UMOUNT-HANGS-UNINTERRUPTIBLY-WHILE-PEER-RECOVERY-
@@ -11636,12 +19206,49 @@ int mxfs_dlm_resource_held_by_blocked(struct mxfs_dlm_ctx *ctx,
 		 * fails now.
 		 */
 		if (ctx->recovery_blocked_cb(ctx->cb_data, master)) {
+			uint8_t own = own_grant ? dlm_own_granted_mode(ctx, resource)
+						: MXFS_LOCK_NL;
+			bool pinned;
+			int sv;
+
+			if (dlm_mode_excludes_writers(own)) {
+				mxfs_pal_log_repeating(MXFS_LOG_INFO,
+				    "mxfs: P-RBLK-DEAD-MASTER-OWN-GRANT type=%u ino=%llu ag=%u master=%u page=%u own=%s -- "
+				    "the resource's master is a dead node whose recovery is "
+				    "RECOVERY_BLOCKED, but this node holds it %s, so no grant "
+				    "that writes exists elsewhere; served under that grant, "
+				    "and anything more is denied at the acquire\n",
+				    resource->type, (unsigned long long)resource->ino,
+				    resource->ag_number, master,
+				    dlm_res_page(ctx, resource), mode_name(own),
+				    mode_name(own));
+				return 0;
+			}
+			/* nothing the dead node can still write: let it through,
+			 * and the acquire makes this node's own read-only grant
+			 * (rblk_shadow_read; a request that could write is still
+			 * denied there) */
+			pinned = dlm_rblk_res_pinned(ctx, resource, master);
+			mxfs_pal_rwlock_rdlock(ctx->table_rwlock);
+			sv = dlm_rblk_shadow_verdict(ctx, resource, master, pinned);
+			mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+			if (sv == DLM_RBLK_SHADOW_OK) {
+				mxfs_pal_log_repeating(MXFS_LOG_INFO,
+				    "mxfs: P-RBLK-SHADOW-GATE type=%u ino=%llu ag=%u master=%u own=%s -- "
+				    "the resource's master is a dead node blocked with its "
+				    "exclusion verified and the ledger shows no grant that may "
+				    "still write it; not refused at the entry gate\n",
+				    resource->type, (unsigned long long)resource->ino,
+				    resource->ag_number, master, mode_name(own));
+				return 0;
+			}
 			mxfs_pal_log_repeating(MXFS_LOG_WARN,
-			    "mxfs: P-RBLK-COVERS-DEAD-MASTER type=%u ino=%llu ag=%u master=%u -- "
+			    "mxfs: P-RBLK-COVERS-DEAD-MASTER type=%u ino=%llu ag=%u master=%u own=%s shadow=%s -- "
 			    "the resource's master is a dead node whose recovery is "
 			    "RECOVERY_BLOCKED; the operation fails at the entry gate\n",
 			    resource->type, (unsigned long long)resource->ino,
-			    resource->ag_number, master);
+			    resource->ag_number, master, mode_name(own),
+			    dlm_rblk_shadow_why_name(sv));
 			return 1;
 		}
 		return 0;
@@ -11653,16 +19260,28 @@ int mxfs_dlm_resource_held_by_blocked(struct mxfs_dlm_ctx *ctx,
 			continue;
 		if (lk->owner != ctx->local_node &&
 		    ctx->recovery_blocked_cb(ctx->cb_data, lk->owner)) {
+			if (own_grant && !dlm_mode_may_write(lk->mode)) {
+				/* a dead holder that cannot write leaves nothing in
+				 * flight; a request it conflicts with is denied at the
+				 * acquire (P-RBLK-DENY-LOCAL) */
+				pr_warn_ratelimited(
+				    "mxfs: P-RBLK-DEAD-HOLDER-READ-ONLY type=%u ino=%llu ag=%u holder=%u mode=%s -- "
+				    "a dead node in RECOVERY_BLOCKED holds the resource in a mode "
+				    "that cannot write; not refused at the entry gate\n",
+				    resource->type, (unsigned long long)resource->ino,
+				    resource->ag_number, lk->owner, mode_name(lk->mode));
+				continue;
+			}
 			hit = 1;
 			/* 0.75.24: name this path too — the s515d/s515h probes refused
 			 * here (rblk=1) with no line, since only the dead-master arm
 			 * above logged; which node masters ino 128 changes per lap */
 			pr_warn_ratelimited(
-			    "mxfs: P-RBLK-COVERS-DEAD-HOLDER type=%u ino=%llu ag=%u holder=%u -- "
+			    "mxfs: P-RBLK-COVERS-DEAD-HOLDER type=%u ino=%llu ag=%u holder=%u mode=%s -- "
 			    "a grant on the resource is held by a dead node whose recovery is "
 			    "RECOVERY_BLOCKED; the operation fails at the entry gate\n",
 			    resource->type, (unsigned long long)resource->ino,
-			    resource->ag_number, lk->owner);
+			    resource->ag_number, lk->owner, mode_name(lk->mode));
 			break;
 		}
 	}
@@ -11711,6 +19330,62 @@ int mxfs_dlm_resource_wait_is_live(struct mxfs_dlm_ctx *ctx,
 }
 
 /*
+ * D-PARTITION-SURVIVOR-SHUTS-DOWN-ON-ITS-OWN-WAIT-BEHIND-A-DEFERRED-DEAD-HOLDER:
+ * the question wait_is_live cannot answer.  A party declared dead whose
+ * recovery has not run — on TCP with more than one live member, a node cut
+ * off the lock network while its disk heartbeat still lands: retired, not
+ * fenced, its grants and mastership frozen until its journal slice is
+ * replayed — is not live, and is not gone either.  Its grants end when that
+ * recovery completes, which is what a wait behind them waits for.
+ *
+ * 1 when this wait is held up by such a party and by nothing else that is not
+ * live: a remote master that is not live and that `frozen` names, or, for a
+ * locally mastered resource, at least one holder `frozen` names and no other
+ * holder that is neither live nor frozen.  `frozen` is the caller's own test
+ * (declared dead here and not yet recovered); it may sleep.
+ */
+int mxfs_dlm_resource_wait_on_frozen(struct mxfs_dlm_ctx *ctx,
+				     const struct mxfs_resource_id *resource,
+				     int (*frozen)(void *data, mxfs_node_id_t node),
+				     void *data)
+{
+	mxfs_node_id_t owners[16];
+	struct mxfs_lock *lk;
+	mxfs_node_id_t master;
+	uint32_t bucket;
+	int n = 0, i, frozen_n = 0, other = 0;
+
+	if (!ctx || !resource || !ctx->node_live_cb || !frozen)
+		return 0;
+	master = mxfs_dlm_resource_master(ctx, resource);
+	if (master != ctx->local_node)
+		return (!ctx->node_live_cb(ctx->cb_data, master) &&
+			frozen(data, master)) ? 1 : 0;
+	/* Collect the holders that are not live under the table lock, and ask
+	 * the caller's test outside it: the test may sleep. */
+	bucket = resource_hash(resource, ctx->bucket_count);
+	mxfs_pal_rwlock_rdlock(ctx->table_rwlock);
+	for (lk = ctx->buckets[bucket]; lk; lk = lk->next) {
+		if (!resource_equal(&lk->resource, resource) || !lk_is_holder(lk) ||
+		    lk->owner == ctx->local_node ||
+		    ctx->node_live_cb(ctx->cb_data, lk->owner))
+			continue;
+		if (n < (int)(sizeof(owners) / sizeof(owners[0])))
+			owners[n++] = lk->owner;
+		else
+			other = 1;      /* more than it can ask about: not answered */
+	}
+	mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+	for (i = 0; i < n && !other; i++) {
+		if (frozen(data, owners[i]))
+			frozen_n++;
+		else
+			other = 1;
+	}
+	return (frozen_n > 0 && !other) ? 1 : 0;
+}
+
+/*
  * A master told us it has queued our request for this resource.  Record when,
  * so the acquire path's post-budget decision can rest on the master having
  * answered rather than on the master merely being a member.
@@ -11719,21 +19394,18 @@ int mxfs_dlm_resource_wait_is_live(struct mxfs_dlm_ctx *ctx,
  * here expires an entry, because a stale entry and a missing one lead to the
  * same answer from mxfs_dlm_resource_wait_is_receipted.
  */
-void mxfs_dlm_process_queued_ack(struct mxfs_dlm_ctx *ctx,
-				 mxfs_node_id_t sender,
-				 const struct mxfs_dlm_lock_resp *resp)
+static void dlm_qack_record(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t sender,
+			    const struct mxfs_resource_id *resource,
+			    uint32_t req_id, uint8_t mode)
 {
 	uint32_t slot;
 	int i;
-
-	if (!ctx || !resp)
-		return;
 
 	mxfs_pal_rwlock_wrlock(ctx->table_rwlock);
 	slot = MXFS_DLM_QACK_SLOTS;
 	for (i = 0; i < MXFS_DLM_QACK_SLOTS; i++) {
 		if (ctx->qack[i].ms &&
-		    resource_equal(&ctx->qack[i].resource, &resp->resource)) {
+		    resource_equal(&ctx->qack[i].resource, resource)) {
 			slot = (uint32_t)i;
 			break;
 		}
@@ -11741,14 +19413,14 @@ void mxfs_dlm_process_queued_ack(struct mxfs_dlm_ctx *ctx,
 	if (slot == MXFS_DLM_QACK_SLOTS) {
 		slot = ctx->qack_next % MXFS_DLM_QACK_SLOTS;
 		ctx->qack_next++;
-		ctx->qack[slot].resource = resp->resource;
+		ctx->qack[slot].resource = *resource;
 	}
 	ctx->qack[slot].ms = mxfs_pal_time_ms();
 	ctx->qack[slot].master = sender;
-	ctx->qack[slot].req_id = resp->req_id;
+	ctx->qack[slot].req_id = req_id;
 	ctx->qack_rx++;
 	mxfs_pal_rwlock_unlock(ctx->table_rwlock);
-	dlm_acq_note_receipt(ctx, &resp->resource, sender, resp->req_id);
+	dlm_acq_note_receipt(ctx, resource, sender, req_id);
 
 	{
 		static atomic_t qrx_n = ATOMIC_INIT(0);
@@ -11763,11 +19435,129 @@ void mxfs_dlm_process_queued_ack(struct mxfs_dlm_ctx *ctx,
 		 * coming for another 176 s. */
 		if (n <= 16 || (n % 256) == 0)
 			mxfs_probe("mxfs: P912-QACK-RX n=%d rx=%llu type=%u ino=%llu ag=%u master=%u holder_mode=%s req_id=%u -- the master has this request queued\n",
-				n, (unsigned long long)ctx->qack_rx, resp->resource.type,
-				(unsigned long long)resp->resource.ino,
-				resp->resource.ag_number, sender,
-				mode_name(resp->mode), resp->req_id);
+				n, (unsigned long long)ctx->qack_rx, resource->type,
+				(unsigned long long)resource->ino,
+				resource->ag_number, sender,
+				mode_name(mode), req_id);
 	}
+}
+
+/*
+ * TEST ONLY (dl_qack_fault_*, above): first count the held receipts whose time
+ * has come, then hold back or drop this one if it is the faulted inode's.
+ * Returns 1 when this receipt must not be recorded now.
+ */
+#define MXFS_DL_QACK_RELEASE_MAX 4
+static int dlm_qack_fault(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t sender,
+			  const struct mxfs_dlm_lock_resp *resp)
+{
+	struct {
+		struct mxfs_resource_id resource;
+		mxfs_node_id_t          master;
+		uint32_t                req_id;
+		uint8_t                 mode;
+	} due[MXFS_DL_QACK_RELEASE_MAX];
+	unsigned long long ino = READ_ONCE(mxfs_dl_qack_fault_ino);
+	int fmode = READ_ONCE(mxfs_dl_qack_fault_mode);
+	uint32_t gen = (uint32_t)atomic_read(&mxfs_dl_qack_fault_gen);
+	unsigned int delay = READ_ONCE(mxfs_dl_qack_fault_delay_ms);
+	uint64_t now = mxfs_pal_time_ms();
+	const char *what = NULL;
+	atomic_t *count = NULL;
+	int i, ndue = 0, skip = 0, seen = 0;
+
+	mxfs_pal_rwlock_wrlock(ctx->table_rwlock);
+	if (ctx->qack_fault_gen != gen) {
+		/* the knobs were written since: what is held belongs to the last arm */
+		memset(ctx->qack_held, 0, sizeof(ctx->qack_held));
+		ctx->qack_fault_first = 0;
+		ctx->qack_fault_gen = gen;
+	}
+	for (i = 0; i < MXFS_DLM_QACK_HELD_SLOTS &&
+		    ndue < MXFS_DL_QACK_RELEASE_MAX; i++) {
+		if (!ctx->qack_held[i].due_ms || ctx->qack_held[i].due_ms > now)
+			continue;
+		due[ndue].resource = ctx->qack_held[i].resource;
+		due[ndue].master = ctx->qack_held[i].master;
+		due[ndue].req_id = ctx->qack_held[i].req_id;
+		due[ndue].mode = ctx->qack_held[i].mode;
+		ndue++;
+		ctx->qack_held[i].due_ms = 0;
+	}
+	if (resp->resource.type == MXFS_LTYPE_INODE && resp->resource.ino == ino) {
+		seen = 1;
+		if (fmode == 1) {
+			for (i = 0; i < MXFS_DLM_QACK_HELD_SLOTS; i++)
+				if (!ctx->qack_held[i].due_ms)
+					break;
+			if (i < MXFS_DLM_QACK_HELD_SLOTS) {
+				ctx->qack_held[i].resource = resp->resource;
+				ctx->qack_held[i].master = sender;
+				ctx->qack_held[i].req_id = resp->req_id;
+				ctx->qack_held[i].mode = resp->mode;
+				/* never 0: 0 marks a free slot */
+				ctx->qack_held[i].due_ms = (now + delay) ? now + delay : 1;
+				what = "held";
+				count = &mxfs_dl_qack_held_n;
+			} else {
+				what = "overflow-dropped";
+				count = &mxfs_dl_qack_overflow_n;
+			}
+			skip = 1;
+		} else if (fmode == 2) {
+			if (!ctx->qack_fault_first) {
+				ctx->qack_fault_first = 1;
+				what = "passed";
+				count = &mxfs_dl_qack_passed_n;
+			} else {
+				what = "dropped";
+				count = &mxfs_dl_qack_dropped_n;
+				skip = 1;
+			}
+		}
+	}
+	mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+
+	if (seen)
+		(void)atomic_inc_return(&mxfs_dl_qack_seen_n);
+	for (i = 0; i < ndue; i++) {
+		int n = atomic_inc_return(&mxfs_dl_qack_released_n);
+
+		dlm_qack_record(ctx, due[i].master, &due[i].resource,
+				due[i].req_id, due[i].mode);
+		if (n <= 8 || (n % 64) == 0)
+			mxfs_pal_log(MXFS_LOG_DEBUG,
+				     "mxfs: P958-QACK-FAULT released n=%d type=%u ino=%llu "
+				     "master=%u req_id=%u -- TEST ONLY: a held queue "
+				     "receipt counts now",
+				     n, due[i].resource.type,
+				     (unsigned long long)due[i].resource.ino,
+				     due[i].master, due[i].req_id);
+	}
+	if (count) {
+		int n = atomic_inc_return(count);
+
+		if (n <= 8 || (n % 64) == 0)
+			mxfs_pal_log(MXFS_LOG_DEBUG,
+				     "mxfs: P958-QACK-FAULT %s n=%d ino=%llu master=%u "
+				     "req_id=%u mode=%d delay_ms=%u -- TEST ONLY: a queue "
+				     "receipt for the faulted inode",
+				     what, n, (unsigned long long)ino, sender,
+				     resp->req_id, fmode, delay);
+	}
+	return skip;
+}
+
+void mxfs_dlm_process_queued_ack(struct mxfs_dlm_ctx *ctx,
+				 mxfs_node_id_t sender,
+				 const struct mxfs_dlm_lock_resp *resp)
+{
+	if (!ctx || !resp)
+		return;
+	if (unlikely(READ_ONCE(mxfs_dl_qack_fault_ino)) &&
+	    dlm_qack_fault(ctx, sender, resp))
+		return;
+	dlm_qack_record(ctx, sender, &resp->resource, resp->req_id, resp->mode);
 }
 
 /*
@@ -11884,15 +19674,57 @@ static int dlm_lock_retries_impl(struct mxfs_dlm_ctx *ctx,
 		  const struct mxfs_resource_id *resource,
 		  uint8_t mode, uint32_t flags,
 		  uint8_t *granted_mode, int max_retries,
-		  mxfs_node_id_t *unanswered_master);
+		  mxfs_node_id_t *unanswered_master,
+		  uint64_t deadline_ms);
+
+/* The acquire, and with its grant the end of this node's earlier releases of
+ * the resource (mxfs_dl_rel_superseded). */
+static int dlm_lock_superseding(struct mxfs_dlm_ctx *ctx,
+		  const struct mxfs_resource_id *resource,
+		  uint8_t mode, uint32_t flags,
+		  uint8_t *granted_mode, int max_retries,
+		  mxfs_node_id_t *unanswered_master,
+		  uint64_t deadline_ms)
+{
+	int ret = dlm_lock_retries_impl(ctx, resource, mode, flags, granted_mode,
+					max_retries, unanswered_master, deadline_ms);
+
+	if (ret == 0)
+		dlm_rel_pending_supersede(ctx, resource);
+	return ret;
+}
 
 int mxfs_dlm_lock_retries(struct mxfs_dlm_ctx *ctx,
 		  const struct mxfs_resource_id *resource,
 		  uint8_t mode, uint32_t flags,
 		  uint8_t *granted_mode, int max_retries)
 {
-	return dlm_lock_retries_impl(ctx, resource, mode, flags, granted_mode,
-				     max_retries, NULL);
+	return dlm_lock_superseding(ctx, resource, mode, flags, granted_mode,
+				    max_retries, NULL, 0);
+}
+
+/*
+ * A queued acquire bounded by an ABSOLUTE deadline (mxfs_pal_time_ms), for a
+ * caller that holds locks and moves on to another resource when this one does
+ * not come in time.  The master keeps the request in its queue, in arrival
+ * order, for the whole wait: a probe that asks NOQUEUE every 100 ms is not in
+ * that queue and loses each release to the nodes that are.  -ETIMEDOUT at the
+ * deadline.  Any end without a grant takes the request back by name
+ * (mxfs_dlm_acq_abandon): the master would otherwise grant it later to a wait
+ * that is gone.  The deadline is looked at between attempts, so the wait
+ * outlasts it by at most one MXFS_LOCK_ACQUIRE_WAIT_MS.
+ */
+int mxfs_dlm_lock_until(struct mxfs_dlm_ctx *ctx,
+			const struct mxfs_resource_id *resource,
+			uint8_t mode, uint32_t flags,
+			uint8_t *granted_mode, uint64_t deadline_ms)
+{
+	int ret = dlm_lock_superseding(ctx, resource, mode, flags, granted_mode,
+				       MXFS_DLM_FULL_BUDGET, NULL, deadline_ms);
+
+	if (ret && ctx && resource)
+		mxfs_dlm_acq_abandon(ctx, resource, mode);
+	return ret;
 }
 
 /*
@@ -11909,16 +19741,17 @@ int mxfs_dlm_lock_noqueue(struct mxfs_dlm_ctx *ctx,
 			  uint8_t *granted_mode,
 			  mxfs_node_id_t *unanswered_master)
 {
-	return dlm_lock_retries_impl(ctx, resource, mode,
-				     flags | MXFS_LKF_NOQUEUE, granted_mode,
-				     MXFS_DLM_FULL_BUDGET, unanswered_master);
+	return dlm_lock_superseding(ctx, resource, mode,
+				    flags | MXFS_LKF_NOQUEUE, granted_mode,
+				    MXFS_DLM_FULL_BUDGET, unanswered_master, 0);
 }
 
 static int dlm_lock_retries_impl(struct mxfs_dlm_ctx *ctx,
 		  const struct mxfs_resource_id *resource,
 		  uint8_t mode, uint32_t flags,
 		  uint8_t *granted_mode, int max_retries,
-		  mxfs_node_id_t *unanswered_master)
+		  mxfs_node_id_t *unanswered_master,
+		  uint64_t deadline_ms)
 {
 	int ret;
 	int retries = max_retries > 0 ? max_retries : 1;
@@ -11955,6 +19788,7 @@ static int dlm_lock_retries_impl(struct mxfs_dlm_ctx *ctx,
 	uint64_t tprog = 0, trans_prog = 0, trans_t0 = 0;
 	bool trans_seen = false;
 	int n_trans = 0;
+	bool tried = false;	/* H-JMB2: a deadline ends waits, never a first attempt */
 	uint64_t acq_t0;	/* when this acquire began, for the line that names its end */
 	/*
 	 * 0.90.29: a transport error toward a remote master is a master that
@@ -12026,10 +19860,66 @@ static int dlm_lock_retries_impl(struct mxfs_dlm_ctx *ctx,
 			    retries, dlm_cur_comm());
 			return -ESHUTDOWN;
 		}
+		if (tried && deadline_ms && mxfs_pal_time_ms() >= deadline_ms)
+			return -ETIMEDOUT;      /* mxfs_dlm_lock_until */
+		/*
+		 * H-JMB2: the fallible boundary this acquire serves (the mount's
+		 * root lookup) is past its deadline.  End here, as a spent budget
+		 * ends: the acquisition record stays to adopt a late grant.
+		 */
+		if (tried && dlm_acq_deadline_left(ctx, resource) == 0) {
+			mxfs_pal_log(MXFS_LOG_ERR,
+				     "mxfs: P-ACQ-DEADLINE type=%u ino=%llu ag=%u mode=%s "
+				     "age_ms=%llu timeouts=%d transport=%d transition_waits=%d "
+				     "comm=%s -- the deadline of this acquire's fallible "
+				     "boundary passed; it returns -EAGAIN as when its budget "
+				     "is spent",
+				     resource->type, (unsigned long long)resource->ino,
+				     resource->ag_number, mode_name(mode),
+				     (unsigned long long)(mxfs_pal_time_ms() - acq_t0),
+				     n_timeout, n_xport, n_trans, dlm_cur_comm());
+			return -EAGAIN;
+		}
 		ans.why = 0;
 		ans.site = 0;
-		ret = dlm_lock_impl(ctx, resource, mode, flags, granted_mode, &tprog,
-				    &ans);
+		{
+			/*
+			 * Instrument, no behaviour
+			 * (D-RESV-AHEAD-WITH-HELD-AG-START-ONE-CREATE-PER-RUN-STALLS-1S):
+			 * one attempt of an acquire that took a quarter of
+			 * MXFS_LOCK_ACQUIRE_WAIT_MS or more, with what it returned and
+			 * whether its master is this node.  A create's reserve was
+			 * measured waiting about a second in pending_wait with no
+			 * timeout or unanswered line logged.
+			 */
+			uint64_t att_t0 = mxfs_pal_time_ms(), att_ms;
+
+			ret = dlm_lock_impl(ctx, resource, mode, flags, granted_mode,
+					    &tprog, &ans);
+			tried = true;
+			att_ms = mxfs_pal_time_ms() - att_t0;
+			/* dl_relall_est_grant_rtt's sample: a queued acquire granted
+			 * by a remote master, its whole wall (the master's commit is
+			 * in it); taken whether or not the switch is on, so turning it
+			 * on finds samples already there */
+			if (ret == 0 && !(flags & MXFS_LKF_NOQUEUE)) {
+				mxfs_node_id_t gm = mxfs_dlm_resource_master(ctx, resource);
+
+				if (gm && gm != ctx->local_node)
+					dlm_grant_rtt_note(ctx, mxfs_pal_time_ms() - acq_t0);
+			}
+			if (att_ms >= MXFS_LOCK_ACQUIRE_WAIT_MS / 4) {
+				mxfs_node_id_t am = mxfs_dlm_resource_master(ctx, resource);
+
+				mxfs_probe_ratelimited(
+				    "mxfs: P-ACQ-ATTEMPT-SLOW type=%u ino=%llu ag=%u mode=%s flags=0x%x rc=%d why=%d site=%d att_ms=%llu master=%u local=%d left=%d comm=%s -- one attempt of this acquire took this long\n",
+				    resource->type, (unsigned long long)resource->ino,
+				    resource->ag_number, mode_name(mode), flags, ret,
+				    ans.why, ans.site, (unsigned long long)att_ms,
+				    am, am == ctx->local_node ? 1 : 0, retries,
+				    dlm_cur_comm());
+			}
+		}
 		if (ret == MXFS_DLM_RETRY_TRANSITION) {
 			uint64_t now = mxfs_pal_time_ms();
 
@@ -12091,6 +19981,22 @@ static int dlm_lock_retries_impl(struct mxfs_dlm_ctx *ctx,
 					return -EREMCHG;
 				}
 				trans_t0 = now;
+			}
+			/* H-JMB2: a boundary past its deadline stops waiting on the
+			 * takeover whether or not it advances: -EREMCHG, as the
+			 * stalled-transition watchdog fails a fallible caller */
+			if (dlm_acq_deadline_left(ctx, resource) == 0) {
+				mxfs_pal_log(MXFS_LOG_ERR,
+					     "mxfs: P-ACQ-DEADLINE-TRANSITION type=%u ino=%llu ag=%u "
+					     "mode=%s progress=%llu waits=%d age_ms=%llu comm=%s -- the "
+					     "deadline of this acquire's fallible boundary passed while "
+					     "it waited on a takeover; failing THIS operation with "
+					     "-EREMCHG",
+					     resource->type, (unsigned long long)resource->ino,
+					     resource->ag_number, mode_name(mode),
+					     (unsigned long long)tprog, n_trans,
+					     (unsigned long long)(now - acq_t0), dlm_cur_comm());
+				return -EREMCHG;
 			}
 			if (ctx->shutting_down)
 				return -ESHUTDOWN;
@@ -12252,6 +20158,19 @@ static int dlm_lock_retries_impl(struct mxfs_dlm_ctx *ctx,
 				    resource->ag_number, mode_name(mode), retries - 1,
 				    dlm_cur_comm());
 				return -EINTR;
+			} else if (ret == -ETIMEDOUT && retries > 1 &&
+				   !(flags & MXFS_LKF_NOQUEUE) &&
+				   dlm_acq_unconfirmed_leave(ctx, resource, mode,
+							     acq_t0, n_timeout + 1)) {
+				/*
+				 * D-UNRECEIPTED-...-184S-OVER-THE-STALL-LIMIT part 2
+				 * (acq_unconfirmed_leave=2): a fallible wait whose live
+				 * master has not confirmed it for the whole bound ends
+				 * its ladder now, as a spent budget ends it; the record
+				 * stays, and the classifier, asking the same receipt
+				 * question, abandons the acquisition by name.
+				 */
+				return -ETIMEDOUT;
 			} else if (ret == -ETIMEDOUT && retries > 1) {
 				n_timeout++;
 				/*
@@ -12391,14 +20310,18 @@ static int dlm_lock_retries_impl(struct mxfs_dlm_ctx *ctx,
 					retries++;      /* undone by the loop's --retries */
 				}
 			}
+			/* any answer that asks for a retry lands here: a view still
+			 * forming (moved), or a page hand-off in flight */
 			mxfs_pal_log(MXFS_LOG_DEBUG,
-				     "dlm: lock retry after membership change "
-				     "(mode=%s, retries_left=%d)",
-				     mode_name(mode), retries - 1);
+				     "dlm: lock retry answered (mode=%s, retries_left=%d "
+				     "view_moved=%d handoff=%d)",
+				     mode_name(mode), retries - 1, moved ? 1 : 0,
+				     dlm_answer_handoff(&ans) ? 1 : 0);
 			/* a parked decision (page handoff in flight) must not
 			 * retry in a tight loop; 0.75.53: nor sleep a whole cadence
 			 * when the handoff takes a tenth of it (see park_ms above) */
 			if (retries > 1) {
+				atomic_add(park_ms, &mxfs_dl_retry_park_ms);
 				mxfs_pal_sleep_ms(park_ms);
 				park_ms = park_ms * 2 > 100 ? 100 : park_ms * 2;
 			}
@@ -12569,7 +20492,7 @@ int mxfs_dlm_unlock_gen(struct mxfs_dlm_ctx *ctx,
 static int dlm_unlock_tenure(struct mxfs_dlm_ctx *ctx,
 			     const struct mxfs_resource_id *resource,
 			     uint32_t expected_gen, int open_op,
-			     bool unanchored, void *caller)
+			     bool unanchored, bool unclaimed_only, void *caller)
 {
 	uint32_t bucket;
 	struct mxfs_lock **pp;
@@ -12577,11 +20500,15 @@ static int dlm_unlock_tenure(struct mxfs_dlm_ctx *ctx,
 	bool found_holder = false;
 	mxfs_node_id_t master;
 	uint32_t rel_gen = 0;   /* sess-tcp: gen to echo in LOCK_RELEASE */
+	uint32_t rel_id;        /* taken with the entry (dlm_rel_newest) */
 	uint64_t rel_auth = 0, rel_seq = 0, rel_lineage = 0;   /* */
+	uint64_t rel_name = 0, rel_upto = 0;
 	uint8_t rel_mode = 0;
 	uint32_t other_gen = 0; /* gen of a same-owner GRANTED entry we skipped */
 	bool ag_orphan_nak = false; /*  AG unlock-ENOENT heal */
 	bool master_blocked = false, master_sealed = false;   /* 0.75.22/23 */
+	struct mxfs_dlm_pending_release *mine = NULL;   /* this release, until its first send is done */
+	bool unreachable, first = true;
 
 	if (!ctx || !resource)
 		return -EINVAL;
@@ -12593,6 +20520,9 @@ static int dlm_unlock_tenure(struct mxfs_dlm_ctx *ctx,
 	/* Get master before acquiring table_rwlock to avoid lock ordering
 	 * deadlock (active_nodes.lock -> table_rwlock in update_active_nodes) */
 	master = mxfs_dlm_resource_master(ctx, resource);
+	/* asked before the table lock as well: the mount answers under its own locks */
+	if (master != ctx->local_node && ctx->recovery_blocked_cb)
+		master_blocked = ctx->recovery_blocked_cb(ctx->cb_data, master);
 
 	mxfs_pal_rwlock_wrlock(ctx->table_rwlock);
 
@@ -12609,7 +20539,8 @@ static int dlm_unlock_tenure(struct mxfs_dlm_ctx *ctx,
 		    (lk->state == MXFS_LSTATE_GRANTED ||
 		     lk->state == MXFS_LSTATE_CONVERTING)) {
 			if ((expected_gen && lk->grant_gen != expected_gen) ||
-			    (unanchored && lk->grant_gen != 0)) {
+			    (unanchored && lk->grant_gen != 0) ||
+			    (unclaimed_only && !lk->unclaimed)) {
 				/* Not the tenure this release belongs to — skip it. */
 				other_gen = lk->grant_gen;
 				pp = &lk->next;
@@ -12760,6 +20691,44 @@ static int dlm_unlock_tenure(struct mxfs_dlm_ctx *ctx,
 		return -ENOENT;
 	}
 
+	/*
+	 * A read-only grant this node made for itself on a blocked dead master's
+	 * resource (rblk_shadow_read) was never recorded or sent: unlink it here,
+	 * whatever the master is now.  One a view change moved to this node as
+	 * master may have a request queued behind it, which is promoted as for an
+	 * abandoned entry; nothing goes to the ledger, which never held it.
+	 */
+	if (found->rblk_shadow) {
+		bool revoked = found->rblk_revoked;
+		uint32_t sgen = found->grant_gen;
+		mxfs_node_id_t smaster = found->rblk_master;
+
+		*pp = found->next;
+		ctx->lock_count--;
+		if (ctx->rblk_shadow_n)
+			ctx->rblk_shadow_n--;
+		lock_free(found);
+		if (master == ctx->local_node) {
+			struct dlm_txn *txn = mxfs_pal_alloc(sizeof(*txn));
+
+			mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+			if (txn) {
+				dlm_txn_init(txn, resource, ctx->ledger_gen);
+				dlm_promote_txn(ctx, txn);
+				mxfs_pal_free(txn);
+			}
+		} else {
+			mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+		}
+		mxfs_pal_log_repeating(MXFS_LOG_INFO,
+		    "mxfs: P-RBLK-SHADOW-RELEASE type=%u ino=%llu ag=%u master=%u stood_for=%u gen=%u revoked=%d -- "
+		    "a read-only grant made for a blocked dead master is given back; "
+		    "unlinked here, nothing sent\n",
+		    resource->type, (unsigned long long)resource->ino,
+		    resource->ag_number, master, smaster, sgen, revoked ? 1 : 0);
+		return 0;
+	}
+
 	/* DLM_TRACE: log which entry is being removed */
 	if (resource->ino == 128 && resource->type == MXFS_LTYPE_INODE)
 		mxfs_pal_log(MXFS_LOG_DEBUG,
@@ -12791,6 +20760,30 @@ static int dlm_unlock_tenure(struct mxfs_dlm_ctx *ctx,
 	rel_seq = found->grant_seq;
 	rel_lineage = found->lineage;
 	rel_mode = found->mode;
+	rel_name = found->acq_seq;
+	rel_upto = dlm_acq_over(ctx, resource, NULL);
+	if (found_holder && rel_name > rel_upto)
+		dlm_acq_name_ended(ctx, resource, rel_name);
+	if (open_op == MXFS_TAUTH_OPEN_NONE)
+		open_op = found->open_owed;
+	/*
+	 * A release of the resource that is still listed, sent to another master or
+	 * refused here, is an earlier tenure's.  This node masters the resource now, and
+	 * the ledger write below lets the next node in: the open mark goes with it.  The
+	 * record can be a leftover the page's reading has just found, released with no
+	 * mark of its own.
+	 */
+	if (master == ctx->local_node && found_holder && ctx->rel_lock &&
+	    READ_ONCE(mxfs_dl_rel_names) && !ctx->relall_active &&
+	    READ_ONCE(ctx->rel_pending_cnt[resource_hash(resource, MXFS_DLM_REL_CNT_SLOTS)])) {
+		struct mxfs_dlm_pending_release *gone = NULL;
+
+		mxfs_pal_mutex_lock(ctx->rel_lock);
+		(void)dlm_rel_newest(ctx, resource, dlm_next_id(&ctx->rel_id_next), 0, 0, true,
+				     &open_op, &gone);
+		mxfs_pal_mutex_unlock(ctx->rel_lock);
+		dlm_rel_pending_free(gone);
+	}
 	found->open_op = (int8_t)open_op;   /* 0.89.0: rides this release and its re-sends */
 
 	dg_release(resource, ctx->local_node);  /* genuine local release */
@@ -12802,7 +20795,7 @@ static int dlm_unlock_tenure(struct mxfs_dlm_ctx *ctx,
 		 * stays a holder (PENDING_RELEASE) for new arrivals until then.
 		 */
 		struct dlm_txn *txn = mxfs_pal_alloc(sizeof(*txn));
-		uint32_t rel_id = ++ctx->rel_id_next;
+		uint32_t rel_id = dlm_next_id(&ctx->rel_id_next);
 		int rrc;
 
 		if (!txn) {
@@ -12814,6 +20807,7 @@ static int dlm_unlock_tenure(struct mxfs_dlm_ctx *ctx,
 		found->pend_waiter = NULL;
 		dlm_txn_add_release(txn, found, rel_id, false);
 		mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+		dlm_inject_gap(&mxfs_dl_inject_rel_gap_ms);
 
 		/* P37: local-release for the contended dir. */
 		if (resource->ino == 131 && resource->type == MXFS_LTYPE_INODE)
@@ -12839,6 +20833,7 @@ static int dlm_unlock_tenure(struct mxfs_dlm_ctx *ctx,
 
 	/* unlink: a remote-mastered mirror, or an abandoned WAITING/BLOCKED
 	 * entry of ours (no ledger record) */
+	rel_id = dlm_next_id(&ctx->rel_id_next);
 	*pp = found->next;
 	ctx->lock_count--;
 	lock_free(found);
@@ -12856,18 +20851,46 @@ static int dlm_unlock_tenure(struct mxfs_dlm_ctx *ctx,
 		return 0;
 	}
 
+	/*
+	 * Listed before the table is let go.  What this node states of the resource from
+	 * here on (a notification answered, a grant given back, the tick) is worked out
+	 * from the table and finds the release, whose open mark it takes along.  Listed
+	 * later, such a statement ended the tenure at the master without the mark, and a
+	 * peer could free the inode of a file that is open here.  A dead master is sent
+	 * nothing, but a mark is kept for the one that takes over; a departing node has
+	 * nothing open any more.
+	 */
+	master_sealed = dlm_owner_sealed(ctx, master);
+	unreachable = ctx->relall_active && READ_ONCE(mxfs_dl_relall_skip_unreachable) &&
+		      dlm_relall_unreachable(ctx, master);
+	if (found_holder && ctx->send_cb) {
+		bool dead = master_blocked || master_sealed;
+
+		if (dead && (open_op == MXFS_TAUTH_OPEN_NONE || ctx->relall_active))
+			first = false;
+		else if (unreachable)
+			first = false;
+		if (first)
+			first = dlm_rel_pending_add(ctx, master, resource, rel_id, rel_gen,
+						    rel_auth, rel_seq, rel_lineage, rel_mode,
+						    &open_op, true, rel_name, rel_upto,
+						    ctx->relall_active ? NULL : &mine);
+		if (first && dead) {
+			atomic_inc_return(&mxfs_dl_rel_kept_mark_n);
+			if (mine)
+				dlm_rel_mark_kept(ctx, mine);
+			mine = NULL;
+		}
+	}
 	mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+	dlm_inject_gap(&mxfs_dl_inject_rel_gap_ms);
 
 	/* Handle remote unlock: send LOCK_RELEASE to the remote master with the
 	 * durable grant id (retry up to 3 times on transient failure); the
 	 * release stays pending until the master's RELEASE_ACK (step
 	 * 3e: mxfs_dlm_release_retry_tick re-sends, mxfs_dlm_wait_release_acks
 	 * gates unmount). */
-	if (found_holder && ctx->send_cb &&
-	    (master_blocked = (ctx->recovery_blocked_cb &&
-			       ctx->recovery_blocked_cb(ctx->cb_data, master)),
-		 master_sealed = dlm_master_sealed(ctx, master),
-		 master_blocked || master_sealed)) {
+	if (found_holder && ctx->send_cb && (master_blocked || master_sealed)) {
 		/*
 		 * 0.75.22 (D-TCP-UMOUNT-HANGS-UNINTERRUPTIBLY-WHILE-PEER-RECOVERY-
 		 * FENCE-BLOCKED-0904): the master is a dead node whose recovery is
@@ -12894,25 +20917,27 @@ static int dlm_unlock_tenure(struct mxfs_dlm_ctx *ctx,
 		    resource->type, (unsigned long long)resource->ino,
 		    resource->ag_number, master, rel_gen,
 		    master_blocked ? 1 : 0, master_sealed ? 1 : 0);
-	} else if (found_holder && ctx->send_cb && ctx->relall_active &&
-		   READ_ONCE(mxfs_dl_relall_skip_unreachable) &&
-		   dlm_relall_unreachable(ctx, master)) {
+	} else if (found_holder && ctx->send_cb && unreachable) {
 		/* a release-all already failed to reach this master: the rest of
 		 * its grants go to its departure purge, not 200 ms of retries each */
 		ctx->relall_unreachable_skips++;
 	} else if (found_holder && ctx->send_cb) {
-		uint32_t rel_id = ++ctx->rel_id_next;
 		int send_ret;
 		int send_retries = 3;
 
-		if (rel_id == 0)
-			rel_id = ctx->rel_id_next = 1;
-		dlm_rel_pending_add(ctx, resource, rel_id, rel_gen, rel_auth, rel_seq,
-				    rel_lineage, rel_mode, open_op);
+		if (!first)
+			return 0;       /* a later tenure's release is out already */
 		do {
-			send_ret = dlm_send_release_msg(ctx, master, resource, rel_gen, rel_id,
+			/* the release-all's remote phase: the time in its sends */
+			bool relall_send = ctx->relall_active;
+			uint64_t s0 = relall_send ? mxfs_pal_time_us() : 0;
+
+			send_ret = mine ? dlm_rel_first_send(ctx, master, mine) :
+				   dlm_send_release_msg(ctx, master, resource, rel_gen, rel_id,
 							rel_auth, rel_seq, rel_lineage, rel_mode,
-							open_op);
+							open_op, rel_upto, 0);
+			if (relall_send)
+				ctx->relall_send_us += mxfs_pal_time_us() - s0;
 			if (send_ret == 0)
 				break;
 			if (--send_retries > 0) {
@@ -12923,6 +20948,8 @@ static int dlm_unlock_tenure(struct mxfs_dlm_ctx *ctx,
 				mxfs_pal_sleep_ms(100);
 			}
 		} while (send_retries > 0);
+		if (mine)
+			dlm_rel_let_go(ctx, mine);
 		if (send_ret != 0 && ctx->relall_active)
 			ctx->relall_send_fail++;
 		if (send_ret != 0 && ctx->relall_active &&
@@ -12951,7 +20978,7 @@ int mxfs_dlm_unlock_open(struct mxfs_dlm_ctx *ctx,
 			 const struct mxfs_resource_id *resource,
 			 uint32_t expected_gen, int open_op)
 {
-	return dlm_unlock_tenure(ctx, resource, expected_gen, open_op, false,
+	return dlm_unlock_tenure(ctx, resource, expected_gen, open_op, false, false,
 				 __builtin_return_address(0));
 }
 
@@ -12961,7 +20988,7 @@ int mxfs_dlm_unlock_open(struct mxfs_dlm_ctx *ctx,
 int mxfs_dlm_unlock_unanchored(struct mxfs_dlm_ctx *ctx,
 			       const struct mxfs_resource_id *resource)
 {
-	return dlm_unlock_tenure(ctx, resource, 0, MXFS_TAUTH_OPEN_NONE, true,
+	return dlm_unlock_tenure(ctx, resource, 0, MXFS_TAUTH_OPEN_NONE, true, false,
 				 __builtin_return_address(0));
 }
 
@@ -12991,11 +21018,87 @@ int mxfs_dlm_unlock(struct mxfs_dlm_ctx *ctx,
  * paths (the first FIX-20 cut did that and the bulk wire flood regressed
  * dlm_fairness — one targeted message per detected phantom only).
  */
+/*
+ * The acquisition floor of an unanchored release about to go out for
+ * `resource` (struct mxfs_dlm_lock_release.acq_floor).  Every acquisition
+ * record this node keeps for the resource is ended first, whatever its mode,
+ * so the acquire that follows the NAK mints a fresh acq_seq at or above the
+ * floor instead of re-using the refused wait's name — the master then tells
+ * the grant that acquisition takes from the entry the NAK is about.  A record
+ * holding an adopted grant means this node holds the resource after all: no
+ * NAK (-EBUSY).  Returns the floor (> 0), or a negative errno.
+ */
+static int64_t dlm_acq_nak_floor(struct mxfs_dlm_ctx *ctx,
+				 const struct mxfs_resource_id *resource,
+				 int *ended_out)
+{
+	int i, ended = 0;
+	int64_t floor;
+
+	*ended_out = 0;
+	if (!ctx->acq_lock)
+		return 1;   /* no acquisition table: every request goes out unnamed */
+	mxfs_pal_spinlock_lock(ctx->acq_lock);
+	for (i = 0; i < ctx->acq_high; i++)
+		if (ctx->acq[i].in_use && ctx->acq[i].grant.have &&
+		    resource_equal(&ctx->acq[i].resource, resource)) {
+			mxfs_pal_spinlock_unlock(ctx->acq_lock);
+			return -EBUSY;
+		}
+	for (i = 0; i < ctx->acq_high; i++)
+		if (ctx->acq[i].in_use &&
+		    resource_equal(&ctx->acq[i].resource, resource)) {
+			ctx->acq[i].in_use = 0;
+			ctx->acq_retired++;
+			ended++;
+		}
+	floor = (int64_t)(ctx->acq_seq_next + 1);
+	/* every attempt already sent for the resource has a smaller req_id */
+	dlm_req_floor_set(ctx, resource);
+	mxfs_pal_spinlock_unlock(ctx->acq_lock);
+	*ended_out = ended;
+	return floor;
+}
+
+/*
+ * Does a grant `resp` answer an attempt this node sent before an orphan NAK of
+ * the same resource?  Such a grant was decided for an acquisition the NAK
+ * ended: the master retires it when the NAK arrives (its entry's acq_seq is
+ * below the NAK's floor), whichever of the two reaches it first, so a wait
+ * that took it would hold EX the master no longer records.  A req_id counter
+ * that wrapped since the NAK refuses nothing.
+ */
+static bool dlm_nak_refuses_grant(struct mxfs_dlm_ctx *ctx,
+				  const struct mxfs_dlm_lock_resp *resp)
+{
+	uint32_t now_next = (uint32_t)mxfs_atomic32_get(&ctx->req_id_next);
+	bool refuse = false;
+	int i;
+
+	if (!ctx->acq_lock || !resp->req_id || !READ_ONCE(mxfs_dl_nak_grant_refuse))
+		return false;
+	mxfs_pal_spinlock_lock(ctx->acq_lock);
+	for (i = 0; i < MXFS_DLM_NAK_FLOORS; i++)
+		if (ctx->nak_floor[i].used &&
+		    resource_equal(&ctx->nak_floor[i].res, &resp->resource)) {
+			refuse = resp->req_id < ctx->nak_floor[i].req_floor &&
+				 /* the number before the floor may still be the last */
+				 now_next + 1 >= ctx->nak_floor[i].req_floor;
+			break;
+		}
+	if (refuse)
+		ctx->nak_grants_refused++;
+	mxfs_pal_spinlock_unlock(ctx->acq_lock);
+	return refuse;
+}
+
 int mxfs_dlm_send_unconditional_release(struct mxfs_dlm_ctx *ctx,
 					const struct mxfs_resource_id *resource)
 {
 	struct mxfs_dlm_lock_release rel;
 	mxfs_node_id_t master;
+	int64_t floor;
+	int acq_ended = 0;
 
 	if (!ctx || !resource || !ctx->send_cb)
 		return -EINVAL;
@@ -13004,6 +21107,37 @@ int mxfs_dlm_send_unconditional_release(struct mxfs_dlm_ctx *ctx,
 	master = mxfs_dlm_resource_master(ctx, resource);
 	if (master == ctx->local_node)
 		return 0;   /* local master: the local table IS authoritative */
+	/*
+	 * The look for an entry and the end of the waits are one hold of the table lock.
+	 * A grant taken in between them stood in the table under a name this release then
+	 * said was over, and the master gave the lock of the task that had it away.  A
+	 * release on the list ends the tenure itself, and with its open mark.
+	 */
+	mxfs_pal_rwlock_rdlock(ctx->table_rwlock);
+	if (dlm_local_entry_any(ctx, resource)) {
+		mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+		return -EBUSY;
+	}
+	if (READ_ONCE(mxfs_dl_rel_names) && ctx->rel_lock) {
+		struct mxfs_dlm_pending_release *pr;
+
+		mxfs_pal_mutex_lock(ctx->rel_lock);
+		for (pr = ctx->rel_pending; pr; pr = pr->next)
+			if (resource_equal(&pr->resource, resource))
+				break;
+		if (pr)
+			pr->sent_ms = 0;        /* due at the next tick */
+		mxfs_pal_mutex_unlock(ctx->rel_lock);
+		if (pr) {
+			mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+			return -EBUSY;
+		}
+	}
+	floor = dlm_acq_nak_floor(ctx, resource, &acq_ended);
+	mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+	dlm_inject_gap(&mxfs_dl_inject_nak_gap_ms);
+	if (floor < 0)
+		return (int)floor;
 
 	memset(&rel, 0, sizeof(rel));
 	rel.hdr.magic = MXFS_DLM_MAGIC;
@@ -13019,7 +21153,47 @@ int mxfs_dlm_send_unconditional_release(struct mxfs_dlm_ctx *ctx,
 										 * record against OUR incarnation and
 										 * takes the grant id from its table */
 	rel.owner_slot = ctx->local_slot;
-	return ctx->send_cb(ctx, master, &rel, sizeof(rel));
+	rel.acq_floor = (uint64_t)floor;
+	rel.acq_upto = (uint64_t)floor - 1;
+	{
+		/*
+		 * Instrument (D-2TCP-RENAME-OF-OWN-JUST-CREATED-FILE-RETURNS-ENOENT):
+		 * the send time, matched against the master's P-RREL-UNCOND-RX /
+		 * -APPLY lines, and whether a normal release of this resource is
+		 * still awaiting its acknowledgement — then the master's entry is
+		 * that release in flight, not a phantom, and this message adds
+		 * nothing the release will not do.
+		 */
+		struct mxfs_dlm_pending_release *pr;
+		uint32_t pend_gen = 0;
+		uint64_t pend_age = 0;
+		bool pend = false;
+		int rc;
+
+		if (ctx->rel_lock) {
+			mxfs_pal_mutex_lock(ctx->rel_lock);
+			for (pr = ctx->rel_pending; pr; pr = pr->next)
+				if (resource_equal(&pr->resource, resource)) {
+					pend = true;
+					pend_gen = pr->grant_gen;
+					pend_age = pr->first_ms ?
+						mxfs_pal_time_ms() - pr->first_ms : 0;
+					break;
+				}
+			mxfs_pal_mutex_unlock(ctx->rel_lock);
+		}
+		rc = ctx->send_cb(ctx, master, &rel, sizeof(rel));
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-UNCOND-REL-TX to=%u type=%u ino=%llu ag=%u rc=%d "
+			     "rel_pending=%d pend_gen=%u pend_age_ms=%llu acq_floor=%llu "
+			     "acq_ended=%d realms=%llu -- an unanchored release sent to the "
+			     "master",
+			     master, resource->type, (unsigned long long)resource->ino,
+			     resource->ag_number, rc, pend ? 1 : 0, pend_gen,
+			     (unsigned long long)pend_age, (unsigned long long)floor,
+			     acq_ended, (unsigned long long)mxfs_pal_time_real_ms());
+		return rc;
+	}
 }
 
 /*
@@ -13102,8 +21276,9 @@ int mxfs_dlm_answer_unheld(struct mxfs_dlm_ctx *ctx,
 			   const struct mxfs_resource_id *resource,
 			   mxfs_node_id_t master)
 {
-	struct mxfs_dlm_lock_release rel;
-	bool held;
+	uint32_t rel_id;
+	uint64_t upto;
+	bool held, waits;
 
 	if (!ctx || !resource || !ctx->send_cb)
 		return -EINVAL;
@@ -13113,26 +21288,17 @@ int mxfs_dlm_answer_unheld(struct mxfs_dlm_ctx *ctx,
 		return -EBUSY;  /* this node's own table is the authority */
 	mxfs_pal_rwlock_rdlock(ctx->table_rwlock);
 	held = dlm_local_entry_any(ctx, resource);
+	upto = dlm_acq_over(ctx, resource, &waits);
+	rel_id = dlm_next_id(&ctx->rel_id_next);
 	mxfs_pal_rwlock_unlock(ctx->table_rwlock);
-	if (held || dlm_pending_exists(ctx, resource))
+	if (held || waits || dlm_pending_exists(ctx, resource))
 		return -EBUSY;
 	/* a poisoned session removes no durable grant of its own, and it
 	 * cannot prove this one is not its own any more */
 	if (dlm_refuse_release_while_poisoned(ctx, "answer_unheld", resource))
 		return -EBUSY;
 
-	memset(&rel, 0, sizeof(rel));
-	rel.hdr.magic = MXFS_DLM_MAGIC;
-	rel.hdr.version = MXFS_DLM_VERSION;
-	rel.hdr.type = MXFS_MSG_LOCK_RELEASE;
-	rel.hdr.length = sizeof(rel);
-	rel.hdr.sender = ctx->local_node;
-	rel.hdr.target = master;
-	rel.hdr.epoch = ctx->current_epoch;
-	rel.resource = *resource;
-	rel.grant_gen = MXFS_DLM_GEN_UNHELD;
-	rel.owner_inc = ctx->local_inc;
-	rel.owner_slot = ctx->local_slot;
+
 	ctx->unheld_answers++;
 	mxfs_probe_ratelimited(
 	    "mxfs: P-BAST-ANSWER-UNHELD type=%u ino=%llu ag=%u master=%u total=%llu -- "
@@ -13140,7 +21306,12 @@ int mxfs_dlm_answer_unheld(struct mxfs_dlm_ctx *ctx,
 	    "flight); answering with a release no grant of the master's can match\n",
 	    resource->type, (unsigned long long)resource->ino, resource->ag_number,
 	    master, (unsigned long long)ctx->unheld_answers);
-	return ctx->send_cb(ctx, master, &rel, sizeof(rel));
+	/* listed: a master that knows the lock from the ledger only asks again */
+	if (READ_ONCE(mxfs_dl_rel_names))
+		return dlm_rel_state(ctx, master, resource, rel_id, MXFS_DLM_GEN_UNHELD, 0, 0, 0,
+				     MXFS_LOCK_NL, MXFS_TAUTH_OPEN_NONE, upto);
+	return dlm_send_release_msg(ctx, master, resource, MXFS_DLM_GEN_UNHELD, rel_id, 0, 0, 0,
+				    MXFS_LOCK_NL, MXFS_TAUTH_OPEN_NONE, upto, 0);
 }
 
 /* ─── mxfs_dlm_lock_convert — Mode upgrade/downgrade ─── */
@@ -13524,21 +21695,1007 @@ struct dlm_relall_part {
 	uint32_t			n, first, stride;
 	unsigned int			step;
 	mxfs_thread_t			*thread;
+	/* the part's own wall and its longest single release, for
+	 * P-RELALL-PHASES (written by the part, read after its join) */
+	uint64_t			wall_ms, max_ms;
 };
 
 static void dlm_relall_part_fn(void *arg)
 {
 	struct dlm_relall_part *part = arg;
+	uint64_t t0 = mxfs_pal_time_ms();
 	uint32_t i;
 
 	for (i = part->first; i < part->n; i += part->stride) {
+		uint64_t u0 = mxfs_pal_time_ms(), u;
+
 		mxfs_dlm_unlock(part->ctx, &part->list[i]);
+		u = mxfs_pal_time_ms() - u0;
+		if (u > part->max_ms)
+			part->max_ms = u;
 		if (part->step)
 			mxfs_pal_sleep_ms(part->step);
 	}
+	part->wall_ms = mxfs_pal_time_ms() - t0;
 }
 
-static int dlm_wire_release_all(struct mxfs_dlm_ctx *ctx)
+/*
+ * dl_relall_page_batch (H-RL2): the clean departure's local releases of one
+ * ledger page committed as ONE transition of that page, before the walk.
+ *
+ * A release is batched only where the walk's own transition for it would be
+ * the release alone: the resource is mastered here, this node's single entry
+ * on it is GRANTED and has never failed a release, and no other node's entry
+ * on it is anything but GRANTED (a waiter, a conversion or a transition in
+ * flight is a promotion the walk commits together with the release).  Its op
+ * is the one dlm_txn_commit builds from the walk's release item -- the
+ * entry's owner, incarnation, slot, mode, grant id and lineage, no open-mark
+ * change -- resynchronised as that commit resynchronises it
+ * (dl_own_release_resync).  The entry is PENDING_RELEASE while the page
+ * commits, as the walk's is.  A release the page applied retires the entry as
+ * the walk's finalize retires a durable release; one it did not (the record
+ * named another grant, or the commit was refused) is handed back GRANTED for
+ * the walk to release with all of its own handling.  A waiter that queued
+ * meanwhile is promoted as the recovery purge promotes one.
+ */
+#define DLM_RELALL_BATCH_MAX	MXFS_TAUTH_ENTRIES_PER_PAGE
+
+struct dlm_relall_pref {
+	uint32_t	page;
+	uint32_t	idx;	/* into the release-all's list */
+};
+
+struct dlm_relall_scratch {
+	struct mxfs_tauth_op	ops[DLM_RELALL_BATCH_MAX];
+	uint32_t		idx[DLM_RELALL_BATCH_MAX];
+	uint32_t		egen[DLM_RELALL_BATCH_MAX];
+	bool			mine[DLM_RELALL_BATCH_MAX];
+	bool			promote[DLM_RELALL_BATCH_MAX];
+};
+
+struct dlm_relall_batch {
+	struct mxfs_dlm_ctx		*ctx;
+	const struct mxfs_resource_id	*list;
+	const struct dlm_relall_pref	*pref;
+	/* run r is pref[run[r]] .. pref[run[r + 1] - 1]: one page's */
+	const uint32_t			*run;
+	uint32_t			nrun, first, stride;
+	uint8_t				*done;	/* by list index: released here */
+	mxfs_thread_t			*thread;
+	/* the part's own counts and walls (read after its join) */
+	uint32_t			commits, ops, applied, stale, refused, promoted, stores;
+	/* groups a multi-page commit refused -ESTALE and that were then
+	 * committed again one page at a time (one store commit each) */
+	uint32_t			retried;
+	uint64_t			wall_ms, commit_max_ms;
+};
+
+struct dlm_relall_batch_stats {
+	uint32_t	runs, threads, commits, ops, applied, stale, refused, promoted, stores;
+	uint32_t	retried;
+	uint64_t	ms, part_ms_max, commit_max_ms;
+};
+
+/*
+ * D-2TCP-SURVIVOR-RX-THREAD-HELD-IN-GOODBYE-DRAIN-UNMOUNT-OVER-30S, fix part D.
+ * lapq_gbd4w4 (2026-11-18, dbg_tauth_store_delay_ms=5000, every store commit
+ * ~5.1 s) measured the second unmounter's page batch at 15.3-20.9 s against
+ * 5.1-5.3 s on the first unmounter, with stores=1 and commit_max_ms equal to the
+ * whole batch: on the node that has just seen its peer depart, every cached
+ * ledger page image is from the older ownership generation (the same unmount
+ * logged P-TAUTH-COMMIT-STALE-IMAGE for its AG unlocks), so
+ * mxfs_tauth_ledger_commit_pages refused every group -ESTALE before writing,
+ * and dlm_relall_batch_commit_multi's fallback then re-read and committed each
+ * group alone, one store commit per page in series (f2's survivor: 4 pages
+ * written x 5.19 s = 20.76 s, P-TAUTH-TEARDOWN-STATS commits=4
+ * ms_total=20757).
+ *
+ * 1 = each group's page is brought current (mxfs_tauth_ledger_ensure: a reload
+ * only where the cached image is from an older generation, a device read and no
+ * store commit) before the multi-page commit, so the pages are written as the
+ * one store commit the batch was built to be.  This is the fallback's own
+ * sequence, ensure then commit, with the refused first attempt left out; a page
+ * that goes stale again between the two still falls to the fallback.  Nothing
+ * else changes: what is selected, what is applied, how a refusal is settled.
+ * 0 = commit first and re-read only after a refusal, as before (the control,
+ * default).  Both arms print retried= on P-RELALL-PREREL.
+ */
+/*
+ * The same defect, fix part F.  lapq_gbd5w4 (dbg_tauth_store_delay_ms=5000)
+ * caught departures holding grants on ~1,000 ledger pages (f1: 2,887 held,
+ * 1,462 mastered here, 941 pages; f2: 1,090 pages).  The page batch ran them on
+ * dl_relall_threads = 8 threads, each writing up to MXFS_TAUTH_WRITE_BATCH = 32
+ * pages per store commit, so ceil(941 / 256) = 4 commits in series per thread:
+ * P-RELALL-PREREL stores=32 threads=8 ms=20937 commit_max_ms=5581 (f1),
+ * ms=28014 (f2).  1 = as many threads as it takes for each thread's pages to fit
+ * one store commit, ceil(pages / 32), never fewer than dl_relall_threads gives
+ * and never more than MXFS_DLM_RELALL_BATCH_THREADS_MAX (128: up to 4,096 pages
+ * in one commit time; see its definition).  64, not 32, first: lapq_gbd7w4 f1 caught departures with
+ * 1,723 and 3,305 pages, which 32 threads wrote in 2 and 4 commit times
+ * (stores=64 ms=11218, stores=128 ms=21716); each thread allocates one store
+ * commit's worth of scratch (dlm_relall_batch_multi_fn), so the cap also bounds
+ * the batch's memory while the unmount runs.  Each thread still takes every nth page, so no page is in two
+ * threads and each page's releases are one transition as before; the store has
+ * no lock across pages and each page commit takes only its own page's lock.
+ * 0 = dl_relall_threads as before (the control).  Default 1.  P-RELALL-PREREL
+ * threads= shows the count used in both modes.
+ */
+/* 128 since lapq_gbd10w4 f1: a second unmounter's batch of 3,096 pages took 2
+ * commit times at 64 (stores=128 ms=11395); 128 threads write 4,096 pages in one */
+#define MXFS_DLM_RELALL_BATCH_THREADS_MAX	128
+static int mxfs_dl_relall_threads_scale = 1;
+module_param_named(dl_relall_threads_scale, mxfs_dl_relall_threads_scale, int, 0644);
+MODULE_PARM_DESC(dl_relall_threads_scale,
+		 "the clean departure's page batch runs ceil(pages / 32) threads (at most 128), so each thread's pages are one store commit (1, default); 0 = dl_relall_threads, as before (the control)");
+
+static int mxfs_dl_relall_preensure = 1;
+module_param_named(dl_relall_preensure, mxfs_dl_relall_preensure, int, 0644);
+MODULE_PARM_DESC(dl_relall_preensure,
+		 "the clean departure's multi-page release commit brings each page's cached image current before it commits, instead of after a stale refusal (1, default); 0 = re-read only after the refusal, one store commit per page, as before (the control)");
+
+static int dlm_relall_pref_cmp(const void *a, const void *b)
+{
+	const struct dlm_relall_pref *x = a, *y = b;
+
+	if (x->page != y->page)
+		return x->page < y->page ? -1 : 1;
+	if (x->idx != y->idx)
+		return x->idx < y->idx ? -1 : 1;
+	return 0;
+}
+
+/* The releases of pref[a .. e), all of one page, e - a <= DLM_RELALL_BATCH_MAX,
+ * chosen for one transition: their entries PENDING_RELEASE, their ops in s;
+ * returns how many.  Caller holds no locks. */
+static uint32_t dlm_relall_batch_select(struct dlm_relall_batch *b, uint32_t a, uint32_t e,
+					struct dlm_relall_scratch *s, uint64_t gen)
+{
+	struct mxfs_dlm_ctx *ctx = b->ctx;
+	uint32_t k, m = 0, i;
+
+	/* masters before the table lock (active_nodes.lock -> table_rwlock) */
+	for (k = a; k < e; k++)
+		s->mine[k - a] = mxfs_dlm_resource_master(ctx, &b->list[b->pref[k].idx]) ==
+				 ctx->local_node;
+
+	mxfs_pal_rwlock_wrlock(ctx->table_rwlock);
+	for (k = a; k < e; k++) {
+		const struct mxfs_resource_id *res = &b->list[b->pref[k].idx];
+		uint32_t bucket = resource_hash(res, ctx->bucket_count);
+		struct mxfs_lock *lk, *own = NULL;
+		struct mxfs_tauth_op *op;
+		int nown = 0;
+		bool busy = false;
+
+		if (!s->mine[k - a])
+			continue;
+		for (lk = ctx->buckets[bucket]; lk; lk = lk->next) {
+			if (!resource_equal(&lk->resource, res))
+				continue;
+			if (lk->owner == ctx->local_node) {
+				nown++;
+				own = lk;
+			} else if (lk->state != MXFS_LSTATE_GRANTED) {
+				busy = true;
+			}
+		}
+		if (nown != 1 || busy || own->state != MXFS_LSTATE_GRANTED || own->rel_failed_ms ||
+		    own->open_owed != MXFS_TAUTH_OPEN_NONE)
+			continue;
+		own->state = MXFS_LSTATE_PENDING_RELEASE;
+		own->pend_waiter = NULL;
+		own->open_op = (int8_t)MXFS_TAUTH_OPEN_NONE;
+		s->idx[m] = b->pref[k].idx;
+		s->egen[m] = own->grant_gen;
+		op = &s->ops[m];
+		memset(op, 0, sizeof(*op));
+		op->res = *res;
+		op->node = own->owner;
+		op->inc = own->owner_inc;
+		op->slot = own->owner_slot;
+		op->mode = own->mode;
+		op->kind = dlm_mode_exclusive(own->mode) ? MXFS_TAUTH_OP_RELEASE_EX :
+							    MXFS_TAUTH_OP_RELEASE_PR;
+		op->authority_epoch = own->auth_epoch;
+		op->grant_seq64 = own->grant_seq;
+		op->lineage = own->lineage;
+		op->open_op = (int8_t)MXFS_TAUTH_OPEN_NONE;
+		m++;
+	}
+	mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+	if (!m)
+		return 0;
+
+	if (mxfs_dl_own_release_resync)
+		for (i = 0; i < m; i++)
+			if (s->ops[i].kind == MXFS_TAUTH_OP_RELEASE_EX)
+				dlm_own_release_resync_one(ctx, &s->ops[i].res, gen,
+							   s->ops[i].node, s->ops[i].inc,
+							   s->egen[i], &s->ops[i].authority_epoch,
+							   &s->ops[i].grant_seq64);
+	return m;
+}
+
+static void dlm_relall_batch_settle(struct dlm_relall_batch *b, struct dlm_relall_scratch *s,
+				    uint32_t m, int rc);
+
+/* One transition: the releases of pref[a .. e), all of one page,
+ * e - a <= DLM_RELALL_BATCH_MAX.  Caller holds no locks. */
+static void dlm_relall_batch_commit(struct dlm_relall_batch *b, uint32_t a, uint32_t e,
+				    struct dlm_relall_scratch *s)
+{
+	struct mxfs_dlm_ctx *ctx = b->ctx;
+	uint64_t gen = ctx->ledger_gen, t0, dt;
+	uint32_t m;
+	int rc;
+
+	m = dlm_relall_batch_select(b, a, e, s, gen);
+	if (!m)
+		return;
+	t0 = mxfs_pal_time_ms();
+	rc = mxfs_tauth_ledger_commit(ctx->ledger, s->ops, (int)m, gen,
+				      (uint64_t)ctx->current_epoch);
+	/* an image loaded under an older generation: re-read once and commit
+	 * again, as dlm_txn_commit does */
+	if (rc == -ESTALE && gen == ctx->ledger_gen &&
+	    mxfs_tauth_ledger_ensure(ctx->ledger, b->pref[a].page, gen) == 0)
+		rc = mxfs_tauth_ledger_commit(ctx->ledger, s->ops, (int)m, gen,
+					      (uint64_t)ctx->current_epoch);
+	dt = mxfs_pal_time_ms() - t0;
+	if (dt > b->commit_max_ms)
+		b->commit_max_ms = dt;
+	b->commits++;
+	b->stores++;
+	b->ops += m;
+	if (rc == 0)
+		ctx->ledger_grants++;
+	dlm_relall_batch_settle(b, s, m, rc);
+}
+
+/*
+ * dl_relall_page_batch_pages: up to MXFS_TAUTH_WRITE_BATCH pages' runs
+ * (ranges[0..nr), each one page's, pages ascending) chosen as above and
+ * written as ONE store commit (mxfs_tauth_ledger_commit_pages), each page's
+ * transition settled exactly as a one-page commit's.  ss[i] is range i's
+ * scratch.  Caller holds no locks.
+ */
+static void dlm_relall_batch_commit_multi(struct dlm_relall_batch *b, const uint32_t *ra,
+					  const uint32_t *re, int nr,
+					  struct dlm_relall_scratch **ss)
+{
+	struct mxfs_dlm_ctx *ctx = b->ctx;
+	struct mxfs_tauth_pgroup g[MXFS_TAUTH_WRITE_BATCH];
+	int gr[MXFS_TAUTH_WRITE_BATCH];         /* group -> range */
+	uint32_t m[MXFS_TAUTH_WRITE_BATCH];
+	uint64_t gen = ctx->ledger_gen, t0, dt;
+	int i, ng = 0, rc;
+
+	for (i = 0; i < nr; i++) {
+		m[i] = dlm_relall_batch_select(b, ra[i], re[i], ss[i], gen);
+		if (!m[i])
+			continue;
+		g[ng].ops = ss[i]->ops;
+		g[ng].nops = (int)m[i];
+		g[ng].rc = 0;
+		gr[ng] = i;
+		ng++;
+	}
+	if (!ng)
+		return;
+	t0 = mxfs_pal_time_ms();
+	/* dl_relall_preensure: current images first, so the commit below is
+	 * not refused stale and replayed a page at a time */
+	if (READ_ONCE(mxfs_dl_relall_preensure))
+		for (i = 0; i < ng; i++)
+			(void)mxfs_tauth_ledger_ensure(ctx->ledger, b->pref[ra[gr[i]]].page, gen);
+	if (ng == 1) {
+		g[0].rc = mxfs_tauth_ledger_commit(ctx->ledger, g[0].ops, g[0].nops, gen,
+						   (uint64_t)ctx->current_epoch);
+	} else {
+		rc = mxfs_tauth_ledger_commit_pages(ctx->ledger, g, ng, gen,
+						    (uint64_t)ctx->current_epoch);
+		if (rc)
+			for (i = 0; i < ng; i++)
+				g[i].rc = rc;
+	}
+	for (i = 0; i < ng; i++) {
+		int r = gr[i];
+
+		if (g[i].rc == -ESTALE && gen == ctx->ledger_gen &&
+		    mxfs_tauth_ledger_ensure(ctx->ledger, b->pref[ra[r]].page, gen) == 0) {
+			b->retried++;
+			g[i].rc = mxfs_tauth_ledger_commit(ctx->ledger, g[i].ops, g[i].nops, gen,
+							   (uint64_t)ctx->current_epoch);
+		}
+	}
+	dt = mxfs_pal_time_ms() - t0;
+	if (dt > b->commit_max_ms)
+		b->commit_max_ms = dt;
+	b->stores++;
+	for (i = 0; i < ng; i++) {
+		b->commits++;
+		b->ops += m[gr[i]];
+		if (g[i].rc == 0)
+			ctx->ledger_grants++;
+		dlm_relall_batch_settle(b, ss[gr[i]], m[gr[i]], g[i].rc);
+	}
+}
+
+/* The chosen releases' outcome: applied ones retired (a waiter that queued
+ * meanwhile promoted in its own transition), the rest back GRANTED for the
+ * walk.  Caller holds no locks. */
+static void dlm_relall_batch_settle(struct dlm_relall_batch *b, struct dlm_relall_scratch *s,
+				    uint32_t m, int rc)
+{
+	struct mxfs_dlm_ctx *ctx = b->ctx;
+	uint32_t i;
+
+	mxfs_pal_rwlock_wrlock(ctx->table_rwlock);
+	for (i = 0; i < m; i++) {
+		const struct mxfs_resource_id *res = &b->list[s->idx[i]];
+		uint32_t bucket = resource_hash(res, ctx->bucket_count);
+		struct mxfs_lock **pp, *lk = NULL, *w;
+
+		s->promote[i] = false;
+		for (pp = &ctx->buckets[bucket]; *pp; pp = &(*pp)->next)
+			if ((*pp)->owner == ctx->local_node &&
+			    (*pp)->state == MXFS_LSTATE_PENDING_RELEASE &&
+			    (*pp)->grant_gen == s->egen[i] &&
+			    resource_equal(&(*pp)->resource, res)) {
+				lk = *pp;
+				break;
+			}
+		if (!lk)
+			continue;
+		if (rc != 0 || s->ops[i].rc != 0) {
+			/* not released here: the walk releases it */
+			lk->state = MXFS_LSTATE_GRANTED;
+			if (rc != 0)
+				b->refused++;
+			else
+				b->stale++;
+			continue;
+		}
+		dg_release(res, ctx->local_node);
+		*pp = lk->next;
+		ctx->lock_count--;
+		P_LKT("RELEASE-DURABLE", res, lk->owner, lk->mode);
+		lock_free(lk);
+		b->done[s->idx[i]] = 1;
+		b->applied++;
+		for (w = ctx->buckets[bucket]; w; w = w->next)
+			if (resource_equal(&w->resource, res) &&
+			    (w->state == MXFS_LSTATE_WAITING || w->state == MXFS_LSTATE_BLOCKED)) {
+				s->promote[i] = true;
+				break;
+			}
+	}
+	mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+
+	for (i = 0; i < m; i++) {
+		struct dlm_txn *txn;
+
+		if (!s->promote[i])
+			continue;
+		txn = mxfs_pal_alloc(sizeof(*txn));
+		if (!txn)
+			continue;
+		dlm_txn_init(txn, &b->list[s->idx[i]], ctx->ledger_gen);
+		dlm_promote_txn(ctx, txn);
+		mxfs_pal_free(txn);
+		b->promoted++;
+	}
+}
+
+/* dl_relall_page_batch_pages: the part's chunks (one page's, <= a page of
+ * entries) gathered MXFS_TAUTH_WRITE_BATCH distinct pages at a time and
+ * written by dlm_relall_batch_commit_multi.  A chunk on the page of the one
+ * before it (a page's run longer than a scratch) starts a new store commit,
+ * as the ledger takes each page once per call.  Returns false if its scratch
+ * could not be allocated, for the caller to run the one-page path. */
+static bool dlm_relall_batch_multi_fn(struct dlm_relall_batch *b)
+{
+	struct dlm_relall_scratch *sa = mxfs_pal_alloc(sizeof(*sa) * MXFS_TAUTH_WRITE_BATCH);
+	struct dlm_relall_scratch *ss[MXFS_TAUTH_WRITE_BATCH];
+	uint32_t ra[MXFS_TAUTH_WRITE_BATCH], re[MXFS_TAUTH_WRITE_BATCH];
+	uint32_t r;
+	int i, nr = 0;
+
+	if (!sa)
+		return false;
+	for (i = 0; i < (int)MXFS_TAUTH_WRITE_BATCH; i++)
+		ss[i] = &sa[i];
+	for (r = b->first; r < b->nrun; r += b->stride) {
+		uint32_t a = b->run[r], e = b->run[r + 1];
+
+		while (a < e) {
+			uint32_t c = e - a > DLM_RELALL_BATCH_MAX ? a + DLM_RELALL_BATCH_MAX : e;
+
+			if (nr == (int)MXFS_TAUTH_WRITE_BATCH ||
+			    (nr && b->pref[ra[nr - 1]].page >= b->pref[a].page)) {
+				dlm_relall_batch_commit_multi(b, ra, re, nr, ss);
+				nr = 0;
+			}
+			ra[nr] = a;
+			re[nr] = c;
+			nr++;
+			a = c;
+		}
+	}
+	if (nr)
+		dlm_relall_batch_commit_multi(b, ra, re, nr, ss);
+	mxfs_pal_free(sa);
+	return true;
+}
+
+static void dlm_relall_batch_fn(void *arg)
+{
+	struct dlm_relall_batch *b = arg;
+	struct dlm_relall_scratch *s;
+	uint64_t t0 = mxfs_pal_time_ms();
+	uint32_t r;
+
+	if (READ_ONCE(mxfs_dl_relall_page_batch_pages) && dlm_relall_batch_multi_fn(b)) {
+		b->wall_ms = mxfs_pal_time_ms() - t0;
+		return;
+	}
+	s = mxfs_pal_alloc(sizeof(*s));
+	if (s) {
+		for (r = b->first; r < b->nrun; r += b->stride) {
+			uint32_t a = b->run[r], e = b->run[r + 1];
+
+			while (a < e) {
+				uint32_t c = e - a > DLM_RELALL_BATCH_MAX ? a + DLM_RELALL_BATCH_MAX : e;
+
+				dlm_relall_batch_commit(b, a, c, s);
+				a = c;
+			}
+		}
+		mxfs_pal_free(s);
+	}
+	b->wall_ms = mxfs_pal_time_ms() - t0;
+}
+
+/*
+ * Run the page batch over list[0, nlocal) (the resources this node masters)
+ * on up to `nthreads` threads, each taking every nth page.  Returns how many
+ * releases the walk still has to make; those are moved to list[0, returned).
+ */
+static uint32_t dlm_relall_page_batch(struct mxfs_dlm_ctx *ctx, struct mxfs_resource_id *list,
+				      uint32_t nlocal, uint32_t nthreads,
+				      struct dlm_relall_batch_stats *st)
+{
+	bool scale = READ_ONCE(mxfs_dl_relall_threads_scale) != 0;
+	struct dlm_relall_pref *pref = mxfs_pal_alloc(sizeof(*pref) * nlocal);
+	uint32_t *run = mxfs_pal_alloc(sizeof(*run) * ((size_t)nlocal + 1));
+	uint8_t *done = mxfs_pal_alloc(nlocal);
+	/* dl_relall_threads_scale may raise the count once the pages are known */
+	struct dlm_relall_batch *parts = mxfs_pal_alloc(sizeof(*parts) *
+		(scale && nthreads < MXFS_DLM_RELALL_BATCH_THREADS_MAX ?
+		 MXFS_DLM_RELALL_BATCH_THREADS_MAX : nthreads));
+	uint64_t t0 = mxfs_pal_time_ms();
+	uint32_t i, k, nrun = 0, left = nlocal;
+
+	memset(st, 0, sizeof(*st));
+	if (!pref || !run || !done || !parts || !nlocal)
+		goto out;
+	memset(done, 0, nlocal);
+	for (i = 0; i < nlocal; i++) {
+		pref[i].page = mxfs_tauth_ledger_page(ctx->ledger, &list[i]);
+		pref[i].idx = i;
+	}
+	mxfs_pal_sort(pref, nlocal, sizeof(*pref), dlm_relall_pref_cmp);
+	for (i = 0; i < nlocal; i++)
+		if (i == 0 || pref[i].page != pref[i - 1].page)
+			run[nrun++] = i;
+	run[nrun] = nlocal;
+	if (scale) {
+		uint32_t want = (nrun + MXFS_TAUTH_WRITE_BATCH - 1) / MXFS_TAUTH_WRITE_BATCH;
+
+		if (want > MXFS_DLM_RELALL_BATCH_THREADS_MAX)
+			want = MXFS_DLM_RELALL_BATCH_THREADS_MAX;
+		if (want > nthreads)
+			nthreads = want;
+	}
+	if (nthreads > nrun)
+		nthreads = nrun;
+	if (nthreads < 1)
+		nthreads = 1;
+	for (k = 0; k < nthreads; k++) {
+		memset(&parts[k], 0, sizeof(parts[k]));
+		parts[k].ctx = ctx;
+		parts[k].list = list;
+		parts[k].pref = pref;
+		parts[k].run = run;
+		parts[k].nrun = nrun;
+		parts[k].first = k;
+		parts[k].stride = nthreads;
+		parts[k].done = done;
+		/* part 0 is this thread's own */
+		if (k > 0)
+			parts[k].thread = mxfs_pal_thread_create(dlm_relall_batch_fn, &parts[k]);
+	}
+	dlm_relall_batch_fn(&parts[0]);
+	/* a part whose thread could not be started runs here too */
+	for (k = 1; k < nthreads; k++)
+		if (!parts[k].thread)
+			dlm_relall_batch_fn(&parts[k]);
+	for (k = 1; k < nthreads; k++)
+		if (parts[k].thread)
+			mxfs_pal_thread_join(parts[k].thread);
+	for (k = 0; k < nthreads; k++) {
+		st->commits += parts[k].commits;
+		st->ops += parts[k].ops;
+		st->applied += parts[k].applied;
+		st->stale += parts[k].stale;
+		st->refused += parts[k].refused;
+		st->promoted += parts[k].promoted;
+		st->stores += parts[k].stores;
+		st->retried += parts[k].retried;
+		if (parts[k].wall_ms > st->part_ms_max)
+			st->part_ms_max = parts[k].wall_ms;
+		if (parts[k].commit_max_ms > st->commit_max_ms)
+			st->commit_max_ms = parts[k].commit_max_ms;
+	}
+	st->runs = nrun;
+	st->threads = nthreads;
+	/* what the walk still releases, to the front */
+	left = 0;
+	for (i = 0; i < nlocal; i++)
+		if (!done[i])
+			list[left++] = list[i];
+out:
+	mxfs_pal_free(parts);
+	mxfs_pal_free(done);
+	mxfs_pal_free(run);
+	mxfs_pal_free(pref);
+	st->ms = mxfs_pal_time_ms() - t0;
+	return left;
+}
+
+/*
+ * dl_reclaim_page_batch: inode reclaim's releases of one gang, committed a
+ * ledger page at a time (see the switch).  The walk that reclaims opens a
+ * batch (mxfs_dlm_relbatch_begin), offers it each release
+ * (mxfs_dlm_unlock_batched), flushes it when a gang ends and before any step
+ * that can sleep (mxfs_dlm_relbatch_flush), and closes it
+ * (mxfs_dlm_relbatch_end), so every release it staged is committed before
+ * the walk returns.
+ *
+ * A release is staged only where the single release would be a transition of
+ * the release alone, as the departure's page batch decides it: this node
+ * masters the resource, its one entry there is GRANTED and has never failed a
+ * release, no other node's entry is anything but GRANTED, and the release
+ * changes no open mark.  Anything else (a peer-mastered resource, a waiter, a
+ * conversion, an open-mark change) is released the single way at once, after
+ * the batch is flushed, so nothing staged waits behind it.
+ *
+ * Staging is the single release's own first step: the entry is set
+ * PENDING_RELEASE under the table lock, so a new local acquire waits for it as
+ * for any release in flight and a peer's request queues behind it.  Until its
+ * commit the grant stays a holder in the table and on the platter, which
+ * over-states holding and nothing else.  Only DLM state is kept (resource,
+ * tenure, release id): the inode is freed once its release is staged.
+ *
+ * The flush commits each page's staged releases as ONE transition with the op
+ * dlm_txn_commit builds for each, resynchronised as it resynchronises it, and
+ * retires the entries the page applied as dlm_txn_finalize retires a durable
+ * release; a waiter that queued meanwhile is promoted in a transition of its
+ * own.  A staged release the page did not apply (the commit refused, the
+ * record superseded, the page no longer this node's, a waiter queued before
+ * the commit) goes to the single release from the entry as it stands --
+ * PENDING_RELEASE, never handed back GRANTED, where another thread could adopt
+ * the grant before its release.
+ */
+#define DLM_RCB_MAX	32	/* one reclaim gang (XFS_LOOKUP_BATCH) */
+
+struct dlm_rcb_ent {
+	struct mxfs_resource_id	res;
+	uint64_t		t_us;	/* when it was staged */
+	uint32_t		gen;	/* the staged entry's tenure */
+	uint32_t		rel_id;
+	uint32_t		page;
+};
+
+struct mxfs_dlm_relbatch {
+	uint32_t		n;
+	struct dlm_rcb_ent	e[DLM_RCB_MAX];
+	/* a flush's scratch: page order, one page's ops and whose each is */
+	uint32_t		order[DLM_RCB_MAX];
+	struct mxfs_tauth_op	ops[DLM_RCB_MAX];
+	uint32_t		oi[DLM_RCB_MAX];
+	bool			mine[DLM_RCB_MAX];
+	bool			single[DLM_RCB_MAX];
+	bool			promote[DLM_RCB_MAX];
+};
+
+struct mxfs_dlm_relbatch *mxfs_dlm_relbatch_begin(struct mxfs_dlm_ctx *ctx)
+{
+	if (!ctx || !READ_ONCE(mxfs_dl_reclaim_page_batch) || !dlm_ledger_active(ctx))
+		return NULL;
+	return mxfs_pal_alloc(sizeof(struct mxfs_dlm_relbatch));
+}
+
+/* Caller holds table_rwlock: this node's staged entry of `ent`. */
+static struct mxfs_lock **dlm_rcb_find(struct mxfs_dlm_ctx *ctx, const struct dlm_rcb_ent *ent)
+{
+	uint32_t bucket = resource_hash(&ent->res, ctx->bucket_count);
+	struct mxfs_lock **pp;
+
+	for (pp = &ctx->buckets[bucket]; *pp; pp = &(*pp)->next)
+		if ((*pp)->owner == ctx->local_node &&
+		    (*pp)->state == MXFS_LSTATE_PENDING_RELEASE &&
+		    (*pp)->grant_gen == ent->gen &&
+		    resource_equal(&(*pp)->resource, &ent->res))
+			return pp;
+	return NULL;
+}
+
+/*
+ * The single release of a staged entry the batch did not retire: the
+ * transition dlm_unlock_tenure makes for a release this node masters, from
+ * the entry as it stands.  A transition that cannot be allocated leaves the
+ * entry for the master's re-drive, as a release whose retirement was not
+ * durable is left (dlm_mark_release_stuck).
+ */
+static void dlm_rcb_single(struct mxfs_dlm_ctx *ctx, const struct dlm_rcb_ent *ent)
+{
+	struct dlm_txn *txn = mxfs_pal_alloc(sizeof(*txn));
+	struct mxfs_lock **pp;
+	int rrc;
+
+	mxfs_pal_rwlock_wrlock(ctx->table_rwlock);
+	pp = dlm_rcb_find(ctx, ent);
+	if (!pp) {
+		/* retired meanwhile: nothing left to release */
+		mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+		mxfs_pal_free(txn);
+		return;
+	}
+	if (!txn) {
+		(*pp)->rel_id = ent->rel_id;
+		(*pp)->rel_remote = false;
+		(*pp)->rel_failed_ms = mxfs_pal_time_ms();
+		ctx->ledger_release_stuck++;
+		mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+		mxfs_pal_log(MXFS_LOG_ERR,
+			     "mxfs: P-TAUTH-RELEASE-STUCK type=%u ino=%llu ag=%u owner=%u gen=%u "
+			     "rc=%d -- retirement not durable; the master re-drives it",
+			     ent->res.type, (unsigned long long)ent->res.ino,
+			     ent->res.ag_number, ctx->local_node, ent->gen, -ENOMEM);
+		return;
+	}
+	dlm_txn_init(txn, &ent->res, ctx->ledger_gen);
+	dlm_txn_add_release(txn, *pp, ent->rel_id, false);
+	mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+	rrc = dlm_promote_txn(ctx, txn);
+	mxfs_pal_free(txn);
+	if (rrc == -ESTALE || rrc == -EAGAIN)
+		rrc = 0;    /* superseded / remastered: we hold nothing either way */
+	if (rrc)
+		mxfs_pal_log(MXFS_LOG_ERR,
+			     "mxfs: P-TAUTH-LOCAL-RELEASE-FAIL type=%u ino=%llu ag=%u gen=%u rc=%d "
+			     "-- record stays a blocker (PENDING_RELEASE) until the "
+			     "master's re-drive retires it",
+			     ent->res.type, (unsigned long long)ent->res.ino,
+			     ent->res.ag_number, ent->gen, rrc);
+}
+
+/*
+ * One page's staged releases order[a .. e): which can go in its transition.
+ * The ops are built at rb->ops[base ..] (rb->oi[base ..] names each one's
+ * entry); returns how many.  *genp: the ledger generation read with them;
+ * *gonep counts entries already retired.
+ */
+static uint32_t dlm_rcb_select(struct mxfs_dlm_ctx *ctx, struct mxfs_dlm_relbatch *rb,
+			       uint32_t a, uint32_t e, uint64_t now_us, uint32_t base,
+			       uint64_t *genp, int *gonep)
+{
+	uint32_t k, m = 0, x;
+
+	/* masters before the table lock (active_nodes.lock -> table_rwlock) */
+	for (k = a; k < e; k++) {
+		x = rb->order[k];
+		rb->mine[x] = mxfs_dlm_resource_master(ctx, &rb->e[x].res) == ctx->local_node;
+		rb->single[x] = false;
+		rb->promote[x] = false;
+	}
+
+	mxfs_pal_rwlock_wrlock(ctx->table_rwlock);
+	*genp = ctx->ledger_gen;
+	for (k = a; k < e; k++) {
+		struct dlm_rcb_ent *ent;
+		struct mxfs_lock **pp, *lk, *o;
+		struct mxfs_tauth_op *op;
+		bool busy = false;
+
+		x = rb->order[k];
+		ent = &rb->e[x];
+		if (now_us > ent->t_us && now_us - ent->t_us > (uint64_t)mxfs_dl_rcb_hold_us_max)
+			WRITE_ONCE(mxfs_dl_rcb_hold_us_max, (int)(now_us - ent->t_us));
+		pp = dlm_rcb_find(ctx, ent);
+		if (!pp) {
+			(*gonep)++;
+			continue;
+		}
+		lk = *pp;
+		for (o = ctx->buckets[resource_hash(&ent->res, ctx->bucket_count)]; o; o = o->next)
+			if (o->owner != ctx->local_node && o->state != MXFS_LSTATE_GRANTED &&
+			    resource_equal(&o->resource, &ent->res))
+				busy = true;
+		/* another master, or a waiter to promote with it: the single
+		 * release commits it, as it would have without the batch */
+		if (!rb->mine[x] || busy) {
+			rb->single[x] = true;
+			continue;
+		}
+		op = &rb->ops[base + m];
+		memset(op, 0, sizeof(*op));
+		op->res = ent->res;
+		op->node = lk->owner;
+		op->inc = lk->owner_inc;
+		op->slot = lk->owner_slot;
+		op->mode = lk->mode;
+		op->kind = dlm_mode_exclusive(lk->mode) ? MXFS_TAUTH_OP_RELEASE_EX :
+							  MXFS_TAUTH_OP_RELEASE_PR;
+		op->authority_epoch = lk->auth_epoch;
+		op->grant_seq64 = lk->grant_seq;
+		op->lineage = lk->lineage;
+		op->open_op = (int8_t)MXFS_TAUTH_OPEN_NONE;
+		rb->oi[base + m++] = x;
+	}
+	mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+	return m;
+}
+
+/* the exclusive releases among rb->ops[base .. base+m) name their grant ids as
+ * the single release's do (dl_own_release_resync) */
+static void dlm_rcb_resync(struct mxfs_dlm_ctx *ctx, struct mxfs_dlm_relbatch *rb,
+			   uint32_t base, uint32_t m, uint64_t gen)
+{
+	uint32_t i;
+
+	if (!mxfs_dl_own_release_resync)
+		return;
+	for (i = base; i < base + m; i++)
+		if (rb->ops[i].kind == MXFS_TAUTH_OP_RELEASE_EX)
+			dlm_own_release_resync_one(ctx, &rb->ops[i].res, gen,
+						   rb->ops[i].node, rb->ops[i].inc,
+						   rb->e[rb->oi[i]].gen,
+						   &rb->ops[i].authority_epoch,
+						   &rb->ops[i].grant_seq64);
+}
+
+/* rb->ops[base .. base+m) after their page's transition answered rc: the
+ * applied ones retired as dlm_txn_finalize retires a durable release (a waiter
+ * that queued meanwhile marked to promote), the rest marked for the single
+ * release from PENDING_RELEASE.  dt: the store commit's wall time (us). */
+static void dlm_rcb_settle(struct mxfs_dlm_ctx *ctx, struct mxfs_dlm_relbatch *rb,
+			   uint32_t base, uint32_t m, int rc, uint64_t dt,
+			   int *appliedp, int *gonep)
+{
+	uint32_t i, x;
+
+	mxfs_pal_rwlock_wrlock(ctx->table_rwlock);
+	if (dt > (uint64_t)mxfs_dl_rcb_commit_us_max)
+		WRITE_ONCE(mxfs_dl_rcb_commit_us_max, (int)dt);
+	if (rc == 0)
+		ctx->ledger_grants++;
+	else
+		ctx->ledger_denies++;
+	for (i = base; i < base + m; i++) {
+		struct dlm_rcb_ent *ent;
+		struct mxfs_lock **pp, *lk, *w;
+		uint32_t bucket;
+
+		x = rb->oi[i];
+		ent = &rb->e[x];
+		pp = dlm_rcb_find(ctx, ent);
+		if (!pp) {
+			(*gonep)++;
+			continue;
+		}
+		if (rc != 0 || rb->ops[i].rc != 0) {
+			/* not applied: the single release, as it stands */
+			rb->single[x] = true;
+			continue;
+		}
+		lk = *pp;
+		bucket = resource_hash(&ent->res, ctx->bucket_count);
+		*pp = lk->next;
+		ctx->lock_count--;
+		P_LKT("RELEASE-DURABLE", &ent->res, lk->owner, lk->mode);
+		lock_free(lk);
+		(*appliedp)++;
+		for (w = ctx->buckets[bucket]; w; w = w->next)
+			if (resource_equal(&w->resource, &ent->res) &&
+			    (w->state == MXFS_LSTATE_WAITING || w->state == MXFS_LSTATE_BLOCKED)) {
+				rb->promote[x] = true;
+				break;
+			}
+	}
+	mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+}
+
+static void dlm_rcb_after(struct mxfs_dlm_ctx *ctx, struct mxfs_dlm_relbatch *rb,
+			  uint32_t a, uint32_t e);
+
+/* One transition: the staged releases order[a .. e), all of one page. */
+static void dlm_rcb_flush_page(struct mxfs_dlm_ctx *ctx, struct mxfs_dlm_relbatch *rb,
+			       uint32_t a, uint32_t e, uint64_t now_us)
+{
+	uint64_t gen, t0, dt;
+	uint32_t m;
+	int rc = 0, applied = 0, gone = 0;
+
+	m = dlm_rcb_select(ctx, rb, a, e, now_us, 0, &gen, &gone);
+	if (m) {
+		dlm_rcb_resync(ctx, rb, 0, m, gen);
+		t0 = mxfs_pal_time_us();
+		rc = mxfs_tauth_ledger_commit(ctx->ledger, rb->ops, (int)m, gen,
+					      (uint64_t)ctx->current_epoch);
+		/* an image loaded under an older generation: re-read once and commit
+		 * again, as dlm_txn_commit does */
+		if (rc == -ESTALE && gen == ctx->ledger_gen &&
+		    mxfs_tauth_ledger_ensure(ctx->ledger, rb->e[rb->oi[0]].page, gen) == 0)
+			rc = mxfs_tauth_ledger_commit(ctx->ledger, rb->ops, (int)m, gen,
+						      (uint64_t)ctx->current_epoch);
+		dt = mxfs_pal_time_us() - t0;
+		atomic_inc_return(&mxfs_dl_rcb_commits);
+		atomic_add((int)(dt / 10), &mxfs_dl_rcb_commit_10us);
+		dlm_rcb_settle(ctx, rb, 0, m, rc, dt, &applied, &gone);
+	}
+	atomic_add(applied, &mxfs_dl_rcb_applied);
+	atomic_add(gone, &mxfs_dl_rcb_gone);
+	dlm_rcb_after(ctx, rb, a, e);
+}
+
+/* the promotions and single releases a page's settle left for order[a .. e) */
+static void dlm_rcb_after(struct mxfs_dlm_ctx *ctx, struct mxfs_dlm_relbatch *rb,
+			  uint32_t a, uint32_t e)
+{
+	uint32_t k, x;
+
+	for (k = a; k < e; k++) {
+		x = rb->order[k];
+		if (rb->promote[x]) {
+			struct dlm_txn *txn = mxfs_pal_alloc(sizeof(*txn));
+
+			if (txn) {
+				dlm_txn_init(txn, &rb->e[x].res, ctx->ledger_gen);
+				dlm_promote_txn(ctx, txn);
+				mxfs_pal_free(txn);
+				atomic_inc_return(&mxfs_dl_rcb_promoted);
+			}
+		}
+		if (rb->single[x]) {
+			dlm_rcb_single(ctx, &rb->e[x]);
+			atomic_inc_return(&mxfs_dl_rcb_single);
+		}
+	}
+}
+
+/*
+ * Commit everything staged.  why: MXFS_DLM_RCB_FLUSH_* (the instrument's
+ * cause).  The caller holds no DLM lock.
+ */
+void mxfs_dlm_relbatch_flush(struct mxfs_dlm_ctx *ctx, struct mxfs_dlm_relbatch *rb, int why)
+{
+	static mxfs_atomic32_t logged;
+	uint32_t i, j, a, n;
+	uint64_t now;
+	int32_t k;
+
+	if (!ctx || !rb || !rb->n)
+		return;
+	n = rb->n;
+	/* page order, staging order within a page (n <= DLM_RCB_MAX) */
+	for (i = 0; i < n; i++) {
+		for (j = i; j > 0 && rb->e[rb->order[j - 1]].page > rb->e[i].page; j--)
+			rb->order[j] = rb->order[j - 1];
+		rb->order[j] = i;
+	}
+	now = mxfs_pal_time_us();
+	for (a = 0; a < n; ) {
+		uint32_t e = a + 1;
+
+		while (e < n && rb->e[rb->order[e]].page == rb->e[rb->order[a]].page)
+			e++;
+		dlm_rcb_flush_page(ctx, rb, a, e, now);
+		a = e;
+	}
+	rb->n = 0;
+	if (why < 0 || why > MXFS_DLM_RCB_FLUSH_FULL)
+		why = MXFS_DLM_RCB_FLUSH_GANG;
+	atomic_inc_return(&mxfs_dl_rcb_flush[why]);
+	/* the first 16, then one in 1024: the line carries the totals */
+	k = mxfs_atomic32_inc(&logged);
+	if (k <= 16 || (k & 1023) == 0)
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-RCB-FLUSH n=%u why=%d staged=%d sync=%d flushes=%d/%d/%d/%d commits=%d applied=%d single=%d gone=%d promoted=%d hold_us_max=%d commit_us_max=%d own_retry=%d -- reclaim's staged releases committed a ledger page at a time",
+			     n, why, atomic_read(&mxfs_dl_rcb_staged), atomic_read(&mxfs_dl_rcb_sync),
+			     atomic_read(&mxfs_dl_rcb_flush[0]), atomic_read(&mxfs_dl_rcb_flush[1]),
+			     atomic_read(&mxfs_dl_rcb_flush[2]), atomic_read(&mxfs_dl_rcb_flush[3]),
+			     atomic_read(&mxfs_dl_rcb_commits), atomic_read(&mxfs_dl_rcb_applied),
+			     atomic_read(&mxfs_dl_rcb_single), atomic_read(&mxfs_dl_rcb_gone),
+			     atomic_read(&mxfs_dl_rcb_promoted), READ_ONCE(mxfs_dl_rcb_hold_us_max),
+			     READ_ONCE(mxfs_dl_rcb_commit_us_max),
+			     atomic_read(&mxfs_dl_rcb_own_retry));
+}
+
+void mxfs_dlm_relbatch_end(struct mxfs_dlm_ctx *ctx, struct mxfs_dlm_relbatch *rb)
+{
+	if (!rb)
+		return;
+	mxfs_dlm_relbatch_flush(ctx, rb, MXFS_DLM_RCB_FLUSH_GANG);
+	mxfs_pal_free(rb);
+}
+
+/*
+ * Offer one release to the batch: this node's granted tenure of `resource`,
+ * as dlm_unlock_tenure finds it for a release that names no tenure.  Returns
+ * 0 when it was staged; otherwise the batch is flushed and the release made
+ * the single way, and its answer returned.  rb NULL = the single way.
+ */
+int mxfs_dlm_unlock_batched(struct mxfs_dlm_ctx *ctx, struct mxfs_dlm_relbatch *rb,
+			    const struct mxfs_resource_id *resource, int open_op)
+{
+	struct mxfs_lock *lk, *own = NULL;
+	struct dlm_rcb_ent *ent;
+	uint32_t bucket;
+	int nown = 0;
+	bool busy = false;
+
+	if (!ctx || !resource)
+		return -EINVAL;
+	if (!rb || open_op != MXFS_TAUTH_OPEN_NONE ||
+	    mxfs_dlm_resource_master(ctx, resource) != ctx->local_node)
+		goto single;
+	if (rb->n >= DLM_RCB_MAX)
+		mxfs_dlm_relbatch_flush(ctx, rb, MXFS_DLM_RCB_FLUSH_FULL);
+	dlm_note_release_while_poisoned(ctx, "unlock_batched", resource,
+					__builtin_return_address(0));
+	bucket = resource_hash(resource, ctx->bucket_count);
+	mxfs_pal_rwlock_wrlock(ctx->table_rwlock);
+	for (lk = ctx->buckets[bucket]; lk; lk = lk->next) {
+		if (!resource_equal(&lk->resource, resource))
+			continue;
+		if (lk->owner == ctx->local_node) {
+			nown++;
+			own = lk;
+		} else if (lk->state != MXFS_LSTATE_GRANTED) {
+			busy = true;
+		}
+	}
+	if (nown != 1 || busy || own->state != MXFS_LSTATE_GRANTED || own->rel_failed_ms ||
+	    own->open_owed != MXFS_TAUTH_OPEN_NONE) {
+		mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+		goto single;
+	}
+	ent = &rb->e[rb->n++];
+	ent->res = *resource;
+	ent->gen = own->grant_gen;
+	ent->rel_id = dlm_next_id(&ctx->rel_id_next);
+	ent->page = dlm_res_page(ctx, resource);
+	ent->t_us = mxfs_pal_time_us();
+	own->open_op = (int8_t)MXFS_TAUTH_OPEN_NONE;
+	own->state = MXFS_LSTATE_PENDING_RELEASE;
+	own->pend_waiter = NULL;
+	dg_release(resource, ctx->local_node);  /* genuine local release */
+	mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+	atomic_inc_return(&mxfs_dl_rcb_staged);
+	return 0;
+
+single:
+	if (rb) {
+		mxfs_dlm_relbatch_flush(ctx, rb, MXFS_DLM_RCB_FLUSH_SINGLE);
+		atomic_inc_return(&mxfs_dl_rcb_sync);
+	}
+	return dlm_unlock_tenure(ctx, resource, 0, open_op, false, false,
+				 __builtin_return_address(0));
+}
+
+static int dlm_wire_release_all(struct mxfs_dlm_ctx *ctx, bool depart)
 {
 	struct mxfs_resource_id *list = NULL;
 	struct dlm_relall_part *parts = NULL;
@@ -13605,35 +22762,97 @@ static int dlm_wire_release_all(struct mxfs_dlm_ctx *ctx)
 	ctx->relall_unreachable_n = 0;
 	ctx->relall_unreachable_skips = 0;
 	ctx->relall_send_fail = 0;
+	/* P-RELALL-ACKS counts from here */
+	ctx->relall_lockwait_us = 0;
+	ctx->relall_send_us = 0;
+	if (ctx->rel_lock) {
+		mxfs_pal_mutex_lock(ctx->rel_lock);
+		ctx->rel_ack_searches = 0;
+		ctx->rel_ack_steps = 0;
+		ctx->rel_ack_steps_max = 0;
+		ctx->rel_pending_len_max = ctx->rel_pending_len;
+		mxfs_pal_mutex_unlock(ctx->rel_lock);
+	}
 	{
-		uint64_t t0 = mxfs_pal_time_ms();
+		uint64_t t0 = mxfs_pal_time_ms(), t_remote, rmax = 0;
+		uint64_t pwall_min = 0, pwall_max = 0, pmax = 0;
 		unsigned int step = READ_ONCE(mxfs_dl_relall_step_ms);
-		uint32_t k;
+		struct dlm_relall_batch_stats bst = { 0 };
+		uint32_t k, nwalk = nlocal, wthreads = nthreads;
+		bool batched = false;
 
+		/* dl_relall_remote_page_order: the remote releases by page */
+		if (depart && READ_ONCE(mxfs_dl_relall_remote_page_order) && n - nlocal > 1) {
+			uint32_t nr = n - nlocal;
+			struct dlm_relall_pref *pr = mxfs_pal_alloc(nr * sizeof(*pr));
+			struct mxfs_resource_id *tmp = pr ? mxfs_pal_alloc(nr * sizeof(*tmp)) : NULL;
+
+			if (pr && tmp) {
+				for (k = 0; k < nr; k++) {
+					pr[k].page = dlm_res_page(ctx, &list[nlocal + k]);
+					pr[k].idx = nlocal + k;
+				}
+				mxfs_pal_sort(pr, nr, sizeof(*pr), dlm_relall_pref_cmp);
+				for (k = 0; k < nr; k++)
+					tmp[k] = list[pr[k].idx];
+				memcpy(&list[nlocal], tmp, nr * sizeof(*tmp));
+			}
+			mxfs_pal_free(tmp);
+			mxfs_pal_free(pr);
+		}
 		ctx->relall_active = true;
 		for (i = nlocal; i < n; i++) {
+			uint64_t u0 = mxfs_pal_time_ms(), u;
+
 			mxfs_dlm_unlock(ctx, &list[i]);
+			u = mxfs_pal_time_ms() - u0;
+			if (u > rmax)
+				rmax = u;
 			if (step)
 				mxfs_pal_sleep_ms(step);
 		}
 		ctx->relall_active = false;
+		t_remote = mxfs_pal_time_ms();
 
-		if (nthreads > 1)
-			parts = mxfs_pal_alloc(nthreads * sizeof(*parts));
+		/*
+		 * dl_relall_page_batch: a clean departure's releases of each page
+		 * this node masters, committed one transition a page first (see
+		 * dlm_relall_page_batch); the walk below releases what is left.
+		 * Not under the per-release test pause (dl_relall_step_ms), whose
+		 * race needs the walk's pace, nor once the session is poisoned.
+		 */
+		if (depart && nlocal && !step && READ_ONCE(mxfs_dl_relall_page_batch) &&
+		    dlm_ledger_active(ctx) &&
+		    !(ctx->local_poisoned_cb && ctx->local_poisoned_cb(ctx->cb_data))) {
+			nwalk = dlm_relall_page_batch(ctx, list, nlocal, nthreads, &bst);
+			batched = true;
+			wthreads = READ_ONCE(mxfs_dl_relall_threads);
+			if (wthreads > MXFS_DLM_RELALL_THREADS_MAX)
+				wthreads = MXFS_DLM_RELALL_THREADS_MAX;
+			if (wthreads > nwalk / MXFS_DLM_RELALL_PER_THREAD_MIN)
+				wthreads = nwalk / MXFS_DLM_RELALL_PER_THREAD_MIN;
+			if (wthreads < 1)
+				wthreads = 1;
+		}
+
+		if (wthreads > 1)
+			parts = mxfs_pal_alloc(wthreads * sizeof(*parts));
 		if (!parts)
-			nthreads = 1;
-		if (nthreads == 1) {
+			wthreads = 1;
+		if (wthreads == 1) {
 			struct dlm_relall_part one = {
-				.ctx = ctx, .list = list, .n = nlocal, .first = 0, .stride = 1,
+				.ctx = ctx, .list = list, .n = nwalk, .first = 0, .stride = 1,
 				.step = step,
 			};
 
 			dlm_relall_part_fn(&one);
+			pwall_min = pwall_max = one.wall_ms;
+			pmax = one.max_ms;
 		} else {
-			for (k = 0; k < nthreads; k++) {
+			for (k = 0; k < wthreads; k++) {
 				parts[k] = (struct dlm_relall_part){
-					.ctx = ctx, .list = list, .n = nlocal, .first = k,
-					.stride = nthreads, .step = step,
+					.ctx = ctx, .list = list, .n = nwalk, .first = k,
+					.stride = wthreads, .step = step,
 				};
 				/* part 0 is this thread's own */
 				if (k > 0) {
@@ -13645,19 +22864,70 @@ static int dlm_wire_release_all(struct mxfs_dlm_ctx *ctx)
 			}
 			dlm_relall_part_fn(&parts[0]);
 			/* a part whose thread could not be started runs here too */
-			for (k = 1; k < nthreads; k++)
+			for (k = 1; k < wthreads; k++)
 				if (!parts[k].thread)
 					dlm_relall_part_fn(&parts[k]);
-			for (k = 1; k < nthreads; k++)
+			for (k = 1; k < wthreads; k++)
 				mxfs_pal_thread_join(parts[k].thread);
+			for (k = 0; k < wthreads; k++) {
+				if (k == 0 || parts[k].wall_ms < pwall_min)
+					pwall_min = parts[k].wall_ms;
+				if (parts[k].wall_ms > pwall_max)
+					pwall_max = parts[k].wall_ms;
+				if (parts[k].max_ms > pmax)
+					pmax = parts[k].max_ms;
+			}
 			mxfs_pal_free(parts);
 		}
 		mxfs_pal_log(MXFS_LOG_WARN,
 			     "mxfs: P-RELALL-WALL released=%u ms=%llu local=%u threads=%u started=%u send_failed=%llu skipped=%llu step_ms=%u skip_unreachable=%d",
-			     n, (unsigned long long)(mxfs_pal_time_ms() - t0), nlocal, nthreads,
+			     n, (unsigned long long)(mxfs_pal_time_ms() - t0), nlocal, wthreads,
 			     started, (unsigned long long)ctx->relall_send_fail,
 			     (unsigned long long)ctx->relall_unreachable_skips, step,
 			     READ_ONCE(mxfs_dl_relall_skip_unreachable));
+		/*
+		 * D-SURVIVOR-LOCK-REQS-TO-A-DEPARTING-MASTER-WAIT-OUT-ITS-TEARDOWN /
+		 * D-CLEAN-UNMOUNT-RELEASES-EVERY-GRANT-ONE-AT-A-TIME-61S-FOR-96K:
+		 * the wall above is one number for two different costs, the serial
+		 * releases sent to peer masters and the local ledger transitions on
+		 * the stride threads, and a departure that held 96,067 grants spent
+		 * 61.6 s in it with no way to tell which.  Each phase's wall, the
+		 * stride threads' spread and the longest single release of each.
+		 */
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-RELALL-PHASES remote=%u remote_ms=%llu remote_max_ms=%llu local=%u local_ms=%llu part_ms_min=%llu part_ms_max=%llu local_max_ms=%llu threads=%u -- where a departure's release of its grants spent its time",
+			     n - nlocal, (unsigned long long)(t_remote - t0),
+			     (unsigned long long)rmax, nlocal,
+			     (unsigned long long)(mxfs_pal_time_ms() - t_remote),
+			     (unsigned long long)pwall_min, (unsigned long long)pwall_max,
+			     (unsigned long long)pmax, wthreads);
+		if (batched)
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P-RELALL-PREREL pages=%u commits=%u ops=%u applied=%u stale=%u refused=%u promoted=%u threads=%u ms=%llu part_ms_max=%llu commit_max_ms=%llu walk_left=%u stores=%u retried=%u preensure=%d -- dl_relall_page_batch: this node's releases committed one transition a ledger page before the walk (stores: the multi-page store commits that wrote them, fewer with dl_relall_page_batch_pages; retried: pages a multi-page commit refused stale and committed again alone, one more store commit each, dl_relall_preensure)",
+				     bst.runs, bst.commits, bst.ops, bst.applied, bst.stale,
+				     bst.refused, bst.promoted, bst.threads,
+				     (unsigned long long)bst.ms, (unsigned long long)bst.part_ms_max,
+				     (unsigned long long)bst.commit_max_ms, nwalk, bst.stores,
+				     bst.retried, READ_ONCE(mxfs_dl_relall_preensure));
+		if (ctx->rel_lock) {
+			uint64_t searches, steps, steps_max;
+			uint32_t pend_now, pend_max;
+
+			mxfs_pal_mutex_lock(ctx->rel_lock);
+			searches = ctx->rel_ack_searches;
+			steps = ctx->rel_ack_steps;
+			steps_max = ctx->rel_ack_steps_max;
+			pend_now = ctx->rel_pending_len;
+			pend_max = ctx->rel_pending_len_max;
+			mxfs_pal_mutex_unlock(ctx->rel_lock);
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P-RELALL-ACKS fifo=%d remote=%u lockwait_us=%llu send_us=%llu ack_searches=%llu ack_steps=%llu ack_steps_max=%llu pending_now=%u pending_max=%u -- the remote phase's waits for rel_lock and its time in sends, and the RELEASE_ACK searches of the pending list since this release-all began",
+				     READ_ONCE(mxfs_dl_rel_pending_fifo), n - nlocal,
+				     (unsigned long long)ctx->relall_lockwait_us,
+				     (unsigned long long)ctx->relall_send_us,
+				     (unsigned long long)searches, (unsigned long long)steps,
+				     (unsigned long long)steps_max, pend_now, pend_max);
+		}
 	}
 	if (ctx->relall_unreachable_n)
 		mxfs_pal_log(MXFS_LOG_WARN,
@@ -13673,7 +22943,7 @@ static int dlm_wire_release_all(struct mxfs_dlm_ctx *ctx)
 
 void mxfs_dlm_withdraw_release_all(struct mxfs_dlm_ctx *ctx)
 {
-	int n = dlm_wire_release_all(ctx);
+	int n = dlm_wire_release_all(ctx, false);
 
 	if (n > 0)
 		mxfs_pal_log(MXFS_LOG_WARN,
@@ -13687,6 +22957,17 @@ void mxfs_dlm_release_all(struct mxfs_dlm_ctx *ctx)
 {
 	uint32_t i;
 	int released = 0;
+	bool pre_deferred;
+	/*
+	 * depart_wire_release is writable at run time: read it once, so the
+	 * decision to defer the pre wait and the decision to wire (whose post
+	 * wait makes the deferred one) can never disagree and leave no wait.
+	 */
+#ifdef __KERNEL__
+	int wire_release = READ_ONCE(mxfs_depart_wire_release);
+#else
+	int wire_release = mxfs_depart_wire_release;
+#endif
 
 	if (!ctx)
 		return;
@@ -13694,8 +22975,12 @@ void mxfs_dlm_release_all(struct mxfs_dlm_ctx *ctx)
 	/* (step 3e): unmount may not complete with a release un-ACKed
 	 * — every un-ACKed record would stay a ledger blocker.  Bounded:
 	 * 3 s (> 2 retry intervals); what is left is logged, and the clean-
-	 * departure purge at the masters retires it. */
-	mxfs_dlm_wait_release_acks(ctx, 3000);
+	 * departure purge at the masters retires it.  dl_relall_ack_barrier
+	 * waits on while acknowledgements keep coming.  dl_relall_pre_defer
+	 * makes this wait together with the post wait below. */
+	pre_deferred = READ_ONCE(mxfs_dl_relall_pre_defer) && wire_release;
+	if (!pre_deferred)
+		ctx->relall_left = dlm_relall_wait_acks(ctx, "pre");
 
 	/*
 	 * 0.75.15 (D-TCP-MASTER-IMPORTS-PREDECESSOR-SLOT-SHARED-BIT-AS-CURRENT-
@@ -13765,10 +23050,22 @@ void mxfs_dlm_release_all(struct mxfs_dlm_ctx *ctx)
 		 * a local one — and wait for the acks as before.  The purge stays
 		 * as the backstop for a death and for an unacked release.
 		 */
-		if (nheld && mxfs_depart_wire_release) {
-			int wired = dlm_wire_release_all(ctx);
-			int arc = wired > 0 ? mxfs_dlm_wait_release_acks(ctx, 3000) : 0;
+		if (nheld && wire_release) {
+			int wired = dlm_wire_release_all(ctx, true);
+			/* a deferred pre wait is made here even if nothing was wired */
+			bool wait_post = wired > 0 || pre_deferred;
+			int arc;
 			uint32_t after = 0;
+
+			/* dl_depart_pass_early: the pages go to the members that
+			 * stay now, not after the wait below */
+			dlm_handoff_depart_early(ctx);
+			arc = wait_post ? dlm_relall_wait_acks(ctx, "post") : 0;
+
+			/* the post wait covers every release still pending,
+			 * the pre wait's leftovers included */
+			if (wait_post)
+				ctx->relall_left = arc;
 
 			mxfs_pal_rwlock_rdlock(ctx->table_rwlock);
 			for (i = 0; i < ctx->bucket_count; i++) {
@@ -13789,6 +23086,12 @@ void mxfs_dlm_release_all(struct mxfs_dlm_ctx *ctx)
 				     "the grants are left to the peers' purge (the pre-0.75.16 shape)",
 				     ctx->local_node, nheld);
 		}
+		/* dl_relall_pre_defer with nothing held: no post wait ran, so the
+		 * deferred one is made now, before anything that follows it */
+		if (!nheld)
+			dlm_handoff_depart_early(ctx);
+		if (pre_deferred && !nheld)
+			ctx->relall_left = dlm_relall_wait_acks(ctx, "pre");
 	}
 
 	mxfs_pal_rwlock_wrlock(ctx->table_rwlock);
@@ -13875,8 +23178,10 @@ mxfs_node_id_t mxfs_dlm_resource_master(struct mxfs_dlm_ctx *ctx,
 	 * paths only run after mxfs_dlm_attach_ledger. */
 	hash = dlm_res_page(ctx, resource);
 
+	/* dl_depart_route_around: over the view without the members that have
+	 * announced their departure, on a node that is not leaving itself */
 	mxfs_pal_mutex_lock(ctx->active_nodes.lock);
-	master = dlm_page_master_locked(ctx, hash);
+	master = dlm_page_route_master_locked(ctx, hash);
 	mxfs_pal_mutex_unlock(ctx->active_nodes.lock);
 
 	return master;
@@ -13892,8 +23197,12 @@ int mxfs_dlm_update_active_nodes(struct mxfs_dlm_ctx *ctx,
 				 const mxfs_node_id_t *nodes, int count)
 {
 	mxfs_node_id_t sorted[MXFS_MAX_NODES];
+	const struct dlm_rblk_pin *vpin;
+	struct dlm_pin_view pv;
 	int old_count, i;
 	bool changed = false;
+
+	memset(&pv, 0, sizeof(pv));
 
 	if (!ctx || !nodes || count <= 0 || count > MXFS_MAX_NODES)
 		return -EINVAL;
@@ -13916,6 +23225,8 @@ int mxfs_dlm_update_active_nodes(struct mxfs_dlm_ctx *ctx,
 	mxfs_pal_mutex_lock(ctx->active_nodes.lock);
 
 	old_count = ctx->active_nodes.count;
+	if (count > 1)
+		ctx->view_was_multi = true;
 
 	if (old_count != count) {
 		changed = true;
@@ -13936,6 +23247,8 @@ int mxfs_dlm_update_active_nodes(struct mxfs_dlm_ctx *ctx,
 		ctx->active_nodes.count = count;
 		/* 0.75.20: a departing member that left the view is forgotten */
 		dlm_departing_prune_locked(ctx, sorted, count);
+		/* a proven-excluded member that left the view is forgotten */
+		dlm_settle_excluded_prune_locked(ctx, sorted, count);
 		/* v0.11.78 (D7): my view signature — deterministic across nodes
 		 * because the list is sorted.  Peers echo theirs on the lease
 		 * beacon; equality proves identical mastery mapping. */
@@ -13950,9 +23263,18 @@ int mxfs_dlm_update_active_nodes(struct mxfs_dlm_ctx *ctx,
 		}
 		h ^= (uint32_t)count;
 		h *= 0x100000001b3ULL;
+		/* dl_page_master_hrw: the signature proves an identical mastery
+		 * mapping only if the members also choose masters alike */
+		if (ctx->page_master_hrw) {
+			h ^= 0x48525731u;       /* "HRW1" */
+			h *= 0x100000001b3ULL;
+		}
 		ctx->my_view_count = (uint32_t)count;
 		ctx->my_view_hash = h;
 	}
+	/* the routing pin the freeze below maps the new view under (kept until
+	 * teardown: safe after the unlock) */
+	vpin = ctx->rblk_pin;
 
 	mxfs_pal_mutex_unlock(ctx->active_nodes.lock);
 
@@ -13960,6 +23282,7 @@ int mxfs_dlm_update_active_nodes(struct mxfs_dlm_ctx *ctx,
 		/* Mastering has shifted — purge all lock table entries */
 		int purged = 0;
 		mxfs_epoch_t new_epoch;
+		uint64_t read_gen;
 
 		/* stamp the change time so the grant path freezes EX grants
 		 * until membership settles (no split-brain during convergence). */
@@ -13984,6 +23307,7 @@ int mxfs_dlm_update_active_nodes(struct mxfs_dlm_ctx *ctx,
 		 * from here (re-read from both copies on next use), and a decision
 		 * or delivery made under the old generation is refused.
 		 */
+		read_gen = ctx->ledger_gen;
 		ctx->view_seq++;
 		ctx->ledger_gen = (ctx->my_view_hash ^ ctx->local_inc) +
 				  ctx->view_seq * 0x9E3779B97F4A7C15ULL;
@@ -14002,10 +23326,37 @@ int mxfs_dlm_update_active_nodes(struct mxfs_dlm_ctx *ctx,
 			uint32_t p;
 
 			for (p = 0; p < ctx->page_count; p++) {
-				mxfs_node_id_t owner = sorted[p % (uint32_t)count];
+				/* the mapping every router uses (dl_page_master_hrw,
+				 * under the routing pin) */
+				mxfs_node_id_t owner = dlm_pick_master_pin(ctx, vpin, p,
+									   sorted, count);
+
+				/* rblk_route_pin: where the view alone would put it */
+				if (vpin) {
+					mxfs_node_id_t plain = dlm_pick_master(ctx, p, sorted,
+									       count);
+
+					if (plain != owner && dlm_rblk_pin_has(vpin, owner)) {
+						pv.held++;
+						if (plain == ctx->local_node) {
+							if (pv.nhm < DLM_PIN_VIEW_SAMPLE)
+								pv.held_me[pv.nhm] = p;
+							pv.nhm++;
+						}
+					} else if (plain != owner) {
+						pv.repicked++;
+						if (owner == ctx->local_node &&
+						    ctx->page_state[p] == DLM_PS_MINE) {
+							if (pv.nkm < DLM_PIN_VIEW_SAMPLE)
+								pv.kept_mine[pv.nkm] = p;
+							pv.nkm++;
+						}
+					}
+				}
 
 				if (ctx->page_state[p] == DLM_PS_MINE && owner != ctx->local_node) {
 					ctx->page_state[p] = DLM_PS_FROZEN;
+					dlm_page_left(ctx, p);
 					ctx->handoff_scan = true;
 				} else if (ctx->page_state[p] == DLM_PS_WANTED) {
 					ctx->page_state[p] = DLM_PS_UNKNOWN;
@@ -14013,6 +23364,7 @@ int mxfs_dlm_update_active_nodes(struct mxfs_dlm_ctx *ctx,
 			}
 			ctx->handoff_scan = true;   /* relays / retargets are re-examined too */
 		}
+		dlm_kept_prune(ctx, read_gen);
 		for (i = 0; i < (int)ctx->bucket_count; i++) {
 			struct mxfs_lock **pp = &ctx->buckets[i];
 
@@ -14036,7 +23388,11 @@ int mxfs_dlm_update_active_nodes(struct mxfs_dlm_ctx *ctx,
 				     lk->state == MXFS_LSTATE_CONVERTING ||
 				     lk->state == MXFS_LSTATE_PENDING_DURABLE ||
 				     lk->state == MXFS_LSTATE_PENDING_RELEASE)) {
-					lk->imported = false;
+					/* a leftover nobody has adopted has no
+					 * generation and stays a leftover */
+					if (lk->grant_gen ||
+					    !(READ_ONCE(mxfs_dl_residue_spares_adopted) & 2))
+						lk->imported = false;
 					pp = &lk->next;
 					continue;
 				}
@@ -14047,12 +23403,18 @@ int mxfs_dlm_update_active_nodes(struct mxfs_dlm_ctx *ctx,
 					continue;
 				}
 				*pp = lk->next;
-				mxfs_pal_free(lk);
+				if (!dlm_kept_add(ctx, lk, (uint32_t)i, sorted, count))
+					mxfs_pal_free(lk);
 				ctx->lock_count--;
 				purged++;
 			}
 		}
+		/* what is left of the other nodes' is in flight: dlm_entry_lost_page */
+		ctx->peer_sweep_owed = false;
 		mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+
+		if (vpin)
+			dlm_rblk_pin_view_log(ctx, vpin, count, &pv);
 
 		/* Wake all threads sleeping in pending_wait().
 		 *
@@ -14076,6 +23438,12 @@ int mxfs_dlm_update_active_nodes(struct mxfs_dlm_ctx *ctx,
 		 * surviving node is now master for all resources. */
 		fail_all_pending(ctx);
 
+		/* a read-only grant stands in for one dead master only
+		 * (rblk_shadow_read): one whose resource this view gives to
+		 * another master is given back before that master can grant it */
+		if (READ_ONCE(ctx->rblk_shadow_n))
+			dlm_rblk_shadow_revoke(ctx, 0, true, "view");
+
 		/* Advance epoch so that inode cache entries acquired under
 		 * the old membership are detected as stale on next access.
 		 * Without this, a node that processed the membership change
@@ -14090,6 +23458,17 @@ int mxfs_dlm_update_active_nodes(struct mxfs_dlm_ctx *ctx,
 			     old_count, count, purged,
 			     (unsigned long long)new_epoch);
 
+		/* TEST-ONLY: hold this view's callback so a later view can be
+		 * installed before it runs (the join-then-leave order the
+		 * callback's own count read cannot see) */
+		if (unlikely(READ_ONCE(mxfs_dl_dbg_memb_cb_delay_ms)) && count > 1) {
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P-MEMB-CB-DELAY local=%u count=%d ms=%u -- TEST-ONLY hold before the membership callback",
+				     ctx->local_node, count,
+				     READ_ONCE(mxfs_dl_dbg_memb_cb_delay_ms));
+			mxfs_pal_sleep_ms(READ_ONCE(mxfs_dl_dbg_memb_cb_delay_ms));
+		}
+
 		/* Notify mount code to invalidate all caches, since cached
 		 * lock_mode values are now stale after the table purge */
 		if (ctx->membership_cb)
@@ -14097,6 +23476,11 @@ int mxfs_dlm_update_active_nodes(struct mxfs_dlm_ctx *ctx,
 	}
 
 	return changed ? 1 : 0;
+}
+
+bool mxfs_dlm_view_was_multi(struct mxfs_dlm_ctx *ctx)
+{
+	return ctx && READ_ONCE(ctx->view_was_multi);
 }
 
 /* Is `node` a member of this node's current view? */
@@ -14359,6 +23743,58 @@ bool mxfs_dlm_grant_id(struct mxfs_dlm_ctx *ctx,
 	}
 	mxfs_pal_rwlock_unlock(ctx->table_rwlock);
 	return found;
+}
+
+/*
+ * The durable grant id {authority_epoch, grant_seq64} of the EXCLUSIVE
+ * grant this node holds for `resource`, only while that grant is settled:
+ * GRANTED in EX with a grant id, and no other local entry for the resource
+ * in flight (waiting, converting or blocked).  False, with 0s, otherwise:
+ * no grant, a shared or null grant, a grant without an id, or a request or
+ * conversion still moving.  An unchanged id between two calls means this
+ * node held the resource exclusively the whole time, so no peer can have
+ * modified what it protects in between; the ids are minted by the master
+ * per grant and never reused.
+ */
+bool mxfs_dlm_ex_grant_id(struct mxfs_dlm_ctx *ctx,
+			  const struct mxfs_resource_id *resource,
+			  uint64_t *auth_epoch, uint64_t *grant_seq)
+{
+	uint32_t bucket;
+	struct mxfs_lock *lk;
+	bool found = false;
+	bool moving = false;
+
+	*auth_epoch = 0;
+	*grant_seq = 0;
+	if (!ctx || !resource || !ctx->buckets)
+		return false;
+
+	mxfs_pal_rwlock_rdlock(ctx->table_rwlock);
+	bucket = resource_hash(resource, ctx->bucket_count);
+	for (lk = ctx->buckets[bucket]; lk; lk = lk->next) {
+		if (lk->owner != ctx->local_node)
+			continue;
+		if (!resource_equal(&lk->resource, resource))
+			continue;
+		if (lk->state != MXFS_LSTATE_GRANTED) {
+			if (lk->state != MXFS_LSTATE_UNLOCKED)
+				moving = true;
+			continue;
+		}
+		if (lk->mode == MXFS_LOCK_EX && lk->grant_seq != 0) {
+			*auth_epoch = lk->auth_epoch;
+			*grant_seq = lk->grant_seq;
+			found = true;
+		}
+	}
+	mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+	if (!found || moving) {
+		*auth_epoch = 0;
+		*grant_seq = 0;
+		return false;
+	}
+	return true;
 }
 
 /* FIX-1 support: the highest mode THIS node currently holds
@@ -14751,7 +24187,10 @@ static bool dg_grant_ex(struct mxfs_dlm_ctx *ctx,
 		int cnt = ctx->active_nodes.count;
 		if (cnt > 0) {
 			uint32_t h = dlm_res_page(ctx, res);   /* page-aligned */
-			mxfs_node_id_t m = ctx->active_nodes.nodes[h % (uint32_t)cnt];
+			/* under the routing pin, read as racily as the view */
+			mxfs_node_id_t m = dlm_pick_master_pin(ctx, READ_ONCE(ctx->rblk_pin),
+							       h, ctx->active_nodes.nodes,
+							       cnt);
 			if (m != ctx->local_node)
 				mxfs_probe_ratelimited(
 				    "mxfs: P-STALEMASTER-GRANT ino=%llu owner=%u "
@@ -14967,10 +24406,17 @@ static void dg_release_volume(struct mxfs_dlm_ctx *ctx)
 
 /* ─── Remote request processing ─── */
 
+/* where one remote request's decide spent its wall (see dlm_prep_split) */
+struct dlm_rreq_split {
+	uint64_t prep_ms;       /* dlm_ledger_prepare as a whole */
+	struct dlm_prep_split p;/* its page ensure and page import */
+	uint64_t tlock_ms;      /* the table write lock's wait before the decide */
+};
+
 static int dlm_process_remote_request_body(struct mxfs_dlm_ctx *ctx,
 					   mxfs_node_id_t sender,
 					   const struct mxfs_dlm_lock_req *req,
-					   uint64_t *prep_ms);
+					   struct dlm_rreq_split *rs);
 
 /*
  * A peer's no-queue AG request waits one attempt (MXFS_LOCK_ACQUIRE_WAIT_MS)
@@ -14981,21 +24427,76 @@ static int dlm_process_remote_request_body(struct mxfs_dlm_ctx *ctx,
  * rest (the decision and any grant's durable commit), for each such request
  * that took a quarter of the requester's attempt or more.
  */
+/*
+ * Name a re-affirmed entry after the request that re-affirmed it — never
+ * backwards.  Within one incarnation acquisition names only grow, so a request
+ * carrying an older name than the entry's is a stale duplicate of an
+ * acquisition already superseded (the transport is at-least-once and does not
+ * order), and naming the entry after it would make an orphan NAK whose floor
+ * lies above the old name retire the newer acquisition's live grant
+ * (dlm_rrel_floor_admits).  An unnamed request (acq_seq 0) names the entry
+ * unnamed, as before.
+ */
+static void dlm_entry_name_acq(struct mxfs_lock *lk, const struct mxfs_dlm_lock_req *req)
+{
+	if (READ_ONCE(mxfs_dl_reaffirm_acq_fwd) &&
+	    req->acq_seq && lk->acq_seq && req->acq_seq < lk->acq_seq &&
+	    (!lk->owner_inc || !req->owner_inc || lk->owner_inc == req->owner_inc))
+		return;
+	/* The lock of an entry read from the ledger was granted elsewhere, and this
+	 * request can be a late copy of one its sender made before that acquisition:
+	 * its name says that the lock is no older, not that it is this one's. */
+	if (lk->imported && !lk->acq_seq && (READ_ONCE(mxfs_dl_rel_names) & 2))
+		lk->name_unsure = true;
+	/* "ends when it lands", and the open mark to end it with, were noted for the
+	 * acquisition before this one */
+	if (lk->acq_seq != req->acq_seq) {
+		lk->cancelled = false;
+		lk->open_op = MXFS_TAUTH_OPEN_NONE;
+	}
+	lk->acq_seq = req->acq_seq;
+}
+
 int mxfs_dlm_process_remote_request(struct mxfs_dlm_ctx *ctx,
 				    mxfs_node_id_t sender,
 				    const struct mxfs_dlm_lock_req *req)
 {
-	uint64_t t0 = mxfs_pal_time_ms(), prep_ms = 0, wall;
+	static atomic_t p_rreq_slow = ATOMIC_INIT(0);
+	struct dlm_rreq_split rs;
+	uint64_t t0 = mxfs_pal_time_ms(), prep_ms, wall;
 	int rc;
 
-	rc = dlm_process_remote_request_body(ctx, sender, req, &prep_ms);
+	memset(&rs, 0, sizeof(rs));
+	rc = dlm_process_remote_request_body(ctx, sender, req, &rs);
 	wall = mxfs_pal_time_ms() - t0;
+	prep_ms = rs.prep_ms;
+	/* every decide of a second or more, queued or not (the first 400 a
+	 * module load): the shard's other messages waited the whole of it */
+	if (req && wall >= 1000 && atomic_inc_return(&p_rreq_slow) <= 400)
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-RREQ-DECIDE-SLOW type=%u ino=%llu ag=%u mode=%s sender=%u flags=%#x rc=%d page=%u wall_ms=%llu prepare_ms=%llu ensure_ms=%llu import_ms=%llu tlock_ms=%llu rest_ms=%llu comm=%s -- one peer request's decide on this master, split by phase",
+			     req->resource.type, (unsigned long long)req->resource.ino,
+			     req->resource.ag_number, mode_name(req->mode), sender,
+			     req->flags, rc, dlm_res_page(ctx, &req->resource),
+			     (unsigned long long)wall, (unsigned long long)rs.prep_ms,
+			     (unsigned long long)rs.p.ensure_ms,
+			     (unsigned long long)rs.p.import_ms,
+			     (unsigned long long)rs.tlock_ms,
+			     (unsigned long long)(wall - rs.prep_ms - rs.tlock_ms),
+			     dlm_cur_comm());
+	/*
+	 * Every resource type, not only AGs, and every no-queue request that
+	 * returns with no answer sent (-EINPROGRESS) whatever its wall
+	 * (D-RESV-AHEAD-WITH-HELD-AG-START-ONE-CREATE-PER-RUN-STALLS-1S: inode
+	 * reserves on a live master went unanswered for a whole attempt).
+	 */
 	if (req && (req->flags & MXFS_LKF_NOQUEUE) &&
-	    req->resource.type == MXFS_LTYPE_AG &&
-	    wall >= MXFS_LOCK_ACQUIRE_WAIT_MS / 4)
+	    (wall >= MXFS_LOCK_ACQUIRE_WAIT_MS / 4 || rc == -EINPROGRESS))
 		mxfs_probe_ratelimited(
-		    "mxfs: P-RREQ-NOQUEUE-SLOW ag=%u mode=%s sender=%u rc=%d wall_ms=%llu prepare_ms=%llu rest_ms=%llu -- a peer's no-queue AG request took this long to answer on this master\n",
+		    "mxfs: P-RREQ-NOQUEUE-SLOW type=%u ino=%llu ag=%u mode=%s sender=%u rc=%d req_id=%llu wall_ms=%llu prepare_ms=%llu rest_ms=%llu -- a peer's no-queue request took this long to answer on this master (rc -115: nothing sent from here)\n",
+		    req->resource.type, (unsigned long long)req->resource.ino,
 		    req->resource.ag_number, mode_name(req->mode), sender, rc,
+		    (unsigned long long)req->req_id,
 		    (unsigned long long)wall, (unsigned long long)prep_ms,
 		    (unsigned long long)(wall - prep_ms));
 	return rc;
@@ -15004,7 +24505,7 @@ int mxfs_dlm_process_remote_request(struct mxfs_dlm_ctx *ctx,
 static int dlm_process_remote_request_body(struct mxfs_dlm_ctx *ctx,
 					   mxfs_node_id_t sender,
 					   const struct mxfs_dlm_lock_req *req,
-					   uint64_t *prep_ms)
+					   struct dlm_rreq_split *rs)
 {
 	const struct mxfs_resource_id *resource;
 	uint8_t mode;
@@ -15014,6 +24515,8 @@ static int dlm_process_remote_request_body(struct mxfs_dlm_ctx *ctx,
 	struct mxfs_lock *chain, *lk;
 	struct mxfs_lock *newlk;
 	int compat, unk_resolved, cap_dropped;
+	uint32_t affirm_gen = 0;
+	bool affirm_read = false, affirm_named = false;
 	uint64_t ledger_gen = 0;
 	uint64_t cap_since = 0;     /* a parked request's age, carried */
 	struct dlm_grant_ids deny_ids;
@@ -15060,9 +24563,21 @@ static int dlm_process_remote_request_body(struct mxfs_dlm_ctx *ctx,
 	/* page current + blockers imported before any decision */
 	{
 		uint64_t pt0 = mxfs_pal_time_ms();
-		int prc = dlm_ledger_prepare(ctx, resource, &ledger_gen, false, NULL);
+		/* MXFS_LKF_PAGEREADY (a peer's reserve-ahead): an unready page
+		 * is refused like a busy number, not prepared */
+		bool pageready = (flags & MXFS_LKF_NOQUEUE) &&
+				 (flags & MXFS_LKF_PAGEREADY);
+		int prc = dlm_ledger_prepare_split(ctx, resource, &ledger_gen,
+						   pageready ? DLM_PREPARE_READY_ONLY : 0,
+						   NULL, &rs->p);
 
-		*prep_ms = mxfs_pal_time_ms() - pt0;
+		rs->prep_ms = mxfs_pal_time_ms() - pt0;
+		if (prc == -EAGAIN && pageready) {
+			send_grant(ctx, sender, resource, MXFS_LOCK_NL,
+				   MXFS_ERR_DEADLOCK, MXFS_MSG_LOCK_DENY,
+				   request_epoch, 0, 0, 0, &deny_ids);
+			return -EAGAIN;
+		}
 		if (prc) {
 			if (prc == -EAGAIN) {
 				uint32_t pg = dlm_res_page(ctx, resource);
@@ -15155,7 +24670,13 @@ static int dlm_process_remote_request_body(struct mxfs_dlm_ctx *ctx,
 		}
 	}
 
-	mxfs_pal_rwlock_wrlock(ctx->table_rwlock);
+decide:
+	{
+		uint64_t tl0 = mxfs_pal_time_ms();
+
+		mxfs_pal_rwlock_wrlock(ctx->table_rwlock);
+		rs->tlock_ms = mxfs_pal_time_ms() - tl0;
+	}
 	chain = ctx->buckets[bucket];
 
 	/*
@@ -15409,6 +24930,20 @@ static int dlm_process_remote_request_body(struct mxfs_dlm_ctx *ctx,
 			 * retry lands after the ACK (release).  Decide nothing. */
 			if (lk->state == MXFS_LSTATE_PENDING_DURABLE ||
 			    lk->state == MXFS_LSTATE_PENDING_RELEASE) {
+				/*
+				 * Instrument, no behaviour
+				 * (D-RESV-AHEAD-WITH-HELD-AG-START-ONE-CREATE-PER-RUN-STALLS-1S):
+				 * nothing is sent to the sender from here.  Whether
+				 * a no-queue re-request that meets its own grant
+				 * mid-commit is the one the requester then waits out
+				 * for a whole attempt.
+				 */
+				mxfs_probe_ratelimited(
+				    "mxfs: P-RREQ-SILENT-PENDING type=%u ino=%llu ag=%u sender=%u state=%s held=%s req=%s flags=0x%x req_id=%llu -- a request from the entry's own holder meets it mid-transition; nothing is sent\n",
+				    resource->type, (unsigned long long)resource->ino,
+				    resource->ag_number, sender, state_name(lk->state),
+				    mode_name(lk->mode), mode_name(mode), flags,
+				    (unsigned long long)req->req_id);
 				mxfs_pal_rwlock_unlock(ctx->table_rwlock);
 				return -EINPROGRESS;
 			}
@@ -15436,6 +24971,55 @@ static int dlm_process_remote_request_body(struct mxfs_dlm_ctx *ctx,
 				 * release cycle. Sending "already granted" would
 				 * short-circuit that cycle, leaving both nodes with
 				 * effective EX access. */
+				if (lk->mode >= mode && !lk->imported && dlm_ledger_active(ctx) &&
+				    (READ_ONCE(mxfs_dl_entry_needs_page) & 4) &&
+				    (!lk->owner_inc || !req->owner_inc ||
+				     lk->owner_inc == req->owner_inc)) {
+					uint32_t pg = dlm_res_page(ctx, resource);
+					uint8_t held = lk->mode;
+					struct mxfs_lock **pp;
+					int n;
+
+					/* What follows confirms the entry without a
+					 * commit, so the ledger has to know it.  The
+					 * record is read without the table lock; an
+					 * entry that keeps its generation over that look
+					 * has not changed, and the look speaks for it. */
+					if (!affirm_read || affirm_gen != lk->grant_gen) {
+						affirm_read = true;
+						affirm_gen = lk->grant_gen;
+						mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+						affirm_named = dlm_record_names(ctx, resource, sender,
+										req->owner_inc,
+										req->owner_slot, held,
+										ledger_gen);
+						goto decide;
+					}
+					if (!affirm_named) {
+						n = atomic_inc_return(&mxfs_dl_affirm_refused_n);
+						if (n <= 200)
+							mxfs_pal_log(MXFS_LOG_WARN,
+								     "mxfs: P-TAUTH-AFFIRM-REFUSED n=%d sender=%u type=%u ino=%llu "
+								     "ag=%u page=%u mode=%s req=%s gen=%u held_ms=%llu -- this master's "
+								     "entry for the sender is not in the ledger; dropped, the request is "
+								     "decided anew",
+								     n, sender, resource->type, (unsigned long long)resource->ino,
+								     resource->ag_number, pg, mode_name(held), mode_name(mode),
+								     lk->grant_gen,
+								     (unsigned long long)(mxfs_pal_time_ms() - lk->granted_at));
+						for (pp = &ctx->buckets[bucket]; *pp != lk; pp = &(*pp)->next)
+							;
+						*pp = lk->next;
+						ctx->lock_count--;
+						lock_free(lk);
+						/* nor is the table to be trusted for the rest
+						 * of the page: read it again */
+						if (ctx->page_import_gen && pg < ctx->page_count)
+							ctx->page_import_gen[pg] = ~0ULL;
+						chain = ctx->buckets[bucket];
+						goto remote_check_compat;
+					}
+				}
 				if (lk->mode >= mode) {
 					/*
 					 * sess-tcp DOUBLE-GRANT FIX (replaces the Bug-51
@@ -15529,7 +25113,7 @@ static int dlm_process_remote_request_body(struct mxfs_dlm_ctx *ctx,
 						lk->state = MXFS_LSTATE_PENDING_DURABLE;
 						lk->request_epoch = request_epoch;
 						lk->req_id = req->req_id;
-						lk->acq_seq = req->acq_seq;
+						dlm_entry_name_acq(lk, req);
 						lk->imported = false;
 						if (!lk->owner_inc)
 							lk->owner_inc = req->owner_inc;
@@ -15547,11 +25131,11 @@ static int dlm_process_remote_request_body(struct mxfs_dlm_ctx *ctx,
 						mxfs_pal_free(txn);
 						return grc;
 					}
-					lk->imported = false;
 					lk->req_id = req->req_id;
 					/* The entry now serves THIS acquisition: a CANCEL
 					 * naming the previous one must not retire it. */
-					lk->acq_seq = req->acq_seq;
+					dlm_entry_name_acq(lk, req);	/* looks at imported */
+					lk->imported = false;
 					if (!lk->owner_inc)
 						lk->owner_inc = req->owner_inc;
 					if (!lk->owner_slot)
@@ -15560,6 +25144,7 @@ static int dlm_process_remote_request_body(struct mxfs_dlm_ctx *ctx,
 					ids.grant_seq = lk->grant_seq;
 					ids.lineage = lk->lineage;
 					ids.req_id = req->req_id;
+					ids.acq_seq = lk->acq_seq;
 					/*
 					 * 0.89.1 (D-0977): the re-affirm carries the SAME
 					 * open-holder snapshot as the grant it re-affirms —
@@ -15628,6 +25213,11 @@ static int dlm_process_remote_request_body(struct mxfs_dlm_ctx *ctx,
 						lk->state = MXFS_LSTATE_PENDING_DURABLE;
 						lk->request_epoch = request_epoch;
 						lk->req_id = req->req_id;
+						/* the upgraded entry serves the converting
+						 * acquisition now, not the one that took the
+						 * lower mode (dl_reaffirm_acq_fwd) */
+						if (READ_ONCE(mxfs_dl_reaffirm_acq_fwd))
+							dlm_entry_name_acq(lk, req);
 						lk->imported = false;
 						if (!lk->owner_inc)
 							lk->owner_inc = req->owner_inc;
@@ -15845,6 +25435,9 @@ remote_check_compat:
 	newlk->next = ctx->buckets[bucket];
 	ctx->buckets[bucket] = newlk;
 	ctx->lock_count++;
+	/* the page can have gone since it was made ready above */
+	if (dlm_page_state(ctx, dlm_res_page(ctx, resource)) != DLM_PS_MINE)
+		ctx->peer_sweep_owed = true;
 
 	if (compat) {
 		struct dlm_txn *txn = mxfs_pal_alloc(sizeof(*txn));
@@ -15949,6 +25542,7 @@ remote_check_compat:
 		 */
 		memset(&qk_ids, 0, sizeof(qk_ids));
 		qk_ids.req_id = req->req_id;
+		qk_ids.acq_seq = req->acq_seq;
 		send_grant(ctx, sender, resource, rr_hold_mode, MXFS_OK,
 			   MXFS_MSG_LOCK_QUEUED, request_epoch, 0, 0, 0, &qk_ids);
 
@@ -15958,6 +25552,18 @@ remote_check_compat:
 
 	return -EINPROGRESS;
 }
+
+/*
+ * P74-GRANT's line budget per module load.  A lap that places each directory
+ * lookup against the lock's grant generations (tests/stale_op_timeline.py)
+ * needs every grant of the lap, and 8000 ran out inside a lap reading 27000
+ * files back (D-RELEASE-THAT-ABORTS-LEAVES-THE-DIR-STALE-MARK-ON-THE-GRANT-IT-KEPT),
+ * so a lap raises it; lines already printed count against the new value.
+ */
+static int mxfs_dbg_p74_grant_cap = 8000;
+module_param_named(dbg_p74_grant_cap, mxfs_dbg_p74_grant_cap, int, 0644);
+MODULE_PARM_DESC(dbg_p74_grant_cap,
+		 "P74-GRANT kernel-log lines (inode grant receipts) per module load; default 8000");
 
 int mxfs_dlm_process_remote_grant(struct mxfs_dlm_ctx *ctx,
 				  const struct mxfs_dlm_lock_resp *resp)
@@ -15970,6 +25576,7 @@ int mxfs_dlm_process_remote_grant(struct mxfs_dlm_ctx *ctx,
 	bool matched;
 	bool have_mirror = false;
 	bool inserted_provisional = false;
+	bool older = false;
 
 	if (!ctx || !resp)
 		return -EINVAL;
@@ -16005,11 +25612,25 @@ int mxfs_dlm_process_remote_grant(struct mxfs_dlm_ctx *ctx,
 	 * master minted (resp->authority_epoch / grant_seq64 / lineage) so the
 	 * eventual LOCK_RELEASE names the exact record.
 	 */
+	/*
+	 * A grant answering an attempt sent before an orphan NAK of this resource,
+	 * or before the cancellation of a wait for it (dlm_nak_refuses_grant), is
+	 * taken by nothing here: not the waiting attempt, not an adoption.  Asked
+	 * with the table held, as the cancellation is decided.  With no mirror it
+	 * is bounced like an unsolicited grant, by an anchored release naming it
+	 * (stale at the master if the NAK retired it first); with a mirror — this
+	 * node already holds a newer grant of the resource — it only brings the
+	 * mirror the generation the master's entry has now.
+	 */
 	if (status == 0) {
 		uint32_t bucket = resource_hash(resource, ctx->bucket_count);
 		struct mxfs_lock *lk, *newlk;
+		bool refused, names = READ_ONCE(mxfs_dl_rel_names) && resp->acq_seq;
+		bool from_master = mxfs_dlm_resource_master(ctx, resource) == resp->hdr.sender;
 
 		mxfs_pal_rwlock_wrlock(ctx->table_rwlock);
+		refused = names ? !dlm_grant_wanted(ctx, resource, resp->acq_seq) :
+				  dlm_nak_refuses_grant(ctx, resp);
 
 		/* sess-tcp: a re-affirm GRANT for a lock we still hold — UPDATE the
 		 * existing mirror's gen/mode in place rather than inserting a
@@ -16017,8 +25638,28 @@ int mxfs_dlm_process_remote_grant(struct mxfs_dlm_ctx *ctx,
 		for (lk = ctx->buckets[bucket]; lk; lk = lk->next) {
 			if (resource_equal(&lk->resource, resource) &&
 			    lk->owner == ctx->local_node &&
+			    /* a leftover read from the ledger is nobody's tenure */
+			    !(names && refused && lk->imported && !lk->grant_gen) &&
 			    (lk->state == MXFS_LSTATE_GRANTED ||
 			     lk->state == MXFS_LSTATE_CONVERTING)) {
+				/* Two tasks of this node can ask at once, and
+				 * their requests reach the master out of number
+				 * order: between grants of one master its
+				 * generation has to be older as well. */
+				if ((READ_ONCE(mxfs_dl_grant_names_wait) & 1) &&
+				    dlm_req_older(resp->req_id, lk->req_id) &&
+				    (!(READ_ONCE(mxfs_dl_grant_names_wait) & 2) ||
+				     (lk->grant_from == resp->hdr.sender ?
+					(int32_t)(grant_gen - lk->grant_gen) < 0 :
+					!from_master))) {
+					older = true;
+					break;
+				}
+				if (resp->req_id && !dlm_req_older(resp->req_id, lk->req_id))
+					lk->req_id = resp->req_id;
+				lk->grant_from = resp->hdr.sender;
+				if (resp->acq_seq > lk->acq_seq)
+					lk->acq_seq = resp->acq_seq;
 				/* 0.89.1 (D-0977): a grant naming a NEW durable grant id
 				 * is a fresh ledger commit and its mask replaces the
 				 * snapshot; a re-affirm of the grant already mirrored
@@ -16034,6 +25675,8 @@ int mxfs_dlm_process_remote_grant(struct mxfs_dlm_ctx *ctx,
 
 				if (mode > lk->mode)
 					lk->mode = mode;
+				if (lk->grant_gen != grant_gen)
+					dlm_acq_renew_grant(ctx, resource, lk->grant_gen, grant_gen);
 				lk->grant_gen = grant_gen;
 				lk->handoff = handoff;   /* cross-node handoff signal */
 				/* monotonic cross-node handoff epoch.  Only advance it
@@ -16063,7 +25706,63 @@ int mxfs_dlm_process_remote_grant(struct mxfs_dlm_ctx *ctx,
 				break;
 			}
 		}
+		if (names && have_mirror)
+			refused = false;	/* the tenure's own release ends it */
 
+		if (older) {
+			/* The entry was granted on a newer request, by the master
+			 * that has the resource now; this one names a grant that
+			 * master has replaced.  Nothing to take and nothing to give
+			 * back. */
+			mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+			atomic_inc_return(&mxfs_dl_grant_older_n);
+			mxfs_probe_ratelimited(
+			    "mxfs: P-GRANT-OLDER-THAN-HELD type=%u ino=%llu ag=%u mode=%s gen=%u req_id=%u from=%u -- a grant for an earlier acquisition arrived beside a newer grant and is dropped\n",
+			    resource->type, (unsigned long long)resource->ino,
+			    resource->ag_number, mode_name(mode), grant_gen, resp->req_id,
+			    resp->hdr.sender);
+			return 0;
+		}
+		if (refused) {
+			mxfs_node_id_t master;
+			uint64_t upto;
+			uint32_t rel_id = dlm_next_id(&ctx->rel_id_next);
+
+			if (names && !have_mirror)
+				dlm_acq_rename_older(ctx, resource, resp->acq_seq);
+			upto = dlm_acq_over(ctx, resource, NULL);
+			mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+			master = mxfs_dlm_resource_master(ctx, resource);
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P-NAK-GRANT-REFUSED type=%u ino=%llu ag=%u mode=%s gen=%u "
+				     "req_id=%u from=%u held=%d total=%llu -- a grant for an attempt sent "
+				     "before this node's orphan NAK of the resource, or its cancellation "
+				     "of a wait for it, is not taken",
+				     resource->type, (unsigned long long)resource->ino,
+				     resource->ag_number, mode_name(mode), grant_gen, resp->req_id,
+				     resp->hdr.sender, have_mirror ? 1 : 0,
+				     (unsigned long long)ctx->nak_grants_refused);
+			if (!have_mirror && (names || master != ctx->local_node) && ctx->send_cb &&
+			    !dlm_refuse_release_while_poisoned(ctx, "nak_grant_refused", resource)) {
+				int op = MXFS_TAUTH_OPEN_NONE;
+
+				/* with this node the master by now the tick carries it out */
+				if (master == ctx->local_node)
+					(void)dlm_rel_pending_add(ctx, master, resource, rel_id,
+								  grant_gen, resp->authority_epoch,
+								  resp->grant_seq64, resp->lineage,
+								  mode, &op, false, 0, upto, NULL);
+				else
+					(void)dlm_rel_state(ctx, master, resource, rel_id, grant_gen,
+							    resp->authority_epoch, resp->grant_seq64,
+							    resp->lineage, mode, op, upto);
+				/* A task of this node that waits for the resource goes on waiting:
+				 * its own request is at the master or on the way there.  Told to ask
+				 * again it would ask under a new name and refuse that grant too, and
+				 * with a master that answers late, every one after it. */
+			}
+			return 0;
+		}
 		if (!have_mirror) {
 			/* First grant — insert the mirror BEFORE waking the waiter
 			 * (provisional: removed below if the grant turns out
@@ -16080,6 +25779,11 @@ int mxfs_dlm_process_remote_grant(struct mxfs_dlm_ctx *ctx,
 				newlk->open_holders = resp->open_holders;     /* 0.89.0 */
 				newlk->open_snap = dlm_mode_exclusive(mode);
 				newlk->req_id = resp->req_id;
+				newlk->acq_seq = resp->acq_seq;
+				newlk->grant_from = resp->hdr.sender;
+				/* until a local task takes it by the table alone: the
+				 * bounce below unlinks it only as long as none has */
+				newlk->unclaimed = true;
 				newlk->owner_inc = ctx->local_inc;
 				newlk->owner_slot = ctx->local_slot;
 				newlk->next = ctx->buckets[bucket];
@@ -16102,8 +25806,14 @@ int mxfs_dlm_process_remote_grant(struct mxfs_dlm_ctx *ctx,
 	if (status == MXFS_ERR_AUTH_TRANSITION &&
 	    (uint64_t)grant_gen > ctx->transition_progress_rx)
 		ctx->transition_progress_rx = grant_gen;
+	if (unlikely(READ_ONCE(mxfs_dl_inject_grant_gap_ms)) && inserted_provisional) {
+		unsigned int gap = mxfs_dl_inject_grant_gap_ms;
+
+		mxfs_dl_inject_grant_gap_ms = 0;
+		mxfs_pal_sleep_ms(gap);
+	}
 	matched = pending_signal_resource(ctx, resource, mode, status,
-					  grant_epoch);
+					  grant_epoch, resp->req_id);
 
 	/* P37: trace grant receipt for the contended dir.  matched=0 means
 	 * the grant arrived but completed NO pending request we issued (epoch
@@ -16121,7 +25831,7 @@ int mxfs_dlm_process_remote_grant(struct mxfs_dlm_ctx *ctx,
 	 * producer.  Capped. */
 	if (resource->type == MXFS_LTYPE_INODE) {
 		static atomic_t p74_n = ATOMIC_INIT(0);
-		if (atomic_inc_return(&p74_n) <= 8000)
+		if (atomic_inc_return(&p74_n) <= READ_ONCE(mxfs_dbg_p74_grant_cap))
 			mxfs_pal_log(MXFS_LOG_DEBUG,
 			    "mxfs: P74-GRANT ino=%llu mode=%s status=%d gen=%u matched=%d have_mirror=%d prov=%d grant_id={%llu,%llu} oh=0x%llx",
 			    (unsigned long long)resource->ino, mode_name(mode),
@@ -16147,6 +25857,9 @@ int mxfs_dlm_process_remote_grant(struct mxfs_dlm_ctx *ctx,
 
 	if (status == 0) {
 		uint32_t bucket = resource_hash(resource, ctx->bucket_count);
+		uint64_t upto = 0;
+		uint32_t bounce_id = 0;
+		int owed = MXFS_TAUTH_OPEN_NONE;
 
 		/*
 		 * No pending entry completed, but a live wait on this node may have
@@ -16177,6 +25890,7 @@ int mxfs_dlm_process_remote_grant(struct mxfs_dlm_ctx *ctx,
 		 * was waiting for it (unsolicited re-affirm). */
 		if (inserted_provisional && !matched) {
 			struct mxfs_lock **pp;
+			bool unlinked = false;
 
 			mxfs_pal_rwlock_wrlock(ctx->table_rwlock);
 			pp = &ctx->buckets[bucket];
@@ -16186,14 +25900,29 @@ int mxfs_dlm_process_remote_grant(struct mxfs_dlm_ctx *ctx,
 				if (resource_equal(&lk->resource, resource) &&
 				    lk->owner == ctx->local_node &&
 				    lk->state == MXFS_LSTATE_GRANTED &&
-				    lk->grant_gen == grant_gen) {
+				    lk->grant_gen == grant_gen &&
+				    (lk->unclaimed || !(READ_ONCE(mxfs_dl_rel_names) & 2))) {
 					*pp = lk->next;
+					owed = lk->open_owed;
 					lock_free(lk);
 					ctx->lock_count--;
+					unlinked = true;
 					break;
 				}
 				pp = &(*pp)->next;
 			}
+			/* The entry went on under a later grant's generation, or was
+			 * given back by the task that took it, or a lock of this node
+			 * stands beside it: this grant is part of that tenure, and
+			 * nothing may be stated over it. */
+			if ((READ_ONCE(mxfs_dl_rel_names) & 2) &&
+			    (!unlinked || dlm_own_stands(ctx, resource))) {
+				mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+				atomic_inc_return(&mxfs_dl_grant_merged_n);
+				return 0;
+			}
+			upto = dlm_acq_over(ctx, resource, NULL);
+			bounce_id = dlm_next_id(&ctx->rel_id_next);
 			mxfs_pal_rwlock_unlock(ctx->table_rwlock);
 			have_mirror = false;
 		}
@@ -16233,16 +25962,12 @@ int mxfs_dlm_process_remote_grant(struct mxfs_dlm_ctx *ctx,
 			if (master != ctx->local_node && ctx->send_cb &&
 			    !dlm_refuse_release_while_poisoned(ctx, "grant_reject",
 							       resource)) {
-				uint32_t rel_id = ++ctx->rel_id_next;
+				uint32_t rel_id = bounce_id ? bounce_id :
+							      dlm_next_id(&ctx->rel_id_next);
 
-				if (rel_id == 0)
-					rel_id = ctx->rel_id_next = 1;
-				dlm_rel_pending_add(ctx, resource, rel_id, grant_gen,
+				(void)dlm_rel_state(ctx, master, resource, rel_id, grant_gen,
 						    resp->authority_epoch, resp->grant_seq64,
-						    resp->lineage, mode, MXFS_TAUTH_OPEN_NONE);
-				dlm_send_release_msg(ctx, master, resource, grant_gen, rel_id,
-						     resp->authority_epoch, resp->grant_seq64,
-						     resp->lineage, mode, MXFS_TAUTH_OPEN_NONE);
+						    resp->lineage, mode, owed, upto);
 			}
 		}
 	}
@@ -16302,14 +26027,27 @@ int mxfs_dlm_process_cancel(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t sender,
 
 	mxfs_pal_rwlock_wrlock(ctx->table_rwlock);
 	dlm_cancel_tomb_add(ctx, sender, msg->owner_inc, msg->acq_seq);
-	for (pp = &ctx->buckets[bucket]; *pp; pp = &(*pp)->next) {
+	for (pp = &ctx->buckets[bucket]; *pp; ) {
+		bool over;
+
 		lk = *pp;
-		if (lk->owner != sender || !resource_equal(&lk->resource, resource))
+		over = lk->owner == sender && resource_equal(&lk->resource, resource) &&
+		       (!lk->owner_inc || !msg->owner_inc || lk->owner_inc == msg->owner_inc);
+		if (over && READ_ONCE(mxfs_dl_rel_names) && msg->acq_upto)
+			/* nothing of the sender's lives under a name up to acq_upto */
+			/* a tenure of an older name has a release of its own on the way,
+			 * and that one carries its open mark; ended by this message, the
+			 * next node is let in without it */
+			over = lk->acq_seq && !lk->name_unsure && lk->acq_seq <= msg->acq_upto &&
+			       (lk->acq_seq >= msg->acq_seq ||
+				lk->state == MXFS_LSTATE_WAITING ||
+				lk->state == MXFS_LSTATE_BLOCKED);
+		else if (over)
+			over = lk->acq_seq == msg->acq_seq && lk->mode == msg->mode;
+		if (!over) {
+			pp = &lk->next;
 			continue;
-		/* identity: the entry must serve THIS acquisition */
-		if (lk->acq_seq != msg->acq_seq || lk->mode != msg->mode ||
-		    (lk->owner_inc && msg->owner_inc && lk->owner_inc != msg->owner_inc))
-			continue;
+		}
 		if (lk->state == MXFS_LSTATE_WAITING ||
 		    lk->state == MXFS_LSTATE_BLOCKED) {
 			*pp = lk->next;
@@ -16318,32 +26056,28 @@ int mxfs_dlm_process_cancel(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t sender,
 			lock_free(lk);
 			ctx->cancel_waiters_removed++;
 			outcome = MXFS_CANCEL_WAITER_REMOVED;
-			/* a waiter ahead in FIFO order may have been the only thing
-			 * holding a compatible younger waiter back */
+			/* the requests that waited behind it may go now */
 			promote = 1;
-			break;
+			continue;
 		}
 		if (lk->state == MXFS_LSTATE_PENDING_DURABLE) {
+			/* its commit is under way: retired when it lands */
 			lk->cancelled = true;
 			ctx->cancel_grants_retiring++;
 			outcome = MXFS_CANCEL_GRANT_RETIRING;
-			break;
-		}
-		if (lk->state == MXFS_LSTATE_GRANTED ||
-		    lk->state == MXFS_LSTATE_CONVERTING) {
+		} else if (lk->state == MXFS_LSTATE_GRANTED ||
+			   lk->state == MXFS_LSTATE_CONVERTING) {
 			lk->cancelled = false;
 			lk->unclaimed = false;
 			lk->state = MXFS_LSTATE_PENDING_RELEASE;
 			lk->pend_waiter = NULL;
 			dg_release(resource, sender);
-			dlm_txn_add_release(txn, lk, ++ctx->rel_id_next, false);
+			dlm_txn_add_release(txn, lk, dlm_next_id(&ctx->rel_id_next), false);
 			ctx->cancel_grants_retired++;
 			outcome = MXFS_CANCEL_GRANT_RETIRED;
 			promote = 1;
-			break;
 		}
-		/* PENDING_RELEASE: already on its way out */
-		break;
+		pp = &lk->next;
 	}
 	if (outcome == MXFS_CANCEL_ABSENT)
 		ctx->cancel_absent++;
@@ -16361,9 +26095,366 @@ int mxfs_dlm_process_cancel(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t sender,
 	return 0;
 }
 
+static int dlm_process_remote_release(struct mxfs_dlm_ctx *ctx,
+				      mxfs_node_id_t sender,
+				      const struct mxfs_dlm_lock_release *rel, bool td);
+
+/*
+ * Instrument (D-2TCP-RENAME-OF-OWN-JUST-CREATED-FILE-RETURNS-ENOENT): what an
+ * unanchored release (gen 0, no grant id — the orphan NAK) was applied to.
+ * Such a release retires whatever grant of its sender the table holds when it
+ * is decided, so a grant younger than the release's own receipt here, or one
+ * granted after the sender sent it, is a live grant retired by a NAK meant for
+ * an older one.  `other_state` is the state of a non-holding entry of the same
+ * sender that the scan passed over (-1: none), e.g. a re-acquire already
+ * queued when the NAK was decided.  Rare (one per EDEADLK-on-NL refusal), so
+ * every one is logged.  Caller holds table_rwlock when `lk` is given.
+ */
+static void dlm_rrel_uncond_note(const char *outcome, mxfs_node_id_t sender,
+				 const struct mxfs_dlm_lock_release *rel,
+				 const struct mxfs_lock *lk, int other_state,
+				 uint64_t t_rx)
+{
+	uint64_t now = mxfs_pal_time_ms();
+
+	mxfs_pal_log(MXFS_LOG_WARN,
+		     "mxfs: P-RREL-UNCOND-APPLY outcome=%s from=%u type=%u ino=%llu ag=%u "
+		     "rel_id=%u state=%d mode=%d grant_gen=%u acq_seq=%llu acq_floor=%llu "
+		     "granted_age_ms=%lld queued_age_ms=%lld other_state=%d decide_ms=%llu "
+		     "realms=%llu -- an unanchored release decided",
+		     outcome, sender, rel->resource.type,
+		     (unsigned long long)rel->resource.ino, rel->resource.ag_number,
+		     rel->rel_id, lk ? (int)lk->state : -1, lk ? (int)lk->mode : -1,
+		     lk ? lk->grant_gen : 0,
+		     (unsigned long long)(lk ? lk->acq_seq : 0),
+		     (unsigned long long)rel->acq_floor,
+		     (lk && lk->granted_at && now >= lk->granted_at) ?
+			(long long)(now - lk->granted_at) : -1LL,
+		     (lk && lk->queued_at && now >= lk->queued_at) ?
+			(long long)(now - lk->queued_at) : -1LL,
+		     other_state, (unsigned long long)(now - t_rx),
+		     (unsigned long long)mxfs_pal_time_real_ms());
+}
+
+/*
+ * May the unanchored release `rel`, whose handling began at `t_rx`, retire
+ * the sender's entry `lk`?  Only an entry its sender acquired BEFORE sending
+ * it: an acq_seq below the release's floor (struct mxfs_dlm_lock_release.
+ * acq_floor).  An entry with no acquisition name (a record imported from the
+ * ledger, or a request its sender sent unnamed) is admitted only when it was
+ * granted before this release's handling began, so a grant decided while the
+ * release waited on the page's commit is never what it retires.  A release
+ * with no floor (any other unanchored sender) is admitted as before.  Caller
+ * holds table_rwlock.
+ */
+static bool dlm_rrel_floor_admits(const struct mxfs_lock *lk,
+				  const struct mxfs_dlm_lock_release *rel,
+				  uint64_t t_rx)
+{
+	if (!rel->acq_floor || !READ_ONCE(mxfs_dl_nak_floor))
+		return true;
+	if (lk->acq_seq)
+		return lk->acq_seq < rel->acq_floor;
+	return lk->granted_at && lk->granted_at <= t_rx;
+}
+
+/*
+ * TEST ONLY: the next dbg_rrel_stall_n releases a peer sends this node (as
+ * master) are each held dbg_rrel_stall_ms before they are applied, on the
+ * request worker that serves them, so a departing peer's acknowledgement
+ * barrier meets a master that stops answering (dl_relall_barrier_expiry_unclean's
+ * reproducer: four holds stall all four request-worker shards at once).  One
+ * P-DBG-RREL-STALL line a hold.  0, the default, holds nothing.
+ */
+static atomic_t mxfs_dbg_rrel_stall_n = ATOMIC_INIT(0);
+module_param_named(dbg_rrel_stall_n, mxfs_dbg_rrel_stall_n.counter, int, 0644);
+MODULE_PARM_DESC(dbg_rrel_stall_n,
+		 "TEST ONLY: hold the next N peer releases this node applies as master for dbg_rrel_stall_ms each; 0 = off (default)");
+static unsigned int mxfs_dbg_rrel_stall_ms = 5000;
+module_param_named(dbg_rrel_stall_ms, mxfs_dbg_rrel_stall_ms, uint, 0644);
+MODULE_PARM_DESC(dbg_rrel_stall_ms,
+		 "TEST ONLY: how long each dbg_rrel_stall_n hold lasts, in ms (at most 60000)");
+
+/* the instrument's wrapper (P-RREL-TEARDOWN-COST): a release that arrives
+ * once this node's teardown has begun is timed whole and by part */
 int mxfs_dlm_process_remote_release(struct mxfs_dlm_ctx *ctx,
 				    mxfs_node_id_t sender,
 				    const struct mxfs_dlm_lock_release *rel)
+{
+	uint64_t t0, dt;
+	int rc;
+
+	if (ctx && sender != ctx->local_node &&
+	    unlikely(atomic_read(&mxfs_dbg_rrel_stall_n) > 0) &&
+	    atomic_dec_if_positive(&mxfs_dbg_rrel_stall_n) >= 0) {
+		unsigned int ms = READ_ONCE(mxfs_dbg_rrel_stall_ms);
+
+		if (ms > 60000)
+			ms = 60000;
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-DBG-RREL-STALL from=%u ms=%u left=%d -- TEST ONLY: a peer's "
+			     "release held before it is applied",
+			     sender, ms, atomic_read(&mxfs_dbg_rrel_stall_n));
+		mxfs_pal_sleep_ms(ms);
+	}
+	if (!ctx || !READ_ONCE(ctx->shutting_down))
+		return dlm_process_remote_release(ctx, sender, rel, false);
+	t0 = mxfs_pal_time_ms();
+	rc = dlm_process_remote_release(ctx, sender, rel, true);
+	dt = mxfs_pal_time_ms() - t0;
+	mxfs_atomic32_inc(&ctx->td_rrel_n);
+	td_add(&ctx->td_rrel_ms, dt);
+	td_max(&ctx->td_rrel_max_ms, dt);
+	return rc;
+}
+
+/*
+ * INSTRUMENT, log only (D-8NETMESH-WHOLE-CLUSTER-UNMOUNT-UNACKED-DEPARTURES-
+ * DIRTY-79S, rfd8c lap 6): two departing nodes re-sent their last two releases
+ * (inodes 128 and 131) 49-58 times to a staying member that never applied them,
+ * while that member's own grants on the same inodes named one of the departers
+ * as master.  The member logged nothing about the page, so which refusal it
+ * answered with is unknown.  Name every refusal of a release from a member
+ * that has announced its departure: why, the master each mapping gives, the
+ * page's state here and whether this node is leaving itself.
+ */
+static void dlm_rrel_depart_refusal_note(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t sender,
+					 const struct mxfs_dlm_lock_release *rel,
+					 const char *why, int prc)
+{
+	static atomic_t n_note = ATOMIC_INIT(0);
+	uint32_t pg;
+	mxfs_node_id_t routed, plain;
+	int n;
+
+	if (!dlm_node_departing(ctx, sender))
+		return;
+	n = atomic_inc_return(&n_note);
+	if (n > 64 && (n % 256) != 0)
+		return;
+	pg = dlm_res_page(ctx, &rel->resource);
+	mxfs_pal_mutex_lock(ctx->active_nodes.lock);
+	routed = dlm_page_route_master_locked(ctx, pg);
+	plain = dlm_page_master_locked(ctx, pg);
+	mxfs_pal_mutex_unlock(ctx->active_nodes.lock);
+	mxfs_pal_log(MXFS_LOG_WARN,
+		     "mxfs: P-RREL-DEPART-REFUSED sender=%u type=%u ino=%llu ag=%u page=%u "
+		     "rel_id=%llu why=%s prc=%d routed_master=%u plain_master=%u "
+		     "plain_departing=%d page_state=%u leaving_here=%d n=%d -- a release from "
+		     "a departing member refused (it re-sends on its cadence)",
+		     sender, rel->resource.type, (unsigned long long)rel->resource.ino,
+		     rel->resource.ag_number, pg, (unsigned long long)rel->rel_id, why, prc,
+		     routed, plain, dlm_node_departing(ctx, plain) ? 1 : 0,
+		     ctx->page_state && pg < ctx->page_count ? ctx->page_state[pg] : 255,
+		     READ_ONCE(ctx->shutting_down) ? 1 : 0, n);
+}
+
+/*
+ * INSTRUMENT, log only (D-8NETMESH-WHOLE-CLUSTER-UNMOUNT-UNACKED-DEPARTURES-
+ * DIRTY-79S, rff8b lap 2): departing test25 re-sent eight releases eleven times
+ * to staying master test24, which logged nothing for them: no refusal, no
+ * commit, no line at all.  A re-send that finds its record already
+ * PENDING_RELEASE with no failure mark returns without an ACK, trusting the
+ * transition in flight to answer; if that transition already answered (a
+ * commit refused with -EAGAIN is acknowledged REMASTER and leaves the record
+ * pending, unmarked), nothing ever answers again.  Name every such re-send
+ * from a departing member, and how long its record has been pending.
+ */
+static void dlm_rrel_dup_pending_note(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t sender,
+				      const struct mxfs_dlm_lock_release *rel, uint64_t age_ms,
+				      uint32_t lk_rel_id, uint32_t lk_gen)
+{
+	static atomic_t n_note = ATOMIC_INIT(0);
+	int n;
+
+	if (sender == ctx->local_node || !dlm_node_departing(ctx, sender))
+		return;
+	n = atomic_inc_return(&n_note);
+	if (n > 64 && (n % 256) != 0)
+		return;
+	mxfs_pal_log(MXFS_LOG_WARN,
+		     "mxfs: P-RREL-DEPART-DUP-PENDING sender=%u type=%u ino=%llu ag=%u "
+		     "rel_id=%llu rel_gen=%u lk_rel_id=%u lk_gen=%u pending_ms=%llu n=%d -- a "
+		     "departing member's re-sent release found its record PENDING_RELEASE with "
+		     "no failure mark and was not answered",
+		     sender, rel->resource.type, (unsigned long long)rel->resource.ino,
+		     rel->resource.ag_number, (unsigned long long)rel->rel_id, rel->grant_gen,
+		     lk_rel_id, lk_gen, (unsigned long long)age_ms, n);
+}
+
+/*
+ * INSTRUMENT, log only (same defect, rff8a lap 8): staying master test9 refused
+ * a departing member's releases on page 1589 as WANTED (hand-off pending) for
+ * about 8 s, until another departing member's own departure pass handed the
+ * page over, two seconds after the releaser's barrier had given up.  The
+ * refusal line is rate-limited across all pages, so whom the master was waiting
+ * on, and whether it asked, was not visible.  For a page refused that way:
+ * one line at its first refusal and every 2 s after, with how long it has been
+ * refused, each followed by dlm_page_explain (the ledger's authority and target
+ * for the page and their liveness).  A small page-hashed table, lockless: a
+ * race costs a duplicate or a skipped line, never correctness.
+ */
+#define DLM_RREL_WANTED_SLOTS	64
+static struct {
+	uint32_t page;
+	uint64_t first_ms;
+	uint64_t last_ms;
+	uint32_t n;
+} dlm_rrel_wanted[DLM_RREL_WANTED_SLOTS];
+
+static void dlm_rrel_wanted_note(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t sender,
+				 const struct mxfs_dlm_lock_release *rel)
+{
+	uint32_t pg = dlm_res_page(ctx, &rel->resource);
+	unsigned int s = pg % DLM_RREL_WANTED_SLOTS;
+	uint64_t now = mxfs_pal_time_ms();
+	uint64_t first = READ_ONCE(dlm_rrel_wanted[s].first_ms);
+	uint32_t n;
+
+	if (!ctx->page_state || pg >= ctx->page_count ||
+	    ctx->page_state[pg] != DLM_PS_WANTED || !dlm_node_departing(ctx, sender))
+		return;
+	if (READ_ONCE(dlm_rrel_wanted[s].page) != pg || now - first > 60000) {
+		WRITE_ONCE(dlm_rrel_wanted[s].page, pg);
+		WRITE_ONCE(dlm_rrel_wanted[s].first_ms, now);
+		WRITE_ONCE(dlm_rrel_wanted[s].n, 0);
+		first = now;
+	} else if (now - READ_ONCE(dlm_rrel_wanted[s].last_ms) < 2000) {
+		WRITE_ONCE(dlm_rrel_wanted[s].n, READ_ONCE(dlm_rrel_wanted[s].n) + 1);
+		return;
+	}
+	WRITE_ONCE(dlm_rrel_wanted[s].last_ms, now);
+	n = READ_ONCE(dlm_rrel_wanted[s].n);
+	mxfs_pal_log(MXFS_LOG_WARN,
+		     "mxfs: P-RREL-DEPART-WANTED page=%u sender=%u ino=%llu rel_id=%llu "
+		     "refused_ms=%llu refusals_since_last=%u -- a departing member's release "
+		     "refused on a page whose hand-off to this node is pending",
+		     pg, sender, (unsigned long long)rel->resource.ino,
+		     (unsigned long long)rel->rel_id, (unsigned long long)(now - first), n);
+	dlm_page_explain(ctx, &rel->resource);
+}
+
+/* Does the release name another tenure of its sender than the entry lk?  Where
+ * both generations are known they decide; where one is not, the mode and the
+ * lineage do (mxfs_dl_rel_superseded bit 2).  A release without a generation
+ * names no tenure. */
+static bool dlm_rel_other_tenure(const struct mxfs_lock *lk,
+				 const struct mxfs_dlm_lock_release *rel)
+{
+	bool rel_ex = dlm_mode_exclusive(rel->mode), lk_ex = dlm_mode_exclusive(lk->mode);
+
+	if (rel->grant_gen != 0 && lk->grant_gen != 0 &&
+	    lk->grant_gen != rel->grant_gen)
+		return true;
+	if (rel->grant_seq64 != 0 && lk->grant_seq != 0 &&
+	    (lk->grant_seq != rel->grant_seq64 ||
+	     lk->auth_epoch != rel->authority_epoch))
+		return true;
+	if (!(READ_ONCE(mxfs_dl_rel_superseded) & 2) || !rel->grant_gen || lk->grant_gen ||
+	    rel->mode == MXFS_LOCK_NL)
+		return false;
+	if (rel_ex == lk_ex &&
+	    (lk_ex || !rel->lineage || !lk->lineage || rel->lineage == lk->lineage))
+		return false;
+	atomic_inc_return(&mxfs_dl_rel_mode_refused_n);
+	return true;
+}
+
+/* What a release means for the sender's entry *lk (mxfs_dl_rel_names) */
+enum dlm_rel_verdict {
+	DLM_REL_ENDS,		/* the entry is over */
+	DLM_REL_OTHER,		/* it answers an acquisition the release does not speak of */
+	DLM_REL_AGAIN,		/* not decidable: the entry comes from the ledger */
+};
+
+static enum dlm_rel_verdict dlm_rel_judge(struct mxfs_dlm_ctx *ctx, const struct mxfs_lock *lk,
+					  const struct mxfs_dlm_lock_release *rel)
+{
+	/* one without a statement, of another incarnation, or the orphan NAK, whose
+	 * floor dlm_rrel_floor_admits reads: by generation */
+	if (!READ_ONCE(mxfs_dl_rel_names) || (!rel->acq_upto && !rel->acq_view) ||
+	    (!rel->grant_gen && !rel->grant_seq64) ||
+	    (rel->owner_inc && lk->owner_inc && rel->owner_inc != lk->owner_inc))
+		return dlm_rel_other_tenure(lk, rel) ? DLM_REL_OTHER : DLM_REL_ENDS;
+	if (rel->grant_gen != 0 && rel->grant_gen != MXFS_DLM_GEN_UNHELD &&
+	    lk->grant_gen == rel->grant_gen)
+		return DLM_REL_ENDS;	/* the very tenure, as last affirmed */
+	if (lk->acq_seq && lk->acq_seq > rel->acq_upto)
+		return DLM_REL_OTHER;
+	if (lk->name_unsure)
+		return rel->acq_view == ctx->ledger_gen ? DLM_REL_ENDS : DLM_REL_AGAIN;
+	if (lk->acq_seq)
+		return DLM_REL_ENDS;
+	if (!lk->imported)
+		return dlm_rel_other_tenure(lk, rel) ? DLM_REL_OTHER : DLM_REL_ENDS;
+	/* equal grant ids prove nothing: a lock affirmed again keeps its id, so the
+	 * record may be a later tenure's than the one the release ended */
+	return rel->acq_view == ctx->ledger_gen ? DLM_REL_ENDS : DLM_REL_AGAIN;
+}
+
+/* `view`: the master's own value, to be echoed; 0: just ask again later */
+static void dlm_rel_ask_again(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t sender,
+			      const struct mxfs_dlm_lock_release *rel, uint64_t view)
+{
+	struct mxfs_dlm_release_ack ack;
+
+	atomic_inc_return(&mxfs_dl_rel_again_n);
+	if (!ctx->send_cb || sender == ctx->local_node)
+		return;
+	memset(&ack, 0, sizeof(ack));
+	ack.hdr.magic = MXFS_DLM_MAGIC;
+	ack.hdr.version = MXFS_DLM_VERSION;
+	ack.hdr.type = MXFS_MSG_LOCK_RELEASE_ACK;
+	ack.hdr.length = sizeof(ack);
+	ack.hdr.sender = ctx->local_node;
+	ack.hdr.target = sender;
+	ack.hdr.epoch = ctx->current_epoch;
+	ack.resource = rel->resource;
+	ack.grant_gen = rel->grant_gen;
+	ack.rel_id = rel->rel_id;
+	ack.authority_epoch = rel->authority_epoch;
+	ack.grant_seq64 = rel->grant_seq64;
+	ack.status = MXFS_ERR_REMASTER;
+	ack.view = view;
+	ctx->send_cb(ctx, sender, &ack, sizeof(ack));
+}
+
+/* The release ends nothing here.  Its open mark still counts: dropped, a peer frees
+ * the inode under an open descriptor.  Acknowledged only once the mark is durable. */
+static int dlm_rel_stale_answer(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t sender,
+				const struct mxfs_dlm_lock_release *rel, uint64_t ledger_gen)
+{
+	int mrc = 0;
+
+	if (READ_ONCE(mxfs_dl_rel_names) && rel->open_op != MXFS_TAUTH_OPEN_NONE)
+		mrc = dlm_open_mark_only(ctx, &rel->resource, sender, rel, ledger_gen);
+	if (mrc == -ESTALE)
+		mrc = 0;
+	if (sender != ctx->local_node)
+		send_release_ack(ctx, sender, &rel->resource, rel->grant_gen, rel->rel_id,
+				 rel->authority_epoch, rel->grant_seq64,
+				 mrc == -EAGAIN ? MXFS_ERR_REMASTER :
+				 mrc ? MXFS_ERR_LEDGER : MXFS_OK);
+	return mrc;
+}
+
+/* Caller holds the table lock: does the table still show the resource's page as it was
+ * read under view `gen`? */
+static bool dlm_page_read_under(struct mxfs_dlm_ctx *ctx, const struct mxfs_resource_id *res,
+				uint64_t gen)
+{
+	uint32_t p = dlm_res_page(ctx, res);
+
+	if (ctx->ledger_gen != gen)
+		return false;
+	if (ctx->page_state && p < ctx->page_count && ctx->page_state[p] != DLM_PS_MINE)
+		return false;
+	return !ctx->page_import_gen || p >= ctx->page_count || ctx->page_import_gen[p] == gen;
+}
+
+static int dlm_process_remote_release(struct mxfs_dlm_ctx *ctx,
+				      mxfs_node_id_t sender,
+				      const struct mxfs_dlm_lock_release *rel, bool td)
 {
 	const struct mxfs_resource_id *resource;
 	uint32_t grant_gen;
@@ -16373,11 +26464,16 @@ int mxfs_dlm_process_remote_release(struct mxfs_dlm_ctx *ctx,
 	struct dlm_txn *txn;
 	uint64_t ledger_gen = 0;
 	int rrc;
+	bool unanch;
+	int other_state = -1;
+	enum dlm_rel_verdict verdict;
+	uint64_t t_rx = mxfs_pal_time_ms();
 
 	if (!ctx || !rel)
 		return -EINVAL;
 	resource = &rel->resource;
 	grant_gen = rel->grant_gen;
+	unanch = sender != ctx->local_node && grant_gen == 0 && rel->grant_seq64 == 0;
 
 	/* DLM_TRACE: log remote release entry */
 	if (resource->ino == 128 && resource->type == MXFS_LTYPE_INODE)
@@ -16392,6 +26488,10 @@ int mxfs_dlm_process_remote_release(struct mxfs_dlm_ctx *ctx,
 	 * (the ACK says so); never retire a record we do not own. */
 	if (mxfs_dlm_resource_master(ctx, resource) != ctx->local_node) {
 		ctx->ledger_remaster++;
+		if (unanch)
+			dlm_rrel_uncond_note("not-master", sender, rel, NULL, -1, t_rx);
+		if (sender != ctx->local_node)
+			dlm_rrel_depart_refusal_note(ctx, sender, rel, "not-master", 0);
 		if (sender != ctx->local_node)
 			send_release_ack(ctx, sender, resource, grant_gen, rel->rel_id,
 					 rel->authority_epoch, rel->grant_seq64,
@@ -16402,9 +26502,20 @@ int mxfs_dlm_process_remote_release(struct mxfs_dlm_ctx *ctx,
 	 * ledger-imported blocker of this very sender (mirror purged on its
 	 * side by a membership change, record still ACTIVE) */
 	if (dlm_ledger_active(ctx)) {
+		uint64_t tp = td ? mxfs_pal_time_ms() : 0;
 		int prc = dlm_ledger_prepare(ctx, resource, &ledger_gen, false, NULL);
 
+		if (td)
+			td_add(&ctx->td_rrel_prep_ms, mxfs_pal_time_ms() - tp);
 		if (prc) {
+			if (unanch)
+				dlm_rrel_uncond_note("prepare-refused", sender, rel, NULL, -1,
+						     t_rx);
+			if (sender != ctx->local_node)
+				dlm_rrel_depart_refusal_note(ctx, sender, rel,
+							     "prepare-refused", prc);
+			if (sender != ctx->local_node && prc == -EAGAIN)
+				dlm_rrel_wanted_note(ctx, sender, rel);
 			if (sender != ctx->local_node)
 				send_release_ack(ctx, sender, resource, grant_gen, rel->rel_id,
 						 rel->authority_epoch, rel->grant_seq64,
@@ -16424,8 +26535,31 @@ int mxfs_dlm_process_remote_release(struct mxfs_dlm_ctx *ctx,
 	if (!txn)
 		return -ENOMEM;
 	dlm_txn_init(txn, resource, ledger_gen);
+	dlm_inject_gap(&mxfs_dl_inject_rrel_gap_ms);
 
-	mxfs_pal_rwlock_wrlock(ctx->table_rwlock);
+	{
+		uint64_t tl = td ? mxfs_pal_time_ms() : 0;
+
+		mxfs_pal_rwlock_wrlock(ctx->table_rwlock);
+		if (td)
+			td_add(&ctx->td_rrel_lock_ms, mxfs_pal_time_ms() - tl);
+	}
+
+	/* A release of this node's own list, carried out here because this node masters the
+	 * resource by now.  Off the list since then, it has been taken along by a newer
+	 * tenure: its open mark would come after that one's. */
+	if (sender == ctx->local_node && ctx->rel_lock) {
+		bool listed;
+
+		mxfs_pal_mutex_lock(ctx->rel_lock);
+		listed = dlm_rel_on_list(ctx, resource, rel->rel_id);
+		mxfs_pal_mutex_unlock(ctx->rel_lock);
+		if (!listed) {
+			mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+			mxfs_pal_free(txn);
+			return 0;
+		}
+	}
 
 	/*
 	 * The seal cut: the sender was fenced and its ledger records are the
@@ -16437,6 +26571,8 @@ int mxfs_dlm_process_remote_release(struct mxfs_dlm_ctx *ctx,
 	 */
 	if (dlm_owner_sealed(ctx, sender)) {
 		ctx->sealed_releases_refused++;
+		if (unanch)
+			dlm_rrel_uncond_note("sealed", sender, rel, NULL, -1, t_rx);
 		mxfs_pal_rwlock_unlock(ctx->table_rwlock);
 		mxfs_pal_free(txn);
 		if (ctx->sealed_releases_refused <= 50)
@@ -16466,25 +26602,58 @@ int mxfs_dlm_process_remote_release(struct mxfs_dlm_ctx *ctx,
 				found = lk;
 				break;
 			}
-			mxfs_pal_rwlock_unlock(ctx->table_rwlock);
-			mxfs_pal_free(txn);
-			return 0;
+			if (unanch)
+				dlm_rrel_uncond_note("dup-pending-release", sender, rel, lk,
+						     other_state, t_rx);
+			{
+				/* instrument: what this unanswered re-send found */
+				uint64_t age = lk->rel_pending_ms ?
+					       mxfs_pal_time_ms() - lk->rel_pending_ms : 0;
+				uint32_t lk_rel_id = lk->rel_id, lk_gen = lk->grant_gen;
+
+				mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+				mxfs_pal_free(txn);
+				dlm_rrel_dup_pending_note(ctx, sender, rel, age, lk_rel_id, lk_gen);
+			}
+			/* another node gets no answer and repeats it; to this node 0 means
+			 * applied, and its listed release would go with its open mark */
+			return sender == ctx->local_node ? -EAGAIN : 0;
 		}
 		if (lk->state == MXFS_LSTATE_PENDING_DURABLE) {
 			/* a grant to the sender is still committing: this release
 			 * predates it (raced ahead) — it cannot name that grant's id,
 			 * so it applies to nothing; ACK (the sender holds nothing it
 			 * believes released) */
+			if (unanch)
+				dlm_rrel_uncond_note("pending-durable", sender, rel, lk,
+						     other_state, t_rx);
+			if (READ_ONCE(mxfs_dl_rel_names) &&
+			    (sender == ctx->local_node ||
+			     (lk->acq_seq && lk->acq_seq <= rel->acq_upto))) {
+				/* the grant being recorded is for a wait that is over: it
+				 * ends when it lands, and the release comes again */
+				if (sender != ctx->local_node && !lk->name_unsure) {
+					lk->cancelled = true;
+					/* it goes with the mark of the tenure that is over: the
+					 * next node is let in by the same ledger write */
+					if (rel->open_op != MXFS_TAUTH_OPEN_NONE)
+						lk->open_op = rel->open_op == MXFS_TAUTH_OPEN_ZERO ?
+							      MXFS_TAUTH_OPEN_CLEAR : rel->open_op;
+				}
+				mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+				mxfs_pal_free(txn);
+				dlm_rel_ask_again(ctx, sender, rel, 0);
+				return -EAGAIN;
+			}
 			mxfs_pal_rwlock_unlock(ctx->table_rwlock);
 			mxfs_pal_free(txn);
-			if (sender != ctx->local_node)
-				send_release_ack(ctx, sender, resource, grant_gen, rel->rel_id,
-						 rel->authority_epoch, rel->grant_seq64, MXFS_OK);
-			return 0;
+			return dlm_rel_stale_answer(ctx, sender, rel, ledger_gen);
 		}
 		if (lk->state != MXFS_LSTATE_GRANTED &&
-		    lk->state != MXFS_LSTATE_CONVERTING)
+		    lk->state != MXFS_LSTATE_CONVERTING) {
+			other_state = lk->state;
 			continue;
+		}
 		/*
 		 * sess-tcp DOUBLE-GRANT FIX: ignore a STALE release.  If the
 		 * holder re-acquired (a NEWER grant gen was issued by a
@@ -16500,11 +26669,14 @@ int mxfs_dlm_process_remote_release(struct mxfs_dlm_ctx *ctx,
 		 * naming an older grant id than the record's is stale whatever
 		 * its gen says (and gets an ACK: the releaser holds nothing).
 		 */
-		if ((grant_gen != 0 && lk->grant_gen != 0 &&
-		     lk->grant_gen != grant_gen) ||
-			(rel->grant_seq64 != 0 && lk->grant_seq != 0 &&
-			 (lk->grant_seq != rel->grant_seq64 ||
-			  lk->auth_epoch != rel->authority_epoch))) {
+		verdict = dlm_rel_judge(ctx, lk, rel);
+		if (verdict == DLM_REL_AGAIN) {
+			mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+			mxfs_pal_free(txn);
+			dlm_rel_ask_again(ctx, sender, rel, ledger_gen);
+			return -EAGAIN;
+		}
+		if (verdict == DLM_REL_OTHER) {
 			P_LKT("REMOTE-RELEASE-STALEGEN", resource, sender, lk->mode);
 			if (resource->ino == 131 &&
 			    resource->type == MXFS_LTYPE_INODE)
@@ -16521,13 +26693,13 @@ int mxfs_dlm_process_remote_release(struct mxfs_dlm_ctx *ctx,
 				    lk->grant_gen);
 			mxfs_pal_rwlock_unlock(ctx->table_rwlock);
 			mxfs_pal_free(txn);
-			if (sender != ctx->local_node)
-				send_release_ack(ctx, sender, resource, grant_gen, rel->rel_id,
-						 rel->authority_epoch, rel->grant_seq64, MXFS_OK);
-			return 0;
+			return dlm_rel_stale_answer(ctx, sender, rel, ledger_gen);
 		}
 		/* the releaser's incarnation must be the record's */
 		if (rel->owner_inc && lk->owner_inc && rel->owner_inc != lk->owner_inc) {
+			if (unanch)
+				dlm_rrel_uncond_note("inc-mismatch", sender, rel, lk,
+						     other_state, t_rx);
 			mxfs_pal_rwlock_unlock(ctx->table_rwlock);
 			mxfs_pal_free(txn);
 			mxfs_pal_log(MXFS_LOG_ERR,
@@ -16541,6 +26713,22 @@ int mxfs_dlm_process_remote_release(struct mxfs_dlm_ctx *ctx,
 						 rel->authority_epoch, rel->grant_seq64,
 						 MXFS_ERR_LEDGER);
 			return -EPERM;
+		}
+		/*
+		 * An unanchored release names no grant, so it must not retire one
+		 * its sender took after sending it (a NAK delivered late or twice:
+		 * the transport does neither ordering nor exact de-duplication).
+		 * Dropped and acknowledged: the sender holds nothing it believes
+		 * released, and the entry is the sender's live tenure.
+		 */
+		if (unanch && !dlm_rrel_floor_admits(lk, rel, t_rx)) {
+			ctx->rrel_floor_skips++;
+			dlm_rrel_uncond_note("floor-skip", sender, rel, lk, other_state, t_rx);
+			mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+			mxfs_pal_free(txn);
+			send_release_ack(ctx, sender, resource, grant_gen, rel->rel_id,
+					 rel->authority_epoch, rel->grant_seq64, MXFS_OK);
+			return 0;
 		}
 		/* DLM_TRACE: log which entry is being released */
 		if (resource->ino == 128 &&
@@ -16556,12 +26744,23 @@ int mxfs_dlm_process_remote_release(struct mxfs_dlm_ctx *ctx,
 		 * flight is refused instead of queued afresh (see
 		 * mxfs_dlm_process_remote_request).  Under table_rwlock here.
 		 */
-		if (rel->acq_done && lk->acq_seq)
+		if (lk->acq_seq && (READ_ONCE(mxfs_dl_rel_names) && rel->acq_upto ?
+				    lk->acq_seq <= rel->acq_upto : rel->acq_done))
 			dlm_consumed_tomb_add(ctx, sender,
 					      lk->owner_inc ? lk->owner_inc : rel->owner_inc,
 					      lk->acq_seq);
 		found = lk;
 		break;
+	}
+
+	/* The page was read under a view that has passed: the sender's entry went with
+	 * the change, its record stands.  "Nothing here" would end the release, and its
+	 * open mark, with nothing applied. */
+	if (!found && dlm_ledger_active(ctx) && !dlm_page_read_under(ctx, resource, ledger_gen)) {
+		mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+		mxfs_pal_free(txn);
+		dlm_rel_ask_again(ctx, sender, rel, 0);
+		return -EAGAIN;
 	}
 
 	if (!found) {
@@ -16594,6 +26793,8 @@ int mxfs_dlm_process_remote_release(struct mxfs_dlm_ctx *ctx,
 		 * it means the entry was already cleaned up.  with the
 		 * page imported, "no entry" also means "no ACTIVE record for this
 		 * owner" — ACK so the releaser stops retrying. */
+		if (unanch)
+			dlm_rrel_uncond_note("enoent", sender, rel, NULL, other_state, t_rx);
 		mxfs_pal_rwlock_unlock(ctx->table_rwlock);
 		mxfs_pal_free(txn);
 		mxfs_pal_log(MXFS_LOG_DEBUG,
@@ -16610,14 +26811,14 @@ int mxfs_dlm_process_remote_release(struct mxfs_dlm_ctx *ctx,
 		 * there is nothing a guard could read, and a refused write
 		 * keeps the releaser re-sending.
 		 */
-		if (rel->open_op == MXFS_TAUTH_OPEN_SET ||
-		    rel->open_op == MXFS_TAUTH_OPEN_CLEAR) {
+		if (rel->open_op != MXFS_TAUTH_OPEN_NONE) {
 			int mrc = dlm_open_mark_only(ctx, resource, sender, rel, ledger_gen);
 
 			if (mrc && mrc != -ESTALE) {
 				if (sender != ctx->local_node)
 					send_release_ack(ctx, sender, resource, grant_gen, rel->rel_id,
 							 rel->authority_epoch, rel->grant_seq64,
+							 mrc == -EAGAIN ? MXFS_ERR_REMASTER :
 							 MXFS_ERR_LEDGER);
 				return mrc;
 			}
@@ -16635,24 +26836,40 @@ int mxfs_dlm_process_remote_release(struct mxfs_dlm_ctx *ctx,
 	 * unconditional (gen 0, FIX-20b) release names no grant id: the
 	 * table's is used.
 	 */
+	if (unanch)
+		dlm_rrel_uncond_note("retire", sender, rel, found, other_state, t_rx);
 	found->state = MXFS_LSTATE_PENDING_RELEASE;
-	if (rel->grant_seq64) {
+	found->rel_pending_ms = mxfs_pal_time_ms();
+	/* The entry's own ids name the record the ledger holds.  The release can name
+	 * an earlier grant of the same acquisition (mxfs_dl_rel_names); under that id
+	 * the ledger refuses, and the record stays with no entry behind it. */
+	if (rel->grant_seq64 && !found->grant_seq) {
 		found->auth_epoch = rel->authority_epoch;
 		found->grant_seq = rel->grant_seq64;
 	}
-	if (rel->lineage)
+	if (rel->lineage && !found->lineage)
 		found->lineage = rel->lineage;
 	if (!found->owner_inc)
 		found->owner_inc = rel->owner_inc;
 	if (!found->owner_slot)
 		found->owner_slot = rel->owner_slot;
 	found->open_op = rel->open_op;      /* 0.89.0 (D-0977) */
+	/* "freed, nobody has it open" is said of the grant it names (dlm_rel_newest) */
+	if (rel->open_op == MXFS_TAUTH_OPEN_ZERO && rel->grant_seq64 &&
+	    rel->grant_seq64 != found->grant_seq)
+		found->open_op = MXFS_TAUTH_OPEN_CLEAR;
 	P_LKT("REMOTE-RELEASE", resource, sender, found->mode);
 	dg_release(resource, sender);
 	dlm_txn_add_release(txn, found, rel->rel_id, sender != ctx->local_node);
 	mxfs_pal_rwlock_unlock(ctx->table_rwlock);
 
-	rrc = dlm_promote_txn(ctx, txn);
+	{
+		uint64_t tq = td ? mxfs_pal_time_ms() : 0;
+
+		rrc = dlm_promote_txn(ctx, txn);
+		if (td)
+			td_add(&ctx->td_rrel_promote_ms, mxfs_pal_time_ms() - tq);
+	}
 	mxfs_pal_free(txn);
 
 	/* P37 / P5R: release visibility at the master. */
@@ -16662,4 +26879,400 @@ int mxfs_dlm_process_remote_release(struct mxfs_dlm_ctx *ctx,
 		mxfs_probe_ratelimited("mxfs: P5R-AGREL ag=%u sender=%u rc=%d\n",
 				    resource->ag_number, sender, rrc);
 	return rrc == -ESTALE ? 0 : rrc;
+}
+
+uint32_t mxfs_dlm_resource_page(struct mxfs_dlm_ctx *ctx,
+				const struct mxfs_resource_id *resource)
+{
+	return (ctx && resource) ? dlm_res_page(ctx, resource) : 0;
+}
+
+bool mxfs_dlm_resource_page_here(struct mxfs_dlm_ctx *ctx,
+				 const struct mxfs_resource_id *resource)
+{
+	uint32_t page;
+
+	if (!ctx || !resource || !ctx->page_state)
+		return true;
+	page = dlm_res_page(ctx, resource);
+	return page >= ctx->page_count || READ_ONCE(ctx->page_state[page]) == DLM_PS_MINE;
+}
+
+/*
+ * D-CLEAN-UNMOUNT-RELEASES-EVERY-GRANT-ONE-AT-A-TIME-61S-FOR-96K, the design
+ * consult of 2026-11-09 (S-B): a master applied a departing peer's releases one
+ * ledger page commit each, ~2,300 a second on four request workers on the rig
+ * and ~29 ms a commit on the physical pair, and the departure's acknowledgement
+ * barrier waited for every one.  The request worker hands this a run of
+ * releases from one sender on one ledger page, in arrival order (a prefix of its
+ * queue, so nothing is reordered across any other operation).  A release is
+ * batched only where its own transition would be the release alone, as the
+ * departer's page batch (dlm_relall_batch_commit) chooses: this node masters
+ * the page, the sender is not sealed, the sender's single entry on the resource
+ * is GRANTED, has never failed a release and names the release's grant (gen,
+ * grant id, incarnation), no other entry on the resource is anything but
+ * GRANTED (no waiter, no conversion: those promote in the release's own
+ * transition), the release changes no open mark, and no earlier release in the
+ * run names the same resource.  Each such entry is PENDING_RELEASE (still a
+ * holder) through the one commit; on the commit's success each is retired and
+ * its RELEASE_ACK sent after it, and a waiter that queued meanwhile is promoted
+ * in its own transition.  A commit the ledger refused as not this node's page
+ * (-ESTALE) retires them and answers REMASTER, as dlm_txn_finalize does; any
+ * other refusal leaves them PENDING_RELEASE marked failed, and the single path
+ * below re-drives each.  Every release not batched goes through
+ * mxfs_dlm_process_remote_release afterwards, in run order.
+ */
+/*
+ * dl_rrel_batch_pages (the same consult's S-A + S-B together, measured cost:
+ * the survivor's purge commits up to 32 pages per store commit and cleared
+ * ~47,000 records on ~6,700 pages in 8.3 s on the physical pair, ~1.25 ms a
+ * page, where a one-page commit is ~25 ms): 1 = a run may span ledger pages;
+ * each page is prepared and checked as above, its eligible releases are one
+ * group, and up to MXFS_TAUTH_WRITE_BATCH pages' groups go to the ledger as ONE
+ * store commit (mxfs_tauth_ledger_commit_pages), each group settled and
+ * acknowledged exactly as a one-page run is; a run's releases on further pages
+ * go through the single path.  The request worker then gathers a sender's
+ * consecutive releases whatever their page.  0 = one page a run.  Default 1,
+ * with lock_rx_page_shard and dl_relall_remote_page_order also on, so a run's
+ * releases stay on few pages: alone, with resource sharding and bucket-order
+ * sends, a run spans ~1 release a page and wrote ~49,000 pages against ~3,900
+ * (lapq_rbx3 B2: barrier 19.6-20.3 s against 10.0-11.1 s).
+ */
+int mxfs_dl_rrel_batch_pages = 1;	/* lapq_hlk2: the batching does not leave the holder residue */
+module_param_named(dl_rrel_batch_pages, mxfs_dl_rrel_batch_pages, int, 0644);
+MODULE_PARM_DESC(dl_rrel_batch_pages,
+		 "a master's release run may span up to 32 ledger pages, committed as one store commit (1, default); 0 = one page a run (the control)");
+
+/* the request worker's longest run: V5_RRQ_RELBATCH_CAP (its lock_rx_release_run_max
+ * ceiling, dlm/v5_mount.c).  The per-op scratch below is sized by each run's own
+ * length, so a run of the default 64 allocates what it always did. */
+#define DLM_RREL_RUN_MAX	1024
+
+struct dlm_rrel_bscratch {
+	/* per op, nr of each, carved from the same allocation after this struct */
+	struct mxfs_tauth_op	*ops;		/* by page, ascending */
+	uint64_t		*eauth;
+	uint64_t		*eseq;
+	int			*idx;		/* into the run */
+	int			*grp;		/* the op's page group */
+	uint32_t		*egen;
+	bool			*promote;
+	uint8_t			*status;
+	/* the run's pages, ascending, at most one store commit's */
+	uint32_t		page[MXFS_TAUTH_WRITE_BATCH];
+	bool			ready[MXFS_TAUTH_WRITE_BATCH];	/* mastered + prepared */
+	int			first[MXFS_TAUTH_WRITE_BATCH];	/* its first op */
+	int			nops[MXFS_TAUTH_WRITE_BATCH];
+	int			rc[MXFS_TAUTH_WRITE_BATCH];	/* its commit's */
+	struct mxfs_tauth_pgroup g[MXFS_TAUTH_WRITE_BATCH];
+	int			gpage[MXFS_TAUTH_WRITE_BATCH];	/* group -> page index */
+};
+
+int mxfs_dlm_process_remote_release_batch(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t sender,
+					  const struct mxfs_dlm_lock_release *rels, int n)
+{
+	struct dlm_rrel_bscratch *s = NULL;
+	uint8_t *in = NULL;
+	uint64_t gen = 0;
+	int m = 0, applied = 0, np = 0, ng = 0, nr = 0, i, j, k, p, rc;
+	bool multi = READ_ONCE(mxfs_dl_rrel_batch_pages) != 0;
+	/* P-RREL-DEPART-RUN: where a departing sender's run spends its time */
+	uint64_t tr0 = mxfs_pal_time_ms(), tprep = 0, tcom = 0, tprom = 0, tsing = 0, tq;
+	int npromo = 0, nsing = 0;
+	bool dep;
+
+	if (!ctx || !rels || n <= 0)
+		return 0;
+	dep = mxfs_dlm_node_is_departing(ctx, sender);
+	if (n < 2 || sender == ctx->local_node || !dlm_ledger_active(ctx))
+		goto single;
+	/* releases past one run's worth go through the single path below */
+	nr = n > DLM_RREL_RUN_MAX ? DLM_RREL_RUN_MAX : n;
+	{
+		/* the struct, then the per-op arrays, widest first so each is aligned */
+		size_t hdr = (sizeof(*s) + 7) & ~(size_t)7;
+		size_t per = sizeof(struct mxfs_tauth_op) + 2 * sizeof(uint64_t) +
+			     2 * sizeof(int) + sizeof(uint32_t) + sizeof(bool) + sizeof(uint8_t);
+		char *b = mxfs_pal_alloc(hdr + (size_t)nr * per);
+
+		s = (struct dlm_rrel_bscratch *)b;
+		if (b) {
+			b += hdr;
+			s->ops = (struct mxfs_tauth_op *)b;	b += (size_t)nr * sizeof(*s->ops);
+			s->eauth = (uint64_t *)b;		b += (size_t)nr * sizeof(*s->eauth);
+			s->eseq = (uint64_t *)b;		b += (size_t)nr * sizeof(*s->eseq);
+			s->idx = (int *)b;			b += (size_t)nr * sizeof(*s->idx);
+			s->grp = (int *)b;			b += (size_t)nr * sizeof(*s->grp);
+			s->egen = (uint32_t *)b;		b += (size_t)nr * sizeof(*s->egen);
+			s->promote = (bool *)b;			b += (size_t)nr * sizeof(*s->promote);
+			s->status = (uint8_t *)b;
+		}
+	}
+	in = mxfs_pal_alloc((size_t)n);
+	if (!s || !in)
+		goto single;
+	memset(in, 0, (size_t)n);
+	memset(s->ready, 0, sizeof(s->ready));
+	/* the run's pages: the first release's alone, or (dl_rrel_batch_pages) every
+	 * page of the run up to one store commit's, ascending (the ledger's lock
+	 * order); each must be this node's and prepared under one generation */
+	for (i = 0; i < nr && np < (int)MXFS_TAUTH_WRITE_BATCH; i++) {
+		uint32_t pg = dlm_res_page(ctx, &rels[i].resource);
+
+		for (p = 0; p < np && s->page[p] != pg; p++)
+			;
+		if (p < np)
+			continue;
+		if (!multi && np)
+			break;
+		for (p = np; p > 0 && s->page[p - 1] > pg; p--)
+			s->page[p] = s->page[p - 1];
+		s->page[p] = pg;
+		np++;
+	}
+	for (p = 0; p < np; p++) {
+		const struct mxfs_resource_id *r0 = NULL;
+		uint64_t pgen = 0;
+
+		for (i = 0; i < nr && !r0; i++)
+			if (dlm_res_page(ctx, &rels[i].resource) == s->page[p])
+				r0 = &rels[i].resource;
+		if (!r0 || mxfs_dlm_resource_master(ctx, r0) != ctx->local_node ||
+		    dlm_ledger_prepare(ctx, r0, &pgen, false, NULL))
+			continue;
+		if (!gen)
+			gen = pgen;
+		if (pgen == gen)
+			s->ready[p] = true;
+	}
+	tprep = mxfs_pal_time_ms() - tr0;
+
+	mxfs_pal_rwlock_wrlock(ctx->table_rwlock);
+	if (dlm_owner_sealed(ctx, sender)) {
+		mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+		goto single;
+	}
+	for (p = 0; p < np; p++) {
+	s->first[p] = m;
+	s->nops[p] = 0;
+	for (i = 0; s->ready[p] && i < nr && m < nr; i++) {
+		const struct mxfs_dlm_lock_release *rel = &rels[i];
+		const struct mxfs_resource_id *res = &rel->resource;
+		uint32_t bucket;
+		struct mxfs_lock *lk, *own = NULL;
+		struct mxfs_tauth_op *op;
+		int nown = 0;
+		bool busy = false, dup = false;
+
+		if (dlm_res_page(ctx, res) != s->page[p] || rel->open_op != MXFS_TAUTH_OPEN_NONE)
+			continue;
+		for (j = 0; j < i && !dup; j++)
+			if (resource_equal(&rels[j].resource, res))
+				dup = true;
+		if (dup)
+			continue;
+		bucket = resource_hash(res, ctx->bucket_count);
+		for (lk = ctx->buckets[bucket]; lk; lk = lk->next) {
+			if (!resource_equal(&lk->resource, res))
+				continue;
+			if (lk->owner == sender) {
+				nown++;
+				own = lk;
+			} else if (lk->state != MXFS_LSTATE_GRANTED) {
+				busy = true;
+			}
+		}
+		if (nown != 1 || busy || own->state != MXFS_LSTATE_GRANTED || own->rel_failed_ms)
+			continue;
+		/* the single path's stale-release and incarnation tests: such a
+		 * release is answered there */
+		if (dlm_rel_judge(ctx, own, rel) != DLM_REL_ENDS ||
+		    (rel->owner_inc && own->owner_inc && rel->owner_inc != own->owner_inc))
+			continue;
+		/* the single path's floor test for an unanchored release: answered
+		 * there */
+		if (rel->grant_gen == 0 && rel->grant_seq64 == 0 &&
+		    !dlm_rrel_floor_admits(own, rel, tr0))
+			continue;
+		if (rel->acq_done && own->acq_seq)
+			dlm_consumed_tomb_add(ctx, sender,
+					      own->owner_inc ? own->owner_inc : rel->owner_inc,
+					      own->acq_seq);
+		if (rel->grant_gen == 0 && rel->grant_seq64 == 0)
+			dlm_rrel_uncond_note("retire-batch", sender, rel, own, -1, tr0);
+		own->state = MXFS_LSTATE_PENDING_RELEASE;
+		own->rel_pending_ms = mxfs_pal_time_ms();
+		own->pend_waiter = NULL;
+		if (rel->grant_seq64 && !own->grant_seq) {	/* as the single path */
+			own->auth_epoch = rel->authority_epoch;
+			own->grant_seq = rel->grant_seq64;
+		}
+		if (rel->lineage && !own->lineage)
+			own->lineage = rel->lineage;
+		if (!own->owner_inc)
+			own->owner_inc = rel->owner_inc;
+		if (!own->owner_slot)
+			own->owner_slot = rel->owner_slot;
+		own->open_op = rel->open_op;
+		P_LKT("REMOTE-RELEASE", res, sender, own->mode);
+		dg_release(res, sender);
+		s->idx[m] = i;
+		s->egen[m] = own->grant_gen;
+		s->eauth[m] = own->auth_epoch;
+		s->eseq[m] = own->grant_seq;
+		op = &s->ops[m];
+		memset(op, 0, sizeof(*op));
+		op->res = *res;
+		op->node = own->owner;
+		op->inc = own->owner_inc;
+		op->slot = own->owner_slot;
+		op->mode = own->mode;
+		op->kind = dlm_mode_exclusive(own->mode) ? MXFS_TAUTH_OP_RELEASE_EX :
+							    MXFS_TAUTH_OP_RELEASE_PR;
+		op->authority_epoch = own->auth_epoch;
+		op->grant_seq64 = own->grant_seq;
+		op->lineage = own->lineage;
+		op->open_op = own->open_op;
+		in[i] = 1;
+		s->grp[m] = p;
+		s->nops[p]++;
+		m++;
+	}
+	}
+	mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+	if (!m)
+		goto single;
+
+	/* one store commit for every page that has ops: one page through the
+	 * single-page commit, several through mxfs_tauth_ledger_commit_pages */
+	for (p = 0; p < np; p++) {
+		s->rc[p] = 0;
+		if (!s->nops[p])
+			continue;
+		s->g[ng].ops = &s->ops[s->first[p]];
+		s->g[ng].nops = s->nops[p];
+		s->g[ng].rc = 0;
+		s->gpage[ng] = p;
+		ng++;
+	}
+	dlm_inject_gap(&mxfs_dl_inject_rrel_gap_ms);
+	tq = mxfs_pal_time_ms();
+	if (ng == 1) {
+		s->g[0].rc = mxfs_tauth_ledger_commit(ctx->ledger, s->g[0].ops, s->g[0].nops,
+						      gen, (uint64_t)ctx->current_epoch);
+	} else {
+		rc = mxfs_tauth_ledger_commit_pages(ctx->ledger, s->g, ng, gen,
+						    (uint64_t)ctx->current_epoch);
+		if (rc)
+			for (k = 0; k < ng; k++)
+				s->g[k].rc = rc;
+	}
+	for (k = 0; k < ng; k++) {
+		p = s->gpage[k];
+		rc = s->g[k].rc;
+		/* an image loaded under an older generation: re-read and commit
+		 * again, as dlm_txn_commit does */
+		if (rc == -ESTALE && gen == ctx->ledger_gen &&
+		    mxfs_tauth_ledger_ensure(ctx->ledger, s->page[p], gen) == 0)
+			rc = mxfs_tauth_ledger_commit(ctx->ledger, s->g[k].ops, s->g[k].nops,
+						      gen, (uint64_t)ctx->current_epoch);
+		if (rc == -EPERM)
+			rc = -ESTALE;   /* the page is no longer ours: remaster */
+		s->rc[p] = rc;
+	}
+	tcom = mxfs_pal_time_ms() - tq;
+
+	mxfs_pal_rwlock_wrlock(ctx->table_rwlock);
+	for (k = 0; k < m; k++) {
+		const struct mxfs_resource_id *res = &rels[s->idx[k]].resource;
+		uint32_t bucket = resource_hash(res, ctx->bucket_count);
+		struct mxfs_lock **pp, *lk = NULL, *w;
+
+		rc = s->rc[s->grp[k]];
+		s->promote[k] = false;
+		s->status[k] = MXFS_OK;
+		for (pp = &ctx->buckets[bucket]; *pp; pp = &(*pp)->next)
+			if ((*pp)->owner == sender &&
+			    (*pp)->state == MXFS_LSTATE_PENDING_RELEASE &&
+			    (*pp)->grant_gen == s->egen[k] &&
+			    resource_equal(&(*pp)->resource, res)) {
+				lk = *pp;
+				break;
+			}
+		if (rc != 0 && rc != -ESTALE) {
+			/* refused: still a holder; the single path re-drives it */
+			if (lk)
+				lk->rel_failed_ms = mxfs_pal_time_ms();
+			in[s->idx[k]] = 0;
+			continue;
+		}
+		if (rc == -ESTALE)
+			s->status[k] = MXFS_ERR_REMASTER;
+		if (lk) {
+			*pp = lk->next;
+			ctx->lock_count--;
+			P_LKT("RELEASE-DURABLE", res, sender, lk->mode);
+			lock_free(lk);
+		}
+		if (rc == 0) {
+			applied++;
+			for (w = ctx->buckets[bucket]; w; w = w->next)
+				if (resource_equal(&w->resource, res) &&
+				    (w->state == MXFS_LSTATE_WAITING ||
+				     w->state == MXFS_LSTATE_BLOCKED)) {
+					s->promote[k] = true;
+					break;
+				}
+		}
+	}
+	for (p = 0; p < np; p++)
+		if (s->nops[p] && s->rc[p] == -ESTALE) {
+			ctx->ledger_remaster++;
+			/* as dlm_txn_finalize: the entries freed above stood for records
+			 * that are still there, so the page has to be read again */
+			if (ctx->page_import_gen &&
+			    ctx->page_import_gen[s->page[p]] == ctx->ledger_gen)
+				ctx->page_import_gen[s->page[p]] = ~0ULL;
+		}
+	mxfs_pal_rwlock_unlock(ctx->table_rwlock);
+
+	for (k = 0; k < m; k++) {
+		const struct mxfs_dlm_lock_release *rel = &rels[s->idx[k]];
+
+		if (!in[s->idx[k]])
+			continue;       /* handed to the single path */
+		send_release_ack(ctx, sender, &rel->resource, s->egen[k], rel->rel_id,
+				 s->eauth[k], s->eseq[k], s->status[k]);
+		if (s->promote[k]) {
+			struct dlm_txn *txn = mxfs_pal_alloc(sizeof(*txn));
+
+			if (txn) {
+				tq = mxfs_pal_time_ms();
+				dlm_txn_init(txn, &rel->resource, ctx->ledger_gen);
+				dlm_promote_txn(ctx, txn);
+				mxfs_pal_free(txn);
+				tprom += mxfs_pal_time_ms() - tq;
+				npromo++;
+			}
+		}
+	}
+single:
+	tq = mxfs_pal_time_ms();
+	for (i = 0; i < n; i++)
+		if (!in || !in[i]) {
+			(void)mxfs_dlm_process_remote_release(ctx, sender, &rels[i]);
+			nsing++;
+		}
+	tsing = mxfs_pal_time_ms() - tq;
+	/* not rate-limited: a departure makes one line per run (tens to a few
+	 * hundred), and a dropped run is the one that would explain the wall */
+	if (dep)
+		mxfs_pal_log(MXFS_LOG_DEBUG,
+		    "mxfs: P-RREL-DEPART-RUN sender=%u n=%d batched=%d applied=%d pages=%d groups=%d single=%d single_ms=%llu promotes=%d promote_ms=%llu prep_ms=%llu commit_ms=%llu wall_ms=%llu -- one release run from a departing peer, and where its time went (acks of the batched releases go out after the commit, each after the promotes before it)",
+		    sender, n, m, applied, np, ng, nsing, (unsigned long long)tsing, npromo,
+		    (unsigned long long)tprom, (unsigned long long)tprep,
+		    (unsigned long long)tcom, (unsigned long long)(mxfs_pal_time_ms() - tr0));
+	mxfs_pal_free(in);
+	mxfs_pal_free(s);
+	return applied;
 }

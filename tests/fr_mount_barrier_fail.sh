@@ -63,7 +63,7 @@ SSH=tools/mxfs_sshpass.sh
 . "$(dirname "$0")/lib/rig.sh"
 mxfs_dev_resolve "$VICTIM"; DEV=$MXFS_DEV_RESOLVED
 MNT=${MXFS_MNT:-/mnt/shared}
-OUT=${FRMB_OUT:-tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_frmb}
+OUT=${FRMB_OUT:-/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_frmb}
 mkdir -p "$OUT"
 t0=$(date +%s)
 echo "=== fr_mount_barrier_fail label=$LABEL victim=$VICTIM joiner=$JOINER nodes=$NODES out=$OUT $(date -u +%FT%TZ) ==="

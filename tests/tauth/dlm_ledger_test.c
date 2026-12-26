@@ -83,6 +83,7 @@ extern atomic_t mxfs_dl_local_refusal_redrive_n;
 extern int mxfs_dl_local_acq_end;
 extern atomic_t mxfs_dl_local_acq_end_n;
 extern unsigned int mxfs_dl_inject_timeout_retry_delay_ms;
+extern int mxfs_dl_takeover_self_direct;
 
 /* an integer knob from the environment, when it is set and not empty */
 static void env_knob(const char *var, int *knob)
@@ -157,6 +158,7 @@ int main(int argc, char **argv)
     env_knob("DL_DG_PURGE", &mxfs_dl_dg_purge_releases);
     env_knob("DL_LOCAL_REFUSAL", &mxfs_dl_local_refusal_redrives);
     env_knob("DL_LOCAL_ACQ_END", &mxfs_dl_local_acq_end);
+    env_knob("DL_TAKEOVER_SELF_DIRECT", &mxfs_dl_takeover_self_direct);
     env_knob("DL_CASE3_COMMIT_DELAY_MS", &case3_delay_ms);
     env_knob("DL_TIMEOUT_RETRY_DELAY_MS", &retry_delay_ms);
     mxfs_dl_inject_timeout_retry_delay_ms = (unsigned int)retry_delay_ms;
@@ -741,12 +743,15 @@ int main(int argc, char **argv)
               pa.auth_node, (unsigned long long)pa.auth_inc);
         /* It is PREPARED to us, so a second bulk pass deliberately leaves it
          * alone ("a live target consumes it") — the recovery is the requester
-         * consuming the PREPARED image, not another sweep. */
+         * consuming the PREPARED image, not another sweep.  (Under
+         * DL_TAKEOVER_SELF_DIRECT=1 the refused transition is the one-step
+         * takeover, the page stays ACTIVE under the dead authority, and the
+         * request takes it over on demand.) */
         rc = lock_sync(A, &dr[0], MXFS_LOCK_EX, &granted);
         CHECK(rc == 0 && granted == MXFS_LOCK_EX &&
               mxfs_tauth_ledger_page_auth(&A->ledger, pact - 1, true, &pa) == 0 &&
               pa.auth_node == 11,
-              "13a a request on that page is served: the PREPARED image is consumed "
+              "13a a request on that page is served: the page becomes ours "
               "(rc=%d auth=%u) — a refused activate strands nothing", rc, pa.auth_node);
         mxfs_dlm_unlock(A->dlm, &dr[0]);
 

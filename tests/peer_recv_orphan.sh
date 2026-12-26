@@ -55,7 +55,7 @@
 # measured 90-92 s.
 #
 # Usage: [MAX_LAPS=n] tests/peer_recv_orphan.sh <configuration> <delay_ms> [label]
-# Evidence: tests/evidence/peer_recv_orphan/<UTC>_<label>/lap<i>/
+# Evidence: /mxfs/evidence/peer_recv_orphan/<UTC>_<label>/lap<i>/
 # Exit 0 iff the verdict is PASS; 2 when the measurement could not be made;
 # 3 when it was made and exercised nothing.
 #
@@ -72,11 +72,11 @@ SETTLE2_S="${SETTLE2_S:-5}"
 OVERLAP_MS="${OVERLAP_MS:-50}"
 case "$N$DELAY$MAX_LAPS" in *[!0-9]*) echo "nodes, delay_ms and MAX_LAPS are numbers" >&2; exit 2 ;; esac
 NODES=(); for i in $(seq 1 "$N"); do NODES+=("test$i"); done
-TOP="$HERE/tests/evidence/peer_recv_orphan/$(date -u +%Y%m%dT%H%M%SZ)_$LABEL"
+TOP="/mxfs/evidence/peer_recv_orphan/$(date -u +%Y%m%dT%H%M%SZ)_$LABEL"
 mkdir -p "$TOP"
 S="$TOP/summary.txt"
 FAULTS='BUG:|Oops|Kernel panic|general protection|kernel NULL pointer|soft lockup|hard LOCKUP|scheduling while atomic|rcu_preempt self-detected|Fatal exception'
-NETCON="$HERE/tests/evidence/netconsole.log"
+NETCON="/mxfs/evidence/netconsole.log"
 P=/sys/module/mxfs/parameters
 
 say() { echo "[$(date -u +%T)] $*" | tee -a "$S"; }

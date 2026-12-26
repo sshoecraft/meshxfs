@@ -2,7 +2,7 @@
 # d0932_platter_fallback.sh — reach v5_holder_slot_state's REVOKED verdict on
 # two nodes by a native judge, and prove it is the ONLY route that answers.
 #
-# THE STATE THE FALLBACK EXISTS FOR (s562, tests/evidence/20260909T003455Z_
+# THE STATE THE FALLBACK EXISTS FOR (s562, /mxfs/evidence/20260909T003455Z_
 # ghost_s562): a dead holder's recovery PUBLISHED — its heartbeat slot zeroed
 # behind a certified fence — while a fencing attempt it held on another slot
 # still stands, and a judge that neither certified that fence nor watched the
@@ -66,7 +66,7 @@ STAGE_BOUND=${STAGE_BOUND:-200}
 JOIN_BOUND=${JOIN_BOUND:-300}
 HOLDP=/sys/module/mxfs/parameters/dl_fence_postintent_pause_ms
 DECLP=/sys/module/mxfs/parameters/dbg_fence_takeover_decline
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0932pf_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0932pf_$LABEL
 mkdir -p "$OUT"
 fails=0
 ck()   { if [ "$2" = "$3" ]; then echo "  PASS $1 ($2)"; else echo "  FAIL $1 got=$2 want=$3"; fails=$((fails+1)); fi; }

@@ -32,7 +32,7 @@
 # the unlinked-list fixes, which change the inactivation and unlinked-list
 # paths every lap here exercises, so it does not speak for this build either.
 # The run on build 41D2F9237EBB21CF21E9D57 (labels fzcd1..fzcm3, log
-# tests/evidence/lapq_fzc.log) audited CORRUPT in every noino lap (logged
+# /mxfs/evidence/lapq_fzc.log) audited CORRUPT in every noino lap (logged
 # VACUOUS by the generation-0 gate, which then printed no audit; harness since
 # fixed), with every audited inode a free deferred at the unlinked-list
 # preflight: D-INACT-DEFERRED-FREE-LOSES-TRUNCATED-CORE-AND-REAP-AUTHORITY,
@@ -72,7 +72,7 @@
 # A lap whose audit is STALE/NONE has no verdict and is rerun.
 #
 # The run on build 311877C431E1BB444562804 (labels fwcd1..fwcm3, log
-# tests/evidence/lapq_fwc.log) was 7 of 8 PASS: lap fwcm3 (2/disk/caw/mpath)
+# /mxfs/evidence/lapq_fwc.log) was 7 of 8 PASS: lap fwcm3 (2/disk/caw/mpath)
 # FAILED if_ok=0 with six deferred zombies left on AG 1 bucket 1 after the clean
 # unmount, each one's reap entry retired by a lookup that met its in-core inode
 # queued for inactivation: H-3 of
@@ -87,7 +87,7 @@
 # transient lookup failure (if_retired_transient > 0, the harness's if_ok).
 #
 # The run on build F09C3FED2DB371E0D9A8BC5 (labels fucm1..fucd3, log
-# tests/evidence/lapq_fuc.log) was 8 of 8 PASS.  This run (labels fvc*,
+# /mxfs/evidence/lapq_fuc.log) was 8 of 8 PASS.  This run (labels fvc*,
 # written before its first lap) is on build 37897D38118AD5E2FAAC4FC (main tree
 # ~/src/mxfs, 0.90.131): that source plus every change made since, each at its
 # module default.  Behaviour: H-F13's inode-allocation fence with its revision

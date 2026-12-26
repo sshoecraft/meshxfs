@@ -11,8 +11,8 @@
 # double/latewait 120, slowrace 130, probehang 200, untokened 160).
 cd /src/mxfs || exit 1
 LABEL=${1:-s461c}
-GATE=${GATE:-tests/evidence/sess461_chain90_samenode_s461b.log}
-LOG=tests/evidence/sess461_chain91_settle_arms_$LABEL.log
+GATE=${GATE:-/mxfs/evidence/sess461_chain90_samenode_s461b.log}
+LOG=/mxfs/evidence/sess461_chain91_settle_arms_$LABEL.log
 SSH=tools/mxfs_sshpass.sh
 while ! grep -q "^DONE" "$GATE" 2>/dev/null; do sleep 30; done
 lap() { # <budget_s> <label> <cmd...>

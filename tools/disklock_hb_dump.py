@@ -61,7 +61,22 @@ FENCE_KINDS = {0: "NONE", 1: "ERROR", 2: "UNSUPPORTED", 3: "ADVISORY_TOPOLOGY",
                19: "SELF_SUCCESSION_DONE", 20: "EXCLUSIVE_WRITE_GATE",
                21: "BOOT_SUCCESSION_ABSENT", 22: "KEY_HELD_BY_LIVE_MEMBER",
                23: "PREEMPT_ABORT_PROVEN_V1",
-               24: "LU_RESET_WITNESSED_V1"}
+               24: "LU_RESET_WITNESSED_V1",
+               25: "DRBD_STONITH_WITNESSED_V1",
+               26: "DRBD_REPLICA_EXCLUDED_V1",
+               27: "DRBD_PEER_SECONDARY_V1",
+               28: "SHARED_MANUAL_V1",
+               29: "SHARED_VCENTER_V1",
+               30: "SHARED_QUORUM_V1",
+               31: "SHARED_VCENTER_STRICT_V1",
+               32: "PREEMPT_ABORT_RETIRE_PROVEN_V2",
+               33: "LU_RESET_RETIRE_PROVEN_V2",
+               34: "RETIRE_CLASS_UNPROVEN",
+               35: "PREEMPT_ABORT_STANDARD_SCOPE_V1"}
+# 23 and 24 are revoked in 0.90.138 (no target-class proof; LIO breaks both):
+# nothing mints them; 32 and 33 are what the fences mint on a target that states
+# its class, 35 a PREEMPT AND ABORT on one that states none and shows no LIO
+# evidence (the standard's scope).
 # 16, 17 and 19 are no longer minted by any current build (16 and 19 retired in
 # 0.89.16, 17 revoked in 0.89.18), but a record an older build left on the
 # platter still carries them and a dumper that printed a bare number for such a

@@ -12,10 +12,10 @@
 #   prep; run.sh node_death_replay (row budget 470 + 12 + 15 = 497 -> bound 500)
 #   prep2
 cd /src/mxfs || exit 1
-while ! grep -q "^DONE" tests/evidence/sess444_chain35_0510_takeover_composite_s444d.log 2>/dev/null; do sleep 30; done
+while ! grep -q "^DONE" /mxfs/evidence/sess444_chain35_0510_takeover_composite_s444d.log 2>/dev/null; do sleep 30; done
 LABEL=${1:-s444e}
-LOG=tests/evidence/sess444_chain36_0511_purge_pace_$LABEL.log
-EV=tests/evidence/sess444_chain36_0511_purge_pace_$LABEL
+LOG=/mxfs/evidence/sess444_chain36_0511_purge_pace_$LABEL.log
+EV=/mxfs/evidence/sess444_chain36_0511_purge_pace_$LABEL
 mkdir -p "$EV"
 {
   echo "=== sess444 chain36 start $(date -u +%FT%TZ) ==="

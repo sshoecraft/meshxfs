@@ -3,7 +3,7 @@
 # inode magic still fail the create, or is it cooled down and re-picked?
 #
 # D-DIALLOC-VALIDATOR-TREATS-UNWRITTEN-INODE-CHUNK-AS-UNREADABLE-ALL-CREATES-EIO-0947.
-# Measured on 0.75.117 (tests/evidence/sess572_create_eio): ONE candidate,
+# Measured on 0.75.117 (/mxfs/evidence/sess572_create_eio): ONE candidate,
 # ino 95168, whose home read clean with no dinode magic, was picked by every
 # create in turn and answered 'P-DIALLOC-VALIDATE-EIO ... candidate home
 # unreadable twice; failing the create cleanly' — 600 of 600 creates failed on
@@ -56,7 +56,7 @@ B=${MXFS_NODE_LIST##*,}
 SSH=tools/mxfs_sshpass.sh
 MNT=${MXFS_MNT:-/mnt/shared}
 P=/sys/module/mxfs/parameters
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0947nomagic_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0947nomagic_$LABEL
 mkdir -p "$OUT"
 # rs/rsx/measure/capture_require/value_now_into/window_into (tests/lib/rig.sh):
 # every capture a verdict is taken from crosses the boundary in the parent

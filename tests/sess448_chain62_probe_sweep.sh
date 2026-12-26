@@ -10,11 +10,11 @@
 # rebooted by the harnesses lose their journal — trap sess433).  Bound: 32
 # parallel 25 s ssh => 40 s.  Gated on chain 61 DONE.
 cd /src/mxfs || exit 1
-while ! grep -q "^DONE" tests/evidence/sess448_chain61_incarnation_zero_s448d.log 2>/dev/null; do sleep 30; done
+while ! grep -q "^DONE" /mxfs/evidence/sess448_chain61_incarnation_zero_s448d.log 2>/dev/null; do sleep 30; done
 LABEL=${1:-s448e}
-LOG=tests/evidence/sess448_chain62_probe_sweep_$LABEL.log
+LOG=/mxfs/evidence/sess448_chain62_probe_sweep_$LABEL.log
 {
   echo "=== sess448 chain62 start $(date -u +%FT%TZ) ==="
-  timeout 60 tests/fleet_probe_sweep.sh tests/evidence/sess448_probesweep_$LABEL '-3h' 32 'bogus i_mode' 'P283-REL-FINISH-SKIP' 'P285-F4-BLI-FREED-OPEN' 'P-RELMARK-ICLUS-UNMARKED' 'P-RELMARK-ICLUS-REINSTALL-REFUSED' 'P-HB-INC-ZERO' 'P237-RECOV-INC-UNOBSERVED' 'P-ICLUS-WEDGE' 'P228-RELBAR-DEFER' 'BUG:' 'Oops'; echo "STAGE sweep rc=$?"
+  timeout 60 tests/fleet_probe_sweep.sh /mxfs/evidence/sess448_probesweep_$LABEL '-3h' 32 'bogus i_mode' 'P283-REL-FINISH-SKIP' 'P285-F4-BLI-FREED-OPEN' 'P-RELMARK-ICLUS-UNMARKED' 'P-RELMARK-ICLUS-REINSTALL-REFUSED' 'P-HB-INC-ZERO' 'P237-RECOV-INC-UNOBSERVED' 'P-ICLUS-WEDGE' 'P228-RELBAR-DEFER' 'BUG:' 'Oops'; echo "STAGE sweep rc=$?"
   echo "DONE $(date -u +%FT%TZ)"
 } >> "$LOG" 2>&1

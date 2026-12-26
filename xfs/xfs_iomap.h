@@ -12,7 +12,10 @@ struct xfs_inode;
 struct xfs_bmbt_irec;
 struct xfs_zone_alloc_ctx;
 
-int xfs_iomap_write_direct(struct xfs_inode *ip, xfs_fileoff_t offset_fsb,
+/* ag_asked: the operation's own, NULLAGNUMBER before its first call and passed
+ * unchanged to each restart (-MXFS_ERESTART_AG) */
+int xfs_iomap_write_direct(struct xfs_inode *ip, xfs_agnumber_t *ag_asked,
+		xfs_fileoff_t offset_fsb,
 		xfs_fileoff_t count_fsb, unsigned int flags,
 		struct xfs_bmbt_irec *imap, u64 *sequence);
 int xfs_iomap_write_unwritten(struct xfs_inode *, xfs_off_t, xfs_off_t, bool);

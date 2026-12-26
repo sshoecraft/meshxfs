@@ -72,7 +72,7 @@ W=${MXFS_NODE_LIST%%,*}          # survivor / writer
 V=${MXFS_NODE_LIST##*,}          # victim, the one tcp_death_replay kills
 SSH=tools/mxfs_sshpass.sh
 MNT=/mnt/shared
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0962offpath_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0962offpath_$LABEL
 mkdir -p "$OUT"
 filt() { grep -av '^Unauthorized\|^Warning:\|^If you\|^$'; }
 rs() { timeout "$1" $SSH "$2" "$3" 2>/dev/null | filt; }

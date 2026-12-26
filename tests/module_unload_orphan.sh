@@ -33,7 +33,7 @@
 # read 30; the nodes run in parallel.
 #
 # Usage: tests/module_unload_orphan.sh <node>[,<node>...] [label]
-# Evidence: tests/evidence/module_unload_orphan/<UTC>_<label>/
+# Evidence: /mxfs/evidence/module_unload_orphan/<UTC>_<label>/
 # Exit 0 iff the verdict is PASS; 2 when the measurement could not be made.
 #
 set -u
@@ -46,11 +46,11 @@ ORPHANS="${ORPHANS:-2}"
 SETTLE_S="${SETTLE_S:-5}"
 MNT="${MXFS_MNT:-/mnt/shared}"
 IFS=, read -r -a NODES <<<"$NCSV"
-EV="$HERE/tests/evidence/module_unload_orphan/$(date -u +%Y%m%dT%H%M%SZ)_$LABEL"
+EV="/mxfs/evidence/module_unload_orphan/$(date -u +%Y%m%dT%H%M%SZ)_$LABEL"
 mkdir -p "$EV"
 S="$EV/summary.txt"
 FAULTS='BUG:|Oops|Kernel panic|general protection|kernel NULL pointer|soft lockup|hard LOCKUP|scheduling while atomic|rcu_preempt self-detected|Fatal exception'
-NETCON="$HERE/tests/evidence/netconsole.log"
+NETCON="/mxfs/evidence/netconsole.log"
 P=/sys/module/mxfs/parameters
 
 say() { echo "[$(date -u +%T)] $*" | tee -a "$S"; }

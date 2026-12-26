@@ -8,9 +8,9 @@
 # + 15 => 420 s wrapper; prep 300.  Production defaults (no arming).  Gated on
 # chain 62 DONE (rig idle, production build).
 cd /src/mxfs || exit 1
-while ! grep -q "^DONE" tests/evidence/sess448_chain62_probe_sweep_s448e.log 2>/dev/null; do sleep 30; done
+while ! grep -q "^DONE" /mxfs/evidence/sess448_chain62_probe_sweep_s448e.log 2>/dev/null; do sleep 30; done
 LABEL=${1:-s448f}
-LOG=tests/evidence/sess448_chain63_p6p8_rows_$LABEL.log
+LOG=/mxfs/evidence/sess448_chain63_p6p8_rows_$LABEL.log
 {
   echo "=== sess448 chain63 start $(date -u +%FT%TZ) sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') modinfo_lab=$(modinfo mxfs.ko | grep -c mxfs_iclus_relmark_lab) ==="
   timeout 300 ./run.sh 32/disk/caw/mpath prep_cluster; prc=$?; echo "STAGE prep rc=$prc"

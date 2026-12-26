@@ -52,7 +52,7 @@ DROP_WAIT=${DROP_WAIT:-1}
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 D=$MNT/recycle-reject/$STAMP-$LABEL
 MARK="mxfs-RECYCLE-REJECT-$STAMP-$LABEL"
-EVID="$REPO/tests/evidence/pve_recycle_adopt_reject/$STAMP-$LABEL"
+EVID="/mxfs/evidence/pve_recycle_adopt_reject/$STAMP-$LABEL"
 P=/sys/module/mxfs/parameters
 mkdir -p "$EVID" || exit 1
 bad=0

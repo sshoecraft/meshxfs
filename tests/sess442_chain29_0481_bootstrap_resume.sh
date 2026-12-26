@@ -22,10 +22,10 @@
 # full_restart ~1000 s (bound 1080), resume ~1100 s (bound 1260) x3.
 cd /src/mxfs || exit 1
 # sess442: queued behind chain 28 — wait for its DONE before touching mxfs.ko
-while ! grep -q "^DONE" tests/evidence/sess442_chain28_0480_bootstrap_resume_s442a.log 2>/dev/null; do sleep 30; done
+while ! grep -q "^DONE" /mxfs/evidence/sess442_chain28_0480_bootstrap_resume_s442a.log 2>/dev/null; do sleep 30; done
 LABEL=${1:-s442b}
-LOG=tests/evidence/sess442_chain29_0481_bootstrap_resume_$LABEL.log
-EV=tests/evidence/sess442_chain29_0481_bootstrap_resume_$LABEL
+LOG=/mxfs/evidence/sess442_chain29_0481_bootstrap_resume_$LABEL.log
+EV=/mxfs/evidence/sess442_chain29_0481_bootstrap_resume_$LABEL
 mkdir -p "$EV"
 {
   echo "=== sess442 chain29 start $(date -u +%FT%TZ) ==="

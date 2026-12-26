@@ -6,9 +6,12 @@
 #   - DKMS source (kernel module auto-builds on install and kernel updates)
 #   - Userspace tools: mkfs.mxfs, chk_mxfs, resize_mxfs, mxfs_admin
 #   - /etc/modules-load.d/mxfs.conf (auto-load at boot)
-#   - /etc/udev/rules.d/60-mxfs-blkid.rules (blkid/lsblk detect MXFS)
+#   - /etc/udev/rules.d/61-mxfs-probe.rules (udev/lsblk name MXFS volumes)
 #   - /etc/udev/rules.d/61-mxfs-stranded-path.rules (another initiator's
 #     reset is reported to the module)
+#   - /etc/udev/rules.d/61-mxfs-rejoin.rules, mxfs-rejoin@.service and
+#     /usr/sbin/mxfs_rejoin (a fenced node's mount comes back as a new
+#     incarnation once nothing holds the dead one)
 #   - fsck.mxfs symlink (for fstab fsck dispatch)
 #   - an SELinux module giving mxfs the xattr labeling rule XFS has (RPM
 #     only: the Debian family ships no SELinux policy by default)
@@ -70,15 +73,17 @@ cp "$SRCDIR/tools/mxfs_quorumd.py" "$TARDIR/tools/"
 cp "$SRCDIR/tools/mxfs_drbd_witness.py" "$TARDIR/tools/"
 cp "$SRCDIR/tools/mxfs_drbd_fence_peer.sh" "$TARDIR/tools/"
 cp "$SRCDIR/tools/mxfs_drbd_fence_self.py" "$TARDIR/tools/"
+cp "$SRCDIR/tools/mxfs_rejoin.sh" "$TARDIR/tools/"
 mkdir -p "$TARDIR/systemd" "$TARDIR/doc"
-cp "$SCRIPTDIR/mxfs-drbd-guard.service" "$SCRIPTDIR/mxfs-drbd@.service" "$SCRIPTDIR/mxfs-vcenter-tag.service" "$SCRIPTDIR/mxfs-quorumd.service" "$TARDIR/systemd/"
+cp "$SCRIPTDIR/mxfs-drbd-guard.service" "$SCRIPTDIR/mxfs-drbd@.service" "$SCRIPTDIR/mxfs-vcenter-tag.service" "$SCRIPTDIR/mxfs-quorumd.service" "$SCRIPTDIR/mxfs-rejoin@.service" "$TARDIR/systemd/"
 cp "$SRCDIR/docs/drbd-setup.md" "$TARDIR/doc/"
 cp -r "$SRCDIR/include" "$TARDIR/tools/"
 
 # udev rule
 mkdir -p "$TARDIR/udev"
-cp "$SCRIPTDIR/60-mxfs-blkid.rules" "$TARDIR/udev/"
+cp "$SCRIPTDIR/61-mxfs-probe.rules" "$TARDIR/udev/"
 cp "$SCRIPTDIR/61-mxfs-stranded-path.rules" "$TARDIR/udev/"
+cp "$SCRIPTDIR/61-mxfs-rejoin.rules" "$TARDIR/udev/"
 
 # SELinux labeling rule
 mkdir -p "$TARDIR/selinux"
@@ -158,11 +163,14 @@ install -m 755 tools/mxfs_quorumd.py %{buildroot}/usr/sbin/mxfs_quorumd
 install -m 755 tools/mxfs_drbd_witness.py %{buildroot}/usr/sbin/mxfs_drbd_witness.py
 install -m 755 tools/mxfs_drbd_fence_peer.sh %{buildroot}/usr/sbin/mxfs-drbd-fence-peer
 install -m 755 tools/mxfs_drbd_fence_self.py %{buildroot}/usr/sbin/mxfs-drbd-fence-self
+# a fenced node's mount comes back as a new incarnation (see common.sh)
+install -m 755 tools/mxfs_rejoin.sh %{buildroot}/usr/sbin/mxfs_rejoin
 mkdir -p %{buildroot}/usr/lib/systemd/system %{buildroot}/usr/share/doc/mxfs
 install -m 644 systemd/mxfs-drbd-guard.service %{buildroot}/usr/lib/systemd/system/mxfs-drbd-guard.service
 install -m 644 systemd/mxfs-drbd@.service %{buildroot}/usr/lib/systemd/system/mxfs-drbd@.service
 install -m 644 systemd/mxfs-vcenter-tag.service %{buildroot}/usr/lib/systemd/system/mxfs-vcenter-tag.service
 install -m 644 systemd/mxfs-quorumd.service %{buildroot}/usr/lib/systemd/system/mxfs-quorumd.service
+install -m 644 systemd/mxfs-rejoin@.service %{buildroot}/usr/lib/systemd/system/mxfs-rejoin@.service
 install -m 644 doc/drbd-setup.md %{buildroot}/usr/share/doc/mxfs/drbd-setup.md
 
 # Man pages
@@ -188,10 +196,13 @@ echo 'omit_drivers+=" mxfs "' > %{buildroot}/etc/dracut.conf.d/mxfs.conf
 
 # udev rule: blkid/lsblk/mount (no -t) recognize MXFS by its on-disk magic
 mkdir -p %{buildroot}/etc/udev/rules.d
-install -m 644 udev/60-mxfs-blkid.rules %{buildroot}/etc/udev/rules.d/60-mxfs-blkid.rules
+install -m 644 udev/61-mxfs-probe.rules %{buildroot}/etc/udev/rules.d/61-mxfs-probe.rules
 # udev rule: another initiator's reset of the shared LUN is reported to the
 # module, which aborts and retries the commands it left unanswered
 install -m 644 udev/61-mxfs-stranded-path.rules %{buildroot}/etc/udev/rules.d/61-mxfs-stranded-path.rules
+# udev rule: the module reports that the cluster fenced this node from a
+# mount, and mxfs-rejoin@<dev>.service mounts it again as a new incarnation
+install -m 644 udev/61-mxfs-rejoin.rules %{buildroot}/etc/udev/rules.d/61-mxfs-rejoin.rules
 
 # Transport: TCP (net/mesh) is the package default; CAW (disk/caw) is released too
 mkdir -p %{buildroot}/etc/modprobe.d
@@ -298,17 +309,20 @@ fi
 /usr/sbin/mxfs_drbd_witness.py
 /usr/sbin/mxfs-drbd-fence-peer
 /usr/sbin/mxfs-drbd-fence-self
+/usr/sbin/mxfs_rejoin
 /usr/lib/systemd/system/mxfs-drbd-guard.service
 /usr/lib/systemd/system/mxfs-drbd@.service
 /usr/lib/systemd/system/mxfs-vcenter-tag.service
 /usr/lib/systemd/system/mxfs-quorumd.service
+/usr/lib/systemd/system/mxfs-rejoin@.service
 /usr/share/doc/mxfs/drbd-setup.md
 /usr/share/man/man5/*.5.gz
 /usr/share/man/man8/*.8.gz
 /etc/modules-load.d/mxfs.conf
 /etc/dracut.conf.d/mxfs.conf
-/etc/udev/rules.d/60-mxfs-blkid.rules
+/etc/udev/rules.d/61-mxfs-probe.rules
 /etc/udev/rules.d/61-mxfs-stranded-path.rules
+/etc/udev/rules.d/61-mxfs-rejoin.rules
 %config(noreplace) /etc/modprobe.d/mxfs.conf
 /usr/share/selinux/packages/mxfs.cil
 SPECEOF

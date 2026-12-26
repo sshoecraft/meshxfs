@@ -5,7 +5,7 @@
 # the prediction and the verdict rules are the harness header's, written
 # before the lap.  Bound: the header's derivation, 800 s.
 #
-# Lap cud1 (05:17Z, log tests/evidence/lapq_cud.log) graded NOT-FIXED on the
+# Lap cud1 (05:17Z, log /mxfs/evidence/lapq_cud.log) graded NOT-FIXED on the
 # first rules, which predicted an nlink error naming p1: the rmdir repoints a
 # removed directory's '..' at the root, so the old binary named the root
 # instead ('nlink 3 but 6') and each removed directory ('nlink 0 but 1'); the

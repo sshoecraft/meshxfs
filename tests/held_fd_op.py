@@ -63,7 +63,17 @@ what came back:
              offset 0 and msyncs (a write fault: the read fault's hold if the
              page is not present, then page_mkwrite's timestamp update and
              counted EX hold)                       -> mmap_write_ok=1
-             Both fault ops run the access in a child so a refused fault,
+  mmap_write_mapped
+             as mmap_write, but the child is forked before announcing and
+             maps the page into its OWN page tables with a read when the
+             harness creates `<go-marker>.prefault` (it answers in
+             `<go-marker>.prefault_ok`), so its store after the go marker is
+             a write-protect fault: page_mkwrite's timestamp update and
+             counted EX hold with no read fault before them.  mmap_write's
+             child first touches the page with the store itself, and the
+             read fault that then comes first sends its own request whenever
+             the inode is marked stale.        -> mmap_write_mapped_ok=1
+             The fault ops run the access in a child so a refused fault,
              which is SIGBUS, is reported by the parent as
              `<op>_rc=-7 SIGBUS` instead of killing the driver; the child's
              pid is written to `<go-marker>.child` so a harness can sample
@@ -85,7 +95,47 @@ import time
 XATTR_NAME = "user.d958"
 XATTR_VALUE = b"v958"
 OPS = ("chmod", "fallocate", "truncate", "getxattr", "listxattr",
-       "setxattr", "removexattr", "setxattr_nofork", "mmap_read", "mmap_write")
+       "setxattr", "removexattr", "setxattr_nofork", "mmap_read", "mmap_write",
+       "mmap_write_mapped")
+
+
+def fork_mapped_write_child(m, go):
+    """mmap_write_mapped's child, forked before the announcement: it waits for
+    the prefault marker, reads the page (mapping it read-only in its own page
+    tables while nothing is armed), answers, then waits for the go marker and
+    stores, which is then a write-protect fault."""
+    pid = os.fork()
+    if pid != 0:
+        return pid
+    try:
+        while not os.path.exists(go + ".prefault"):
+            time.sleep(0.2)
+        v = bytes(m[0:4])
+        with open(go + ".prefault_ok", "w") as f:
+            f.write("prefault_ok=1 value=%s\n" % v.hex())
+        while not os.path.exists(go):
+            time.sleep(0.2)
+        m[0:4] = b"mmw!"
+        m.flush()
+        sys.stdout.write("mmap_write_mapped_ok=1\n")
+        sys.stdout.flush()
+        os._exit(0)
+    except OSError as e:
+        sys.stdout.write("mmap_write_mapped_rc=%d %s\n" % (-e.errno, os.strerror(e.errno)))
+        sys.stdout.flush()
+        os._exit(1)
+
+
+def wait_fault_child(op, pid, go):
+    with open(go + ".child", "w") as f:
+        f.write("%d\n" % pid)
+    wpid, st = os.waitpid(pid, 0)
+    if os.WIFSIGNALED(st):
+        sig = os.WTERMSIG(st)
+        sys.stdout.write("%s_rc=-%d %s\n" % (op, sig, signal.Signals(sig).name))
+    elif os.WEXITSTATUS(st) != 0:
+        sys.stdout.write("%s_child_exit=%d\n" % (op, os.WEXITSTATUS(st)))
+    sys.stdout.flush()
 
 
 def run_fault_child(op, m, go):
@@ -137,15 +187,21 @@ def main():
         os.fsync(fd)
         sys.stdout.write("setxattr_ok=1 removexattr_ok=1\n")
         sys.stdout.flush()
-    elif op in ("mmap_read", "mmap_write"):
-        prot = mmap.PROT_READ | (mmap.PROT_WRITE if op == "mmap_write" else 0)
+    elif op in ("mmap_read", "mmap_write", "mmap_write_mapped"):
+        prot = mmap.PROT_READ | (mmap.PROT_WRITE if op != "mmap_read" else 0)
         m = mmap.mmap(fd, 4096, flags=mmap.MAP_SHARED, prot=prot)
         sys.stdout.write("mmap_ok=1\n")
         sys.stdout.flush()
+    child = 0
+    if op == "mmap_write_mapped":
+        child = fork_mapped_write_child(m, go)
     with open(opened, "w"):
         pass
     while not os.path.exists(go):
         time.sleep(1)
+    if child:
+        wait_fault_child(op, child, go)
+        return
     if m is not None:
         run_fault_child(op, m, go)
         return

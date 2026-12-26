@@ -24,7 +24,7 @@
 # Usage: tests/pve_dir_rmdir_handoff.sh <label>
 # Env:   PVE_PAIR ("192.168.1.80 192.168.1.81")  DUR (240 s of load)
 #        MNT (/mnt/mxfssan)  DEV (scripts/pve_caw_lun.sh's by-path link)
-# Output: tests/evidence/pve_dir_rmdir_handoff/<stamp>-<label>/; exit 0 = PASS.
+# Output: /mxfs/evidence/pve_dir_rmdir_handoff/<stamp>-<label>/; exit 0 = PASS.
 set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 SSHP="$REPO/tools/mxfs_sshpass.sh"
@@ -32,8 +32,8 @@ LABEL=${1:?label}
 read -r -a H <<<"${PVE_PAIR:-192.168.1.80 192.168.1.81}"
 DUR=${DUR:-240}
 MNT=${MNT:-/mnt/mxfssan}
-DEV=${DEV:-/dev/disk/by-path/ip-192.168.1.166:3260-iscsi-iqn.2026-05.local.mxfs:pve-caw-01-lun-0}
-EVID="$REPO/tests/evidence/pve_dir_rmdir_handoff/$(date -u +%Y%m%dT%H%M%SZ)-$LABEL"
+DEV=${DEV:-/dev/disk/by-path/ip-192.168.0.26:3260-iscsi-iqn.2026-05.local.mxfs:pve-caw-01-lun-0}
+EVID="/mxfs/evidence/pve_dir_rmdir_handoff/$(date -u +%Y%m%dT%H%M%SZ)-$LABEL"
 mkdir -p "$EVID" || exit 1
 say() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$EVID/verdict.txt"; }
 on() { timeout "${3:-60}" "$SSHP" "$1" "$2" </dev/null 2>&1 | grep -avE '^Warning:|^$'; return "${PIPESTATUS[0]}"; }

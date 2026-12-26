@@ -38,7 +38,7 @@ MNT=${MXFS_MNT:-/mnt/shared}
 # mxfs_dev_resolve (tests/lib/rig.sh) ABORTs on anything else, never defaults
 . "$(dirname "$0")/lib/rig.sh"
 mxfs_dev_resolve "$NODE"; DEV=$MXFS_DEV_RESOLVED
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0133gate
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0133gate
 mkdir -p "$OUT"
 fails=0
 # ck: tests/lib/rig.sh (sourced above) provides it, and its version ABORTs on an EMPTY value instead of printing a FAIL about MXFS

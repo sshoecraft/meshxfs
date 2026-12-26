@@ -551,8 +551,13 @@ mxfs_dbg_efd_hold(
 	if (cmpxchg(&mxfs_dbg_efd_hold_ms, hold, 0) != hold)
 		return;
 	xfs_log_force(mp, XFS_LOG_SYNC);
-	mxfs_probe("mxfs: P-EFD-HOLD start=%u len=%u hold_ms=%d comm=%s -- EFI forced durable, EFD transaction held\n",
-		(unsigned)xefi->xefi_startblock, xefi->xefi_blockcount, hold,
+	/* agno/agbno: a harness grades whether the held extent lies in an AG
+	 * another node's open obligation case froze (MODE=custodian_kill
+	 * KINTENT=1 in tests/d_intents_2tcp_open_efi.sh) */
+	mxfs_probe("mxfs: P-EFD-HOLD start=%u len=%u agno=%u agbno=%u hold_ms=%d comm=%s -- EFI forced durable, EFD transaction held\n",
+		(unsigned)xefi->xefi_startblock, xefi->xefi_blockcount,
+		XFS_FSB_TO_AGNO(mp, xefi->xefi_startblock),
+		XFS_FSB_TO_AGBNO(mp, xefi->xefi_startblock), hold,
 		current->comm);
 	while (slept < hold && !xfs_is_shutdown(mp)) {
 		msleep(50);
@@ -594,10 +599,13 @@ xfs_extent_free_finish_item(
 	 * the existing EFI, and so we need to copy all the unprocessed extents
 	 * in this EFI to the EFD so this works correctly.
 	 */
-	if (!(xefi->xefi_flags & XFS_EFI_CANCELLED))
+	if (!(xefi->xefi_flags & XFS_EFI_CANCELLED)) {
+		tp->t_mxfs_free_origin = &xefi->xefi_origin;
 		error = __xfs_free_extent(tp, to_perag(xefi->xefi_group), agbno,
 				xefi->xefi_blockcount, &oinfo, xefi->xefi_agresv,
 				xefi->xefi_flags & XFS_EFI_SKIP_DISCARD);
+		tp->t_mxfs_free_origin = NULL;
+	}
 	/*
 	 * MXFS: a peer-held AG times out the blocking AG-DLM acquire at the
 	 * head of __xfs_free_extent (-ETIMEDOUT after the 120s CAW poll).

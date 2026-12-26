@@ -24,6 +24,8 @@ if ! mountpoint -q "$NFS_MOUNT"; then
     mount -t nfs "$NFS_SERVER" "$NFS_MOUNT" -o rw,vers=3,soft,timeo=100,retrans=5,tcp,rsize=1048576,wsize=1048576,async,noatime,nodiratime || fail "NFS mount failed"
 fi
 [ -f "$MODULE" ] || fail "Module not found at $MODULE"
+ev=$(/src/mxfs/tools/node_evidence_mount.sh 2>&1 | tail -1)
+case "$ev" in EVIDENCE_OK*) ;; *) fail "evidence store: $ev" ;; esac
 
 # 3. iSCSI (with timeouts to prevent hanging)
 timeout 5 iscsiadm -m node -u all 2>/dev/null || true

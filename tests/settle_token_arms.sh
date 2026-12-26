@@ -127,10 +127,11 @@ N=${1:?N}; VICTIM=${2:?victim}; PROBE=${3:?probe}; ARM=${4:?arm}
 # mount when it has one; MXFS_DEV names a candidate that must be that LUN.
 # mxfs_dev_resolve (tests/lib/rig.sh) ABORTs on anything else, never defaults
 . "$(dirname "$0")/lib/rig.sh"
+. "$(dirname "$0")/lib/oops_count.sh"
 MXFS_DEV=${5:-${MXFS_DEV:-}}; mxfs_dev_resolve "$PROBE"; DEV=$MXFS_DEV_RESOLVED
 MNT=/mnt/shared
 SSH=/src/mxfs/tools/mxfs_sshpass.sh
-OUT=/src/mxfs/tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_settle_token_$ARM
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_settle_token_$ARM
 mkdir -p "$OUT"
 say() { echo "[settle_token/$ARM] $*"; }
 fails=0
@@ -162,7 +163,9 @@ serial_mark() { sudo -n wc -l "$SERIAL_DIR/$1-serial.log" 2>/dev/null | awk '{pr
 serial_faults() { # <node> <mark-line> -> count of fault lines after the mark (persisted)
     local n=$1 m=${2:-0}
     sudo -n tail -n +$(( m + 1 )) "$SERIAL_DIR/$n-serial.log" 2>/dev/null > "$OUT/serial_${n}_after.txt"
-    grep -acE 'BUG:|Oops|Kernel panic|KASAN|general protection|refcount_t: (underflow|use-after-free|saturated)|UBSAN' "$OUT/serial_${n}_after.txt"
+    # oopses per event from any of their lines (the serial console can lose the
+    # 'BUG:' line), plus the sanitizer and refcount reports, which are not oopses
+    echo $(( $(oops_events "$OUT/serial_${n}_after.txt") + $(grep -acE 'KASAN|refcount_t: (underflow|use-after-free|saturated)|UBSAN' "$OUT/serial_${n}_after.txt") ))
 }
 
 # every node starts this arm with an empty ring: the sweeps below read whole dmesg

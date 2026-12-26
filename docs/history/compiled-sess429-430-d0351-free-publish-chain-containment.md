@@ -164,7 +164,7 @@ disk-live numbers (67 reg 0644, 29 reg 0600, 27 dirs). This reframes D-0351:
 containment is masking symptoms of a real write bug, not a false positive.
 
 Decisive per-inode timelines
-(tests/evidence/sess430_s437_inos/, via grind agent) proved it: e.g. test11
+(/mxfs/evidence/sess430_s437_inos/, via grind agent) proved it: e.g. test11
 ino 134217887 logs `P55C-FREE-FLUSH gen=1788827488 disk_gen=1788827487
 040755` ("writing the committed free image") at t=5658.16, then 35s later
 the SAME node hits `P-DIALLOC-DISKLIVE disk_mode=040755

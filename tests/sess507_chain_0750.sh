@@ -47,7 +47,7 @@ RIGTAG=$(MXFS_DEV="$MXFS_DEV" tools/mxfs_rig_tag.sh "$MXFS_DEV" 2>/dev/null || t
 YSUF="net-mesh-direct${RIGTAG:+.$RIGTAG}"
 SSH=tools/mxfs_sshpass.sh
 VIRSH="sudo virsh -c qemu:///system"
-LOG=tests/evidence/sess507_chain_0750_${LABEL}.log
+LOG=/mxfs/evidence/sess507_chain_0750_${LABEL}.log
 : > "$LOG"
 say() { echo "$*" | tee -a "$LOG"; }
 want() { case ",$STEPS," in *",$1,"*) return 0;; *) return 1;; esac; }

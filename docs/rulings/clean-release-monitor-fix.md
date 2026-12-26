@@ -59,7 +59,7 @@ Trigger: tests/d513_lone_mount_torn.sh 32 <mounted> <helper> step-1 mass unmount
 (31-way). PASS = zero "no longer responding" for released slots, zero
 P163-RECOVERY-PENDING on survivor. Budget ~330s, timeout 420s. Cluster currently
 DIRTY (test2 livelocked, harvest complete in
-tests/evidence/sess343_mass_unmount_false_death/) — safe to re-prep.
+/mxfs/evidence/sess343_mass_unmount_false_death/) — safe to re-prep.
 GPT test list also: EMPTY between read+confirm; dirty ACTIVE still fences;
 stale cached EMPTY then fresh ACTIVE; EMPTY wrong epoch/node/gen; EMPTY racing
 GUARD CAS; ACTIVE->EMPTY->ACTIVE missed; multi-cycle reuse.

@@ -4,7 +4,7 @@
     tools/dirtenure_summary.py <evidence-dir-or-kernlog>...
 
 Input: either one or more paths to an evidence directory (as produced by a
-fleet run.sh row, e.g. tests/evidence/run_<label>_<timestamp>/) containing
+fleet run.sh row, e.g. /mxfs/evidence/run_<label>_<timestamp>/) containing
 `kernlog_<node>.gz` (or plain `kernlog_<node>`) files, or a list of
 individual kernlog(.gz) file paths given directly on the command line.  Any
 mix of directories and files is accepted; directories are scanned

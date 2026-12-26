@@ -33,7 +33,7 @@
 #   BOOT_BUDGET   seconds for the reset host to be whole again (default 420: a
 #                 nested PVE boot, the boot program's release and resync, and
 #                 the mount)
-# Evidence: tests/evidence/pve_death_during_handoff/<UTC stamp>/
+# Evidence: /mxfs/evidence/pve_death_during_handoff/<UTC stamp>/
 set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 SSHP="$REPO/tools/mxfs_sshpass.sh"
@@ -54,7 +54,7 @@ DEATH_BUDGET=${DEATH_BUDGET:-22}
 MOUNT_BUDGET=${MOUNT_BUDGET:-300}
 BOOT_BUDGET=${BOOT_BUDGET:-420}
 MNT=/mnt/shared
-EVID="$REPO/tests/evidence/pve_death_during_handoff/$(date -u +%Y%m%dT%H%M%SZ)"
+EVID="/mxfs/evidence/pve_death_during_handoff/$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$EVID" || exit 2
 DYN="module mxfs format \"%s%pV\""
 

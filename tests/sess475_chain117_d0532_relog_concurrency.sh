@@ -46,8 +46,8 @@
 set -u
 cd /src/mxfs || exit 1
 LABEL=${1:-s475a}
-GATE=${GATE:-tests/evidence/sess475_chain116_d0133_s475a.log}
-LOG=tests/evidence/sess475_chain117_d0532_$LABEL.log
+GATE=${GATE:-/mxfs/evidence/sess475_chain116_d0133_s475a.log}
+LOG=/mxfs/evidence/sess475_chain117_d0532_$LABEL.log
 PROD_KO=${PROD_KO:?PROD_KO required}
 PROD_SV=${PROD_SV:?PROD_SV required}
 LAPS=${LAPS:-2}
@@ -56,7 +56,7 @@ HOLD_MS=${HOLD_MS:-10000}
 H=${H:-test1}; P=${P:-test2}
 SSH=tools/mxfs_sshpass.sh
 MNT=/mnt/shared
-DM=tests/evidence/sess475_chain117_dmesg_$LABEL
+DM=/mxfs/evidence/sess475_chain117_dmesg_$LABEL
 mkdir -p "$DM"
 OUT=$DM
 while ! grep -q "^DONE" "$GATE" 2>/dev/null; do sleep 30; done

@@ -228,7 +228,7 @@ CHURN_MIN=${CHURN_MIN:-20}
 CHK=/src/mxfs/tools/chk_mxfs
 DUMP=/src/mxfs/tools/disklock_hb_dump.py
 PARM=/sys/module/mxfs/parameters
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_fcut${CUT}_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_fcut${CUT}_$LABEL
 mkdir -p "$OUT"
 fails=0
 . "$(dirname "$0")/lib/rig.sh"
@@ -519,10 +519,10 @@ PY
         # the pid is recorded because the churner's own loop is unbounded: on
         # the paths where B is never destroyed it would otherwise keep writing
         # to the mount the next lap has to unmount.
-        CHURN_START="echo $CHURN_B64 | base64 -d > /run/fcut_churn.py; nohup python3 /run/fcut_churn.py \$d/churn /src/mxfs/$OUT/B_churn.txt $CHURN_NEW $CHURN_REN $CHURN_DEL $CHURN_MS > /dev/null 2>&1 & echo \$! > /run/fcut_churn.pid; "
+        CHURN_START="echo $CHURN_B64 | base64 -d > /run/fcut_churn.py; nohup python3 /run/fcut_churn.py \$d/churn $OUT/B_churn.txt $CHURN_NEW $CHURN_REN $CHURN_DEL $CHURN_MS > /dev/null 2>&1 & echo \$! > /run/fcut_churn.pid; "
     fi
     measure "$B" 30 "$OUT/B_silence.txt" '^PAUSE_SEEN=[0-9]+$' "the writer and the heartbeat park on $B" \
-        "d=$MNT/fcut_${LABEL}_$CUT; echo $WRITER_B64 | base64 -d > /run/fcut_writer.py; nohup python3 /run/fcut_writer.py \$d /src/mxfs/$OUT/B_writer.txt > /dev/null 2>&1 & echo \$! > /run/fcut_writer.pid; ${CHURN_START}sleep 2; echo $MARK > /dev/kmsg; echo $PAUSE_MS > $PARM/dl_inject_hb_pause_ms; sleep 4; echo PAUSE_SEEN=\$(dmesg | sed -n '/$MARK/,\$p' | grep -ac 'P-HB-INJECT-PAUSE.*pausing')"
+        "d=$MNT/fcut_${LABEL}_$CUT; echo $WRITER_B64 | base64 -d > /run/fcut_writer.py; nohup python3 /run/fcut_writer.py \$d $OUT/B_writer.txt > /dev/null 2>&1 & echo \$! > /run/fcut_writer.pid; ${CHURN_START}sleep 2; echo $MARK > /dev/kmsg; echo $PAUSE_MS > $PARM/dl_inject_hb_pause_ms; sleep 4; echo PAUSE_SEEN=\$(dmesg | sed -n '/$MARK/,\$p' | grep -ac 'P-HB-INJECT-PAUSE.*pausing')"
     ck "B's heartbeat thread parked (P-HB-INJECT-PAUSE) with its session and writer alive" "$(field "$OUT/B_silence.txt" PAUSE_SEEN)" 1
     [ $fails = 0 ] || { echo "RESULT: ABORT label=$LABEL stage=silence evidence=$OUT"; exit 2; }
     echo "STAGE $B silent (heartbeat parked ${PAUSE_MS} ms, writer running) at +$(el)s — waiting for A to reach cut $CUT (dead window 62 s)"

@@ -790,11 +790,11 @@ d=json.load(open(sys.argv[1])); print((d.get(sys.argv[2]) or {}).get("task_retir
 # as the prep's does.  It used to be force_transport=1 always,
 # so a lap that reloads the module after a reboot put a CAW node back on TCP,
 # and the mount was refused as a transport mismatch before the path under test
-# was reached (tests/evidence/20260926T065606Z_btk_btk_caw_s1:
+# was reached (/mxfs/evidence/20260926T065606Z_btk_btk_caw_s1:
 # P-TRANSPORT-MISMATCH-REFUSED forced=tcp platter=caw).  Matching only the
 # exact word `caw` did the same thing again once the takeover harness moved to
 # the SCST direct rig as a CAW configuration of its own
-# (tests/evidence/20260926T160431Z_btk_preempt_foreign_s6b).  The transport is
+# (/mxfs/evidence/20260926T160431Z_btk_preempt_foreign_s6b).  The transport is
 # now asked of the configuration, never matched against a spelling.
 mxfs_rig_modargs() {
     local c ft=1 t
@@ -816,16 +816,29 @@ mxfs_rig_modargs() {
 # measured.  The node must not hold the device: the checker refuses a node
 # whose module has it open (rc 4, "held open exclusively") and that refusal
 # is a harness defect — the wrong node was asked — never a verdict, so it
-# ABORTs here.  The checker's own rc (0 clean, non-zero errors) is left for
-# the caller's assertion: mxfs_chk_rc <file>.
+# ABORTs here.  So is a checker that could not be executed at all: rc 126 or
+# 127 is the shell's (not built — a make clean in the tree the nodes run —
+# or not executable), while chk_mxfs itself exits only 0/1/2/4/8/9, so it
+# ABORTs with stage=checker instead of reaching the caller as a structural
+# result nobody measured (D-COLD-CHECK-TAKES-AN-UNRUNNABLE-CHECKER-RC-127-AS-
+# THE-CHECKERS-VERDICT).  MXFS_CHK_UNRUNNABLE_ABORT=0 hands it to the caller
+# as before, the same-build control; MXFS_CHK_BIN names the checker on the
+# node (default /src/mxfs/tools/chk_mxfs).  The checker's own rc (0 clean,
+# non-zero errors) is left for the caller's assertion: mxfs_chk_rc <file>.
 mxfs_chk_on_node() {
-    local n=$1 f=$2 what=$3 args
+    local n=$1 f=$2 what=$3 args rc bin=${MXFS_CHK_BIN:-/src/mxfs/tools/chk_mxfs}
     shift 3; args=${*:--v}
     [ -n "$MXFS_DEV_RESOLVED" ] || mxfs_dev_resolve "$n"
     mxfs_dev_check "$n"
     measure "$n" 300 "$f" '^CHK_RC=[0-9]+ ms=[0-9]+$' "$what" \
-        "s=\$(date +%s%N); /src/mxfs/tools/chk_mxfs $args $MXFS_DEV_RESOLVED 2>&1; rc=\$?; e=\$(date +%s%N); echo CHK_RC=\$rc ms=\$(( (e-s)/1000000 ))"
-    if [ "$(mxfs_chk_rc "$f")" = 4 ] && grep -qa 'held open exclusively' "$f"; then
+        "s=\$(date +%s%N); $bin $args $MXFS_DEV_RESOLVED 2>&1; rc=\$?; e=\$(date +%s%N); echo CHK_RC=\$rc ms=\$(( (e-s)/1000000 ))"
+    rc=$(mxfs_chk_rc "$f")
+    if { [ "$rc" = 126 ] || [ "$rc" = 127 ]; } && [ "${MXFS_CHK_UNRUNNABLE_ABORT:-1}" != 0 ]; then
+        echo "ABORT: $what: the checker did not run on $n (rc $rc: $(grep -a -m1 -E 'No such file|not found|Permission denied|cannot execute' "$f" | cut -c1-200)) — build tools/chk_mxfs in the tree the nodes run before the row; nothing was measured on the volume"
+        echo "RESULT: ABORT label=${LABEL:-?} stage=checker evidence=${OUT:-?}"
+        exit 2
+    fi
+    if [ "$rc" = 4 ] && grep -qa 'held open exclusively' "$f"; then
         mxfs_dev_abort "$what: the checker was asked on $n while $n's module holds $MXFS_DEV_RESOLVED open — ask an unmounted node (or --query-only for a point read)"
     fi
 }

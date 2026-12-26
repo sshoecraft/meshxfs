@@ -178,7 +178,7 @@ RESET_GAP=${RESET_GAP:-6}        # seconds between resets
 SAMPLE_EVERY=${SAMPLE_EVERY:-10} # fine enough to see a stall that recovers
 CLEAN_AFTER=${CLEAN_AFTER:-90}   # continuous progress that says "not stranded"
 RELEASE_BOUND_MS=${RELEASE_BOUND_MS:-8000}
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_lrbe_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_lrbe_$LABEL
 mkdir -p "$OUT"
 fails=0
 . "$(dirname "$0")/lib/rig.sh"

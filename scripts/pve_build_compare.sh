@@ -45,7 +45,7 @@ export MKOS_FLAGS=${MKOS_FLAGS:---local}
 mkdir -p "$OUT" || exit 1
 say() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$OUT/compare.log"; }
 on() { timeout "${3:-60}" "$SSHP" "$1" "$2" </dev/null 2>&1 | grep -avE '^Warning:|^$'; return "${PIPESTATUS[0]}"; }
-OWNED="$REPO/tests/evidence/pve_pair_builds/owned_vms"
+OWNED="/mxfs/evidence/pve_pair_builds/owned_vms"
 
 reap() {        # the build VMs this harness created and left stopped
     local h id name cur
@@ -101,7 +101,7 @@ for leg in $LEGS; do
     # an MXFS leg's volume is checked before the next leg's wipe reuses it
     case "$leg" in
         mxfs) vmnt=/mnt/mxfssdb; vdev=/dev/drbd2 ;;
-        san)  vmnt=/mnt/mxfssan; vdev=/dev/disk/by-path/ip-192.168.1.166:3260-iscsi-iqn.2026-05.local.mxfs:pve-caw-01-lun-0 ;;
+        san)  vmnt=/mnt/mxfssan; vdev=/dev/disk/by-path/ip-192.168.0.26:3260-iscsi-iqn.2026-05.local.mxfs:pve-caw-01-lun-0 ;;
         *)    vmnt= ;;
     esac
     if [ -n "$vmnt" ]; then

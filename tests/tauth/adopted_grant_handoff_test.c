@@ -77,6 +77,18 @@ static struct mxfs_resource_id pick(const mxfs_node_id_t *v1, int n1, mxfs_node_
     memset(&r, 0, sizeof(r));
     r.type = MXFS_LTYPE_INODE;
     for (r.ino = from; ; r.ino++) {
+        /* a page that one member's leaving moves between two members who
+         * stay exists only under the modulo mapping: under rendezvous
+         * mastership (dl_page_master_hrw) no inode qualifies, so the scenario
+         * cannot be built and the test says so instead of searching for ever */
+        if (r.ino - from > 2000000) {
+            printf("  SKIP no inode in %llu..%llu is mastered by %u under the first view and by %u "
+                   "under the second (dl_page_master_hrw=%d: rendezvous mastership never moves a page "
+                   "between two members that stay)\n", (unsigned long long)from,
+                   (unsigned long long)r.ino, m1, m2, scratch->page_master_hrw ? 1 : 0);
+            printf("=== adopted_grant_handoff_test RESULT SKIP ===\n");
+            exit(77);
+        }
         if (master_under(v1, n1, &r) != m1 || master_under(v2, n2, &r) != m2)
             continue;
         if (mxfs_tauth_ledger_page_auth(&probe, tl_page(&r), true, &a) ||

@@ -57,6 +57,12 @@ MODULE_PARM_DESC(peer_recv_start_delay_ms,
 
 /* stores of a receive thread's handle over one still stored */
 static atomic_t mxfs_peer_recv_overwrites;
+/* frames a receive thread refused for a bad magic or a bad length: the
+ * stream from that peer was misframed (each refusal disconnects it) */
+static atomic_t mxfs_peer_recv_bad_frame_n = ATOMIC_INIT(0);
+module_param_named(peer_recv_bad_frame_n, mxfs_peer_recv_bad_frame_n.counter, int, 0444);
+MODULE_PARM_DESC(peer_recv_bad_frame_n,
+	"lock-network frames this node's receive threads refused for a bad magic or length");
 /* connections a setup found installed after its join and took down too */
 static atomic_t mxfs_peer_teardown_repeats;
 
@@ -72,6 +78,26 @@ static struct mxfs_peer *peer_find_locked(struct mxfs_peer_ctx *ctx,
 			return &ctx->peers[i];
 	}
 	return NULL;
+}
+
+/*
+ * What a connection still held when this node tore it down: bytes received and
+ * not yet read (inq), written and not yet acknowledged (outq), and of those never
+ * sent (unsent).  A clean departure's last messages -- its releases and its
+ * GOODBYE -- are lost if a teardown leaves them in either queue
+ * (D-RELALL-PAGE-BATCH-GOODBYE-OVERTAKES-ITS-RELEASES-SURVIVOR-PURGES-THEM, H-RB1).
+ * Under peer->send_lock with peer->sock set.
+ */
+static void peer_log_queued(struct mxfs_peer *peer, const char *tag, int err,
+			    const char *why)
+{
+	uint32_t inq, outq, unsent;
+
+	if (mxfs_pal_tcp_queued(peer->sock, &inq, &outq, &unsent))
+		return;
+	mxfs_pal_log(MXFS_LOG_WARN,
+		     "mxfs: %s node=%u err=%d inq=%u outq=%u unsent=%u -- %s",
+		     tag, peer->node_id, err, inq, outq, unsent, why);
 }
 
 /*
@@ -92,8 +118,11 @@ static void peer_handle_disconnect(struct mxfs_peer_ctx *ctx,
 	mxfs_node_id_t node = peer->node_id;
 
 	mxfs_pal_mutex_lock(peer->send_lock);
-	if (peer->sock)
+	if (peer->sock) {
+		peer_log_queued(peer, "P-PEER-RX-DISCONNECT", 0,
+				"the receive thread lost the connection");
 		mxfs_pal_tcp_shutdown(peer->sock);
+	}
 	peer->state = MXFS_CONN_DISCONNECTED;
 	mxfs_pal_mutex_unlock(peer->send_lock);
 
@@ -117,6 +146,8 @@ static void mxfs_peer_recv_fn(void *arg)
 	struct mxfs_dlm_msg_hdr hdr;
 	uint8_t *msgbuf = NULL;
 	int ret;
+	bool draining = false;
+	uint32_t drained = 0;
 
 	mxfs_pal_free(rd);
 
@@ -133,30 +164,42 @@ static void mxfs_peer_recv_fn(void *arg)
 	while (ctx->running) {
 		mxfs_pal_mutex_lock(ctx->peer_lock);
 		peer = peer_find_locked(ctx, node_id);
-		if (!peer || peer->state != MXFS_CONN_ACTIVE || !peer->sock) {
+		/* a draining connection is read to its end
+		 * (mxfs_peer_send_fail_drain) */
+		if (!peer || (peer->state != MXFS_CONN_ACTIVE &&
+			      peer->state != MXFS_CONN_DRAINING) || !peer->sock) {
 			mxfs_pal_mutex_unlock(ctx->peer_lock);
 			break;
 		}
+		draining = peer->state == MXFS_CONN_DRAINING;
 		mxfs_pal_mutex_unlock(ctx->peer_lock);
 
 		/* Read message header */
 		ret = mxfs_pal_tcp_recv(peer->sock, &hdr, sizeof(hdr));
-		if (ret == -EAGAIN) {
+		if (ret == -EAGAIN && !draining) {
 			/* Receive timeout -- peer may be slow. Loop back. */
 			continue;
 		}
 		if (ret < 0) {
 			if (!ctx->running)
 				break;
-			mxfs_pal_log(MXFS_LOG_INFO,
-				     "peer: node %u disconnected",
-				     node_id);
+			if (draining)
+				mxfs_pal_log(MXFS_LOG_INFO,
+					     "mxfs: P-PEER-DRAIN-END node=%u ret=%d drained=%u -- %s; the connection is taken down now",
+					     node_id, ret, drained,
+					     ret == -EAGAIN ? "nothing more arrived within a receive timeout" :
+							      "the end of what the peer sent before it closed");
+			else
+				mxfs_pal_log(MXFS_LOG_INFO,
+					     "peer: node %u disconnected",
+					     node_id);
 			peer_handle_disconnect(ctx, peer);
 			break;
 		}
 
 		/* Validate magic */
 		if (hdr.magic != MXFS_DLM_MAGIC) {
+			atomic_inc_return(&mxfs_peer_recv_bad_frame_n);
 			mxfs_pal_log(MXFS_LOG_WARN,
 				     "peer: bad magic 0x%08x from node %u",
 				     hdr.magic, node_id);
@@ -167,6 +210,7 @@ static void mxfs_peer_recv_fn(void *arg)
 		/* Validate length */
 		if (hdr.length < sizeof(hdr) ||
 		    hdr.length > MXFS_PEER_MAX_MSG_SIZE) {
+			atomic_inc_return(&mxfs_peer_recv_bad_frame_n);
 			mxfs_pal_log(MXFS_LOG_WARN,
 				     "peer: bad length %u from node %u",
 				     hdr.length, node_id);
@@ -198,6 +242,8 @@ static void mxfs_peer_recv_fn(void *arg)
 		if (ctx->msg_cb)
 			ctx->msg_cb(ctx->msg_cb_data, hdr.sender,
 				    msgbuf, hdr.length);
+		if (draining)
+			drained++;
 	}
 
 	mxfs_pal_free(msgbuf);
@@ -360,7 +406,7 @@ static void mxfs_peer_accept_fn(void *arg)
 	struct mxfs_dlm_node_msg reply;
 	struct mxfs_peer *peer;
 	mxfs_node_id_t sender;
-	int ret;
+	int ret, liveness;
 
 	mxfs_pal_log(MXFS_LOG_DEBUG,
 		     "peer: accept thread started on port %u",
@@ -398,7 +444,10 @@ static void mxfs_peer_accept_fn(void *arg)
 			}
 		}
 
-		mxfs_pal_tcp_set_opts(newsock);
+		/* the profile the socket is set with, recorded where it is
+		 * installed so mxfs_peer_liveness_tick sees a change since */
+		liveness = ctx->two_node;
+		mxfs_pal_tcp_set_opts(newsock, liveness);
 
 		/* Publish newsock so shutdown can wake us if we block
 		 * in the handshake recv below. Without this, the accept
@@ -522,6 +571,8 @@ static void mxfs_peer_accept_fn(void *arg)
 		peer->last_seen = mxfs_pal_time_ms();
 		peer->installed_ms = peer->last_seen;
 		peer->installed_by = "accept";
+		peer->ack_read_ms = 0;
+		peer->liveness_two_node = liveness;
 
 		/* Bug 65: Extract the remote IP from the accepted socket
 		 * and store it in the peer entry. Without this, if the
@@ -662,7 +713,21 @@ int mxfs_peer_start(struct mxfs_peer_ctx *ctx)
 	return 0;
 }
 
-void mxfs_peer_shutdown(struct mxfs_peer_ctx *ctx)
+/*
+ * The transport stops; its context stays.  Every connection is shut down and
+ * closed and every thread this layer started (accept, receive) is joined, so
+ * nothing it owns runs or reaches the network any more, but its locks and its
+ * peer table stay valid: a send or broadcast from a thread the owner has not
+ * joined yet finds no connection (-ENOTCONN) instead of freed memory.  The
+ * owner frees the context with mxfs_peer_free once no such thread is left.
+ *
+ * (D-PEER-TRANSPORT-FREED-UNDER-A-SENDING-LOCK-WORKER-UMOUNT-HANGS-ON-FREED-
+ * MUTEX) The v5 teardown used to free the context here and then join the
+ * workers that process peers' releases and hand-offs; one still sending a
+ * release's acknowledgement through it locked a send_lock this function had
+ * already kfree'd, slept on it for good, and its unmount never returned.
+ */
+void mxfs_peer_stop(struct mxfs_peer_ctx *ctx)
 {
 	int i;
 
@@ -689,8 +754,12 @@ void mxfs_peer_shutdown(struct mxfs_peer_ctx *ctx)
 		struct mxfs_peer *peer = &ctx->peers[i];
 
 		mxfs_pal_mutex_lock(peer->send_lock);
-		if (peer->sock)
+		if (peer->sock) {
+			peer_log_queued(peer, "P-PEER-STOP-SHUT", 0,
+					"this node's peer layer stops: the connection is shut down "
+					"with these bytes queued");
 			mxfs_pal_tcp_shutdown(peer->sock);
+		}
 		mxfs_pal_mutex_unlock(peer->send_lock);
 	}
 
@@ -738,6 +807,11 @@ void mxfs_peer_shutdown(struct mxfs_peer_ctx *ctx)
 
 		mxfs_pal_mutex_lock(peer->send_lock);
 		if (peer->sock) {
+			/* a close with received bytes unread resets the connection,
+			 * and a reset discards what is still unsent */
+			peer_log_queued(peer, "P-PEER-STOP-CLOSE", 0,
+					"the connection is closed with these bytes queued; unsent "
+					"bytes never reach the peer if inq is not 0");
 			mxfs_pal_tcp_close(peer->sock);
 			peer->sock = NULL;
 		}
@@ -745,6 +819,15 @@ void mxfs_peer_shutdown(struct mxfs_peer_ctx *ctx)
 
 		peer->state = MXFS_CONN_DISCONNECTED;
 	}
+}
+
+/* After mxfs_peer_stop, once no thread that can send through ctx is left. */
+void mxfs_peer_free(struct mxfs_peer_ctx *ctx)
+{
+	int i;
+
+	if (!ctx)
+		return;
 
 	/* Clean up mutexes */
 	for (i = 0; i < MXFS_MAX_NODES; i++) {
@@ -758,6 +841,13 @@ void mxfs_peer_shutdown(struct mxfs_peer_ctx *ctx)
 	mxfs_pal_free(ctx);
 
 	mxfs_pal_log(MXFS_LOG_DEBUG, "peer: shutdown complete");
+}
+
+/* For an owner with no thread of its own that can still send through ctx. */
+void mxfs_peer_shutdown(struct mxfs_peer_ctx *ctx)
+{
+	mxfs_peer_stop(ctx);
+	mxfs_peer_free(ctx);
 }
 
 int mxfs_peer_add(struct mxfs_peer_ctx *ctx, mxfs_node_id_t node_id,
@@ -800,6 +890,7 @@ int mxfs_peer_add(struct mxfs_peer_ctx *ctx, mxfs_node_id_t node_id,
 	peer->state = MXFS_CONN_DISCONNECTED;
 	peer->recv_thread = NULL;
 	peer->last_seen = 0;
+	peer->ack_read_ms = 0;
 	peer->send_lock = mxfs_pal_mutex_create();
 
 	ctx->peer_count++;
@@ -824,7 +915,7 @@ static int peer_connect_impl(struct mxfs_peer_ctx *ctx,
 	mxfs_sock_t *sock;
 	struct mxfs_dlm_node_msg join;
 	struct mxfs_dlm_node_msg reply;
-	int ret;
+	int ret, liveness;
 
 	if (!ctx)
 		return -EINVAL;
@@ -853,6 +944,17 @@ static int peer_connect_impl(struct mxfs_peer_ctx *ctx,
 	if (peer->state == MXFS_CONN_ACTIVE && peer->sock) {
 		mxfs_pal_mutex_unlock(peer->send_lock);
 		return 0;
+	}
+	/* Its receive thread is still reading what the peer sent before it
+	 * closed (mxfs_peer_send_fail_drain); taking it down now would throw
+	 * that away.  The drain ends at the end of that stream, and the next
+	 * discovery connects. */
+	if (peer->state == MXFS_CONN_DRAINING && peer->sock) {
+		mxfs_pal_mutex_unlock(peer->send_lock);
+		mxfs_pal_log(MXFS_LOG_DEBUG,
+			     "peer: node %u connection is draining, connect deferred",
+			     node_id);
+		return -EAGAIN;
 	}
 
 	/*
@@ -893,7 +995,10 @@ static int peer_connect_impl(struct mxfs_peer_ctx *ctx,
 		return -ECONNREFUSED;
 	}
 
-	mxfs_pal_tcp_set_opts(sock);
+	/* the profile the socket is set with, recorded where it is installed so
+	 * mxfs_peer_liveness_tick sees a change since */
+	liveness = ctx->two_node;
+	mxfs_pal_tcp_set_opts(sock, liveness);
 
 	/* Send NODE_JOIN handshake */
 	memset(&join, 0, sizeof(join));
@@ -1015,6 +1120,8 @@ static int peer_connect_impl(struct mxfs_peer_ctx *ctx,
 	peer->last_seen = mxfs_pal_time_ms();
 	peer->installed_ms = peer->last_seen;
 	peer->installed_by = "connect";
+	peer->ack_read_ms = 0;
+	peer->liveness_two_node = liveness;
 
 	/* Start recv thread for this peer, its handle stored in the
 	 * critical section that installed the socket it reads */
@@ -1064,10 +1171,242 @@ int mxfs_peer_connect_force(struct mxfs_peer_ctx *ctx, mxfs_node_id_t node_id)
 	return peer_connect_impl(ctx, node_id, true);
 }
 
+/*
+ * The acknowledgement sample mxfs_peer_link_down reads, taken after a send that
+ * succeeded: send_lock is held and the socket was just used, so it cannot be
+ * closed under the read.  A failed read leaves the last sample as it was.
+ * Taken only while the DLM's acq_unconfirmed_reach, its one reader, is on
+ * (dlm/dlm.c), so with it 0 a send is the code it always was.
+ */
+extern int mxfs_acq_unconfirmed_reach;
+
+/*
+ * D-PARTITION-SURVIVOR-LOOKUP-FAILS-EIO-AT-20S-WHILE-THE-CUT-OFF-MASTER-IS-LIVE,
+ * H-UCL2.  The 'unacked' test below needs segments in flight and the oldest
+ * retransmitted.  A segment this host's own stack refused to send — a local
+ * firewall dropping it at OUTPUT, as the rig's partition cut does on one node —
+ * is never counted in flight and never retransmitted by the RTO timer: it waits
+ * in the write queue under the zero-window probe timer, which counts probes
+ * instead (tcp_send_probe0), and any acknowledgement clears that count
+ * (tcp_ack).  So on that node the link read as up for the whole cut, and the
+ * early leave failed its operations at 20 s (lapq_pse1: the hold-back engaged
+ * on the node whose segments left and were dropped by its peer, and never on
+ * the node that dropped its own).  With this on, two or more probes since the
+ * last acknowledgement also read as down.  A live peer with a closed receive
+ * window acknowledges every window probe, so its count never passes one; a
+ * keepalive that goes unanswered counts here too.  0 (the default) = the
+ * 'unacked' test alone, the control.
+ */
+static int mxfs_acq_unconfirmed_reach_probes;
+module_param_named(acq_unconfirmed_reach_probes, mxfs_acq_unconfirmed_reach_probes, int, 0644);
+MODULE_PARM_DESC(acq_unconfirmed_reach_probes,
+	"acq_unconfirmed_reach also reads a link as down when two or more TCP probes have gone out since its last acknowledgement: 0 (default) = segments in flight and retransmitted only, the control; 1 = that, or the probes");
+
+static void peer_sample_ack_locked(struct mxfs_peer *peer)
+{
+	uint32_t un = 0, rt = 0, la = 0, pr = 0;
+
+	if (!peer->sock ||
+	    mxfs_pal_tcp_ack_state(peer->sock, &un, &rt, &la, &pr) != 0)
+		return;
+	peer->ack_unacked = un;
+	peer->ack_retrans = rt;
+	peer->ack_last_ms = la;
+	peer->ack_probes = pr;
+	peer->ack_read_ms = mxfs_pal_time_ms();
+}
+
+/*
+ * D-PEER-SEND-RETRY-THAT-SUCCEEDS-RESENDS-AND-TEARS-THE-CONNECTION-DOWN.
+ * mxfs_pal_tcp_send returns 0 once the whole message is in the socket, in both
+ * PALs, never the length.  The retry in mxfs_peer_send took a retry as
+ * delivered only when it returned the length, so a retry that succeeded was
+ * sent again on each remaining retry, and after the third the send fell
+ * through with ret 0 into the hard-error branch: 'communication with node N
+ * lost (err 0)', the socket shut down, the peer marked DISCONNECTED and
+ * disconnect_cb fired, with the message delivered up to three times.
+ * 1 (the default) = a retry that returns 0 is delivered, and the send returns 0
+ * on the live connection; 0 = the length test, the control.
+ * Same-build A/B, lapq_tsr1 (2/net/mesh/direct, build D90E5589F5AB0287B0B9D98,
+ * one injected first-send failure under a 40 s load): at 0, 3 of 3 laps put the
+ * message on the wire three times and tore the live connection down (the peer
+ * saw a disconnect; one lap's slowest operation was 12.4 s); at 1, 3 of 3 laps
+ * delivered it once and kept the connection.
+ */
+static int mxfs_peer_send_retry_ok = 1;
+module_param_named(peer_send_retry_ok, mxfs_peer_send_retry_ok, int, 0644);
+MODULE_PARM_DESC(peer_send_retry_ok,
+	"take a lock-network send retry that returns 0 as delivered: 1 (default) = a return of 0 is delivered; 0 = only a return equal to the length, as before (the control)");
+
+/*
+ * D-SURVIVOR-SEND-FAILURE-DECLARES-A-DEPARTING-PEER-DEAD-WHILE-ITS-GOODBYE-DRAINS.
+ * A send that fails because the peer closed or reset the connection (EPIPE,
+ * ECONNRESET) used to shut the whole socket down at once and fire the
+ * disconnect callback.  Whatever the peer had sent before it closed and this
+ * node had not read yet was thrown away with it.  For a node in its own clean
+ * unmount that is its last releases and its GOODBYE: lapq_sgd9 (2026-11-08)
+ * measured inq=1,854,280 and 1,449,528 bytes unread at the failed send, no
+ * GOODBYE was ever processed, the callback's TCP grace declared the departing
+ * node dead, and its key was PREEMPTed while it wrote its unmount record.
+ * Linux hands a reader the data queued on a socket even after the peer's FIN or
+ * RST, so with this switch the connection goes to MXFS_CONN_DRAINING instead:
+ * sends to it fail at once (-ENOTCONN), the receive thread goes on reading and
+ * dispatching what is queued, and the connection is taken down -- the
+ * disconnect callback fired -- where the reader meets the end of that stream,
+ * after any GOODBYE in it has been processed.  A reader that waits a whole
+ * receive timeout for more ends it there too, so a peer that is gone is still
+ * found.  The connect path leaves a draining connection alone.  A broken
+ * stream (-EPROTO, part of a message in the socket) is torn down as before.
+ * 1 (default) = so; 0 = torn down at the failed send, as before (control).
+ */
+static int mxfs_peer_send_fail_drain = 1;
+module_param_named(peer_send_fail_drain, mxfs_peer_send_fail_drain, int, 0644);
+MODULE_PARM_DESC(peer_send_fail_drain,
+	"a send that fails with the connection closed or reset by the peer leaves the receive side reading what the peer queued, and the connection is taken down at the end of that stream (1, default); 0 = torn down at the failed send, as before (control)");
+
+/*
+ * The injector that runs the retry on a live connection: while
+ * dbg_peer_send_fail_n is above 0, a send of a message whose header type is
+ * dbg_peer_send_fail_type (any type when that is 0) takes one from it, skips
+ * its first mxfs_pal_tcp_send -- nothing of the message reaches the socket --
+ * and takes -ETIMEDOUT as that send's result, as seven 5 s send timeouts in a
+ * row would give.  Arm with 1 for one shot.  Each injected send logs one
+ * P-PSR-INJECT line: how many retries put the message on the wire, and how the
+ * send ended (delivered, kept the connection, or tore it down).
+ */
+static int mxfs_dbg_peer_send_fail_type;
+module_param_named(dbg_peer_send_fail_type, mxfs_dbg_peer_send_fail_type, int, 0644);
+MODULE_PARM_DESC(dbg_peer_send_fail_type,
+	"the lock message type the send injectors (dbg_peer_send_fail_n, dbg_peer_send_partial_n) act on (0 = any type)");
+static atomic_t mxfs_dbg_peer_send_fail_n = ATOMIC_INIT(0);
+module_param_named(dbg_peer_send_fail_n, mxfs_dbg_peer_send_fail_n.counter, int, 0644);
+MODULE_PARM_DESC(dbg_peer_send_fail_n,
+	"sends left whose first attempt is failed with -ETIMEDOUT before it reaches the socket (0 = off)");
+/* every retry that put a whole message on the wire */
+static atomic_t mxfs_peer_send_retry_copies_n = ATOMIC_INIT(0);
+module_param_named(peer_send_retry_copies_n, mxfs_peer_send_retry_copies_n.counter, int, 0444);
+MODULE_PARM_DESC(peer_send_retry_copies_n,
+	"lock-network send retries that put the whole message on the wire");
+/* sends whose retries had delivered the message and which then tore the
+ * connection down in the hard-error branch */
+static atomic_t mxfs_peer_send_retry_teardown_n = ATOMIC_INIT(0);
+module_param_named(peer_send_retry_teardown_n, mxfs_peer_send_retry_teardown_n.counter, int, 0444);
+MODULE_PARM_DESC(peer_send_retry_teardown_n,
+	"lock-network sends torn down in the hard-error branch after a retry had delivered the message");
+
+/*
+ * The second injector (D-TCP-SEND-RETURNS-MID-MESSAGE-SO-THE-RETRY-MISFRAMES-
+ * THE-LOCK-STREAM): while dbg_peer_send_partial_n is above 0, a send of a
+ * message of the type dbg_peer_send_fail_type names takes one from it and has
+ * the PAL put only dbg_peer_send_partial_bytes of it in the socket and then
+ * take a full socket's send timeout seven times (mxfs_pal_tcp_inject_partial).
+ * With the PAL's tcp_send_whole_msg 0 the send then returns from the middle of
+ * the message and the retry below sends it again behind the fragment.  8 bytes
+ * (the header's magic, version and type) make the header the peer then reads
+ * take its length from the resent message's magic, which it refuses before
+ * dispatching anything.  Each injected send logs one P-PSM-INJECT line.
+ */
+static atomic_t mxfs_dbg_peer_send_partial_n = ATOMIC_INIT(0);
+module_param_named(dbg_peer_send_partial_n, mxfs_dbg_peer_send_partial_n.counter, int, 0644);
+MODULE_PARM_DESC(dbg_peer_send_partial_n,
+	"sends left whose message the PAL cuts after dbg_peer_send_partial_bytes and then times out seven times (0 = off)");
+static int mxfs_dbg_peer_send_partial_bytes = 8;
+module_param_named(dbg_peer_send_partial_bytes, mxfs_dbg_peer_send_partial_bytes, int, 0644);
+MODULE_PARM_DESC(dbg_peer_send_partial_bytes,
+	"bytes of the message a dbg_peer_send_partial_n send puts in the socket before its timeouts (default 8)");
+/*
+ * The record's other half: a send can also end mid-message on a HARD error
+ * (kernel_sendmsg's -ERESTARTSYS/-EINTR with a signal pending on the sending
+ * task, which is any task whose file operation sends its own lock message).
+ * The timeouts above never reach that path, so tcp_send_whole_msg's -EPROTO
+ * (and this layer's P-PSM-BROKEN-STREAM teardown) was untested.  1 = the cut
+ * send meets one hard error after its fragment instead of the seven timeouts
+ * (mxfs_pal_tcp_inject_partial_hard); 0 (default) = the timeouts.
+ */
+static int mxfs_dbg_peer_send_partial_hard;
+module_param_named(dbg_peer_send_partial_hard, mxfs_dbg_peer_send_partial_hard, int, 0644);
+MODULE_PARM_DESC(dbg_peer_send_partial_hard,
+	"a dbg_peer_send_partial_n send meets one hard error (-EINTR) after its fragment instead of seven send timeouts (1); 0 = the timeouts (default)");
+
+/*
+ * D-TEARDOWN-REQUEST-BACKLOG-DRAINS-AT-8MS-AN-ITEM-AFTER-THE-TRANSPORT-STOPS.
+ * mxfs_peer_stop clears running and shuts every connection down, but a
+ * connection's state reads ACTIVE until its receive thread is joined, which
+ * waits for whatever that thread is processing (a peer's GOODBYE waits for
+ * this node's request workers to drain the peer's backlog).  A send in that
+ * window met the shut-down socket (-EPIPE) and went through the three retries
+ * below, 200 + 500 + 1000 ms, before failing: lapq_tdc5 line 5 lap 2 measured
+ * the first send after the stop failing 1.7 s later.  Nothing sent through a
+ * stopped transport can arrive.  1 (default) = a send through a stopped
+ * transport fails at once with -ENOTCONN, and a retry finding it stopped ends
+ * there; 0 = only the connection's state is tested, as before (the control).
+ */
+static int mxfs_peer_send_stopped_fail_fast = 1;
+module_param_named(peer_send_stopped_fail_fast, mxfs_peer_send_stopped_fail_fast, int, 0644);
+MODULE_PARM_DESC(peer_send_stopped_fail_fast,
+	"a lock-network send through a transport this node has stopped fails at once with -ENOTCONN (1, default); 0 = retried while the connection still reads ACTIVE, as before (control)");
+static atomic_t mxfs_peer_send_stopped_n = ATOMIC_INIT(0);
+module_param_named(peer_send_stopped_n, mxfs_peer_send_stopped_n.counter, int, 0444);
+MODULE_PARM_DESC(peer_send_stopped_n,
+	"lock-network sends failed at once because this node's transport had stopped (peer_send_stopped_fail_fast)");
+
+static bool peer_send_stopped(struct mxfs_peer_ctx *ctx)
+{
+	if (READ_ONCE(ctx->running) || !READ_ONCE(mxfs_peer_send_stopped_fail_fast))
+		return false;
+	/* atomic_inc_return, not atomic_inc: the user-mode compat layer has only
+	 * the former, and dlm/ must build there too */
+	(void)atomic_inc_return(&mxfs_peer_send_stopped_n);
+	return true;
+}
+
+static bool peer_send_inject_take(atomic_t *shots, const void *msg, size_t len)
+{
+	const struct mxfs_dlm_msg_hdr *h = msg;
+	int want = READ_ONCE(mxfs_dbg_peer_send_fail_type);
+
+	if (atomic_read(shots) <= 0)
+		return false;
+	if (want != 0 && (len < sizeof(*h) || h->type != (uint16_t)want))
+		return false;
+	return atomic_dec_if_positive(shots) >= 0;
+}
+
+static void peer_send_psm_report(mxfs_node_id_t node_id, const void *msg,
+				 size_t len, int bytes, int hard, int ret)
+{
+	const struct mxfs_dlm_msg_hdr *h = msg;
+
+	mxfs_pal_log(MXFS_LOG_WARN,
+		     "mxfs: P-PSM-INJECT node=%u type=%u len=%u bytes=%d hard=%d ret=%d outcome=%s -- the send put part of the message in the socket and then met %s",
+		     node_id, len >= sizeof(*h) ? (unsigned int)h->type : 0u,
+		     (unsigned int)len, bytes, hard, ret,
+		     ret == 0 ? "completed" :
+		     ret == -EPROTO ? "broken-stream" : "returned-mid-message",
+		     hard ? "one hard error" : "a full socket's send timeouts");
+}
+
+static void peer_send_inject_report(mxfs_node_id_t node_id, const void *msg,
+				    size_t len, int copies, const char *outcome,
+				    int ret)
+{
+	const struct mxfs_dlm_msg_hdr *h = msg;
+
+	mxfs_pal_log(MXFS_LOG_WARN,
+		     "mxfs: P-PSR-INJECT node=%u type=%u len=%u copies=%d outcome=%s ret=%d retry_ok=%d -- the first send was failed before it reached the socket",
+		     node_id, len >= sizeof(*h) ? (unsigned int)h->type : 0u,
+		     (unsigned int)len, copies, outcome, ret,
+		     READ_ONCE(mxfs_peer_send_retry_ok));
+}
+
 int mxfs_peer_send(struct mxfs_peer_ctx *ctx, mxfs_node_id_t node_id,
 		    const void *msg, size_t len)
 {
 	struct mxfs_peer *peer;
+	bool injected = false;
+	int partial_bytes = 0;
+	int partial_hard = 0;
+	int copies = 0;
 	int ret;
 
 	if (!ctx || !msg || len == 0)
@@ -1082,34 +1421,115 @@ int mxfs_peer_send(struct mxfs_peer_ctx *ctx, mxfs_node_id_t node_id,
 
 	mxfs_pal_mutex_lock(peer->send_lock);
 
-	if (peer->state != MXFS_CONN_ACTIVE || !peer->sock) {
+	if (peer->state != MXFS_CONN_ACTIVE || !peer->sock || peer_send_stopped(ctx)) {
 		mxfs_pal_mutex_unlock(peer->send_lock);
 		return -ENOTCONN;
 	}
 
-	ret = mxfs_pal_tcp_send(peer->sock, msg, (uint32_t)len);
+	if (unlikely(atomic_read(&mxfs_dbg_peer_send_fail_n) > 0))
+		injected = peer_send_inject_take(&mxfs_dbg_peer_send_fail_n, msg, len);
+	if (!injected && unlikely(atomic_read(&mxfs_dbg_peer_send_partial_n) > 0) &&
+	    peer_send_inject_take(&mxfs_dbg_peer_send_partial_n, msg, len)) {
+		partial_bytes = READ_ONCE(mxfs_dbg_peer_send_partial_bytes);
+		if (partial_bytes < 1)
+			partial_bytes = 1;
+		partial_hard = READ_ONCE(mxfs_dbg_peer_send_partial_hard) > 0;
+		if (partial_hard)
+			mxfs_pal_tcp_inject_partial_hard(peer->sock, (uint32_t)partial_bytes);
+		else
+			mxfs_pal_tcp_inject_partial(peer->sock, (uint32_t)partial_bytes);
+	}
+	if (injected)
+		ret = -ETIMEDOUT;
+	else
+		ret = mxfs_pal_tcp_send(peer->sock, msg, (uint32_t)len);
+	if (partial_bytes)
+		peer_send_psm_report(node_id, msg, len, partial_bytes, partial_hard, ret);
 	if (ret < 0) {
 		/* Bug 83: quick retries for transient TCP hiccups.
 		 * Old code: 5 retries, 3.2s total, held send_lock across sleeps.
-		 * New code: 3 retries, 1.7s total, drops send_lock during sleep. */
-		{
+		 * New code: 3 retries, 1.7s total, drops send_lock during sleep.
+		 * -EPROTO (tcp_send_whole_msg) is a stream broken mid-message:
+		 * sending the message again would put it behind the fragment,
+		 * so it skips the retries and tears the connection down. */
+		/* the instrument: a first send that failed with this node's
+		 * transport already stopped, and how long its retries took */
+		bool stopped0 = !READ_ONCE(ctx->running);
+		uint64_t t_fail = mxfs_pal_time_ms();
+		int first_ret = ret;
+
+		if (stopped0)
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P-PEER-SEND-STOPPED-FAIL node=%u ret=%d state=%d fail_fast=%d -- a send failed through a transport this node has stopped; its retries follow unless fail_fast",
+				     node_id, ret, (int)peer->state,
+				     READ_ONCE(mxfs_peer_send_stopped_fail_fast));
+		if (stopped0 && peer_send_stopped(ctx)) {
+			mxfs_pal_mutex_unlock(peer->send_lock);
+			return -ENOTCONN;
+		}
+		if (ret != -EPROTO) {
 			int retry;
 			int retry_delays[] = {200, 500, 1000};
 			for (retry = 0; retry < 3; retry++) {
 				mxfs_pal_mutex_unlock(peer->send_lock);
 				mxfs_pal_sleep_ms(retry_delays[retry]);
 				mxfs_pal_mutex_lock(peer->send_lock);
-				if (peer->state != MXFS_CONN_ACTIVE || !peer->sock) {
+				if (peer->state != MXFS_CONN_ACTIVE || !peer->sock ||
+				    peer_send_stopped(ctx)) {
 					mxfs_pal_mutex_unlock(peer->send_lock);
+					if (stopped0)
+						mxfs_pal_log(MXFS_LOG_WARN,
+							     "mxfs: P-PEER-SEND-STOPPED-RETRIES node=%u retries=%d ms=%llu ret=%d -- the retries ended on a connection that no longer reads ACTIVE",
+							     node_id, retry + 1,
+							     (unsigned long long)(mxfs_pal_time_ms() - t_fail),
+							     -ENOTCONN);
+					if (injected)
+						peer_send_inject_report(node_id, msg, len,
+									copies, "not-connected",
+									-ENOTCONN);
 					return -ENOTCONN;
 				}
 				ret = mxfs_pal_tcp_send(peer->sock, msg, (uint32_t)len);
-				if (ret == (int)len) {
+				if (ret == -EPROTO)
+					break;
+				if (ret == 0) {
+					/* the whole message is on the wire */
+					copies++;
+					atomic_inc_return(&mxfs_peer_send_retry_copies_n);
+				}
+				if (ret == (int)len ||
+				    (ret == 0 && READ_ONCE(mxfs_peer_send_retry_ok) > 0)) {
 					mxfs_pal_mutex_unlock(peer->send_lock);
+					/*
+					 * Instrument (D-2TCP-RENAME-OF-OWN-JUST-CREATED-FILE-
+					 * RETURNS-ENOENT): the send lock was dropped across the
+					 * sleeps above, so another thread's message may have gone
+					 * out ahead of this one, and a first try that timed out
+					 * may already have put a copy on the wire.  Name the
+					 * message so a late or duplicated delivery can be matched
+					 * to what the receiver applied.
+					 */
+					if (len >= sizeof(struct mxfs_dlm_msg_hdr)) {
+						const struct mxfs_dlm_msg_hdr *rh = msg;
+
+						mxfs_pal_log(MXFS_LOG_WARN,
+							     "mxfs: P-PEER-SEND-RETRY-OK node=%u type=%u len=%zu first_ret=%d retries=%d copies=%d ms=%llu realms=%llu -- a send delivered only on a retry; the send lock was released between tries",
+							     node_id, rh->type, len, first_ret, retry + 1, copies,
+							     (unsigned long long)(mxfs_pal_time_ms() - t_fail),
+							     (unsigned long long)mxfs_pal_time_real_ms());
+					}
+					if (injected)
+						peer_send_inject_report(node_id, msg, len,
+									copies, "delivered", 0);
 					return 0;
 				}
 			}
 		}
+		if (stopped0)
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P-PEER-SEND-STOPPED-RETRIES node=%u retries=3 ms=%llu ret=%d -- every retry failed on a connection still reading ACTIVE",
+				     node_id,
+				     (unsigned long long)(mxfs_pal_time_ms() - t_fail), ret);
 		/*
 		 * FLAP FIX — do NOT tear down the socket on a
 		 * TRANSIENT send failure (sndtimeo / EAGAIN = the peer's receiver is
@@ -1135,14 +1555,51 @@ int mxfs_peer_send(struct mxfs_peer_ctx *ctx, mxfs_node_id_t node_id,
 				     "mxfs: send to node %u timed out (slow peer under "
 				     "load) -- keeping connection, caller will retry "
 				     "(keepalive/lease detect true death)", node_id);
+			if (injected)
+				peer_send_inject_report(node_id, msg, len, copies,
+							"kept-connection", ret);
 			return -EAGAIN;
 		}
 
+		/* The peer closed or reset the connection: read what it sent
+		 * first (mxfs_peer_send_fail_drain). */
+		if ((ret == -EPIPE || ret == -ECONNRESET) &&
+		    READ_ONCE(mxfs_peer_send_fail_drain)) {
+			if (injected)
+				peer_send_inject_report(node_id, msg, len, copies,
+							"draining", ret);
+			/* logged whether or not the queue sizes can be read
+			 * (peer_log_queued prints nothing when they cannot:
+			 * lapq_sgd10 line 11 drained 16,834 messages with no line
+			 * saying the drain began) */
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P-PEER-SEND-FAIL-DRAIN node=%u err=%d copies=%d -- the peer closed the connection; nothing more is sent, what it sent before it closed is read and dispatched, and the connection is taken down at the end of that stream",
+				     node_id, ret, copies);
+			peer_log_queued(peer, "P-PEER-SEND-FAIL-DRAIN-QUEUED", ret,
+					"the connection's queues as the drain began");
+			peer->state = MXFS_CONN_DRAINING;
+			mxfs_pal_mutex_unlock(peer->send_lock);
+			return -ENOTCONN;
+		}
+
 		/* Hard error (ECONNRESET/EPIPE/ENOTCONN/...) — real break, disconnect. */
+		if (ret == -EPROTO)
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P-PSM-BROKEN-STREAM node=%u len=%u copies=%d -- a send failed with part of the message in the socket; the connection is torn down instead of the message being sent again behind the fragment",
+				     node_id, (unsigned int)len, copies);
+		if (copies > 0)
+			atomic_inc_return(&mxfs_peer_send_retry_teardown_n);
+		if (injected)
+			peer_send_inject_report(node_id, msg, len, copies,
+						"teardown", ret);
 		mxfs_pal_log(MXFS_LOG_WARN,
 			     "mxfs: communication with node %u lost (err %d) "
 			     "(node will be reconnected automatically if still "
 			     "available)", node_id, ret);
+		peer_log_queued(peer, "P-PEER-SEND-TEARDOWN", ret,
+				"a failed send tears the connection down; inq is what this node "
+				"received from the peer and its receive thread has not read, "
+				"which it will not read now");
 		mxfs_pal_tcp_shutdown(peer->sock);
 		peer->state = MXFS_CONN_DISCONNECTED;
 		mxfs_pal_mutex_unlock(peer->send_lock);
@@ -1153,6 +1610,8 @@ int mxfs_peer_send(struct mxfs_peer_ctx *ctx, mxfs_node_id_t node_id,
 		return -ENOTCONN;
 	}
 
+	if (mxfs_acq_unconfirmed_reach > 0)
+		peer_sample_ack_locked(peer);
 	mxfs_pal_mutex_unlock(peer->send_lock);
 	return 0;
 }
@@ -1220,6 +1679,125 @@ bool mxfs_peer_is_connected(struct mxfs_peer_ctx *ctx,
 	mxfs_pal_mutex_unlock(ctx->peer_lock);
 
 	return connected;
+}
+
+bool mxfs_peer_set_two_node(struct mxfs_peer_ctx *ctx, bool two_node)
+{
+	int want = two_node ? 1 : 0;
+
+	if (!ctx || ctx->two_node == want)
+		return false;
+	ctx->two_node = want;
+	return true;
+}
+
+/*
+ * Called on every pass of the TCP grace checker (dlm/v5_mount.c), which must
+ * never wait here: a send can hold its peer's send lock for its 5 s send
+ * timeout, and the accept thread holds the peer table while it joins a replaced
+ * connection's receive thread.  So both are tried, never waited for, and a
+ * connection not looked at is counted as still to do.  With both held the
+ * socket can be neither installed nor taken down (the connect path installs
+ * under the send lock, the teardowns run under one or both).  A socket set up
+ * while the profile changed carries the profile it was set with
+ * (liveness_two_node), so a later pass finds it.
+ */
+int mxfs_peer_liveness_tick(struct mxfs_peer_ctx *ctx, int *applied)
+{
+	int i, left = 0, set = 0, want;
+
+	if (applied)
+		*applied = 0;
+	if (!ctx || !ctx->peer_lock)
+		return 0;
+	want = ctx->two_node;
+	if (!mxfs_pal_mutex_trylock(ctx->peer_lock))
+		return 1;
+	for (i = 0; i < ctx->peer_count; i++) {
+		struct mxfs_peer *peer = &ctx->peers[i];
+
+		if (!peer->send_lock)
+			continue;
+		if (!mxfs_pal_mutex_trylock(peer->send_lock)) {
+			left++;
+			continue;
+		}
+		if (peer->sock && peer->state == MXFS_CONN_ACTIVE &&
+		    peer->liveness_two_node != want) {
+			mxfs_pal_tcp_set_liveness(peer->sock, want);
+			peer->liveness_two_node = want;
+			set++;
+		}
+		mxfs_pal_mutex_unlock(peer->send_lock);
+	}
+	mxfs_pal_mutex_unlock(ctx->peer_lock);
+	if (applied)
+		*applied = set;
+	return left;
+}
+
+int mxfs_peer_link_down(struct mxfs_peer_ctx *ctx, mxfs_node_id_t node_id,
+			uint64_t *silent_ms, const char **why,
+			char *sample, size_t sample_len)
+{
+	struct mxfs_peer *peer;
+	uint64_t now = mxfs_pal_time_ms(), at, seen;
+	int down = 0;
+
+	if (silent_ms)
+		*silent_ms = 0;
+	if (why)
+		*why = "";
+	if (sample && sample_len)
+		sample[0] = '\0';
+	if (!ctx)
+		return 0;
+	mxfs_pal_mutex_lock(ctx->peer_lock);
+	peer = peer_find_locked(ctx, node_id);
+	if (!peer) {
+		if (sample && sample_len)
+			snprintf(sample, sample_len, "no-peer");
+	} else if (peer->state != MXFS_CONN_ACTIVE || !peer->sock) {
+		seen = peer->last_seen;
+		down = 1;
+		if (silent_ms)
+			*silent_ms = (seen && now > seen) ? now - seen : now;
+		if (why)
+			*why = "disconnected";
+		if (sample && sample_len)
+			snprintf(sample, sample_len, "state=%d seen_ms=%llu",
+				 (int)peer->state,
+				 (unsigned long long)((seen && now > seen) ? now - seen : now));
+	} else {
+		at = peer->ack_read_ms;
+		if (sample && sample_len) {
+			if (at && now >= at)
+				snprintf(sample, sample_len,
+					 "un=%u rt=%u pr=%u la_ms=%u age_ms=%llu",
+					 peer->ack_unacked, peer->ack_retrans,
+					 peer->ack_probes, peer->ack_last_ms,
+					 (unsigned long long)(now - at));
+			else
+				snprintf(sample, sample_len, "no-sample");
+		}
+		if (at && now >= at && peer->ack_unacked > 0 &&
+		    peer->ack_retrans > 0) {
+			down = 1;
+			if (silent_ms)
+				*silent_ms = (uint64_t)peer->ack_last_ms + (now - at);
+			if (why)
+				*why = "unacked";
+		} else if (at && now >= at && peer->ack_probes >= 2 &&
+			   READ_ONCE(mxfs_acq_unconfirmed_reach_probes) > 0) {
+			down = 1;
+			if (silent_ms)
+				*silent_ms = (uint64_t)peer->ack_last_ms + (now - at);
+			if (why)
+				*why = "probes";
+		}
+	}
+	mxfs_pal_mutex_unlock(ctx->peer_lock);
+	return down;
 }
 
 void mxfs_peer_set_msg_cb(struct mxfs_peer_ctx *ctx,

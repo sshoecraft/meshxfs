@@ -1,6 +1,6 @@
 ---
 name: compiled-mxfs-ko-build-identity-tree-freeze-and-kbuild-audit-traps
-description: mxfs.ko build identity, frozen tree, Kbuild audits, slab/repair evidence; peer changes the local node never sees, generation gates, vacuous-lap traps
+description: mxfs.ko build identity, no rebuild under live runs, Kbuild audits, slab/repair evidence; peer changes the local node never sees, generation gates, va…
 metadata:
   type: feedback
 tags: [compiled, build, srcversion, kbuild, rig, harness, measurement-integrity, trap, multi-node, coherency, generation, recovery]
@@ -15,9 +15,8 @@ Sections 6-8 fold in `compiled-mxfs-peer-state-invisibility-and-test-evidence-tr
 ## 1. Identifying the build: srcversion is weaker than it looks
 
 - `srcversion` hashes sources, not linked objects, and modpost hashes only dependencies in the SAME directory as the object. A prototype added to `pal/pal.h` rebuilt the module (size and mtime changed) with an identical srcversion; `include/mxfs/*.h` and `compat/` are equally invisible. After a header-only change in `pal/`, `include/` or `compat/`, compare `sha256sum mxfs.ko` (nodes keep the loaded file as `/root/mxfs.ko.prep`) and force the prep; a harness that checks fleet-vs-tree by srcversion will accept a stale fleet. `trap-modpost-srcversion-hashes-only-same-directory-sources-so-a-pal-h-change-keeps-the-srcversion`
-- A srcversion that differs from the tree's proves nothing about the linked objects either (see the scratch-compile trap below). Verify a change landed by `strings -a mxfs.ko | grep <marker unique to the change>`.
+- A srcversion that differs from the tree's proves nothing about the linked objects either. Verify a change landed by `strings -a mxfs.ko | grep <marker unique to the change>`.
 - `mxfs.ko` declares no `MODULE_VERSION`, so `/sys/module/mxfs/version` does not exist and `modinfo -F version` is empty; the package version lives only in VERSION, dkms.conf and tool `-D` flags. Identify a DKMS build by three agreeing srcversions: `/sys/module/mxfs/srcversion` (loaded), `modinfo -F srcversion mxfs` (installed), `modinfo -F srcversion /var/lib/dkms/mxfs/<V>/$(uname -r)/$(uname -m)/module/mxfs.ko*` (built for V), plus `dkms status` saying `installed`. Corollary: srcversion does not move when only VERSION changes; a container build check for the same kernel reproduces the DKMS srcversion exactly, a cheap cross-check. `trap-mxfs-ko-has-no-module-version-identify-the-loaded-build-by-srcversion`
-- A scratch compile made by `rsync -a /src/mxfs/ $S/` copies `mxfs.mod` (kbuild's object list of absolute paths). On a later incremental rsync the tree's `mxfs.mod` overwrites the scratch one while the excluded `.mxfs.mod.cmd` still matches, so it is not regenerated and the link uses the TREE's old `.o` files. Symptom: marker strings absent from the scratch `.ko` although the scratch `.o` has them. After every rsync into a scratch copy, remove `mxfs.mod`, `mxfs.mod.c`, `mxfs.mod.o`, `Module.symvers`, `modules.order` (or add the matching `--exclude`s), then verify with `strings -a`. Never rsync the other way. `trap-scratch-compile-rsync-copies-mxfs-mod-links-tree-objects`
 
 ## 2. The tree's mxfs.ko is frozen while any rig run or lap chain is live
 
@@ -28,7 +27,7 @@ Preps (`MXFS_FORCE_PREP=1 ./run.sh N tcp prep_cluster`, one per sweep arm) insmo
 - A "just compile-check the next site" `make modules -j8` during a delegated chain (deploy, 2 fault laps, 2 control laps) made `tests/tcp_lockreq_blackhole.sh` and `tests/live_holder_wait.sh` print `ABORT: <node> srcversion != tree` in 1 s on laps 2-4; ~25 min of rig time plus an extra deploy lost. When a chain reports that ABORT, first suspect the parent rebuilt, not the fleet. `trap-a-make-in-the-tree-during-a-delegated-lap-chain-moves-the-srcversion-and-aborts-every-later-lap`
 - Sweep `s123a`: a rebuild between arms gave the storage arm `0EA7...` and the network arm `5E4A...`. Each arm's own `ck "prep deployed the tree build"` PASSed because each reads the tree at its own start, so nothing in the harness catches it; it shows only as two differing prep lines. The result is two half-matrices, not one matrix. `trap-rebuilding-the-module-while-a-rig-lap-runs-splits-the-sweep-across-two-builds`
 
-Rule: source edits are fine; `make modules` (anything rewriting the tree's `mxfs.ko`) and edits to a shell script being executed (bash reads incrementally) are not. Compile-check BEFORE the deploy or after the chain reports DONE. If a build is unavoidable, build in a scratch copy (mind section 1) and never into the path prep reads. Always cite the per-run srcversion the harness reports (test1 `/sys/module/mxfs/srcversion`), not the tree's modinfo.
+Rule: source edits are fine; `make modules` (anything rewriting the tree's `mxfs.ko`) and edits to a shell script being executed (bash reads incrementally) are not. Compile-check BEFORE the deploy or after the chain reports DONE. Always cite the per-run srcversion the harness reports (test1 `/sys/module/mxfs/srcversion`), not the tree's modinfo.
 
 ## 3. A control whose recovery step deploys the tree destroys the control
 

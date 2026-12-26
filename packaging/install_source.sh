@@ -105,9 +105,13 @@ install_files() {
             echo ""
             echo "WARNING: the mxfs module loaded now (srcversion $loaded) is NOT the one just"
             echo "         installed (srcversion $installed).  The kernel keeps running the old"
-            echo "         build until it is unloaded: unmount every MXFS filesystem, then"
+            echo "         build until it is unloaded.  One node at a time, the others serving:"
+            echo "             mxfs_admin offline DEVICE        # each MXFS volume of this node"
             echo "             rmmod mxfs && modprobe mxfs"
+            echo "             mxfs_admin online DEVICE"
             echo "         and check that /sys/module/mxfs/srcversion reads $installed."
+            echo "         mxfs_admin offline says when the reload is safe: never with a DRBD"
+            echo "         link up, which fences the peer.  See mxfs_admin(8)."
         fi
     fi
 

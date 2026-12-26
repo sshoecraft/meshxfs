@@ -23,6 +23,8 @@
 #include "../pal/pal.h"   /* v0.3.110: for mxfs_sock_t / TCP DLM */
 #include "../include/mxfs/mxfs_dlm.h"   /* DLM message types/structs */
 #include "../include/mxfs/mxfs_ports.h"
+#include "../include/mxfs/mxfs_super.h" /* the clean-table certificate kinds */
+#include "../include/mxfs/mxfs_offrun.h" /* an offline run's mark, read at its reservation */
 #include "net2_wire.h"    /* NET2 step 1: wire-format static asserts must
 						   * compile in the kernel build too (gate 1) */
 #include "dlm.h"
@@ -62,10 +64,155 @@ static int mxfs_drbd_third_vote = 1;
 int mxfs_rman_verify_par = 16;
 #define MXFS_RMAN_VERIFY_PAR_MAX 32
 
+/* (D-CAW-LADDER-RETRY-AFTER-THE-PURGE-READS-ITS-OWN-PURGE-AS-AUTHORITY-MUTATED)
+ * the CAW completion ladder records MXFS_RECOV_F_PURGE_AUTHORIZED durably after
+ * its manifest check and before its purge, and a later pass that finds it does
+ * not check the manifest over the bits the purge cleared.  0 is the same-build
+ * control: the bit is neither written nor honoured, so a pass that follows a
+ * purge reads the cleared bits as a post-seal mutation and quarantines. */
+int mxfs_rman_purge_auth = 1;
+
+/* (D-4CAWMPATH-FENCED-RETURN-SURVIVORS-STALL-66S-AND-VICTIM-REMOUNT-TIMES-OUT)
+ * caw_waiter_purge_strip: a CAW waiter blocked 3 s or more on a slot that a
+ * dead node's state holds strips that node from its own slot once the node's
+ * recovery descriptor carries PURGE_AUTHORIZED at IMAGES_REPLAYED, instead of
+ * waiting for the replayer's whole-table purge to reach the slot (8.97 s of a
+ * 14.9 s scan under host load in lapq_frs1 f2).  Read when the CAW context is
+ * created, so it takes effect at the next mount.  0 (default while it is
+ * measured): wait for the purge, as before — the same-build control. */
+int mxfs_caw_waiter_purge_strip;
+
+/* (D-2NETMESH-PASS-KILLED-PEER-FENCE-NEVER-CERTIFIES-SURVIVOR-EIO)
+ * When the TCP lock manager declares the sole other member dead and that member
+ * owns a heartbeat slot, the fence PROVER runs for the incarnation the
+ * heartbeat monitor tracks on that slot (durable intent, command boundary,
+ * PREEMPT AND ABORT, certificate on the victim's sector, then slice recovery),
+ * never a bare PREEMPT AND ABORT (v5_tcp_declare_dead).  The bare preempt
+ * removed the victim's key with no certificate, so the heartbeat path later
+ * found the key absent (KEY_ABSENT_UNPROVEN) and could certify only through an
+ * LU-reset witness, which a passthrough disk cannot give (lapq_kpp2: the
+ * survivor never recovered, its operations failed EIO).  This was the switch
+ * tcp_death_prove until lapq_tdp1's control/fix (control 2/2 never recovered,
+ * fix 2/2 certified and recovered in 11.2/11.5 s); it is unconditional now and
+ * has no parameter, because the one-prover-per-pair rule below holds only when
+ * every node of the pair runs it (a node bare-fencing at the TCP death whatever
+ * its slot reintroduces the both-nodes-fence hazard). */
+
+/* fr_stab_cert_arm: the elected replayer starts the victim slice's stability
+ * proof once the exclusion is certified (descriptor at SNAPSHOTTING), on a
+ * worker, while the prover collects and seals the fence-time manifest.  When
+ * the prover is also the replayer its replay driver first runs at the seal
+ * (lapq_rrc1w4 lap 2: certified 140.63, sealed and FREPLAY-ENTER 151.38), so
+ * fr_stab_early, which arms only on a claim refused before the seal, never
+ * fires, and the proof (a full 64 MiB read and two re-reads 2 s apart) runs
+ * after the seal inside every survivor's stall.  The proof is reads only, rests
+ * on the certified exclusion as the early and bootstrap proofs do, and is tagged
+ * with the victim's incarnation.  0 (default): the proof starts at the claim,
+ * as before. */
+int mxfs_fr_stab_cert_arm;
+
+/* vcenter_fence_reset_only (D-ON-THE-SHARED-VSPHERE-ATTACHMENT-FENCE-VCENTER-
+ * CERTIFIES-A..., -S-STRICT, -S-STRICT-2, D-VCENTER-STRICT-NEVER-ENDS-OWN-
+ * EARLIER-BOOT-RESTART-POWERS-OFF-PEER): on the shared attachment with
+ * fence=vcenter, a victim's boot counts as ended ONLY on vCenter's record of a
+ * HARD end of its VM (the helper's check-reset / fence-reset modes): poweredOff
+ * read with the VM and its ESXi host connected, a power-off the attempt asked
+ * for completing, or a power-off, power-on or reset EVENT on that VM recorded
+ * after the vCenter anchor (vCenter's clock and newest event key, read from
+ * inside the boot when it tagged its VM) of the victim's boot or of a later boot
+ * of that VM.  A later boot's tag alone is never evidence: a warm reboot --
+ * kexec, or a kdump crash kernel -- keeps the VM powered on with no
+ * virtual-hardware reset, so the commands the old boot queued on the virtual
+ * disk can still land after the new boot tags (vsw1 lap l1-DA certified on that
+ * tag, obs=host-booted-again, with no power-off); runtime.bootTime and guest
+ * clocks are never read.  With neither, fence-reset power-CYCLES a peer's VM
+ * (off, certify, on again, so the peer returns by itself) and, for this node's
+ * own earlier boot during a mount, asks vCenter to reset THIS VM once (the
+ * intent written first), so the next boot certifies every earlier one from the
+ * reset's event and mounts.  A whole-cluster restart that powered the VMs on
+ * mounts from their power-on events with nothing powered off.  Fails closed: no
+ * certificate, no replay.  1 (default) strict; 0: any later boot's tag ends the
+ * earlier boot, as before -- the same-build control.  Fixed for the module's
+ * load (0444): the certificates differ by kind (31 strict, 29 control) and a
+ * mount takes only the kind its own value mints, so a node at 0 cannot hand a
+ * warm reboot's certificate to a node at 1. */
+int mxfs_vcenter_fence_reset_only = 1;
+
+/* shared_ident_key_follows_epoch (D-VCENTER-STRICT-NEVER-ENDS-OWN-EARLIER-BOOT-
+ * RESTART-POWERS-OFF-PEER): the shared attachment's identity key is
+ * v5_drbd_victim_key(node, epoch), the key a peer derives for this node as a
+ * victim.  It was computed from the epoch drawn at disklock create, but a
+ * claim that is not a bootstrap's draws a new incarnation (and a resume adopts
+ * its term's), so the published key named an epoch no record carried and a
+ * fence certificate for this node failed P236-FENCE-KEY-DRIFT.  1 (default):
+ * disklock re-derives it when the incarnation is fixed (P-IDENT-KEY-FOLLOWS-
+ * EPOCH); 0: the create-time key, as before -- the same-build control.  Fixed
+ * at load (0444), so every record of a tenure carries one key. */
+static int mxfs_shared_ident_key_follows_epoch = 1;
+
+/* recovery_ioprio (docs/rulings/replayer-recovery-under-slow-storage.md, order
+ * step 5, recovery-I/O priority; D-3PLUS-NODE-SURVIVOR-STALL-OVER-30S-WHEN-THE-
+ * REPLAYERS-STORAGE-IS-SLOW): bit 1 runs a dead node's recovery at the real-time
+ * block I/O class on this node, so its reads and writes are dispatched ahead of
+ * this node's own workload writes and log pushes queued for the same LUN: the
+ * prover's certification, manifest collect and seal (v5_pr_fence_prove_guarded),
+ * the elected replayer's work (the claim, the slice replay, the pre-replay verify
+ * and the completion ladder with its purge), the verify's reader threads and the
+ * slice stability proof's worker.  Each raises on entry and puts the thread's
+ * own priority back on exit.  Nothing is reordered on the storage behind the
+ * node.  0 (default while it is measured): every recovery I/O at the thread's
+ * own priority, as before -- the same-build control. */
+int mxfs_recovery_ioprio;
+
+int mxfs_v5_recov_io_raise(void)
+{
+	static int p_n;
+	int tok;
+
+	if (!(READ_ONCE(mxfs_recovery_ioprio) & 1))
+		return -1;
+	tok = mxfs_pal_io_prio_raise();
+	/* the arm's own evidence that it acted (capped; not a rate) */
+	if (p_n < 200) {
+		p_n++;
+		mxfs_pal_log(MXFS_LOG_INFO,
+			     "mxfs: P-RECOV-IOPRIO raised=%d prev=%d caller=%pS n=%d -- "
+			     "a dead node's recovery step runs at the real-time I/O class",
+			     tok >= 0 ? 1 : 0, tok, __builtin_return_address(0), p_n);
+	}
+	return tok;
+}
+
+void mxfs_v5_recov_io_restore(int token)
+{
+	mxfs_pal_io_prio_restore(token);
+}
+
 #ifdef __KERNEL__
+module_param_named(vcenter_fence_reset_only, mxfs_vcenter_fence_reset_only, int, 0444);
+MODULE_PARM_DESC(vcenter_fence_reset_only,
+		 "fence=vcenter on the shared attachment, fixed at load: 1 (default) the victim's boot ends only on vCenter's record of a hard end of its VM (connected poweredOff, or a power-off/power-on/reset event after that boot's anchor); the fence power-cycles a peer and resets this VM once for its own earlier boot; 0: any later boot's tag ends it, as before (control)");
+module_param_named(shared_ident_key_follows_epoch, mxfs_shared_ident_key_follows_epoch, int, 0444);
+MODULE_PARM_DESC(shared_ident_key_follows_epoch,
+		 "shared attachment, fixed at load: 1 (default) the identity block's derived key is re-derived when the slot claim (or a resume) fixes the incarnation, so it matches the key peers derive for this node; 0: derived from the epoch drawn at create, as before (control)");
+module_param_named(recovery_ioprio, mxfs_recovery_ioprio, int, 0644);
+MODULE_PARM_DESC(recovery_ioprio,
+		 "1: a dead node's recovery (fence prove and seal, replay, pre-replay verify, slice proof, completion) submits its I/O at the real-time block I/O class; 0 (default): at the thread's own priority, as before");
+module_param_named(fr_stab_cert_arm, mxfs_fr_stab_cert_arm, int, 0644);
+MODULE_PARM_DESC(fr_stab_cert_arm,
+		 "1: the elected replayer starts the victim slice's stability proof when the victim's exclusion is certified, overlapping the fence-time manifest scan; 0 (default): at the replayer's claim, as before");
+
 module_param_named(rman_verify_par, mxfs_rman_verify_par, int, 0644);
 MODULE_PARM_DESC(rman_verify_par,
 		 "threads reading a fenced victim's manifest entries against the live table before its replay and purge: default 16, max 32; 1 = one at a time on the caller, as before (control)");
+
+module_param_named(caw_waiter_purge_strip, mxfs_caw_waiter_purge_strip, int, 0644);
+MODULE_PARM_DESC(caw_waiter_purge_strip,
+		 "CAW recovery: 1=a waiter blocked 3 s+ on a dead node's state strips that node from its own slot once the node's purge is authorized on the platter (takes effect at mount); 0=wait for the replayer's whole-table purge, as before (default, control)");
+
+module_param_named(rman_purge_auth, mxfs_rman_purge_auth, int, 0644);
+MODULE_PARM_DESC(rman_purge_auth,
+		 "CAW recovery: 1=authorize the dead slot's purge durably after the manifest check and skip that check on a later pass over the authorized purge (default), 0=check on every pass, as before (control)");
 
 module_param_named(drbd_third_vote, mxfs_drbd_third_vote, int, 0644);
 MODULE_PARM_DESC(drbd_third_vote,
@@ -137,11 +284,18 @@ MODULE_PARM_DESC(rman_test_mutate,
  * +1) so recov_auth_holds() refuses a descriptor that is ours and unchanged
  * (expect P234-COMPLETE-INVARIANT + withdrawal, descriptor untouched);
  * 3 = one -EIO then success (expect one P234-COMPLETE-RETRY, then
- * P163-RECOVERY-COMPLETE).  Knob 3 self-clears after firing. */
+ * P163-RECOVERY-COMPLETE).  Knob 3 self-clears after firing.
+ * (D-CAW-LADDER-RETRY-AFTER-THE-PURGE-READS-ITS-OWN-PURGE-AS-AUTHORITY-MUTATED)
+ * two points past the irreversible step-1 purge, where the next pass meets a
+ * table the purge already changed: 4 = the step-2 flush after the purge fails
+ * -EIO once (self-clears), so the ladder retries on this node; 14 = the
+ * replayer holds right after the purge (logging every 5 s) until the knob is
+ * cleared, so a harness can destroy it there and a successor resumes the
+ * ladder over the cleared bits. */
 int mxfs_recov_complete_inject;
 module_param_named(recov_complete_inject, mxfs_recov_complete_inject, int, 0644);
 MODULE_PARM_DESC(recov_complete_inject,
-		 "TEST ONLY: completion-ladder fault at the IMAGES_REPLAYED advance: 1=-EIO every attempt 2=corrupt auth once (invariant) 3=-EIO once");
+		 "TEST ONLY: completion-ladder fault: 1=-EIO every IMAGES_REPLAYED advance 2=corrupt auth once (invariant) 3=-EIO once at that advance 4=-EIO once at the flush after the purge 14=hold after the purge until cleared");
 /* (§6.7 same-boot RESUME measurement): fail the whole-cluster
  * bootstrap OWNER's mount at a chosen durable point so the next mount of the
  * same boot must RESUME the term.  1 = after phase 3 (escrow NONE);
@@ -223,7 +377,36 @@ static bool v5_bootstrap_inject_fire(int point)
  * recovered exactly as before.  Set tcp_death_grace_ms=0 for the old
  * immediate-death behavior (A/B).
  */
-static int mxfs_tcp_death_grace_ms = 40000;	/* 15000->40000.  Under 8 VMs on one oversubscribed host, a CPU-starved-but-ALIVE node can stall >15s (no lease renewal, no TCP) and be FALSELY declared dead → its peers remaster → split-brain when it returns (8/tcp dir_reuse FLAP MASS loss).  A longer grace tolerates the starvation stall; genuine death is still caught (lease backstop + the rejoin self-fence below makes a returning node re-validate its grants). */
+/*
+ * -1 (the default) is automatic: MXFS_TCP_DEATH_GRACE_MS_TWO_NODE while the
+ * mount's cluster registers exactly two identities (v5_tcp_profile_tick, the
+ * TCP grace checker's own reading, which also sets the lock network's
+ * keepalive and TCP_USER_TIMEOUT profile, pal/linux/kern.c), and
+ * MXFS_TCP_DEATH_GRACE_MS_WIDER otherwise.  Any value >= 0 applies at every
+ * cluster size, 0 the immediate death.
+ *
+ * The wider grace went 15000->40000: under 8 VMs on one oversubscribed host, a
+ * CPU-starved-but-ALIVE node can stall >15s (no lease renewal, no TCP) and be
+ * FALSELY declared dead → its peers remaster → split-brain when it returns
+ * (8/tcp dir_reuse FLAP MASS loss).  A longer grace tolerates the starvation
+ * stall; genuine death is still caught (lease backstop + the rejoin self-fence
+ * below makes a returning node re-validate its grants).  At three or more
+ * members a TCP death fences nothing, and what ends a false one is not yet
+ * established (docs/tcp-partition-grace-audit.md), so it stays.
+ *
+ * At two members a TCP death IS the fence (the bare PREEMPT AND ABORT in
+ * v5_tcp_declare_dead), the fence and the read-authority wait are what make a
+ * false death safe, and no correctness condition rests on the grace (the
+ * audit).  There the grace and the notice before it were most of a
+ * lock-network partition's stall: the survivor resumed 88.0-88.9 s after the
+ * cut with the wider values and 22.6-25.3 s with 2000 ms and the two-node
+ * notice (lapq_tpn1, 2026-11-06), and the whole 2/net/mesh/direct board passed
+ * on the two-node values with no live node evicted (lapq_tpb1)
+ * (D-SILENT-PEER-DEATH-TAKES-35S-TO-DETECT-SO-SURVIVORS-STALL-OVER-30S).
+ */
+#define MXFS_TCP_DEATH_GRACE_MS_TWO_NODE	2000
+#define MXFS_TCP_DEATH_GRACE_MS_WIDER		40000
+static int mxfs_tcp_death_grace_ms = -1;
 #ifdef __KERNEL__
 module_param_named(tcp_death_grace_ms, mxfs_tcp_death_grace_ms, int, 0644);
 
@@ -241,8 +424,101 @@ module_param_named(tcp_death_grace_ms, mxfs_tcp_death_grace_ms, int, 0644);
  * value of 0 disables the transition (the pre-0.74.0 behaviour: retry
  * forever).
  */
-int mxfs_fence_blocked_after_ms = 120000;
+#define V5_FENCE_BLOCKED_AFTER_DEFAULT_MS 120000
+int mxfs_fence_blocked_after_ms = V5_FENCE_BLOCKED_AFTER_DEFAULT_MS;
 module_param_named(fence_blocked_after_ms, mxfs_fence_blocked_after_ms, int, 0644);
+/*
+ * D-BOOTSTRAP-FENCE-WAIT-UNBOUNDED-WHEN-PROVE-RETURNS-PENDING-NONPROVING.
+ *
+ * The whole-cluster bootstrap's phase-3 wait for a victim's certificate ended
+ * only on the victim's series going BLOCKED or the bootstrap record's
+ * heartbeat being lost.  Only the PRECOMMAND unproven leg advanced the series;
+ * a prove that returned "pending" (1) having proved nothing for another reason
+ * -- no frozen victim key (P-PRKEY-FENCE-REFUSED), an intent that could not be
+ * made durable (P238-FENCE-NOINTENT), this incarnation's own authority closed,
+ * no PR context, no slice -- re-armed the retry without advancing it, so a
+ * mount meeting one of those for good waited in mount(2) forever.
+ *
+ * Both switches default OFF (the behaviour before this change) until the
+ * verification queue lapq_bfw has graded them; turning them on is its own
+ * verified step.
+ *
+ * boot_fence_np_count (1 = on; default 0): for a sealed victim of this node's
+ * own open bootstrap term, such a return counts as a non-proving attempt, so
+ * the series reaches BLOCKED on the same clock a series of PRECOMMAND attempts
+ * does and the mount is refused with the term left RECOVERING for a resume.
+ * The transition still needs the backoff table spent and
+ * fence_blocked_after_ms elapsed since the series began; the one shift is that
+ * a counted return before the first PRECOMMAND attempt starts the series
+ * there (a refusal for a resume, never a certificate).  Live mounts are
+ * unchanged (their PR worker's local verdict would not be the durable one
+ * every survivor imports).  0 = those returns re-arm without advancing.
+ *
+ * boot_fence_wait_max_ms: the wait's own bound, so neither a return that never
+ * advances the series (an attempt lease another prover holds, an unsealed
+ * fence-time manifest) nor fence_blocked_after_ms=0 can hold mount(2) without
+ * end.  -1 derives it (v5_boot_fence_wait_bound_ms): the longer of
+ * fence_blocked_after_ms (its compiled default when that is 0) and the whole
+ * backoff table at its jitter ceiling, plus two of the slowest retry
+ * intervals, and the wait also allows two of its longest observed re-drives
+ * on top, so a series that goes BLOCKED does so first.  >0 is an explicit
+ * bound in ms (the re-drive allowance is added to it too); 0 (default) = no
+ * bound.  Reaching it refuses the mount exactly as BLOCKED does: nothing
+ * certified, nothing consumed, the term left RECOVERING for a resume.
+ */
+/* Defaults on since lapq_bfw5 (2/net/mesh/direct, one build, every clause of its
+ * READ: control REPRODUCED the unbounded wait; the bound refused the first mount
+ * inside it as blocked and as deadline, and the resume mounted with every acked
+ * file read back), together with boot_fence_drive_all below.  0/0 keeps the old
+ * unbounded wait as the control. */
+static int mxfs_boot_fence_np_count = 1;
+module_param_named(boot_fence_np_count, mxfs_boot_fence_np_count, int, 0644);
+MODULE_PARM_DESC(boot_fence_np_count,
+		 "1 (default): a bootstrap victim's prove that returns pending having proved nothing advances its bounded series; 0: re-arm without advancing, as before");
+static int mxfs_boot_fence_wait_max_ms = -1;
+module_param_named(boot_fence_wait_max_ms, mxfs_boot_fence_wait_max_ms, int, 0644);
+MODULE_PARM_DESC(boot_fence_wait_max_ms,
+		 "bound on the bootstrap's wait for one victim's fence certificate: -1 (default) derived from fence_blocked_after_ms, >0 ms, 0 unbounded, as before");
+/*
+ * boot_fence_drive_all: while the bootstrap's phase 3 waits for one victim's
+ * certificate it also drives the retries of every other armed, uncertified
+ * victim of the manifest, as the PR worker's sweep does on a live mount (the
+ * worker does not run until the mount is live, so the wait drives them).  A
+ * victim's fence can depend on another's: the witnessed LU reset that proves a
+ * host's own previous incarnation is admitted only when no other initiator is
+ * registered, and the other registration is the peer's previous incarnation,
+ * which that peer victim's PREEMPT removes.  A fresh mount reaches that order
+ * through pass 0 (the peer victim certifies at once); a mount that RESUMES a
+ * term refused for a resume finds both attempts its own and armed, defers
+ * both, and then waited on the first while never driving the second, so the
+ * first went BLOCKED and the volume stayed refused: lapq_bfw3's blocked and
+ * deadline arms (2/net/mesh/direct), slot 0 'P306-LURESET-ADMIT admitted=0
+ * reason=another-initiator-is-registered other_n=1' for 30 s while slot 1 had
+ * only 'P-BOOT-FENCE-RESUME-OWN'.  Each re-drive is v5_fence_retry_one under
+ * that victim's own series, bound and attempt rules, unchanged.  1 (default,
+ * measured): lapq_bfw5's resumes drove slot 1 (P-BOOT-FENCE-DRIVE-OTHER),
+ * certified it before slot 0 and mounted in 12.5 s, where drive_all=0 stayed
+ * refused.  0: only the waited-on victim is driven, as before (the control).
+ */
+static int mxfs_boot_fence_drive_all = 1;
+module_param_named(boot_fence_drive_all, mxfs_boot_fence_drive_all, int, 0644);
+MODULE_PARM_DESC(boot_fence_drive_all,
+		 "1 (default): the bootstrap's wait for one victim's fence certificate also drives every other armed victim's retry; 0: only the waited-on victim's, as before");
+/*
+ * TEST ONLY (D-BOOTSTRAP-FENCE-WAIT-UNBOUNDED-WHEN-PROVE-RETURNS-PENDING-
+ * NONPROVING): for a sealed victim of this node's open bootstrap term, the
+ * first prove lays its intent and then returns as a PRECOMMAND attempt that
+ * proved nothing (no command is issued), which arms the retry and enters the
+ * phase-3 wait; every prove after that, while the value stays set, takes one
+ * of the non-proving returns of 1: 1 = the intent is not made durable
+ * (P238-FENCE-NOINTENT, as on an intent write error), 2 = no frozen victim key
+ * (P-PRKEY-FENCE-REFUSED).  Writing 0 lets the next re-drive prove normally.
+ * 0 in production.
+ */
+static int mxfs_dbg_boot_fence_np;
+module_param_named(dbg_boot_fence_np, mxfs_dbg_boot_fence_np, int, 0644);
+MODULE_PARM_DESC(dbg_boot_fence_np,
+		 "TEST ONLY: force a bootstrap victim's re-driven prove to return pending without proving: 1 intent not durable, 2 no victim key (default 0)");
 /*
  * 0.90.131 TEST ONLY: the PR worker holds each handed-over death this many ms
  * before its fence runs.  That widens the window between a peer's death
@@ -323,7 +599,205 @@ MODULE_PARM_DESC(mount_postregister_pause_ms,
 		 "TEST ONLY: hold the mount N ms after PR registration and before the heartbeat-slot claim, so this node is a registrant that no peer sees as live (0=off)");
 MODULE_PARM_DESC(tcp_death_grace_ms,
 		 "Grace window (ms) before a transiently-disconnected TCP "
-		 "peer is declared dead (0=immediate, legacy)");
+		 "peer is declared dead: -1 (default) = 2000 in a two-node "
+		 "cluster, 40000 with more members or none; any other value at "
+		 "every size (0=immediate, legacy)");
+#endif
+
+/*
+ * D-TCP-SUSPECT-TABLE-INDEXED-BY-NODE-ID-MOD-64-DROPS-A-COLLIDING-PEERS-DEATH.
+ * The grace's suspect table (tcp_suspect_since / tcp_suspect_node) was indexed
+ * by node_id % MXFS_MAX_NODES, and a node id is a hash of a random UUID, so two
+ * live peers can share an index (one 8-node cluster in three has such a pair).
+ * While one of them was suspect, a disconnect of the other was never armed --
+ * yet it logged the deferral -- and its TCP death was never declared.
+ * 1: a peer's entry is the one that names it, else the first free one; 64
+ * entries hold every peer, as at most MXFS_MAX_NODES - 1 exist.  0: the modulo
+ * index, the same-build control, which now says when it drops a disconnect
+ * (P-TCP-SUSPECT-ARM-DROPPED).
+ */
+static int mxfs_tcp_suspect_exact;
+#ifdef __KERNEL__
+module_param_named(tcp_suspect_exact, mxfs_tcp_suspect_exact, int, 0644);
+MODULE_PARM_DESC(tcp_suspect_exact,
+		 "1: find a TCP peer's suspect entry by its id; 0: by id % 64 "
+		 "(a second peer on an index in use is never armed)");
+#endif
+
+/*
+ * D-SILENT-PEER-DEATH-TAKES-35S-TO-DETECT-SO-SURVIVORS-STALL-OVER-30S, item (c):
+ * S2 of docs/rulings/lock-network-partition-at-three-or-more-nodes.md.  At three
+ * or more members a node cut off the TCP lock network while its disk heartbeat
+ * lands is never fenced: every survivor retires it on the deferred branch of
+ * v5_tcp_declare_dead, and its grants stay frozen until its slice is replayed,
+ * which needs its heartbeat to stop.  Measured on four nodes (lapq_npm1,
+ * lapq_pfz1), the survivors' operations that need its grants waited 213-252 s,
+ * until its own acquire budget ran out and its fail-fast shutdown withdrew it.
+ * 1: once this node's own graces have retired so many peers that it no longer
+ * counts a strict majority of the registered identities as live, it withdraws
+ * at once, through that same fail-fast withdrawal (v5_tcp_minority_check).
+ * 0: nothing withdraws it but that budget, the same-build control.
+ * tcp_minority_withdraw_n counts withdrawals taken; tcp_minority_defer_n counts
+ * grace passes that found no majority and deferred because a peer's recovery
+ * was pending or a declared death's fence was still running.
+ *
+ * D-SILENT-PEER-DEATH-SURVIVOR-STALL-NET-MESH-DIRECT-3-PLUS-NODES: counted from
+ * retirements alone, S2 decided only after the 3+-node notice (25 s) and grace
+ * (40 s): lapq_s2m4 lap 2 (2026-11-08, 4/net/mesh/direct, S2 on) withdrew X at
+ * cut +67 s and the survivors' operations on its locks ended at +75 s, over the
+ * 30 s stall limit.  tcp_minority_suspect (default 1) also takes out of the
+ * numerator a peer whose connection is down and whose reconnect grace is open
+ * (a suspect, v5_tcp_grace_age_ms), so a node cut off from a majority withdraws
+ * once that has held MXFS_TCP_MINORITY_SUSPECT_CONFIRM_MS, without retiring
+ * anyone faster: the 40 s grace before a retirement is unchanged, so a lost
+ * single link (a majority kept) retires nothing sooner than before.  A peer that
+ * reconnects leaves the suspect set and breaks the run.  Nothing here is a
+ * safety step: a withdrawal only gives up this node's own authority through the
+ * fail-fast gate; the survivors fence, certify and replay it on its WITHDRAWN
+ * stamp (P163-WITHDRAW-SEEN) before its grants are released.  What a faster
+ * decision costs is availability: an all-links stall of about notice + 6 s on a
+ * node, or a 2-2 split that long, withdraws (the ruling's accepted tie trade).
+ * 0 = retirements only, as before (control).  Design consulted 2026-11-08
+ * (suspicion, withdrawal and retirement separated; the retirement grace kept).
+ */
+/* default 1 since lapq_spf1 (2026-11-08, 4/net/mesh/direct, build
+ * 60114CC5479C7DD9259B66D): with suspects counted and the 3+-node notice, a cut
+ * node withdrew 12.2-13.4 s after the cut and the survivors' stall max was
+ * 19.8-21.6 s in three laps (the same build's retirement-only control: 80.3 s);
+ * two of four power-cut at once withdrew neither survivor (deferral reached,
+ * recoveries 2/2, stalls 25-26 s); the board rows and chk_clean passed with no
+ * withdrawal. */
+static int mxfs_tcp_minority_withdraw = 1;
+static int mxfs_tcp_minority_suspect = 1;
+static int mxfs_tcp_minority_withdraw_n;
+static int mxfs_tcp_minority_defer_n;
+/* how long the no-majority, nothing-pending state must hold unbroken before the
+ * withdrawal is taken: four 500 ms grace passes (see v5_tcp_minority_check) */
+#define MXFS_TCP_MINORITY_CONFIRM_MS 2000u
+/* the same when a suspect (not yet retired) peer is part of the count: a cut
+ * held this long past the notice is not a flap the reconnect would end */
+#define MXFS_TCP_MINORITY_SUSPECT_CONFIRM_MS 6000u
+/* a suspect counts only while its disk heartbeat is still landing: this node's
+ * monitor saw it change within this long (mxfs_disklock_slot_beat_age_ms; the
+ * monitor passes every 2 s).  A peer that crashed stops beating, passes this
+ * age within 5 s of its crash -- before any suspect run can hold its 6 s -- and
+ * is left to the disk monitor's death and the recovery deferral below; only a
+ * peer whose heartbeat lands while its lock-network link is down is the
+ * partition S2 answers (two of four killed at once must withdraw neither
+ * survivor: lapq_s2m2's READ). */
+#define MXFS_TCP_MINORITY_BEAT_FRESH_MS 5000
+/*
+ * tcp_minority_hold (default 0, the same-build control is 0): the suspect test
+ * reads what the monitor can PROVE (mxfs_disklock_slot_beat_evidence) instead
+ * of the age of its last sighting, and a pass whose verdict rests on a peer
+ * the monitor has no evidence about holds the run instead of resetting it.
+ *
+ * Why: at a contended drive this node's own slot reads are abandoned or come
+ * back seconds late (P-HB-IO-ABANDON, P-HB-IO-LATE held_ms=4470).  The last
+ * sighting then ages past MXFS_TCP_MINORITY_BEAT_FRESH_MS although the peer is
+ * beating, the peer drops out of the suspect set, the run resets, and the next
+ * read starts it again: lapq_rrc3w2 laps 9 and 14 (2026-11-09, 4/net/mesh/
+ * direct at the 450 MiB/s fit) restarted the 6 s run that way and withdrew
+ * about 4 s late, which the survivors waited out.
+ *
+ * The three verdicts:
+ *   FRESH    a beat was provably written within MXFS_TCP_MINORITY_BEAT_PROVEN_MS:
+ *            the bound is the issue of the read before the sighting, which
+ *            still held the old stamp, so a sighting that completes late does
+ *            not make an old beat look new.  A peer that crashed at T has
+ *            every beat at or before T, so it is FRESH only until T + 5.5 s;
+ *            its links drop at T or later and a run needs 6 s of them down,
+ *            so a crashed peer can never be a suspect at a decision.  That
+ *            keeps "two of four killed withdraws neither survivor" provable at
+ *            any read latency, where the age of the sighting depended on reads
+ *            completing promptly.
+ *   SILENT   a read issued MXFS_TCP_MINORITY_BEAT_SILENT_MS after the sighting
+ *            still held the stamp: the peer counts live, as a stale one does
+ *            today, and the run resets.
+ *   UNKNOWN  neither: the reads that would decide it have not come back.  If
+ *            the verdict rests on such a peer (no majority counting it as a
+ *            suspect, a majority counting it live) the pass HOLDS: the run is
+ *            neither reset nor started, and nothing is decided.  The lock
+ *            network's own state is read every pass regardless, so a peer
+ *            that reconnects still breaks the run at once; a decision still
+ *            needs a pass whose no-majority rests on FRESH suspects alone.
+ * Liveness only: the withdrawal remains the fail-fast shutdown and the
+ * survivors' fence, certificate and replay are unchanged.
+ */
+#define MXFS_TCP_MINORITY_BEAT_PROVEN_MS 5500u
+#define MXFS_TCP_MINORITY_BEAT_SILENT_MS 8000u
+/*
+ * dl_holder_cert_revoked: the takeover judge (v5_holder_slot_state) counts a
+ * fencing-attempt holder REVOKED when its own slot carries a durable
+ * certificate proving exclusion of exactly its {node, incarnation}
+ * (mxfs_disklock_recovery_exclusion_durable, stage SNAPSHOTTING or later).
+ * That is the fact the certifying node's P-DEAD-INC already acts on; the other
+ * survivors could see it only once the holder's own manifest was sealed.
+ * Two deaths in a row deadlocked on that (lapq_pfzd5, 4/net/mesh/direct): A
+ * died while proving B, at SNAPSHOTTING; test6 certified A, and A's seal
+ * barrier waited for B, unsealed on test6; B's elected replayer judged A
+ * 'record still stands' and never took B's attempt over, so neither slice
+ * sealed and survivors stalled past 121 s.  A fenced incarnation's writes are
+ * refused at the target, so it can never finish the attempt it held.
+ * 1 (default): the certificate revokes; 0: as before, the same-build control.
+ */
+static int mxfs_dl_holder_cert_revoked = 1;
+/*
+ * dl_recov_hint: after a recovery milestone is durable (the fence-time manifest
+ * sealed, or the slice replayed and the slot zeroed) this node sends every live
+ * member a MXFS_MSG_RECOV_HINT, and the receiver wakes its disklock monitor so
+ * the slot is read now rather than at the next 2 s pass.  Scheduling only
+ * (docs/rulings/replayer-recovery-under-slow-storage.md): the hint authorises
+ * nothing and every decision is the monitor's authoritative read.  At the
+ * contended drive the other survivors saw the completion 1.4-4.0 s after the
+ * replayer (lapq_rrc4w2 lap 2).  Receivers always honour a hint; 0 (default)
+ * sends none, the same-build control.
+ */
+static int mxfs_dl_recov_hint;
+static int mxfs_tcp_minority_hold;
+static int mxfs_tcp_minority_hold_n;
+#ifdef __KERNEL__
+module_param_named(dl_recov_hint, mxfs_dl_recov_hint, int, 0644);
+MODULE_PARM_DESC(dl_recov_hint,
+		 "1: send live members a recovery hint after each durable recovery "
+		 "milestone, so their monitors read the slot at once (scheduling "
+		 "only); 0 (default): none, as before");
+module_param_named(dl_holder_cert_revoked, mxfs_dl_holder_cert_revoked, int, 0644);
+MODULE_PARM_DESC(dl_holder_cert_revoked,
+		 "1 (default): a fencing-attempt holder whose own slot carries a durable "
+		 "certificate of exactly its incarnation's exclusion is revoked, so its "
+		 "attempt can be taken over; 0: only a zeroed or released slot revokes it "
+		 "(same-build control)");
+module_param_named(tcp_minority_hold, mxfs_tcp_minority_hold, int, 0644);
+MODULE_PARM_DESC(tcp_minority_hold,
+		 "1: the minority check counts a suspect only on a provably fresh "
+		 "disk beat and holds its run when its own reads have not come back; "
+		 "0 (default): the age of the last sighting decides, as before");
+module_param_named(tcp_minority_hold_n, mxfs_tcp_minority_hold_n, int, 0444);
+MODULE_PARM_DESC(tcp_minority_hold_n,
+		 "minority-check passes held because the verdict rested on a peer "
+		 "whose disk beat this node could not yet judge (tcp_minority_hold=1)");
+module_param_named(tcp_minority_withdraw, mxfs_tcp_minority_withdraw, int, 0644);
+MODULE_PARM_DESC(tcp_minority_withdraw,
+		 "1: a TCP node of 3+ registered members whose death graces leave it "
+		 "no strict live majority withdraws itself (fail-fast shutdown) so "
+		 "the majority can fence and replay it; 0: it waits for its acquire "
+		 "budget, the same-build control (default 1)");
+module_param_named(tcp_minority_suspect, mxfs_tcp_minority_suspect, int, 0644);
+MODULE_PARM_DESC(tcp_minority_suspect,
+		 "1 (default): with tcp_minority_withdraw, a peer whose lock-network "
+		 "connection is down and not yet reconnected counts as not live, and "
+		 "a no-majority state resting on such peers withdraws once it has "
+		 "held 6 s; 0: only peers retired by the death grace count (control)");
+module_param_named(tcp_minority_withdraw_n, mxfs_tcp_minority_withdraw_n, int, 0444);
+MODULE_PARM_DESC(tcp_minority_withdraw_n,
+		 "withdrawals taken because this node saw no strict live majority "
+		 "of the lock network's registered members (tcp_minority_withdraw=1)");
+module_param_named(tcp_minority_defer_n, mxfs_tcp_minority_defer_n, int, 0444);
+MODULE_PARM_DESC(tcp_minority_defer_n,
+		 "grace passes that saw no strict live majority and deferred the "
+		 "withdrawal because a peer recovery was pending or a declared "
+		 "death's fence was still running (tcp_minority_withdraw=1)");
 #endif
 
 /*
@@ -384,9 +858,10 @@ static void v5_depart_race_inject(struct mxfs_v5_dlm *ctx, int point);
 /* 0.85.0: obligation completion plumbing, defined after the callback
  * registrars (contracts in v5_mount.h). */
 static void v5_obl_pend_clear(struct mxfs_v5_dlm *ctx, int slot);
-static void v5_recov_obl_cb(void *data, int slot, int state,
+static bool v5_recov_obl_cb(void *data, int slot, int state,
 			    uint32_t victim_node, uint64_t victim_epoch,
-			    uint32_t pub_seq, uint64_t ag_mask, bool fswide);
+			    uint32_t pub_seq, uint64_t ag_mask, bool fswide,
+			    uint64_t obs_ms);
 
 /*
  * — D-PURGE-NONATOMIC-PUBLICATION verification injectors (design-consult
@@ -511,6 +986,32 @@ MODULE_PARM_DESC(dbg_auth_withdraw_pause_ms,
  * cleared by the thread itself when it lapses.
  */
 int mxfs_dbg_auth_withdraw_thread_pause_ms;
+/*
+ * D-2TCP-IDLE-MOUNTS-WITHDRAW-ON-ISCSI-SESSION-RESET, review finding 6.  A
+ * suspension's mapping read stop (dl_auth_suspend_readstop) was taken only by
+ * the withdraw thread's 100 ms tick, which zaps every mapping about 4 s before
+ * revalidate_by.  With that thread held (lapq_wth1, WTHREAD_HOLD_MS=40000) the
+ * zap never ran; what still ended the loads was the closure at revalidate_by
+ * and the PR worker's withdrawal read stop, 627-4782 ms before the peer's
+ * PREEMPT and 835-5019 ms before its seal: the clock allowance less one PR
+ * worker tick, against 6270 / 6483 ms with the thread free.  1 = the PR
+ * worker's tick takes the read stop too (mxfs_authority_take_readstop is an
+ * exchange, so exactly one thread runs each request), and the zap at
+ * suspension start needs only one of the two threads scheduled.  1 is the
+ * default since lapq_wth2 (one build, the hold of lapq_wth1 on every line):
+ * the four switch-on lines took the read stop on the PR worker 22 ms after
+ * the suspension began (P-SUSPEND-READSTOP-BY thread=pr-worker rs=0,
+ * complete=1), rode until the peer's takeover closed them, and the last mapped
+ * load came 4703-6156 ms before the peer's PREEMPT; the two switch-off lines
+ * had no read stop until the hold ended, closed at the lease bound, and their
+ * margins were 2510 and 904 ms.  0 = the withdraw thread alone (the control).
+ */
+int mxfs_dl_auth_readstop_prworker = 1;
+#ifdef __KERNEL__
+module_param_named(dl_auth_readstop_prworker, mxfs_dl_auth_readstop_prworker, int, 0644);
+MODULE_PARM_DESC(dl_auth_readstop_prworker,
+		 "the PR worker's tick also takes a suspension's mapping read stop (1, default); 0 = the withdraw thread alone (the control)");
+#endif
 #ifdef __KERNEL__
 module_param_named(dbg_auth_withdraw_thread_pause_ms,
 		   mxfs_dbg_auth_withdraw_thread_pause_ms, int, 0644);
@@ -609,6 +1110,34 @@ module_param_named(dbg_fence_takeover_decline, mxfs_dbg_fence_takeover_decline,
 MODULE_PARM_DESC(dbg_fence_takeover_decline,
 		 "DEBUG: decline this many takeovers of a dead holder's "
 		 "fencing attempt (stages the platter-fallback state)");
+#endif
+
+/*
+ * D-16NETMESH-WHOLE-CLUSTER-UNMOUNT-LEAVES-VOLUME-REFUSED.  A clean unmount
+ * gives back every recovery lease it holds UNOWNED with its stage kept
+ * (mxfs_disklock_recovery_relinquish_owned, "the next claimant proceeds
+ * without a death proof").  For a lease at SNAPSHOTTING (exclusion proved, the
+ * fence-time manifest not yet sealed) nobody could proceed: the claim refuses
+ * an attempt with no sealed manifest, and the takeover that redoes the scan and
+ * seal was reached only for a holder named on the descriptor and judged
+ * revoked, which an unowned lease does not name.  The slice could never be
+ * replayed, and a whole-cluster bootstrap refused the volume until an operator
+ * repaired it: on rel138bs1 (16/net/mesh/mpath, E8F4DC1A) the last survivor
+ * unmounted with slots 3, 4 and 12 at SNAPSHOTTING (its seal barrier answered
+ * -EAGAIN while peers were departing), P236-RECOV-RELINQUISH stage=2 for each,
+ * and the remount's bootstrap printed P236-CLAIM-UNCERTIFIED slot=3 stage=2 ->
+ * P-BOOT-REFUSING FENCE_UNPROVEN.  1 = a claimant takes an unowned SNAPSHOTTING
+ * lease through the same takeover CAS (the certificate bytes are carried
+ * unchanged; the P&A is not repeated) and redoes the scan and seal; 0 = left
+ * standing, as before (the control).
+ */
+static int mxfs_recov_snap_unowned_take = 1;
+#ifdef __KERNEL__
+module_param_named(recov_snap_unowned_take, mxfs_recov_snap_unowned_take, int, 0644);
+MODULE_PARM_DESC(recov_snap_unowned_take,
+		 "a recovery claimant takes an attempt lease given back unowned at "
+		 "SNAPSHOTTING and redoes the fence-time manifest's scan and seal "
+		 "(1, default); 0 = the lease is left standing, as before (the control)");
 #endif
 
 /*
@@ -780,13 +1309,27 @@ struct v5_depart_req {
 	bool            orphan_sweep;
 };
 
-/* the request workers (v5_rrq_*): how many, and what each one is given */
-#define MXFS_RRQ_SHARDS 4
+/* the request workers (v5_rrq_*): at most how many (lock_rx_shards picks how
+ * many a mount runs), and what each one is given */
+#define MXFS_RRQ_SHARDS 128
 struct mxfs_v5_dlm;
 struct v5_rrq_shard {
 	struct mxfs_v5_dlm      *ctx;
 	int                     idx;
 	mxfs_thread_t           *thread;
+};
+
+/* the page hand-off workers (v5_hrx_*): at most this many (handoff_rx_shards),
+ * each with its own ask and bulk queues; a page always goes to one of them */
+#define MXFS_HRX_SHARDS_MAX 8
+struct v5_hrx_item;
+struct v5_hrx_shard {
+	struct mxfs_v5_dlm      *ctx;
+	int                     idx;
+	mxfs_thread_t           *thread;
+	struct v5_hrx_item      *head, *tail;
+	struct v5_hrx_item      *ask_head, *ask_tail;
+	bool                    busy;
 };
 
 struct mxfs_v5_dlm {
@@ -856,7 +1399,59 @@ struct mxfs_v5_dlm {
 	mxfs_epoch_t                p305_retire_epoch[MXFS_DISKLOCK_HB_SLOTS];
 	uint64_t                    p305_retire_key[MXFS_DISKLOCK_HB_SLOTS];
 	uint64_t                    barrier_retire_held;
+	/*
+	 * The shared attachment's settle (v5_shared_retire_settle): when each
+	 * legacy slot's key first read REGISTERED, for the node, incarnation and
+	 * key read (since 0 = that slot is not reading REGISTERED now), written
+	 * only by the settle under the departure mutex, which every settle
+	 * holds; and the slot the admission barrier refuses the mount on once
+	 * one has read REGISTERED for shared_registered_refuse_ms
+	 * (shared_refused), decided only by the barrier's own sweep on the mount
+	 * thread (mxfs_v5_dlm_mount_pending_recovery), so a settle made after
+	 * the mount refuses nothing.
+	 */
+	uint64_t                    shared_reg_since_ms[MXFS_DISKLOCK_HB_SLOTS];
+	mxfs_node_id_t              shared_reg_node[MXFS_DISKLOCK_HB_SLOTS];
+	uint64_t                    shared_reg_inc[MXFS_DISKLOCK_HB_SLOTS];
+	uint64_t                    shared_reg_key[MXFS_DISKLOCK_HB_SLOTS];
+	bool                        shared_refused;
+	uint32_t                    shared_refuse_slot;
+	uint64_t                    shared_refuse_key;
+	uint64_t                    shared_refuse_for_ms;
+	/*
+	 * The admission barrier's final-block clock (barrier_final_block_refuse_ms,
+	 * v5_final_block_sweep): when each pending slot was first read blocked
+	 * after a submitted fence command by a foreign prover whose record stands
+	 * (since 0 = not read so now), for the victim and prover read; and the
+	 * slot the barrier refuses the mount on once one has stood that long.
+	 * Written only by the barrier's own sweep on the mount thread.
+	 */
+	uint64_t                    final_block_since_ms[MXFS_DISKLOCK_HB_SLOTS];
+	mxfs_node_id_t              final_block_victim[MXFS_DISKLOCK_HB_SLOTS];
+	mxfs_epoch_t                final_block_victim_epoch[MXFS_DISKLOCK_HB_SLOTS];
+	mxfs_node_id_t              final_block_prover[MXFS_DISKLOCK_HB_SLOTS];
+	uint32_t                    final_block_term[MXFS_DISKLOCK_HB_SLOTS];
+	/* the slot's clock stands on a taken-over attempt and this mount's own
+	 * reading of the victim key's absence (barrier_final_block_taken_over),
+	 * not on a command of the prover's own term */
+	bool                        final_block_taken[MXFS_DISKLOCK_HB_SLOTS];
+	bool                        final_block_refused;
+	uint32_t                    final_refuse_slot;
+	mxfs_node_id_t              final_refuse_victim;
+	mxfs_node_id_t              final_refuse_prover;
+	uint32_t                    final_refuse_term;
+	bool                        final_refuse_taken;
+	uint64_t                    final_refuse_for_ms;
 	bool                        departure_locked;
+	/*
+	 * The unmarked-run-key wait's first observation, made BEFORE the
+	 * host-wide departure lock (v5_tool_resv_unmarked_prewait): the key and
+	 * type then holding the LUN over an unmarked superblock, and when it was
+	 * read.  Zero key: none seen.
+	 */
+	uint64_t                    tool_resv_pre_key;
+	uint32_t                    tool_resv_pre_type;
+	uint64_t                    tool_resv_pre_ms;
 	mxfs_mutex_t               *keystate_lock;
 	struct mxfs_discovery_ctx   *discovery;
 	struct mxfs_lease_ctx       *lease;
@@ -865,8 +1460,15 @@ struct mxfs_v5_dlm {
 	/* Device */
 	mxfs_bdev_t                 *dev;
 
+	/* this node's POSIX/OFD lock records (v5_plock_init), NULL when the
+	 * mount keeps none */
+	struct mxfs_plock           *plock;
+
 	/* Config */
 	uint64_t                    disklock_offset;
+	bool                        probe_bound;	/* opts->probe_bound */
+	uint64_t                    sb_offset;          /* primary XFS sb, bytes */
+	uint32_t                    sb_sectsize;        /* 0: not known */
 	uint64_t                    journal_offset;
 	uint64_t                    rman_offset;        /* recovery manifests */
 	uint64_t                    rman_size;
@@ -994,8 +1596,14 @@ struct mxfs_v5_dlm {
 	bool                        recov_wait_live_peer[MXFS_DISKLOCK_HB_SLOTS];
 	/* 0.89.63: the fencing attempt under which THIS incarnation last returned
 	 * having crossed the command-submission boundary on slot N (a result with
-	 * phase MAY_HAVE_SUBMITTED), named by victim, victim incarnation and
-	 * attempt term; all-zero = never.  The platter's MAY_HAVE_RUN arm cannot
+	 * phase MAY_HAVE_SUBMITTED, or VERIFIED: the command ran and its outcome
+	 * was established, as for kind 34, which leaves the arm standing because
+	 * nothing certifies it), named by victim, victim incarnation and attempt
+	 * term, with the phase it ended in; all-zero = never.  Without VERIFIED the
+	 * sweep re-armed a kind-34 attempt ~30 s after its verdict and re-drove it
+	 * 30 s later as a lost answer (lapq_srd1 lap 1: P304-FENCE-RETRY-FOUND,
+	 * P304-FENCE-RETRY-ARMLANDED, then KEY_ABSENT_UNPROVEN over the key this
+	 * node's own PREEMPT AND ABORT had removed).  The platter's MAY_HAVE_RUN arm cannot
 	 * say whether the command it was armed for was ever issued — it is
 	 * written BEFORE the command so that a crash reads conservatively — but
 	 * the incarnation that wrote it knows, and this is where it says so.  The
@@ -1009,6 +1617,7 @@ struct mxfs_v5_dlm {
 		mxfs_node_id_t          victim;
 		mxfs_epoch_t            epoch;
 		uint32_t                term;
+		uint8_t                 phase;  /* MXFS_FENCE_PHASE_* it ended in */
 	}                           fence_boundary[MXFS_DISKLOCK_HB_SLOTS];
 	/* ( a864) shutdown withdrawal: set once when the owning
 	 * filesystem force-shuts-down.  A withdrawn ctx refuses every NEW lock
@@ -1019,6 +1628,52 @@ struct mxfs_v5_dlm {
 	 * survivors).  The withdraw call also stops the disklock heartbeat,
 	 * so peers' dead-node purge reclaims whatever this node still holds. */
 	bool                        withdrawn;
+
+	/*
+	 * (D-CAW-DEGRADED-SETTLE-LEAK-CAN-BE-CERTIFIED-CLEAN-AT-DEPARTURE) the
+	 * own-slot settle's purge failed and took the leak: bits of this slot
+	 * index that are in neither the held list nor the owed registry may be
+	 * on the table, so the CAW teardown's census cannot see them.  With
+	 * caw_settle_degraded_unclean the teardown first retries the purge, and
+	 * only a departure whose retry also fails is not clean.
+	 */
+	bool                        settle_degraded;
+	/* the own-slot settle SKIPPED its purge (P226-SETTLE-PASS1-NOPURGE: an
+	 * own-stamp reclaim, or a bootstrap owner's adoption of a victim's slot),
+	 * so the index's leftovers stay outside the held list and the owed
+	 * registry the census reads; with caw_settle_nopurge_retry the teardown
+	 * purges them as it retries a degraded settle */
+	bool                        settle_nopurge;
+	/* TEST ONLY (caw_inject_settle_degraded=2): the teardown's retry of the
+	 * failed settle purge fails too, as a second -EIO would */
+	bool                        settle_inject_retry_fail;
+	/* the teardown's verdict on the two settle switches, decided once, where
+	 * the retry runs: true = this departure is unclean for that reason (the
+	 * switch was on, the settle was degraded / skipped its purge, and the
+	 * retry did not complete).  The departure verdict and the P259
+	 * suppression read these, never the 0644 parameters again: a write
+	 * between the two reads, after a failed purge, would otherwise give a
+	 * clean departure (switch_review_1113b B2). */
+	bool                        settle_unclean_degraded;
+	bool                        settle_unclean_nopurge;
+	/* caw_grant_amb_resolve: the teardown's purge of this node's own index,
+	 * run because an acquire's swap ended in a hard error after it may have
+	 * landed (ctx->dlm_caw->amb_sweep), did not complete: a bit of the index
+	 * may lie outside what the census reads, so the departure is unclean */
+	bool                        amb_sweep_unclean;
+
+	/*
+	 * caw_settle_defer (D-FOURKN-MERGE-LAP-REMOUNT-HUNG-..., shape C): the
+	 * pass-2 own-slot settle scan runs on this thread after the mount, with
+	 * the adopt window held open until it completes.  state: 0 none, 1
+	 * running, 2 done (window closed), 3 stopped before completing.  The
+	 * teardown joins it before the CAW stop; anything but 2 by then makes the
+	 * departure unclean (settle_deferred_incomplete).
+	 */
+	mxfs_thread_t              *settle_defer_thread;
+	volatile int                settle_defer_stop;
+	volatile int                settle_defer_state;
+	bool                        settle_deferred_incomplete;
 
 	/*
 	 * (D-TCP-WEDGE-PIN-NOOP-REPORTS-SUCCESS-0286, design-consult
@@ -1068,6 +1723,14 @@ struct mxfs_v5_dlm {
 #define MXFS_V5_DEAD_SET 32
 	mxfs_node_id_t              dead_nodes[MXFS_V5_DEAD_SET];
 	unsigned int                dead_next;
+	/* clean_depart_retire_id: identities whose clean departure was seen on
+	 * the platter.  Consulted ONLY where membership is (re)admitted --
+	 * discovery announces, inbound connects, join sightings -- never by the
+	 * message receiver or the GOODBYE path: a departer's lock and hand-off
+	 * messages queued ahead of its GOODBYE, and the GOODBYE itself, are
+	 * still processed when the platter release is seen first. */
+	mxfs_node_id_t              departed_nodes[MXFS_V5_DEAD_SET];
+	unsigned int                departed_next;
 	/* (§6.8.3, ruling STOP-SHIP 3): the proved-dead set that
 	 * authorises a DESCRIPTOR takeover is INCARNATION-scoped — the exact
 	 * {node, epoch} a certificate fenced.  dead_nodes[] above stays the
@@ -1099,6 +1762,12 @@ struct mxfs_v5_dlm {
 	/* Per-AG BAST notification callback (cached AG DLM) */
 	mxfs_v5_ag_bast_notify_fn   ag_bast_notify_fn;
 	void                        *ag_bast_notify_data;
+
+	/* POSIX-lock record bucket BAST callback (cplock_cache): receives the
+	 * bucket number.  Unset, a PLOCK notification is dropped as before:
+	 * nothing caches a bucket's grant then. */
+	mxfs_v5_bast_notify_fn      plock_bast_notify_fn;
+	void                        *plock_bast_notify_data;
 
 	/* ICLUSTER BAST callback: receives the
 	 * CLUSTER BASE ino; the xfs mediating layer fans out to the covered
@@ -1198,6 +1867,18 @@ struct mxfs_v5_dlm {
 	 * heartbeat detects the device was re-mkfs'd under this mount. */
 	mxfs_v5_fence_notify_fn         fence_notify_fn;
 	void                            *fence_notify_data;
+	/* dl_auth_suspend_readstop: the mount's mapping read stop */
+	mxfs_v5_readstop_notify_fn      readstop_notify_fn;
+	void                            *readstop_notify_data;
+	/* S2 (v5_tcp_minority_check): the minority withdrawal is taken once per
+	 * mount; minority_since_ms is the first pass of the current unbroken run
+	 * that found no majority and nothing pending (0: none); a deferral is
+	 * logged at most once every 10 s */
+	mxfs_atomic32_t                 minority_withdraw_taken;
+	uint64_t                        minority_since_ms;
+	uint64_t                        minority_defer_logged_ms;
+	/* tcp_minority_hold: a held pass is logged at most once every 2 s */
+	uint64_t                        minority_hold_logged_ms;
 
 	/* (ruling, part A): data-path SCSI RESERVATION
 	 * CONFLICT accounting.  A fenced-but-alive victim's writes bounce
@@ -1226,6 +1907,11 @@ struct mxfs_v5_dlm {
 	 * replay of the dead node's XFS log slice. */
 	mxfs_v5_dead_node_notify_fn     dead_node_notify_fn;
 	void                            *dead_node_notify_data;
+
+	/* fr_stab_cert_arm: the elected replayer's slice proof starts once the
+	 * victim's exclusion is certified, before the manifest scan */
+	mxfs_v5_excl_proven_notify_fn   excl_proven_notify_fn;
+	void                            *excl_proven_notify_data;
 
 	/* (#92): clean-departure notification — a monitored peer's
 	 * slot was FUA-confirmed cleanly released (unmount, not death).  The
@@ -1256,15 +1942,41 @@ struct mxfs_v5_dlm {
 	 * deferred TCP-death (transient-flap tolerance).  A TCP peer
 	 * disconnect marks the node SUSPECT here instead of declaring it dead
 	 * immediately; the tcp_death_thread declares death only if the peer
-	 * fails to reconnect within mxfs_tcp_death_grace_ms.  Indexed by
-	 * node_id % MXFS_MAX_NODES.  tcp_suspect_since==0 means not suspect.
-	 * Protected by tcp_suspect_lock.
+	 * fails to reconnect within the grace (v5_tcp_grace_ms).  An entry is found
+	 * by v5_tcp_suspect_entry: by the peer's id, or by node_id %
+	 * MXFS_MAX_NODES with tcp_suspect_exact=0.  tcp_suspect_since==0 means
+	 * not suspect.  Protected by tcp_suspect_lock.
 	 */
 	mxfs_mutex_t                    *tcp_suspect_lock;
+	/* TEST ONLY, for dbg_teardown_disconnect_cb: set once a teardown has
+	 * passed the point where dl_suspect_lock_late_free=0 destroys the mutex
+	 * above, before the release-all; never cleared */
+	bool                            teardown_past_suspect_destroy;
 	uint64_t                        tcp_suspect_since[MXFS_MAX_NODES];
 	mxfs_node_id_t                  tcp_suspect_node[MXFS_MAX_NODES];
+	/*
+	 * tcp_death_prove's bounded yield (v5_tcp_declare_dead, v5_tcp_yield_tick).
+	 * A node that yields a TCP death fences nothing and retires the peer's
+	 * identity, so it ignores that peer's reconnects from then on; the peer can
+	 * absorb the same disconnect as a flap and never declare this node dead in
+	 * turn.  Each yield is kept here until the death resolves (a recovery
+	 * pending for the slot, the peer's heartbeat stopped or replaced) or the
+	 * bound passes with the peer still beating, when the bare fence runs as
+	 * with the switch off.  tcp_yield_node==0 means the entry is free.
+	 * Protected by tcp_suspect_lock.
+	 */
+	mxfs_node_id_t                  tcp_yield_node[MXFS_MAX_NODES];
+	uint64_t                        tcp_yield_ms[MXFS_MAX_NODES];
+	int                             tcp_yield_slot[MXFS_MAX_NODES];
+	mxfs_epoch_t                    tcp_yield_inc[MXFS_MAX_NODES];
 	mxfs_thread_t                   *tcp_death_thread;
 	int                             tcp_death_stop;
+	/* 1 while the lease registers exactly two identities (this node and one
+	 * peer), 0 otherwise: the automatic grace's profile and the lock
+	 * network's (v5_tcp_profile_tick, each pass of tcp_death_thread);
+	 * tcp_profile_registered the count it was read from */
+	int                             tcp_two_node;
+	int                             tcp_profile_registered;
 	/* the view-change hand-off pass (mxfs_dlm_handoff_tick), on a thread of
 	 * its own so its ledger commits never hold a TCP death decision; when it
 	 * cannot be created the death worker runs the pass itself, as before */
@@ -1275,21 +1987,29 @@ struct mxfs_v5_dlm {
 	 * processed in arrival order on a worker of their own (v5_hrx_*), not
 	 * on the peer's receive thread: each one commits a ledger page, and a
 	 * lock request or notification arriving behind a stream of them waited
-	 * for all of them.  hrx_lock guards the queues, hrx_busy and hrx_closed;
+	 * for all of them.  hrx_lock guards the queues, each worker's busy flag
+	 * and hrx_closed;
 	 * hrx_cond wakes the worker and anyone draining the queues.  A
 	 * FREEZE_REQ — a peer waiting on the page — goes on hrx_ask_* and is
 	 * served first (v5_hrx_submit says when it may not); hrx_n counts both.
+	 * handoff_rx_shards > 1 splits the queues by page over that many workers
+	 * (hrx_shard[], hrx_nshards; one lock and one cond for all); 1 is one
+	 * worker, as before.  hrx_running: every shard's worker started.
 	 */
 	mxfs_mutex_t                    *hrx_lock;
 	mxfs_cond_t                     *hrx_cond;
-	struct v5_hrx_item              *hrx_head, *hrx_tail;
-	struct v5_hrx_item              *hrx_ask_head, *hrx_ask_tail;
+	struct v5_hrx_shard             hrx_shard[MXFS_HRX_SHARDS_MAX];
+	int                             hrx_nshards;
+	bool                            hrx_running;
 	uint32_t                        hrx_n;
-	bool                            hrx_busy;
 	bool                            hrx_closed;
-	mxfs_thread_t                   *hrx_thread;
+	uint64_t                        hrx_barriers;
 	uint64_t                        hrx_queued, hrx_inline, hrx_max_n, hrx_max_wait_ms;
 	uint64_t                        hrx_ask_first, hrx_ask_merged, hrx_ask_max_wait_ms;
+	/* the worker's own time per hand-off (mxfs_dlm_process_page_handoff), and
+	 * the ones the teardown quiesce dropped unprocessed: P-HRX-STATS and
+	 * P-GOODBYE-DRAIN (D-2TCP-SURVIVOR-RX-THREAD-HELD-IN-GOODBYE-DRAIN) */
+	uint64_t                        hrx_proc_n, hrx_proc_ms, hrx_proc_max_ms, hrx_td_dropped;
 	/* where the receive threads' time went, per message type (types below
 	 * 32), printed when the engine stops: P-RX-DISPATCH-STATS */
 	uint64_t                        rx_n[32], rx_ms[32], rx_max_ms[32];
@@ -1306,11 +2026,44 @@ struct mxfs_v5_dlm {
 	mxfs_cond_t                     *rrq_cond;
 	struct v5_rrq_item              *rrq_head[MXFS_RRQ_SHARDS], *rrq_tail[MXFS_RRQ_SHARDS];
 	bool                            rrq_busy[MXFS_RRQ_SHARDS];
+	/* the workers this mount runs, shards [0, rrq_nshards): lock_rx_shards
+	 * read once when they start, never changed while they run */
+	int                             rrq_nshards;
+	/* lock_rx_depart_gather_ms: runs that waited for a departing sender's
+	 * burst, and the ms they waited in all (under rrq_lock) */
+	uint64_t                        rrq_gathers, rrq_gather_ms;
+	/* ... and releases that did not, their page not being here (lock_rx_gather_page_here) */
+	uint64_t                        rrq_gather_absent;
 	uint32_t                        rrq_n;
 	bool                            rrq_closed;
 	struct v5_rrq_shard             rrq_shard[MXFS_RRQ_SHARDS];
 	uint64_t                        rrq_queued, rrq_inline, rrq_max_n, rrq_max_wait_ms;
+	/* v5_rrq_note_slow: items that queued or were decided for >= 1 s */
+	uint64_t                        rrq_slow_n, rrq_slow_wait_n, rrq_slow_proc_n;
 	uint64_t                        rrq_dropped_purged, rrq_dropped_stale;
+	/* each worker's items processed once this node's teardown had begun,
+	 * [0] while its transport still ran, [1] once it had stopped: how many,
+	 * their summed and longest processing in ms (one writer per shard) and
+	 * the longest any had waited in the queue.  P-RRQ-TEARDOWN-STATS. */
+	uint64_t                        rrq_td_n[MXFS_RRQ_SHARDS][2];
+	uint64_t                        rrq_td_ms[MXFS_RRQ_SHARDS][2];
+	uint64_t                        rrq_td_max_ms[MXFS_RRQ_SHARDS][2];
+	uint64_t                        rrq_td_wait_ms[MXFS_RRQ_SHARDS][2];
+	/* lock_rx_release_batch: each worker's release runs handed to
+	 * mxfs_dlm_process_remote_release_batch, the releases in them, how many
+	 * the batch applied, and the longest run (one writer per shard).
+	 * P-RRQ-RELBATCH-STATS. */
+	/* the teardown is about to destroy ctx->disklock: the engine's callbacks
+	 * that read it answer "unknown" from here and count the call
+	 * (dl_teardown_workers_first, P-TEARDOWN-ORDER) */
+	bool                            disklock_gone;
+	mxfs_atomic32_t                 disklock_late_use;
+	/* items each request worker served after disklock_gone (one writer a shard) */
+	uint64_t                        rrq_after_gone[MXFS_RRQ_SHARDS];
+	uint64_t                        rrq_rb_runs[MXFS_RRQ_SHARDS];
+	uint64_t                        rrq_rb_items[MXFS_RRQ_SHARDS];
+	uint64_t                        rrq_rb_applied[MXFS_RRQ_SHARDS];
+	uint64_t                        rrq_rb_max[MXFS_RRQ_SHARDS];
 	/* this node's no-queue AG tries a master left unanswered, and the tries
 	 * the same allocation then did not send to that master (see
 	 * mxfs_v5_dlm_ag_lock_nb) */
@@ -1366,7 +2119,31 @@ struct mxfs_v5_dlm {
 		 * reached by a series of this node's own; import_ms paces the
 		 * descriptor read that keeps it current. */
 		bool            imported;
+		/* blocked was ADOPTED with a taken-over attempt (v5_fence_block_adopt):
+		 * the verdict is this node's own and already durable, and this
+		 * prover's own series has not run out yet, so its re-drives keep the
+		 * backoff table's pace instead of the blocked pace. */
+		bool            fresh;
+		/* the last prove of this slot returned pending (1) having proved
+		 * nothing for a reason other than a PRECOMMAND attempt (no victim
+		 * key, no durable intent, own authority closed, no PR context or
+		 * slice); np_kind is the fence kind that reason is recorded under.
+		 * Cleared when a prove takes the slot's single-prover guard. */
+		bool            np;
+		uint16_t        np_kind;
 		uint64_t        import_ms;
+		/* this node's own reading of the PR table for a blocked slot whose
+		 * verdict is not its own kind 34 (v5_rblk_excl_observe): the victim
+		 * key the descriptor names absent, under a reservation that excludes
+		 * non-registrants, with this node's own key registered.  It stands
+		 * for the incarnation excl_victim/excl_epoch only; excl_ms paces the
+		 * reads. */
+		bool            excl_seen;
+		uint8_t         excl_unread;    /* passes in a row it went unanswered */
+		mxfs_node_id_t  excl_victim;
+		mxfs_epoch_t    excl_epoch;
+		uint64_t        excl_key;
+		uint64_t        excl_ms;
 		uint16_t        last_kind;
 		mxfs_node_id_t  victim;
 		mxfs_epoch_t    epoch;
@@ -1377,6 +2154,17 @@ struct mxfs_v5_dlm {
 	/* 0.74.0: how many slots are in the blocked state — the O(1) gate the
 	 * xfs entry paths read on every acquire before walking anything. */
 	mxfs_atomic32_t                 recovery_blocked_n;
+	/* v5_rblk_shadow_tick: no new ledger read for the writer set before
+	 * this time, after one failed or was overtaken by a drop */
+	uint64_t                        rblk_scan_next_ms;
+	/* v5_rblk_pin_tick: no new ledger read for a routing pin before this
+	 * time, after one failed */
+	uint64_t                        rblk_pin_next_ms;
+	/* TEST ONLY (v5_rblk_seal_probe): the slots whose blocked victim the
+	 * probe sealed here, each victim's node, and when the seal is undone */
+	uint64_t                        rblk_seal_probe_mask;
+	uint64_t                        rblk_seal_probe_until;
+	mxfs_node_id_t                  rblk_seal_probe_node[64];
 	/*
 	 * 0.75.25: victims whose slice replay was TERMINALLY REFUSED — the
 	 * quarantine imported for their slot.  Such a node keeps its lease
@@ -1412,6 +2200,22 @@ struct mxfs_v5_dlm {
 	mxfs_thread_t                   *fence_retry_thread;
 	int                             fence_retry_stop;
 	/*
+	 * pr_worker_refuse_after_stop (D-TCP-DEATH-PROVER-YIELD-AND-UNWIND-
+	 * WINDOWS-NOW-ON-EVERY-TCP-DEATH, part 2): a refused mount's unwind
+	 * closes the PR plane (pr_worker_closed, sticky) and takes the worker's
+	 * pointer under pr_worker_lock, and v5_pr_worker_start refuses once it is
+	 * closed.  Without it a prove that ran between the unwind's stop and the
+	 * death thread's (or the heartbeat monitor's) end re-armed the worker on
+	 * a context about to be freed.  The lock covers the pointer handoff only,
+	 * never the join (the worker can itself reach v5_pr_worker_start).
+	 */
+	mxfs_mutex_t                    *pr_worker_lock;
+	bool                            pr_worker_closed;
+	/* TEST ONLY (dbg_tauth_open_fail): this mount's refusal was injected,
+	 * so err_scsipr reports whether the retire worker is still running
+	 * there (tcp_refusal_err_disklock's witness) */
+	bool                            dbg_refusal_witness;
+	/*
 	 * (D-RECOV-ADVANCE-UNBOUNDED-RETRY): per-slot bounded
 	 * completion-retry state, keyed by the recovery identity (gen + term)
 	 * of the execution lease this node holds.  Reset at every lease
@@ -1446,6 +2250,20 @@ struct mxfs_v5_dlm {
 	 */
 	mxfs_atomic32_t                 fence_prove_busy[MXFS_DISKLOCK_HB_SLOTS];
 	/*
+	 * The prover's reason and witness text, one pair per slot: written and
+	 * read only by the thread holding that slot's fence_prove_busy, inside
+	 * v5_pr_fence_prove_locked, by the two blocks that establish a
+	 * certificate's retirement half (the republish and the sole-survivor
+	 * gate), whose uses never overlap.  On that function's stack the pair
+	 * was 440 bytes of a 1024-byte frame on gcc 13.3 and of a 1040-byte one
+	 * on gcc 15.2, over the kernel's 1024-byte frame limit, in a function
+	 * that then calls down into the SCSI persistent-reservation stack.
+	 */
+	struct {
+		char                    why[220];
+		char                    wit[220];
+	}                               fence_prove_text[MXFS_DISKLOCK_HB_SLOTS];
+	/*
 	 * 0.89.36 — THE DEATH FENCE IS HANDED TO THE PR WORKER, NOT RUN ON THE
 	 * HEARTBEAT THREAD.
 	 *
@@ -1471,9 +2289,13 @@ struct mxfs_v5_dlm {
 	 *
 	 * Published with mxfs_atomic32_xchg, which is a full barrier on both sides,
 	 * so the victim and epoch stores are visible to the worker before it sees
-	 * the latch.  Single producer (the heartbeat monitor), single consumer (the
-	 * PR worker).  A slot whose latch is still pending cannot be handed a
-	 * SECOND, different victim: claiming a slot waits for the previous
+	 * the latch.  THREE producers -- the heartbeat monitor, the TCP death
+	 * thread and the lease expiry -- and a single consumer (the PR worker).
+	 * With death_fence_serialise the producers' check-and-claim of the latch
+	 * and of the rerun entry runs under pr_worker_lock, so two producers can
+	 * never both see a slot free and both claim it (one handover, and its
+	 * death_inflight count, would be lost).  A slot whose latch is still
+	 * pending cannot be handed a SECOND, different victim: claiming a slot waits for the previous
 	 * occupant's slice to be replayed, so a successor cannot be declared dead
 	 * in the same slot 250 ms later.  The handoff refuses that case rather than
 	 * overwriting it, and runs it inline, so no death is ever dropped.
@@ -1481,6 +2303,22 @@ struct mxfs_v5_dlm {
 	mxfs_atomic32_t                 death_fence_pending[MXFS_DISKLOCK_HB_SLOTS];
 	mxfs_node_id_t                  death_fence_victim[MXFS_DISKLOCK_HB_SLOTS];
 	mxfs_epoch_t                    death_fence_epoch[MXFS_DISKLOCK_HB_SLOTS];
+	/*
+	 * death_fence_serialise (part 3): a second handoff for a slot whose first
+	 * is still pending is queued here and run by the PR worker right after
+	 * the first, instead of inline on the detector's (heartbeat) thread.  The
+	 * same victim and epoch as the pending one coalesce into it.
+	 */
+	mxfs_atomic32_t                 death_fence_rerun[MXFS_DISKLOCK_HB_SLOTS];
+	mxfs_node_id_t                  death_fence_rerun_victim[MXFS_DISKLOCK_HB_SLOTS];
+	mxfs_epoch_t                    death_fence_rerun_epoch[MXFS_DISKLOCK_HB_SLOTS];
+	/*
+	 * An undecided death (MXFS_FENCE_INTENT_UNDECIDED) is handed back to the
+	 * PR worker to be decided again no earlier than this (mxfs_pal_time_ms);
+	 * 0 = at once.  Written only on the PR worker, before the latch it guards.
+	 */
+	uint64_t                        death_fence_not_before_ms[MXFS_DISKLOCK_HB_SLOTS];
+	uint32_t                        death_fence_undecided_n[MXFS_DISKLOCK_HB_SLOTS];
 	/*
 	 * Deaths declared whose fence-and-recover body has not returned: one
 	 * count per handoff (v5_death_fence_handoff), dropped when
@@ -1493,6 +2331,14 @@ struct mxfs_v5_dlm {
 	 * between the declaration and the marker on test15).
 	 */
 	mxfs_atomic32_t                 death_inflight_n;
+	/*
+	 * The same count per slot, raised and dropped beside death_inflight_n.
+	 * tcp_yield_own_prove_wait reads this one: the global is shared by every
+	 * slot and never reset, so another slot's long death body, or a single
+	 * lost handoff anywhere on the mount, held every slot's TCP-death yield
+	 * for good.
+	 */
+	mxfs_atomic32_t                 death_inflight[MXFS_DISKLOCK_HB_SLOTS];
 	/*
 	 * (D-PR-RESERVATION-HEALTH-UNMONITORED-AFTER-MOUNT-381): the PR
 	 * worker's second job.  The admission gate proves the exclusion invariant
@@ -1743,7 +2589,10 @@ struct mxfs_v5_dlm {
 	/* 0.75.7: departures already run by this mount (node, inc), a ring —
 	 * a RETIRE_PENDING record settled after the GOODBYE run of the same
 	 * incarnation must not cost a second pair of ledger passes. */
-	struct { mxfs_node_id_t node; uint64_t inc; } depart_done[64];
+	/* left: that run's takeover skipped pages it may take later
+	 * (-EAGAIN: under judgement while the record was still ACTIVE);
+	 * dl_settle_resweep reads it when the record is seen gone */
+	struct { mxfs_node_id_t node; uint64_t inc; bool left; } depart_done[64];
 	int                             depart_done_n;
 	/* 0.75.7: incarnations this mount settled BEFORE its DLM was up
 	 * (P305 own-predecessor, admission-barrier retire settles); their
@@ -1845,10 +2694,7 @@ struct mxfs_v5_dlm {
 	}                               obl_pend[MXFS_DISKLOCK_HB_SLOTS];
 	uint32_t                        obl_retired_seq[MXFS_DISKLOCK_HB_SLOTS];
 	mxfs_epoch_t                    obl_retired_epoch[MXFS_DISKLOCK_HB_SLOTS];
-	void                          (*obl_cb)(void *data, int slot, int state,
-					    uint32_t victim_node,
-					    uint64_t victim_epoch, uint32_t pub_seq,
-					    uint64_t ag_mask, bool fswide);
+	mxfs_disklock_recov_obl_cb      obl_cb;	/* the XFS consumer */
 	void                           *obl_cb_data;
 	/*
 	 * (ruling part 1): "is this resource inside a
@@ -1877,7 +2723,36 @@ struct mxfs_v5_dlm {
 	 * names would never be scrubbed again.  PAL has no 64-bit atomic, so
 	 * the read-modify-publish runs under this lock. */
 	mxfs_mutex_t                   *closure_lock;
+	/*
+	 * (D-4CAWMPATH-FENCED-RETURN-SURVIVORS-STALL-66S-AND-VICTIM-REMOUNT-
+	 * TIMES-OUT) the purge-authorized waiter strip's per-slot state
+	 * (v5_purge_strip).  pstrip_neg_ms: when the pre-filter last read a
+	 * slot's sector and found no authorization, so a crowd of waiters asks
+	 * the platter about one dead node at most every 500 ms; only negatives
+	 * are cached, never an authorization.  pstrip_flushed_*: the victim
+	 * incarnation for which this mount has COMPLETED a cache flush after
+	 * seeing PURGE_AUTHORIZED, so no strip lands while the flag may still sit
+	 * only in the target's volatile cache.  Plain aligned words: a lost
+	 * update costs one extra read or flush, never a strip.
+	 */
+	uint64_t                        pstrip_neg_ms[MXFS_DISKLOCK_HB_SLOTS];
+	uint64_t                        pstrip_flushed_epoch[MXFS_DISKLOCK_HB_SLOTS];
+	uint32_t                        pstrip_flushed_node[MXFS_DISKLOCK_HB_SLOTS];
 };
+
+/* this node's POSIX/OFD lock records: set up once the heartbeat slot is
+ * claimed, torn down with the context (see "POSIX and OFD lock records") */
+static void v5_plock_init(struct mxfs_v5_dlm *ctx);
+static void v5_plock_destroy(struct mxfs_v5_dlm *ctx);
+
+/* the application-lock regime every heartbeat record of this tenure names
+ * (MXFS_HB_FEAT_FLOCK, MXFS_HB_FEAT_PLOCK); both switches are read-only once
+ * the module is loaded, so the regime cannot change mid-tenure */
+static inline uint16_t v5_app_lock_bits(void)
+{
+	return (mxfs_cluster_flock ? MXFS_HB_FEAT_FLOCK : 0) |
+	       (mxfs_cluster_plock ? MXFS_HB_FEAT_PLOCK : 0);
+}
 
 /* The shared attachment: a disk with no SCSI arbitration, its dead peer fenced
  * by an operator or by vCenter (docs/shared-disk-attachment.md). */
@@ -1897,6 +2772,9 @@ static inline bool v5_noscsi(const struct mxfs_v5_dlm *ctx)
  * family below, registered at CAW create time above it. */
 static int v5_closure_scrub(void *data, uint8_t blocking_slot,
 			    const struct mxfs_resource_id *res);
+/* purge-authorized waiter strip oracle — defined beside v5_closure_scrub. */
+static int v5_purge_strip(void *data, uint8_t blocking_slot,
+			  const struct mxfs_resource_id *res, bool probe);
 static int v5_wait_refuse(void *data, const struct mxfs_resource_id *res);
 
 /* ─── Helpers ─── */
@@ -1918,15 +2796,154 @@ static mxfs_node_id_t uuid_to_node_id(const uint8_t *uuid)
 /*
  * DLM->peer send: forward outgoing DLM control messages via TCP peer.
  */
+/*
+ * TEST ONLY: the reproducer of D-PEER-TRANSPORT-FREED-UNDER-A-SENDING-LOCK-
+ * WORKER-UMOUNT-HANGS-ON-FREED-MUTEX and D-TEARDOWN-SEND-FAILURE-FENCES-A-
+ * DEPARTING-PEER-WHOSE-GOODBYE-IS-STILL-DRAINING (tests/teardown_ack_park_lap.sh).
+ * The next dbg_teardown_ack_park release acknowledgements this node sends once
+ * its teardown has begun (shutting_down) are each held for
+ * dbg_teardown_ack_park_ms after the transport is read and before the send
+ * goes through it.  A peer's release that reaches a node in its teardown is
+ * still served (teardown_releases_served), on a request worker, so the hold
+ * keeps that worker inside its send while the teardown goes on: the transport
+ * is stopped, the request workers joined, the transport freed.  The end line
+ * says whether the transport stopped during the hold (running before and
+ * after) and what the send returned.  P-RRQ-STATS is printed after the
+ * workers' join, so it follows the end line when the teardown waits for its
+ * senders, and the transport is freed after that.  At most 100 s a hold; 0,
+ * the default, holds nothing.
+ */
+static atomic_t mxfs_dbg_teardown_ack_park = ATOMIC_INIT(0);
+module_param_named(dbg_teardown_ack_park, mxfs_dbg_teardown_ack_park.counter, int, 0644);
+MODULE_PARM_DESC(dbg_teardown_ack_park,
+	"TEST ONLY: hold the next N release acknowledgements sent after this node's teardown began, between reading the peer transport and sending through it, for dbg_teardown_ack_park_ms each; 0 = off (default)");
+/*
+ * D-TEARDOWN-REQUEST-WORKER-USES-FREED-DISKLOCK-OOPS-AFTER-FAILED-REMOUNT.  The
+ * teardown destroyed the disklock (and left ctx->disklock pointing at it)
+ * before it stopped the peer transport and joined the request and hand-off
+ * workers, so a worker serving a queued peer release afterwards read the
+ * freed disklock through the engine's callbacks (v5_node_inc_cb ->
+ * mxfs_disklock_find_node_slot): four Oopses on the physical pair's pve1 in a
+ * failed remount's unwind (lapq_pgc2, 2026-11-09).  1 (default) = the
+ * transport is stopped and those workers joined before the disklock block, so
+ * what was queued is served while the disklock is alive; 0 = after the
+ * disklock is destroyed, as before (the control).  In both arms the callbacks
+ * answer "unknown" once the disklock is marked gone and count each such call
+ * (P-TEARDOWN-ORDER disklock_late_use=), so the control is measured without
+ * reading freed memory.
+ */
+static int mxfs_dl_teardown_workers_first = 1;
+module_param_named(dl_teardown_workers_first, mxfs_dl_teardown_workers_first, int, 0644);
+MODULE_PARM_DESC(dl_teardown_workers_first,
+	"the teardown stops the peer transport and joins the request and hand-off workers before it destroys the disklock (1, default); 0 = after, as before (control)");
+/*
+ * TEST ONLY: the reproducer's probe.  The oops came from a request worker whose
+ * release needed a page import (dlm_ledger_import_page_pass -> dlm_view_carries
+ * -> v5_node_inc_cb); whether a queued release takes that path depends on the
+ * page's state.  1 = every peer item a request worker serves once this node's
+ * teardown has begun first makes that same callback for its sender, so every
+ * item served after the disklock's destroy reaches it (counted as
+ * disklock_late_use, answered "unknown": no freed read).  0, the default, makes
+ * no extra call.
+ */
+static int mxfs_dbg_teardown_worker_inc_probe;
+module_param_named(dbg_teardown_worker_inc_probe, mxfs_dbg_teardown_worker_inc_probe, int, 0644);
+MODULE_PARM_DESC(dbg_teardown_worker_inc_probe,
+	"TEST ONLY: a request worker serving a peer item in this node's teardown first asks v5_node_inc_cb for the sender (the oops path's callback); 0 = off (default)");
+
+static unsigned int mxfs_dbg_teardown_ack_park_ms = 10000;
+module_param_named(dbg_teardown_ack_park_ms, mxfs_dbg_teardown_ack_park_ms, uint, 0644);
+MODULE_PARM_DESC(dbg_teardown_ack_park_ms,
+	"TEST ONLY: how long each dbg_teardown_ack_park hold lasts, in ms (at most 100000)");
+
+/*
+ * TEST ONLY: D-TEARDOWN-SEND-FAILURE-FENCES-A-DEPARTING-PEER-WHOSE-GOODBYE-IS-
+ * STILL-DRAINING's exerciser (tests/teardown_ack_park_lap.sh DISC=1).  The next
+ * dbg_teardown_disconnect_cb release acknowledgements this node sends once its
+ * teardown has passed the point where dl_suspect_lock_late_free=0 destroys the
+ * suspect table's mutex (teardown_past_suspect_destroy: the release-all, the
+ * page hand-off and the GOODBYE's wait follow it) first call the lock
+ * network's disconnect callback for their target, as mxfs_peer_send's
+ * hard-error branch calls it after a send that met a reset or a closed
+ * connection.  The connection itself stays up and the acknowledgement is then
+ * sent: what is exercised is the callback's decision inside this node's
+ * teardown (a death declared, a death deferred, or nothing), the part
+ * dl_suspect_lock_late_free and dl_teardown_no_tcp_death change, and not the
+ * socket's break, which the peer would also see.  Gated on that point and not
+ * on shutting_down alone: the first acknowledgement after shutting_down
+ * usually comes during the worker joins ahead of it, where even the control
+ * still has the mutex and takes the deferred branch, so the control would not
+ * reach the immediate-death branch the record names.  Waiting for a real send
+ * to fail there needs a peer that closes its connection while this node's
+ * transport still runs, a window the laps of lapq_pts1 never opened.  0, the
+ * default, does nothing.
+ */
+static atomic_t mxfs_dbg_teardown_disconnect_cb = ATOMIC_INIT(0);
+module_param_named(dbg_teardown_disconnect_cb, mxfs_dbg_teardown_disconnect_cb.counter, int, 0644);
+MODULE_PARM_DESC(dbg_teardown_disconnect_cb,
+	"TEST ONLY: the next N release acknowledgements sent in this node's teardown from the release-all on (past where dl_suspect_lock_late_free=0 destroys the suspect mutex) first call the lock network's disconnect callback for their target, as a send's hard-error branch does (the connection stays up); 0 = off (default)");
+static void v5_peer_disconnect_cb_tcp(void *data, mxfs_node_id_t node_id);
+
 static int v5_dlm_send_cb_tcp(struct mxfs_dlm_ctx *dlm_ctx,
 			      mxfs_node_id_t target,
 			      const void *msg, size_t len)
 {
 	struct mxfs_v5_dlm *ctx = (struct mxfs_v5_dlm *)dlm_ctx->cb_data;
+	const struct mxfs_dlm_msg_hdr *hdr = msg;
+	struct mxfs_peer_ctx *peer;
+	unsigned int ms;
+	uint64_t t0, t1;
+	bool run0;
+	int ret;
 
-	if (!ctx || !ctx->peer)
+	if (!ctx)
 		return -ENOTCONN;
-	return mxfs_peer_send(ctx->peer, target, msg, len);
+	/* read once: the transport tested is the one sent through */
+	peer = READ_ONCE(ctx->peer);
+	if (!peer)
+		return -ENOTCONN;
+	if (unlikely(atomic_read(&mxfs_dbg_teardown_disconnect_cb) > 0) &&
+	    READ_ONCE(dlm_ctx->shutting_down) &&
+	    READ_ONCE(ctx->teardown_past_suspect_destroy) && len >= sizeof(*hdr) &&
+	    hdr->type == MXFS_MSG_LOCK_RELEASE_ACK &&
+	    atomic_dec_if_positive(&mxfs_dbg_teardown_disconnect_cb) >= 0) {
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-DBG-TEARDOWN-DISCONNECT-CB node=%u target=%u suspect_lock=%d -- TEST ONLY: "
+			     "the lock network's disconnect callback called for the target of a release "
+			     "acknowledgement sent in this node's teardown, as a send's hard-error branch "
+			     "calls it; the connection stays up",
+			     ctx->node_id, target, READ_ONCE(ctx->tcp_suspect_lock) ? 1 : 0);
+		v5_peer_disconnect_cb_tcp(ctx, target);
+	}
+	if (likely(atomic_read(&mxfs_dbg_teardown_ack_park) <= 0) ||
+	    !READ_ONCE(dlm_ctx->shutting_down) || len < sizeof(*hdr) ||
+	    hdr->type != MXFS_MSG_LOCK_RELEASE_ACK ||
+	    atomic_dec_if_positive(&mxfs_dbg_teardown_ack_park) < 0)
+		return mxfs_peer_send(peer, target, msg, len);
+	ms = READ_ONCE(mxfs_dbg_teardown_ack_park_ms);
+	if (ms > 100000)
+		ms = 100000;
+	run0 = READ_ONCE(peer->running);
+	mxfs_pal_log(MXFS_LOG_WARN,
+		     "mxfs: P-DBG-ACK-PARK begin node=%u target=%u ms=%u running=%d -- TEST ONLY: "
+		     "a release acknowledgement held between reading the transport and sending "
+		     "through it, in this node's teardown",
+		     ctx->node_id, target, ms, run0 ? 1 : 0);
+	t0 = mxfs_pal_time_ms();
+	mxfs_pal_sleep_ms(ms);
+	t1 = mxfs_pal_time_ms();
+	ret = mxfs_peer_send(peer, target, msg, len);
+	/* send_ms: about 0 for a stopped transport's -ENOTCONN, 1.7 s for a send
+	 * that went through every retry to the hard-error path */
+	mxfs_pal_log(MXFS_LOG_WARN,
+		     "mxfs: P-DBG-ACK-PARK end node=%u target=%u held_ms=%llu send_ms=%llu "
+		     "running_before=%d running_after=%d ret=%d -- the transport %s while the "
+		     "send was held",
+		     ctx->node_id, target, (unsigned long long)(t1 - t0),
+		     (unsigned long long)(mxfs_pal_time_ms() - t1),
+		     run0 ? 1 : 0, READ_ONCE(peer->running) ? 1 : 0, ret,
+		     run0 && !READ_ONCE(peer->running) ? "stopped" : "did not stop");
+	return ret;
 }
 
 /*
@@ -1943,12 +2960,13 @@ static int v5_boot_lineage_load(struct mxfs_v5_dlm *ctx);
 static void v5_note_dead_node_locked(struct mxfs_v5_dlm *ctx,
 				     mxfs_node_id_t node_id);
 
-static void v5_handoff_takeover(struct mxfs_v5_dlm *ctx, mxfs_node_id_t node,
-				uint64_t inc, const char *why, bool settled);
+static int v5_handoff_takeover(struct mxfs_v5_dlm *ctx, mxfs_node_id_t node,
+			       uint64_t inc, const char *why, bool settled);
 static int  v5_depart_queue(struct mxfs_v5_dlm *ctx, mxfs_node_id_t node,
 			    uint64_t inc, int slot, const char *why);
 static void v5_quarantine_add(struct mxfs_v5_dlm *ctx);
 static mxfs_node_id_t v5_slot_node_cb(void *data, int slot, uint64_t *inc_out);
+static uint64_t v5_node_inc_cb(void *data, mxfs_node_id_t node);
 
 /*
  * 0.90.20: hand a blocking notification to the filesystem's handler for its
@@ -1986,6 +3004,14 @@ static void v5_bast_dispatch(struct mxfs_v5_dlm *ctx,
 	case MXFS_LTYPE_AG:
 		ag_fn = ctx->ag_bast_notify_fn;
 		fn_data = ctx->ag_bast_notify_data;
+		break;
+	case MXFS_LTYPE_PLOCK:
+		/* only a mount caching bucket grants (cplock_cache) installs a
+		 * handler; without one the notification is dropped, never parked:
+		 * no grant of this type outlives its operation then */
+		ino_fn = ctx->plock_bast_notify_fn;
+		fn_data = ctx->plock_bast_notify_data;
+		known = ino_fn != NULL;
 		break;
 	default:
 		known = false;
@@ -2099,6 +3125,17 @@ module_param_named(dbg_goodbye_rx_delay_ms, mxfs_dbg_goodbye_rx_delay_ms, int, 0
 MODULE_PARM_DESC(dbg_goodbye_rx_delay_ms,
     "TEST: delay (ms) before the next peer GOODBYE is processed (one-shot, 0=off)");
 
+/* TEST ONLY: on this node's clean unmount, hold this long (ms) before the late
+ * heartbeat-slot release (mxfs_v5_dlm_slot_release_commit), its heartbeat still
+ * beating, as a slow unmount tail would.  A survivor retires a clean departure
+ * either by processing its GOODBYE or by seeing that slot release
+ * (P163-CLEAN-DEPART); this keeps the second one away while the survivor's
+ * lock-network grace for the departing node runs.  One-shot: cleared when taken. */
+int mxfs_dbg_late_release_delay_ms;
+module_param_named(dbg_late_release_delay_ms, mxfs_dbg_late_release_delay_ms, int, 0644);
+MODULE_PARM_DESC(dbg_late_release_delay_ms,
+    "TEST: delay (ms) before this node's clean unmount releases its heartbeat slot (one-shot, 0=off)");
+
 /* TEST ONLY: on a TCP mount, hold this long (ms) after the heartbeat slot is
  * claimed and beating and before discovery announces this node, so a peer
  * sees the slot live while this node is not yet in its view: the window in
@@ -2174,42 +3211,110 @@ module_param_named(handoff_rx_worker, mxfs_handoff_rx_worker, int, 0644);
 MODULE_PARM_DESC(handoff_rx_worker,
     "process peers' page hand-off messages on their own worker instead of the receive thread (default 1; 0 restores inline processing for A/B)");
 
+/*
+ * D-2TCP-SURVIVOR-RX-THREAD-HELD-IN-GOODBYE-DRAIN-UNMOUNT-OVER-30S: a clean
+ * departure hands every page it owns to its successor, one FROZEN a page, and
+ * the successor activated them one at a time on this one worker, each a ledger
+ * commit of several device commands.  ~4,600 of them queued behind each other
+ * (P-HRX-STATS queued=4971 max_wait_ms=33708) while single commands on a
+ * contended store took seconds, and the survivor's own unmount waited on them.
+ *
+ * handoff_rx_shards > 1 runs that many workers, a page always on the same one
+ * (page % shards), each with its own ask-first and bulk queues.  What the one
+ * queue ordered, and how it is kept:
+ *   - one page's messages: processed in arrival order, on one worker;
+ *   - a FREEZE_REQ's place behind a queued message for its page: that
+ *     message is on the same worker (v5_hrx_ask_place reads that worker);
+ *   - a departure mark (MXFS_HANDOFF_DEPARTING, or the first FROZEN carrying
+ *     MXFS_HANDOFF_F_DEPARTING from a sender not yet marked) changes how every
+ *     later hand-off is routed, on every page.  It is a BARRIER: the receive
+ *     thread waits until everything queued before it on every worker is
+ *     processed, processes it itself, and only then queues what follows from
+ *     that sender (the receive thread reads that sender's stream in order).
+ *     Later FROZENs from a marked sender mark nothing new
+ *     (dlm_node_mark_departing is idempotent), so they shard;
+ *     a FREEZE_REQ also keeps its place behind a queued departing FROZEN on
+ *     its own worker, as before.
+ *   - a page's activation is one worker's whole call into
+ *     mxfs_dlm_process_page_handoff: its commit, then its page state, so no
+ *     grant on the page is served before its commit, as before.
+ * Messages for different pages were never ordered by anything their
+ * processing reads but the departure mark; the receive threads of different
+ * peers already called it at once.  The GOODBYE's drain waits for every
+ * worker.  Read once per mount, when the DLM context starts its workers and
+ * before its transport starts (ctx->hrx_nshards keeps it): a change never
+ * reaches a running context, whose pages would otherwise move to another
+ * worker than their earlier messages, and takes effect at the next mount
+ * (0644 since D-2TCP-REMOUNT-ROOT-INODE-EIO-AT-25S-DEADLINE, so volume checks
+ * can set it per arm: on a remount at the 5 s stand-in each page a joiner asks
+ * for is one ~5.1 s prepare commit on the incumbent's single worker and one
+ * activation commit on the joiner's, strictly one page after another --
+ * P-HRX-ITEM-SLOW kind=1 ms=5101 then 5119 with the second ask waiting 4591 ms,
+ * lapq_est3 e1).  1 = one worker, as before; the control.  Default 4 since
+ * lapq_rmt2 (usual joiner remount 15.7 s at 1, 13.4-13.8 s at 4) and lapq_rmv1
+ * (the 2-node TCP integrity rows all PASS with 4 workers and P-HRX-STATS
+ * shards=4).
+ */
+static int mxfs_handoff_rx_shards = 4;
+module_param_named(handoff_rx_shards, mxfs_handoff_rx_shards, int, 0644);
+MODULE_PARM_DESC(handoff_rx_shards,
+    "page hand-off workers, a page always on the same one (4, default; 1 = one, as before, the control; at most 8; read at each mount)");
+
+static int v5_hrx_shard_of(struct mxfs_v5_dlm *ctx, uint32_t page)
+{
+	return ctx->hrx_nshards > 1 ? (int)(page % (uint32_t)ctx->hrx_nshards) : 0;
+}
+
+/* caller holds hrx_lock: nothing queued on any worker and none busy */
+static bool v5_hrx_idle_locked(struct mxfs_v5_dlm *ctx)
+{
+	int s;
+
+	for (s = 0; s < ctx->hrx_nshards; s++)
+		if (ctx->hrx_shard[s].head || ctx->hrx_shard[s].ask_head ||
+		    ctx->hrx_shard[s].busy)
+			return false;
+	return true;
+}
+
 static void v5_hrx_worker_fn(void *arg)
 {
-	struct mxfs_v5_dlm *ctx = arg;
+	struct v5_hrx_shard *sh = arg;
+	struct mxfs_v5_dlm *ctx = sh->ctx;
 
 	mxfs_pal_mutex_lock(ctx->hrx_lock);
 	for (;;) {
-		struct v5_hrx_item *it = ctx->hrx_ask_head;
+		struct v5_hrx_item *it = sh->ask_head;
 		uint64_t waited;
 
 		if (it) {
-			ctx->hrx_ask_head = it->next;
-			if (!ctx->hrx_ask_head)
-				ctx->hrx_ask_tail = NULL;
+			sh->ask_head = it->next;
+			if (!sh->ask_head)
+				sh->ask_tail = NULL;
 		} else {
-			it = ctx->hrx_head;
+			it = sh->head;
 			if (!it) {
 				if (ctx->hrx_closed)
 					break;
 				mxfs_pal_cond_timedwait(ctx->hrx_cond, ctx->hrx_lock, 1000);
 				continue;
 			}
-			ctx->hrx_head = it->next;
-			if (!ctx->hrx_head)
-				ctx->hrx_tail = NULL;
+			sh->head = it->next;
+			if (!sh->head)
+				sh->tail = NULL;
 		}
 		ctx->hrx_n--;
-		ctx->hrx_busy = true;
+		sh->busy = true;
 		/* room for a receive thread waiting on a full queue */
 		mxfs_pal_cond_broadcast(ctx->hrx_cond);
-		mxfs_pal_mutex_unlock(ctx->hrx_lock);
 		waited = mxfs_pal_time_ms() - it->queued_ms;
 		if (waited > ctx->hrx_max_wait_ms)
 			ctx->hrx_max_wait_ms = waited;
+		if (it->msg.kind == MXFS_HANDOFF_FREEZE_REQ &&
+		    waited > ctx->hrx_ask_max_wait_ms)
+			ctx->hrx_ask_max_wait_ms = waited;
+		mxfs_pal_mutex_unlock(ctx->hrx_lock);
 		if (it->msg.kind == MXFS_HANDOFF_FREEZE_REQ) {
-			if (waited > ctx->hrx_ask_max_wait_ms)
-				ctx->hrx_ask_max_wait_ms = waited;
 			/* an ask that waited a second: a request is parked on it */
 			if (waited >= 1000)
 				mxfs_probe_ratelimited(
@@ -2221,30 +3326,261 @@ static void v5_hrx_worker_fn(void *arg)
 		 * once the teardown has begun only a FREEZE_REQ is served, and a
 		 * page handed to this mount stays PREPARED to it for the
 		 * successor's takeover (see v5_peer_msg_cb_tcp_dispatch) */
-		if (!READ_ONCE(ctx->mounted) && it->msg.kind != MXFS_HANDOFF_FREEZE_REQ)
-			mxfs_pal_log(MXFS_LOG_DEBUG,
-				     "mxfs: P-TEARDOWN-MSG-DROP type=%u kind=%u from node %u -- "
-				     "DLM session is tearing down",
-				     MXFS_MSG_PAGE_HANDOFF, it->msg.kind, it->sender);
-		else
-			mxfs_dlm_process_page_handoff(ctx->dlm, it->sender, &it->msg);
-		mxfs_pal_free(it);
-		mxfs_pal_mutex_lock(ctx->hrx_lock);
-		ctx->hrx_busy = false;
+		{
+			bool dropped = false;
+			uint64_t tp = 0, dp = 0;
+
+			if (!READ_ONCE(ctx->mounted) &&
+			    it->msg.kind != MXFS_HANDOFF_FREEZE_REQ) {
+				mxfs_pal_log(MXFS_LOG_DEBUG,
+					     "mxfs: P-TEARDOWN-MSG-DROP type=%u kind=%u from node %u -- "
+					     "DLM session is tearing down",
+					     MXFS_MSG_PAGE_HANDOFF, it->msg.kind, it->sender);
+				dropped = true;
+			} else {
+				tp = mxfs_pal_time_ms();
+				mxfs_dlm_process_page_handoff(ctx->dlm, it->sender, &it->msg);
+				dp = mxfs_pal_time_ms() - tp;
+				/* instrument (D-2TCP-REMOUNT-ROOT-INODE-EIO-AT-25S-DEADLINE,
+				 * lapq_rmt1 t1: a joiner's ask waited 4649 ms on this worker
+				 * and nothing named what held it): every item that held the
+				 * worker a second or more */
+				if (dp >= 1000)
+					mxfs_probe_ratelimited(
+					    "mxfs: P-HRX-ITEM-SLOW shard=%d kind=%u page=%u from=%u ms=%llu waited_ms=%llu queued=%u -- one hand-off message held this worker this long\n",
+					    (int)(sh - ctx->hrx_shard), it->msg.kind, it->msg.page,
+					    it->sender, (unsigned long long)dp,
+					    (unsigned long long)waited, ctx->hrx_n);
+			}
+			mxfs_pal_free(it);
+			mxfs_pal_mutex_lock(ctx->hrx_lock);
+			if (dropped) {
+				ctx->hrx_td_dropped++;
+			} else {
+				ctx->hrx_proc_n++;
+				ctx->hrx_proc_ms += dp;
+				if (dp > ctx->hrx_proc_max_ms)
+					ctx->hrx_proc_max_ms = dp;
+			}
+		}
+		sh->busy = false;
 		mxfs_pal_cond_broadcast(ctx->hrx_cond);
 	}
 	mxfs_pal_mutex_unlock(ctx->hrx_lock);
 }
 
-/* Wait until every hand-off queued so far has been processed. */
+/* Wait until every hand-off queued so far has been processed, on every worker. */
 static void v5_hrx_drain(struct mxfs_v5_dlm *ctx)
 {
 	if (!ctx->hrx_lock)
 		return;
 	mxfs_pal_mutex_lock(ctx->hrx_lock);
-	while (ctx->hrx_thread && (ctx->hrx_head || ctx->hrx_ask_head || ctx->hrx_busy))
+	while (ctx->hrx_running && !v5_hrx_idle_locked(ctx))
 		mxfs_pal_cond_timedwait(ctx->hrx_cond, ctx->hrx_lock, 1000);
 	mxfs_pal_mutex_unlock(ctx->hrx_lock);
+}
+
+/*
+ * D-REMOUNT-FAILS-AT-ROOT-DEADLINE-WHILE-SURVIVOR-APPLIES-DEPARTURE-BACKLOG.
+ * A clean departure's ~2,000 FROZENs, every one flagged
+ * MXFS_HANDOFF_F_DEPARTING, were still queued on the survivor's one worker
+ * (one ledger commit each: 500 ms under the rig's slow-store stand-in, so
+ * about 1,000 s of them) when the departed node mounted again under a new
+ * identity.  Its mount needed pages it mastered under the new view and the
+ * survivor owned (AG 0's, the root inode's) and asked for them every 500 ms;
+ * v5_hrx_ask_place sent each ask to the bulk queue's tail because a queued
+ * message carried the flag.  Measured, lapq_rrd4 (module
+ * 1B13E8DA3F0D796F1B98B08), in each of seven remounts that failed at the 25 s
+ * root deadline: the survivor's FREEZE_REQ handler was entered 0 times across
+ * the remount (dl_hoff_freq_rx_n) while the joiner sent 38-164 asks, and
+ * reached them only after the departed stream ('P-HRX-ASK-WAIT
+ * waited_ms=25090..27242'), the mount long failed.
+ *
+ * The flag holds an ask back for the departure MARK: the first flagged FROZEN
+ * of a sender records it departing, and that record changes which member owns
+ * a page.  Later ones from the same sender record nothing, and the rule held
+ * the ask behind every one of them.  The asked page's own FROZEN may be in
+ * that stream too (two of the seven laps: the platter had the page PREPARED to
+ * the survivor by the departed node), and the same-page rule then holds the
+ * ask behind it, at its place ~1,000 messages deep.
+ *
+ * handoff_rx_ask_pass_departed=1: an ask keeps its place only behind what can
+ * still change how it is judged, and takes its own page's queued messages
+ * with it.  The orders the one queue kept, and how each is kept:
+ *   - the mark: a queued flagged message holds the ask (bulk tail, as before)
+ *     while it can still record a departure that changes a page's owner here,
+ *     i.e. its sender is in this node's view and not yet recorded
+ *     (mxfs_dlm_departure_mark_open).  The handler judges an ask's owner by
+ *     dlm_page_request_owner, which reads the record only for a view member;
+ *     a sender the view no longer names and a member already recorded change
+ *     nothing the ask reads by being recorded again.  This is what
+ *     handoff_rx_shards' barrier already relies on for a recorded sender.
+ *     (The MXFS_HANDOFF_DEPARTING announcement carries no flag: it held only
+ *     an ask for the page number it carries, 0, by the same-page rule.  That
+ *     is unchanged, and it is never moved: it is a mark, not a page's
+ *     message.)
+ *   - one page's messages: every message queued for the ask's page is moved
+ *     to the ask queue in arrival order and the ask goes behind them.  So the
+ *     page's FROZEN is still activated (its commit, then its page state, one
+ *     worker call into mxfs_dlm_process_page_handoff) before the FREEZE_REQ
+ *     prepares the page away, and no grant on the page is served before its
+ *     commit.  What they pass is other pages' messages, which nothing but the
+ *     mark ordered: with handoff_rx_shards > 1 different workers already
+ *     process them at once.  Nothing is moved while a mark is open.
+ *   - the GOODBYE after its sender's hand-offs: a moved message stays queued
+ *     (hrx_n and v5_hrx_idle_locked count both queues), so v5_hrx_drain
+ *     returns to the GOODBYE only after every hand-off sent before it was
+ *     processed, and the GOODBYE's own purge of the departed node's records
+ *     still follows them and its v5_rrq_drain of that node's releases.
+ *   - the departed node's releases: they are applied by the request workers,
+ *     behind which this queue never ordered an ask.  The handler that serves
+ *     the ask is unchanged; it prepares a page away only once
+ *     dlm_page_freeze_drain has found no transition in flight on it, and a
+ *     ledger record that still names the departed node as a holder leaves
+ *     with the page, where it refuses a conflicting grant as it did here.
+ *     Serving the ask sooner grants nothing on this node.
+ * An ask already queued for the page from the same asker is still replaced
+ * where it stands, unless a hand-off for that page was queued after it.
+ * 1 is the default since the A/B of lapq_rrd5 and lapq_rrd6 (one build, graded
+ * pooled by a rule written before either ran: 7 control remounts failed at the
+ * root deadline with the asks shown held behind the departure, 12 of 12 valid
+ * remounts with the rule passed, 5 of them with the joiner mastering AG 0 and
+ * the asked page's hand-off shown passing the departure's queue).
+ * 0 = the rule as it was; the control.
+ *
+ * The counters (read-only, since the module load, written under hrx_lock; the
+ * rig reads every dl_hoff_*_n): dl_hoff_ask_held_mark_n and
+ * dl_hoff_ask_held_page_n count the asks sent to the bulk tail, by the first
+ * queued message that held each (a flagged one, or one for the same page);
+ * dl_hoff_ask_pass_n the asks that took the ask queue past at least one
+ * queued flagged message; dl_hoff_ask_pull_n the same-page messages moved
+ * ahead with an ask.  P-HOFF-ASK-PASS prints the last two cases, at most 4 a
+ * second and 4,000 a module load.
+ */
+static int mxfs_handoff_rx_ask_pass_departed = 1;
+module_param_named(handoff_rx_ask_pass_departed, mxfs_handoff_rx_ask_pass_departed, int, 0644);
+MODULE_PARM_DESC(handoff_rx_ask_pass_departed,
+    "a peer's FREEZE_REQ passes queued hand-offs of a departing sender whose departure is already recorded or who has left the view, its own page's queued messages moved ahead of it in order (1, default); 0 = it waits behind every queued departing hand-off, as before");
+
+static int mxfs_dl_hoff_ask_held_mark_n;
+static int mxfs_dl_hoff_ask_held_page_n;
+static int mxfs_dl_hoff_ask_pass_n;
+static int mxfs_dl_hoff_ask_pull_n;
+module_param_named(dl_hoff_ask_held_mark_n, mxfs_dl_hoff_ask_held_mark_n, int, 0444);
+MODULE_PARM_DESC(dl_hoff_ask_held_mark_n,
+    "FREEZE_REQs queued behind the bulk hand-offs because of a queued departing hand-off, since the module load");
+module_param_named(dl_hoff_ask_held_page_n, mxfs_dl_hoff_ask_held_page_n, int, 0444);
+MODULE_PARM_DESC(dl_hoff_ask_held_page_n,
+    "FREEZE_REQs queued behind the bulk hand-offs because of a queued message for the same page, since the module load");
+module_param_named(dl_hoff_ask_pass_n, mxfs_dl_hoff_ask_pass_n, int, 0444);
+MODULE_PARM_DESC(dl_hoff_ask_pass_n,
+    "FREEZE_REQs served ahead of at least one queued departing hand-off (handoff_rx_ask_pass_departed), since the module load");
+module_param_named(dl_hoff_ask_pull_n, mxfs_dl_hoff_ask_pull_n, int, 0444);
+MODULE_PARM_DESC(dl_hoff_ask_pull_n,
+    "queued hand-offs moved ahead with a FREEZE_REQ for their page (handoff_rx_ask_pass_departed), since the module load");
+
+/* P-HOFF-ASK-PASS's budget; written under hrx_lock */
+#define MXFS_HRX_PASS_LINES_MAX 4000
+static uint64_t mxfs_hrx_pass_win_ms;
+static uint32_t mxfs_hrx_pass_in_win;
+static uint32_t mxfs_hrx_pass_lines;
+
+/* one ask that handoff_rx_ask_pass_departed placed; called without hrx_lock */
+static void v5_hrx_pass_say(mxfs_node_id_t sender, uint32_t page, uint32_t passed,
+			    uint32_t pulled, bool merged, uint32_t depth, int n_pass,
+			    int n_pull)
+{
+	mxfs_pal_log(MXFS_LOG_WARN,
+		     "mxfs: P-HOFF-ASK-PASS page=%u from=%u past_departing=%u pulled=%u "
+		     "merged=%d queued=%u pass_n=%d pull_n=%d -- a peer's FREEZE_REQ took the "
+		     "ask queue ahead of a departing sender's queued hand-offs, its own "
+		     "page's queued messages moved ahead of it "
+		     "(handoff_rx_ask_pass_departed)",
+		     page, sender, passed, pulled, merged ? 1 : 0, depth, n_pass, n_pull);
+}
+
+/*
+ * handoff_rx_ask_pass_departed=1 (caller holds hrx_lock): where the ask goes,
+ * as v5_hrx_ask_place.  *passed: the flagged messages queued when the ask
+ * came, none of which holds it (a flagged one for the ask's own page is
+ * counted here and moved ahead of the ask, not passed); *pulled: the
+ * same-page messages moved ahead of it.
+ */
+static int v5_hrx_ask_place_past(struct mxfs_v5_dlm *ctx, struct v5_hrx_shard *sh,
+				 mxfs_node_id_t sender,
+				 const struct mxfs_dlm_page_handoff *msg, bool *merged,
+				 uint32_t *passed, uint32_t *pulled)
+{
+	struct v5_hrx_item *q, *prev, *next, *cand = NULL;
+	mxfs_node_id_t seen = 0;
+	bool seen_open = false, have_seen = false;
+	uint32_t flagged = 0, same = 0;
+
+	/* a mark still open holds the ask where the one queue would have put it.
+	 * A departure's messages come in one run from one sender, so the view
+	 * is read once a run, not once a message. */
+	for (q = sh->head; q; q = q->next) {
+		if (q->msg.page == msg->page) {
+			/* an announcement is a mark, not a page's message: it is
+			 * never moved, and an ask for the page number it carries
+			 * keeps its place behind it, as before */
+			if (q->msg.kind == MXFS_HANDOFF_DEPARTING) {
+				mxfs_dl_hoff_ask_held_page_n++;
+				return 0;
+			}
+			same++;
+		}
+		if (!(q->msg.flags & MXFS_HANDOFF_F_DEPARTING))
+			continue;
+		if (!have_seen || q->sender != seen) {
+			seen = q->sender;
+			have_seen = true;
+			seen_open = mxfs_dlm_departure_mark_open(ctx->dlm, seen);
+		}
+		if (seen_open) {
+			mxfs_dl_hoff_ask_held_mark_n++;
+			return 0;
+		}
+		flagged++;
+	}
+	/* the page's own queued messages go first, in the order they came */
+	prev = NULL;
+	for (q = same ? sh->head : NULL; q; q = next) {
+		next = q->next;
+		if (q->msg.page != msg->page) {
+			prev = q;
+			continue;
+		}
+		if (prev)
+			prev->next = next;
+		else
+			sh->head = next;
+		if (sh->tail == q)
+			sh->tail = prev;
+		q->next = NULL;
+		if (sh->ask_tail)
+			sh->ask_tail->next = q;
+		else
+			sh->ask_head = q;
+		sh->ask_tail = q;
+		(*pulled)++;
+	}
+	/* replace this asker's queued ask for the page, unless a hand-off for
+	 * the page stands behind it: the new ask stays behind that one */
+	for (q = sh->ask_head; q; q = q->next) {
+		if (q->msg.page != msg->page)
+			continue;
+		if (q->msg.kind != MXFS_HANDOFF_FREEZE_REQ)
+			cand = NULL;
+		else if (q->sender == sender)
+			cand = q;
+	}
+	if (cand) {
+		memcpy(&cand->msg, msg, sizeof(cand->msg));
+		*merged = true;
+	}
+	*passed = flagged;
+	return 1;
 }
 
 /*
@@ -2254,18 +3590,35 @@ static void v5_hrx_drain(struct mxfs_v5_dlm *ctx)
  * before it.  An ask already queued for the same page from the same sender
  * is overwritten by `msg` instead, and *merged says so.
  */
-static int v5_hrx_ask_place(struct mxfs_v5_dlm *ctx, mxfs_node_id_t sender,
-			    const struct mxfs_dlm_page_handoff *msg, bool *merged)
+static int v5_hrx_ask_place(struct mxfs_v5_dlm *ctx, struct v5_hrx_shard *sh,
+			    mxfs_node_id_t sender,
+			    const struct mxfs_dlm_page_handoff *msg, bool *merged,
+			    uint32_t *passed, uint32_t *pulled)
 {
 	struct v5_hrx_item *q;
 
 	*merged = false;
-	for (q = ctx->hrx_head; q; q = q->next)
+	*passed = 0;
+	*pulled = 0;
+	if (READ_ONCE(mxfs_handoff_rx_ask_pass_departed))
+		return v5_hrx_ask_place_past(ctx, sh, sender, msg, merged, passed, pulled);
+	/* the page's own worker: every message queued for the page is on it */
+	for (q = sh->head; q; q = q->next)
 		if (q->msg.page == msg->page ||
-		    (q->msg.flags & MXFS_HANDOFF_F_DEPARTING))
+		    (q->msg.flags & MXFS_HANDOFF_F_DEPARTING)) {
+			/* counted by the first queued message that holds the ask */
+			if (q->msg.page == msg->page)
+				mxfs_dl_hoff_ask_held_page_n++;
+			else
+				mxfs_dl_hoff_ask_held_mark_n++;
 			return 0;
-	for (q = ctx->hrx_ask_head; q; q = q->next) {
-		if (q->sender == sender && q->msg.page == msg->page) {
+		}
+	for (q = sh->ask_head; q; q = q->next) {
+		/* only an ask is replaced: the ask queue holds nothing else unless
+		 * handoff_rx_ask_pass_departed moved a page's messages into it
+		 * before it was switched off */
+		if (q->sender == sender && q->msg.page == msg->page &&
+		    q->msg.kind == MXFS_HANDOFF_FREEZE_REQ) {
 			memcpy(&q->msg, msg, sizeof(q->msg));
 			*merged = true;
 			break;
@@ -2274,14 +3627,52 @@ static int v5_hrx_ask_place(struct mxfs_v5_dlm *ctx, mxfs_node_id_t sender,
 	return 1;
 }
 
+/*
+ * handoff_rx_shards > 1: a message that marks its sender departing for the
+ * first time is a barrier (see the switch).  MXFS_HANDOFF_DEPARTING always
+ * marks; a FROZEN with MXFS_HANDOFF_F_DEPARTING marks only a sender not yet
+ * marked.  With one worker nothing is a barrier: the one queue orders it.
+ */
+static bool v5_hrx_is_barrier(struct mxfs_v5_dlm *ctx, mxfs_node_id_t sender,
+			      const struct mxfs_dlm_page_handoff *msg)
+{
+	if (ctx->hrx_nshards <= 1)
+		return false;
+	if (msg->kind == MXFS_HANDOFF_DEPARTING)
+		return true;
+	return msg->kind == MXFS_HANDOFF_FROZEN &&
+	       (msg->flags & MXFS_HANDOFF_F_DEPARTING) &&
+	       !mxfs_dlm_node_is_departing(ctx->dlm, sender);
+}
+
 static void v5_hrx_submit(struct mxfs_v5_dlm *ctx, mxfs_node_id_t sender,
 			  const struct mxfs_dlm_page_handoff *msg)
 {
 	struct v5_hrx_item *it = NULL;
 
-	if (ctx->hrx_lock && ctx->hrx_thread && READ_ONCE(mxfs_handoff_rx_worker))
+	if (ctx->hrx_lock && ctx->hrx_running && READ_ONCE(mxfs_handoff_rx_worker)) {
+		if (v5_hrx_is_barrier(ctx, sender, msg)) {
+			/* everything queued before it first, on every worker; then it,
+			 * here, with the worker's teardown quiesce; what follows from
+			 * this sender is queued only after it returns */
+			v5_hrx_drain(ctx);
+			mxfs_pal_mutex_lock(ctx->hrx_lock);
+			ctx->hrx_barriers++;
+			mxfs_pal_mutex_unlock(ctx->hrx_lock);
+			if (!READ_ONCE(ctx->mounted) && msg->kind != MXFS_HANDOFF_FREEZE_REQ)
+				mxfs_pal_log(MXFS_LOG_DEBUG,
+					     "mxfs: P-TEARDOWN-MSG-DROP type=%u kind=%u from node %u -- "
+					     "DLM session is tearing down",
+					     MXFS_MSG_PAGE_HANDOFF, msg->kind, sender);
+			else
+				mxfs_dlm_process_page_handoff(ctx->dlm, sender, msg);
+			return;
+		}
 		it = mxfs_pal_alloc(sizeof(*it));
+	}
 	if (it) {
+		struct v5_hrx_shard *sh = &ctx->hrx_shard[v5_hrx_shard_of(ctx, msg->page)];
+
 		memcpy(&it->msg, msg, sizeof(it->msg));
 		it->sender = sender;
 		it->next = NULL;
@@ -2290,30 +3681,57 @@ static void v5_hrx_submit(struct mxfs_v5_dlm *ctx, mxfs_node_id_t sender,
 		while (!ctx->hrx_closed && ctx->hrx_n >= MXFS_HRX_MAX)
 			mxfs_pal_cond_timedwait(ctx->hrx_cond, ctx->hrx_lock, 1000);
 		if (!ctx->hrx_closed) {
-			bool merged = false;
+			bool merged = false, say = false;
+			uint32_t passed = 0, pulled = 0, depth = 0;
+			int n_pass = 0, n_pull = 0;
 			int ask = msg->kind == MXFS_HANDOFF_FREEZE_REQ &&
 				  READ_ONCE(mxfs_handoff_rx_ask_first) &&
-				  v5_hrx_ask_place(ctx, sender, msg, &merged);
+				  v5_hrx_ask_place(ctx, sh, sender, msg, &merged, &passed,
+						   &pulled);
 
+			if (ask && (passed || pulled)) {
+				/* handoff_rx_ask_pass_departed's path ran for this ask */
+				uint64_t now = mxfs_pal_time_ms();
+
+				if (passed)
+					mxfs_dl_hoff_ask_pass_n++;
+				mxfs_dl_hoff_ask_pull_n += (int)pulled;
+				n_pass = mxfs_dl_hoff_ask_pass_n;
+				n_pull = mxfs_dl_hoff_ask_pull_n;
+				depth = (uint32_t)ctx->hrx_n;
+				if (now - mxfs_hrx_pass_win_ms >= 1000) {
+					mxfs_hrx_pass_win_ms = now;
+					mxfs_hrx_pass_in_win = 0;
+				}
+				if (mxfs_hrx_pass_in_win < 4 &&
+				    mxfs_hrx_pass_lines < MXFS_HRX_PASS_LINES_MAX) {
+					mxfs_hrx_pass_in_win++;
+					mxfs_hrx_pass_lines++;
+					say = true;
+				}
+			}
 			if (merged) {
 				ctx->hrx_ask_merged++;
 				mxfs_pal_mutex_unlock(ctx->hrx_lock);
 				mxfs_pal_free(it);
+				if (say)
+					v5_hrx_pass_say(sender, msg->page, passed, pulled, true,
+							depth, n_pass, n_pull);
 				return;
 			}
 			if (ask) {
 				ctx->hrx_ask_first++;
-				if (ctx->hrx_ask_tail)
-					ctx->hrx_ask_tail->next = it;
+				if (sh->ask_tail)
+					sh->ask_tail->next = it;
 				else
-					ctx->hrx_ask_head = it;
-				ctx->hrx_ask_tail = it;
+					sh->ask_head = it;
+				sh->ask_tail = it;
 			} else {
-				if (ctx->hrx_tail)
-					ctx->hrx_tail->next = it;
+				if (sh->tail)
+					sh->tail->next = it;
 				else
-					ctx->hrx_head = it;
-				ctx->hrx_tail = it;
+					sh->head = it;
+				sh->tail = it;
 			}
 			ctx->hrx_n++;
 			ctx->hrx_queued++;
@@ -2321,6 +3739,9 @@ static void v5_hrx_submit(struct mxfs_v5_dlm *ctx, mxfs_node_id_t sender,
 				ctx->hrx_max_n = ctx->hrx_n;
 			mxfs_pal_cond_broadcast(ctx->hrx_cond);
 			mxfs_pal_mutex_unlock(ctx->hrx_lock);
+			if (say)
+				v5_hrx_pass_say(sender, msg->page, passed, pulled, false,
+						depth, n_pass, n_pull);
 			return;
 		}
 		mxfs_pal_mutex_unlock(ctx->hrx_lock);
@@ -2333,33 +3754,46 @@ static void v5_hrx_submit(struct mxfs_v5_dlm *ctx, mxfs_node_id_t sender,
 }
 
 /*
- * Called once the peer transport is shut down, so nothing can be queued any
- * more, and before the engine is destroyed: the worker processes what is
- * queued, then exits.
+ * Called once the peer transport is stopped (mxfs_peer_stop: its receive
+ * threads joined), so nothing can be queued any more, and before the
+ * transport is freed and the engine destroyed: the worker processes what is
+ * queued, sending into the stopped transport, then exits.
  */
 static void v5_hrx_worker_stop(struct mxfs_v5_dlm *ctx)
 {
 	int t;
 
-	if (ctx->hrx_thread) {
+	if (ctx->hrx_lock && ctx->hrx_nshards > 0) {
+		int s;
+
 		mxfs_pal_mutex_lock(ctx->hrx_lock);
 		ctx->hrx_closed = true;
+		ctx->hrx_running = false;
 		mxfs_pal_cond_broadcast(ctx->hrx_cond);
 		mxfs_pal_mutex_unlock(ctx->hrx_lock);
-		mxfs_pal_thread_join(ctx->hrx_thread);
-		ctx->hrx_thread = NULL;
+		for (s = 0; s < ctx->hrx_nshards; s++) {
+			if (ctx->hrx_shard[s].thread)
+				mxfs_pal_thread_join(ctx->hrx_shard[s].thread);
+			ctx->hrx_shard[s].thread = NULL;
+		}
 		mxfs_pal_log(MXFS_LOG_INFO,
-			     "mxfs: P-HRX-STATS queued=%llu inline=%llu max_depth=%llu "
+			     "mxfs: P-HRX-STATS shards=%d barriers=%llu queued=%llu inline=%llu max_depth=%llu "
 			     "max_wait_ms=%llu asks_first=%llu asks_merged=%llu "
-			     "ask_max_wait_ms=%llu -- page hand-offs from peers, processed "
-			     "on their own worker",
+			     "ask_max_wait_ms=%llu processed=%llu proc_ms=%llu proc_max_ms=%llu "
+			     "dropped_teardown=%llu -- page hand-offs from peers, processed "
+			     "on their own worker(s) (handoff_rx_shards)",
+			     ctx->hrx_nshards, (unsigned long long)ctx->hrx_barriers,
 			     (unsigned long long)ctx->hrx_queued,
 			     (unsigned long long)ctx->hrx_inline,
 			     (unsigned long long)ctx->hrx_max_n,
 			     (unsigned long long)ctx->hrx_max_wait_ms,
 			     (unsigned long long)ctx->hrx_ask_first,
 			     (unsigned long long)ctx->hrx_ask_merged,
-			     (unsigned long long)ctx->hrx_ask_max_wait_ms);
+			     (unsigned long long)ctx->hrx_ask_max_wait_ms,
+			     (unsigned long long)ctx->hrx_proc_n,
+			     (unsigned long long)ctx->hrx_proc_ms,
+			     (unsigned long long)ctx->hrx_proc_max_ms,
+			     (unsigned long long)ctx->hrx_td_dropped);
 	}
 	for (t = 0; t < 32; t++)
 		if (ctx->rx_n[t])
@@ -2410,6 +3844,36 @@ MODULE_PARM_DESC(lock_rx_worker,
 
 #define MXFS_RRQ_MAX 8192
 
+/*
+ * lock_rx_queue_max: how many queued requests, releases and cancels the
+ * receive thread may leave to the per-resource workers before it waits for
+ * room (D-2TCP-SURVIVOR-RX-THREAD-HELD-IN-GOODBYE-DRAIN-UNMOUNT-OVER-30S).  A
+ * clean departure sends its remote releases in one burst (lapq_uph1 arm b:
+ * 13,588 in 426 ms); at 8192 the master's receive thread stopped mid-burst
+ * ('P-RRQ-STATS ... max_depth=8192'), the shards' gathers saw no arrival for
+ * their quiet interval and took partial runs (127 of 127 'P-RRQ-GATHER-END
+ * why=quiet', have 7-39), and the rest of the burst waited behind those runs'
+ * commits for a second round (58 'P-RRQ-GATHER-SKIP' ~5 s old): one ledger
+ * commit more on the departer's release-all barrier.  Default 8192 (the
+ * control, as before); bounded 1024..1048576.  Each queued item is one
+ * struct v5_rrq_item.
+ */
+static int mxfs_lock_rx_queue_max = MXFS_RRQ_MAX;
+module_param_named(lock_rx_queue_max, mxfs_lock_rx_queue_max, int, 0644);
+MODULE_PARM_DESC(lock_rx_queue_max,
+	"requests/releases/cancels queued to the lock workers before the receive thread waits for room (default 8192, the old fixed bound; 1024..1048576)");
+
+static uint64_t v5_rrq_max(void)
+{
+	int m = READ_ONCE(mxfs_lock_rx_queue_max);
+
+	if (m < 1024)
+		m = 1024;
+	if (m > 1048576)
+		m = 1048576;
+	return (uint64_t)m;
+}
+
 struct v5_rrq_item {
 	struct v5_rrq_item              *next;
 	mxfs_node_id_t                  sender;
@@ -2423,13 +3887,194 @@ struct v5_rrq_item {
 	} m;
 };
 
-static int v5_rrq_shard_of(const struct mxfs_resource_id *r)
+/*
+ * D-CLEAN-UNMOUNT-RELEASES-EVERY-GRANT-ONE-AT-A-TIME-61S-FOR-96K, the design
+ * consult of 2026-11-09 (S-B).  1 = a peer's requests, releases and cancels are
+ * sharded by the ledger page of their resource instead of by the resource:
+ * one resource is always on one page, so its operations still go to one worker
+ * in arrival order, and a page's releases meet on one worker, where
+ * lock_rx_release_batch can commit them together.  Read at load only (0444):
+ * changing it while the workers run would put a resource's later operations on
+ * another worker than its earlier ones.  1 is the default (with
+ * lock_rx_release_batch: lapq_rbx2/rbx3/rbx4, the departer's acknowledgement
+ * barrier had nothing left to wait for in every lap); 0 = by resource, as
+ * before.
+ */
+static int mxfs_lock_rx_page_shard = 1;	/* lapq_hlk2: the batching does not leave the holder residue */
+module_param_named(lock_rx_page_shard, mxfs_lock_rx_page_shard, int, 0444);
+MODULE_PARM_DESC(lock_rx_page_shard,
+    "shard peers' lock requests, releases and cancels by ledger page (1, default) instead of by resource (0); set at load only");
+
+/*
+ * S-B's second part: a worker that takes a LOCK_RELEASE also takes the
+ * LOCK_RELEASEs right behind it at its queue's head from the same sender on the
+ * same ledger page (a prefix of its queue: nothing is reordered across another
+ * operation), at most V5_RRQ_RELBATCH_MAX, and hands the run to
+ * mxfs_dlm_process_remote_release_batch, which commits the eligible ones as one
+ * transition and serves the rest one by one in order (1, the default).  0 = one
+ * at a time, as before.
+ */
+static int mxfs_lock_rx_release_batch = 1;	/* lapq_hlk2: the batching does not leave the holder residue */
+module_param_named(lock_rx_release_batch, mxfs_lock_rx_release_batch, int, 0644);
+MODULE_PARM_DESC(lock_rx_release_batch,
+    "commit a run of one peer's queued releases on one ledger page as one transition (1, default); 0 = one at a time, as before (the control)");
+#define V5_RRQ_RELBATCH_MAX	64
+
+/*
+ * The same defect, fix part N.  lapq_gbd10w4 f1 (dbg_tauth_store_delay_ms=5000):
+ * a departer holding ~29,000 grants sent its peer 14,343 releases; the master's
+ * 32 workers committed them in runs of at most V5_RRQ_RELBATCH_MAX = 64 releases
+ * (P-RRQ-RELBATCH-STATS max_run=64, gathers=32), about 7 pages a run at ~9.4
+ * releases a page, so ~224 runs, ~7 store commits in series per worker: the
+ * departer's acknowledgement wait reached its 30 s ceiling with 2,096 still
+ * unapplied (est_ms=35590) and the departure went unclean.  A run may already
+ * span up to MXFS_TAUTH_WRITE_BATCH = 32 pages in one store commit
+ * (dl_rrel_batch_pages); it is the release count that ended it.
+ * lock_rx_release_run_max: a run's release cap, 2..V5_RRQ_RELBATCH_CAP, read per
+ * run but held to what each worker allocated when it started (the value then, at
+ * least 64), so set it at load or before the mount.  The run is still one sender's releases, a prefix of the worker's queue,
+ * at most one store commit's pages; mxfs_dlm_process_remote_release_batch sizes
+ * its scratch by the run, decides each release as before and answers each one.
+ * 64 = as before (the control, default); 1024 = the fix (a run then ends at its
+ * 32nd page, not its 64th release).
+ */
+#define V5_RRQ_RELBATCH_CAP	1024
+/* default 1024 since 2026-11-25 (with lock_rx_shards=128,
+ * lock_rx_depart_gather_ms=2000, lock_rx_depart_gather_quiet_ms=300):
+ * D-2TCP-DEPARTURE-BACKLOG-PAST-THE-30S-BARRIER-CEILING-GOES-UNCLEAN-AND-IS-FENCED,
+ * lapq_dpf3 b2 on the old defaults ended its release-all wait at the 30 s
+ * ceiling with 778 releases unacknowledged and was fenced; lapq_dpf4 m1 with
+ * these four drained the same 4000-grant backlog in 22 ms and departed clean.
+ * The same-build control is the old values set at load (64 / 4 / 0 / 5). */
+static int mxfs_lock_rx_release_run_max = V5_RRQ_RELBATCH_CAP;
+module_param_named(lock_rx_release_run_max, mxfs_lock_rx_release_run_max, int, 0644);
+MODULE_PARM_DESC(lock_rx_release_run_max,
+    "most releases in one run a request worker commits (1024, default since 2026-11-25: a run ends at one store commit's 32 pages; 64 = the old behaviour, the control)");
+
+static int v5_rrq_run_max(void)
+{
+	int r = READ_ONCE(mxfs_lock_rx_release_run_max);
+
+	if (r < 2)
+		r = 2;
+	if (r > V5_RRQ_RELBATCH_CAP)
+		r = V5_RRQ_RELBATCH_CAP;
+	return r;
+}
+
+/*
+ * D-2TCP-SURVIVOR-RX-THREAD-HELD-IN-GOODBYE-DRAIN-UNMOUNT-OVER-30S, fix part G.
+ * A departing peer's releases of the grants this node masters are applied here,
+ * each worker committing one run (up to 32 pages) per store commit.  With four
+ * workers, lapq_gbd5w4 (dbg_tauth_store_delay_ms=5000) measured f1's departer
+ * sending 1,425 releases to this node at once and waiting 46.6 s from the sends
+ * to the last acknowledgement (P-RELALL-ACK-BARRIER phase=post
+ * unacked_start=820 ms=25591, after a 21 s page batch): about nine commit times
+ * in series, because four workers can have only four store commits in flight.
+ *
+ * How many workers a mount runs, read once when they start (at mount): 4, the
+ * default, as before (the control); up to MXFS_RRQ_SHARDS (64 since fix part N, 128 since
+ * lapq_gbd13w4: a ~19,000-release burst over ~1,900 pages left 64 workers with
+ * more than one store commit's 32 pages each).  The ordering
+ * the workers keep is unchanged by the count: a resource's (with
+ * lock_rx_page_shard, a ledger page's) operations always hash to one worker for
+ * the whole mount, so they are decided in arrival order there, and operations
+ * on different pages were never ordered by anything the master decides on.  A
+ * change takes effect at the next mount; the workers of a running mount keep
+ * the count they started with.  P-RRQ-TEARDOWN-STATS shards= prints it.
+ */
+/*
+ * The same defect, fix part L.  lapq_gbd7w4 f1 (dbg_tauth_store_delay_ms=5000,
+ * lock_rx_shards=32): the departer sent 1,031 releases to this node within
+ * ~60 ms, and their acknowledgements came 16.4 s after the sends, about three
+ * commit times, although 32 workers and runs of up to 64 releases (32 pages)
+ * each could have taken them in one.  A worker wakes on the first release of the
+ * burst and commits the run it finds queued at that instant, a release or two;
+ * the rest of its share waits out that commit and the next.
+ *
+ * A worker whose head is a release from a sender recorded departing
+ * (mxfs_dlm_node_is_departing: its announce came before its releases, on the
+ * same connection) first lets that sender's burst arrive: it waits while more
+ * of the sender's releases keep reaching its queue, until
+ * V5_RRQ_GATHER_QUIET_MS pass with none, the run is full, or
+ * lock_rx_depart_gather_ms have passed in all, then takes the run as before.
+ * The quiet interval: the release-all sends back to back (P-RELALL-PHASES
+ * remote_ms=56 for 1,425 releases in gbd5w4 f1, ~0.04 ms apart), so 5 ms
+ * without one means the sends have ended.  The cap bounds what a departure can
+ * add here, against commits that take seconds when this matters.  The worker is
+ * marked busy before it waits, so a drain (the sender's GOODBYE) waits for it
+ * as for a run in progress, and the release it holds is decided before
+ * anything queued behind it, as before.  Releases from a sender that is not
+ * departing are never held, nor is a release that arrived more than the quiet
+ * interval ago (the burst is over), and the wait ends at once when anything
+ * else follows the sender's releases in the queue: interleaved with other
+ * work, waiting cannot lengthen the run, and a wait per item would add up.
+ * 0 = no wait, as before (the control, default).
+ */
+#define V5_RRQ_GATHER_QUIET_MS	5
+/*
+ * The same defect, fix part P: the gather's quiet interval.  lapq_gbd12w4's
+ * hold fix arms (P-RREL-DEPART-RUN on the master, lock_rx_depart_gather_ms=100,
+ * 64 workers, runs up to 1,024 releases or 32 pages): 160 runs of ~94 releases
+ * for 15,098 releases, each run one ~5.8 s commit, spanning 16.8 s = three
+ * commit rounds; no promote, no single-path release, prepare <= 87 ms.  The
+ * departer sends its releases in page order over ~0.5 s, so a worker's next
+ * page arrives ~20 ms after its last (the other 63 workers' pages between),
+ * past the 5 ms quiet interval: the gather ended at the first lull and the run
+ * held a fraction of the worker's share.  lock_rx_depart_gather_quiet_ms: the
+ * quiet interval (ms, 1..1000, read per gather); 5 = as before (the control,
+ * default).  With it at 50 and lock_rx_depart_gather_ms at 1000 a worker
+ * gathers its whole share of a burst that keeps arriving, up to one store
+ * commit's pages, and the cap still bounds the wait.
+ */
+static int mxfs_lock_rx_depart_gather_quiet_ms = 300;	/* default since 2026-11-25, see lock_rx_release_run_max */
+module_param_named(lock_rx_depart_gather_quiet_ms, mxfs_lock_rx_depart_gather_quiet_ms, int, 0644);
+MODULE_PARM_DESC(lock_rx_depart_gather_quiet_ms,
+    "the departing-peer gather ends after this many ms with no new release from that peer (300, default since 2026-11-25; 5 = the old behaviour, the control; 1..1000)");
+
+static uint64_t v5_rrq_gather_quiet(void)
+{
+	int q = READ_ONCE(mxfs_lock_rx_depart_gather_quiet_ms);
+
+	if (q < 1)
+		q = 1;
+	if (q > 1000)
+		q = 1000;
+	return (uint64_t)q;
+}
+
+static int mxfs_lock_rx_depart_gather_ms = 2000;	/* default since 2026-11-25, see lock_rx_release_run_max */
+module_param_named(lock_rx_depart_gather_ms, mxfs_lock_rx_depart_gather_ms, int, 0644);
+MODULE_PARM_DESC(lock_rx_depart_gather_ms,
+    "a request worker whose next release is from a departing peer waits up to this many ms for the rest of that peer's releases before committing the run (2000, default since 2026-11-25; 0 = no wait, the old behaviour, the control)");
+
+/*
+ * D-16NETMESH-CLUSTER-UNMOUNT-STRANDS-RELEASES-JOURNALS-UNREPLAYED.  The gather is there
+ * to commit a burst in one transition, and a release whose ledger page is still on its way
+ * here commits nothing: it is refused, and the refusal is what makes this node ask the
+ * page's owner for it.  Gathered, that ask went out 300 ms to 2 s late, and so did the
+ * answer the departing node waits for.  1 = such a release is answered at once (default);
+ * 0 = it is gathered like any other, as before (the control).
+ */
+static int mxfs_lock_rx_gather_page_here = 1;
+module_param_named(lock_rx_gather_page_here, mxfs_lock_rx_gather_page_here, int, 0644);
+MODULE_PARM_DESC(lock_rx_gather_page_here,
+    "the departing-peer gather waits only for releases whose ledger page is at this node; one whose page is still on its way is answered at once (1, default); 0 = for any release, as before (the control)");
+
+static int mxfs_lock_rx_shards = 128;	/* default since 2026-11-25, see lock_rx_release_run_max */
+module_param_named(lock_rx_shards, mxfs_lock_rx_shards, int, 0644);
+MODULE_PARM_DESC(lock_rx_shards,
+    "request workers per mount for peers' lock requests, releases and cancels, read at mount (128, default since 2026-11-25; 4 = the old behaviour, the control; at most 128)");
+
+static int v5_rrq_shard_of(struct mxfs_v5_dlm *ctx, const struct mxfs_resource_id *r)
 {
 	uint64_t h = (r->ino * 0x9E3779B97F4A7C15ULL) ^
 		     ((uint64_t)r->ag_number << 32) ^ r->type;
 
+	if (READ_ONCE(mxfs_lock_rx_page_shard) && ctx->dlm)
+		h = (uint64_t)mxfs_dlm_resource_page(ctx->dlm, r) * 0x9E3779B97F4A7C15ULL;
 	h ^= h >> 29;
-	return (int)(h % MXFS_RRQ_SHARDS);
+	return (int)(h % (uint64_t)(ctx->rrq_nshards > 0 ? ctx->rrq_nshards : 1));
 }
 
 /*
@@ -2448,6 +4093,64 @@ int mxfs_lock_rx_drop_stale_noqueue = 1;
 module_param_named(lock_rx_drop_stale_noqueue, mxfs_lock_rx_drop_stale_noqueue, int, 0644);
 MODULE_PARM_DESC(lock_rx_drop_stale_noqueue,
     "drop a peer's no-queue lock request that waited in a request worker's queue longer than the requester's one attempt (default 1; 0 decides it anyway, for A/B)");
+
+/*
+ * Instrument (D-2TCP-NOINO-SOAK-OPS-STALL-OVER-30S-WITH-LOCK-TIMEOUTS-ON-THE-
+ * SHARED-DIR): a peer's request, release or cancel that waited a second or more
+ * in its worker's queue, or took a second or more to decide.  A requester whose
+ * blocking ask goes unanswered for 8 s (nid1 lap 2: A's PR on the soak's
+ * directory, retries 59 -> 51, master B) is either queued behind such an item
+ * on the directory's shard or decided slowly itself; this names which and what
+ * it queued behind.  `behind` is what was still queued on the shard when the
+ * item finished.  Every line carries the mount's true totals; lines stop after
+ * 4000 a mount.  Called on the worker, holding nothing.
+ */
+static void v5_rrq_note_slow(struct mxfs_v5_dlm *ctx, int s, const struct v5_rrq_item *it,
+			     uint64_t waited, uint64_t dw)
+{
+	const struct mxfs_resource_id *r = NULL;
+	const struct v5_rrq_item *q;
+	int behind = 0, mode = -1;
+	uint64_t n;
+
+	switch (it->type) {
+	case MXFS_MSG_LOCK_REQ:
+		r = &it->m.req.resource;
+		mode = it->m.req.mode;
+		break;
+	case MXFS_MSG_LOCK_RELEASE:
+		r = &it->m.rel.resource;
+		mode = it->m.rel.mode;
+		break;
+	case MXFS_MSG_LOCK_CANCEL:
+		r = &it->m.cancel.resource;
+		mode = it->m.cancel.mode;
+		break;
+	default:
+		break;
+	}
+	mxfs_pal_mutex_lock(ctx->rrq_lock);
+	for (q = ctx->rrq_head[s]; q && behind < 1000; q = q->next)
+		behind++;
+	n = ++ctx->rrq_slow_n;
+	if (waited >= 1000)
+		ctx->rrq_slow_wait_n++;
+	if (dw >= 1000)
+		ctx->rrq_slow_proc_n++;
+	mxfs_pal_mutex_unlock(ctx->rrq_lock);
+	if (n > 4000)
+		return;
+	mxfs_pal_log(MXFS_LOG_WARN,
+		     "mxfs: P-RRQ-SLOW-ITEM shard=%d type=%u from=%u rtype=%d ino=%llu ag=%u "
+		     "mode=%d waited_ms=%llu proc_ms=%llu behind=%d n=%llu waits=%llu procs=%llu "
+		     "realms=%llu -- a peer's lock message queued or decided for a second or more",
+		     s, it->type, it->sender, r ? (int)r->type : -1,
+		     (unsigned long long)(r ? r->ino : 0), r ? r->ag_number : 0, mode,
+		     (unsigned long long)waited, (unsigned long long)dw, behind,
+		     (unsigned long long)n, (unsigned long long)ctx->rrq_slow_wait_n,
+		     (unsigned long long)ctx->rrq_slow_proc_n,
+		     (unsigned long long)mxfs_pal_time_real_ms());
+}
 
 /* One message, with the gates the receive thread applied at its arrival
  * applied again now: the node may have withdrawn or begun its teardown, or
@@ -2490,9 +4193,29 @@ static void v5_rrq_process(struct mxfs_v5_dlm *ctx, mxfs_node_id_t sender,
 		mxfs_dlm_process_remote_request(ctx->dlm, sender, msg);
 		break;
 	}
-	case MXFS_MSG_LOCK_RELEASE:
+	case MXFS_MSG_LOCK_RELEASE: {
+		const struct mxfs_dlm_lock_release *rel = msg;
+
+		/*
+		 * Instrument (D-2TCP-RENAME-OF-OWN-JUST-CREATED-FILE-RETURNS-ENOENT):
+		 * a release that names no grant (gen 0, no grant id: the orphan NAK)
+		 * is applied to whatever grant of its sender the table holds when it
+		 * is decided.  How long it waited in this worker's queue is the part
+		 * of its lateness the master itself added.
+		 */
+		if (rel->grant_gen == 0 && rel->grant_seq64 == 0)
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P-RREL-UNCOND-RX from=%u type=%u ino=%llu ag=%u rel_id=%u "
+				     "waited_ms=%llu realms=%llu -- an unanchored release taken off "
+				     "the request queue",
+				     sender, rel->resource.type,
+				     (unsigned long long)rel->resource.ino,
+				     rel->resource.ag_number, rel->rel_id,
+				     (unsigned long long)waited_ms,
+				     (unsigned long long)mxfs_pal_time_real_ms());
 		mxfs_dlm_process_remote_release(ctx->dlm, sender, msg);
 		break;
+	}
 	case MXFS_MSG_LOCK_CANCEL:
 		if (!READ_ONCE(ctx->mounted))
 			return;
@@ -2507,16 +4230,93 @@ static void v5_rrq_process(struct mxfs_v5_dlm *ctx, mxfs_node_id_t sender,
 	}
 }
 
+/* lock_rx_release_batch's counts since the mount, summed over the workers
+ * (each shard's are written by its worker alone; a read while they run may be
+ * a release behind): at a peer's GOODBYE and at this node's teardown */
+static void v5_rrq_relbatch_log(struct mxfs_v5_dlm *ctx, const char *why)
+{
+	uint64_t runs = 0, items = 0, applied = 0, mx = 0;
+	int s;
+
+	for (s = 0; s < MXFS_RRQ_SHARDS; s++) {
+		runs += READ_ONCE(ctx->rrq_rb_runs[s]);
+		items += READ_ONCE(ctx->rrq_rb_items[s]);
+		applied += READ_ONCE(ctx->rrq_rb_applied[s]);
+		if (READ_ONCE(ctx->rrq_rb_max[s]) > mx)
+			mx = READ_ONCE(ctx->rrq_rb_max[s]);
+	}
+	if (runs)
+		mxfs_pal_log(MXFS_LOG_INFO,
+			     "mxfs: P-RRQ-RELBATCH-STATS node=%u why=%s runs=%llu releases=%llu "
+			     "applied=%llu max_run=%llu page_shard=%d shards=%d gathers=%llu "
+			     "gather_ms=%llu gather_absent=%llu -- peers' release runs "
+			     "committed one transition a run since the mount (lock_rx_release_batch); "
+			     "the rest of each run was served one by one; gathers: runs that waited "
+			     "for a departing peer's burst first (lock_rx_depart_gather_ms); "
+			     "gather_absent: releases answered without it, their page not here",
+			     ctx->node_id, why, (unsigned long long)runs,
+			     (unsigned long long)items, (unsigned long long)applied,
+			     (unsigned long long)mx, READ_ONCE(mxfs_lock_rx_page_shard),
+			     ctx->rrq_nshards, (unsigned long long)READ_ONCE(ctx->rrq_gathers),
+			     (unsigned long long)READ_ONCE(ctx->rrq_gather_ms),
+			     (unsigned long long)READ_ONCE(ctx->rrq_gather_absent));
+}
+
+/* lock_rx_release_batch: `first` and the `nb` releases popped behind it, one
+ * sender's on one ledger page, as one run; frees the items behind `first` */
+static void v5_rrq_release_run(struct mxfs_v5_dlm *ctx, int s, struct v5_rrq_item *first,
+			       struct v5_rrq_item **bat, int nb,
+			       struct mxfs_dlm_lock_release *rb)
+{
+	int i, applied;
+
+	rb[0] = first->m.rel;
+	for (i = 0; i < nb; i++)
+		rb[i + 1] = bat[i]->m.rel;
+	if (!READ_ONCE(ctx->withdrawn)) {
+		applied = mxfs_dlm_process_remote_release_batch(ctx->dlm, first->sender, rb, nb + 1);
+		ctx->rrq_rb_runs[s]++;
+		ctx->rrq_rb_items[s] += (uint64_t)(nb + 1);
+		ctx->rrq_rb_applied[s] += (uint64_t)applied;
+		if ((uint64_t)(nb + 1) > ctx->rrq_rb_max[s])
+			ctx->rrq_rb_max[s] = (uint64_t)(nb + 1);
+	}
+	for (i = 0; i < nb; i++)
+		mxfs_pal_free(bat[i]);
+}
+
 static void v5_rrq_worker_fn(void *arg)
 {
 	struct v5_rrq_shard *sh = arg;
 	struct mxfs_v5_dlm *ctx = sh->ctx;
 	int s = sh->idx;
+	/* lock_rx_release_batch's run, allocated once a worker (NULL: one at a
+	 * time), for the longest run lock_rx_release_run_max allows when the worker
+	 * starts (at mount) and never fewer than the default's 64: a mount started
+	 * at the default allocates what it always did, and a later raise of the
+	 * knob is held to this capacity until the next mount */
+	int rcap = v5_rrq_run_max();
+	struct mxfs_dlm_lock_release *rb;
+	struct v5_rrq_item **bat;
 
+	if (rcap < V5_RRQ_RELBATCH_MAX)
+		rcap = V5_RRQ_RELBATCH_MAX;
+	rb = mxfs_pal_alloc(sizeof(*rb) * rcap);
+	bat = mxfs_pal_alloc(sizeof(*bat) * (rcap - 1));
+	if (!bat) {
+		mxfs_pal_free(rb);
+		rb = NULL;
+	}
 	mxfs_pal_mutex_lock(ctx->rrq_lock);
 	for (;;) {
 		struct v5_rrq_item *it = ctx->rrq_head[s];
 		uint64_t waited;
+		int nb = 0, gather_cap, runmax = v5_rrq_run_max();
+		uint64_t gquiet;
+		bool departer;	/* a departing sender's release that may be gathered */
+
+		if (runmax > rcap)
+			runmax = rcap;
 
 		if (!it) {
 			if (ctx->rrq_closed)
@@ -2528,6 +4328,128 @@ static void v5_rrq_worker_fn(void *arg)
 		if (!ctx->rrq_head[s])
 			ctx->rrq_tail[s] = NULL;
 		ctx->rrq_n--;
+		gather_cap = READ_ONCE(mxfs_lock_rx_depart_gather_ms);
+		gquiet = v5_rrq_gather_quiet();
+		departer = rb && ctx->dlm && it->type == MXFS_MSG_LOCK_RELEASE &&
+			   READ_ONCE(mxfs_lock_rx_release_batch) && gather_cap > 0 &&
+			   mxfs_dlm_node_is_departing(ctx->dlm, it->sender);
+		if (departer && READ_ONCE(mxfs_lock_rx_gather_page_here) &&
+		    !mxfs_dlm_resource_page_here(ctx->dlm, &it->m.rel.resource)) {
+			ctx->rrq_gather_absent++;
+			departer = false;
+		}
+		/*
+		 * Only while the burst is still arriving (the release came within
+		 * the quiet interval), and never past an item of anything else:
+		 * when the sender's releases are interleaved with other work on
+		 * this shard, waiting cannot lengthen the run, and a wait per item
+		 * would add up (the fresh-context review of this part).
+		 */
+		if (departer && mxfs_pal_time_ms() - it->queued_ms < gquiet) {
+			/* lock_rx_depart_gather_ms: let the departing sender's
+			 * burst arrive first; busy, so a drain waits for us */
+			uint64_t g0 = mxfs_pal_time_ms(), glast = g0;
+			uint64_t gcap = (uint64_t)gather_cap;
+			uint64_t age0 = g0 - it->queued_ms;
+			int have = -1;
+			const char *why = NULL;
+			int next_type = 0;
+			uint32_t next_sender = 0;
+
+			ctx->rrq_busy[s] = true;
+			for (;;) {
+				struct v5_rrq_item *q;
+				int c = 0;
+				uint64_t now = mxfs_pal_time_ms();
+
+				for (q = ctx->rrq_head[s]; q && c < runmax - 1 &&
+				     q->type == MXFS_MSG_LOCK_RELEASE && q->sender == it->sender;
+				     q = q->next)
+					c++;
+				if (c > have) {
+					have = c;
+					glast = now;
+				}
+				/* q != NULL here: the run is followed by something else */
+				why = q ? "interleaved" : c >= runmax - 1 ? "runmax" :
+				      ctx->rrq_closed ? "closed" :
+				      now - glast >= gquiet ? "quiet" :
+				      now - g0 >= gcap ? "cap" : NULL;
+				if (why) {
+					if (q && c < runmax - 1) {
+						next_type = q->type;
+						next_sender = q->sender;
+					}
+					break;
+				}
+				mxfs_pal_cond_timedwait(ctx->rrq_cond, ctx->rrq_lock,
+							(int)(gquiet < V5_RRQ_GATHER_QUIET_MS ?
+							      gquiet : V5_RRQ_GATHER_QUIET_MS));
+			}
+			ctx->rrq_gathers++;
+			ctx->rrq_gather_ms += mxfs_pal_time_ms() - g0;
+			/*
+			 * Why each gather from a departing sender ended (gbd15w4 b2: the
+			 * master's runs came in two waves 5 s apart, 128 then 71, and
+			 * nothing said whether the first wave's gathers ended on the quiet
+			 * interval or the cap while the burst still arrived, or on an
+			 * item of something else splitting the run).  One line a gather,
+			 * unrated debug.
+			 */
+			mxfs_pal_log(MXFS_LOG_DEBUG,
+				     "mxfs: P-RRQ-GATHER-END shard=%d sender=%u why=%s have=%d "
+				     "gather_ms=%llu since_last_ms=%llu first_age_ms=%llu "
+				     "quiet_ms=%llu cap_ms=%llu next_type=%d next_sender=%u -- "
+				     "a departing sender's release gather ended (have = releases "
+				     "behind the first)",
+				     s, it->sender, why, have,
+				     (unsigned long long)(mxfs_pal_time_ms() - g0),
+				     (unsigned long long)(mxfs_pal_time_ms() - glast),
+				     (unsigned long long)age0,
+				     (unsigned long long)gquiet,
+				     (unsigned long long)gcap, next_type, next_sender);
+		} else if (departer) {
+			/* a departing sender's release that did not gather: it waited in
+			 * the queue past the quiet interval (the worker was busy) */
+			mxfs_pal_log(MXFS_LOG_DEBUG,
+				     "mxfs: P-RRQ-GATHER-SKIP shard=%d sender=%u first_age_ms=%llu "
+				     "quiet_ms=%llu -- a departing sender's release ran without a "
+				     "gather: it had queued longer than the quiet interval",
+				     s, it->sender,
+				     (unsigned long long)(mxfs_pal_time_ms() - it->queued_ms),
+				     (unsigned long long)gquiet);
+		}
+		if (rb && ctx->dlm && it->type == MXFS_MSG_LOCK_RELEASE &&
+		    READ_ONCE(mxfs_lock_rx_release_batch)) {
+			uint32_t pg = mxfs_dlm_resource_page(ctx->dlm, &it->m.rel.resource);
+			/* dl_rrel_batch_pages: the run may span pages, but no more
+			 * than one store commit's (lapq_rbx2 B2: runs of 64 releases
+			 * over up to 64 pages sent every page past the 32nd through
+			 * the single path, 24,393 of 59,135 applied by the batch) */
+			bool any_page = READ_ONCE(mxfs_dl_rrel_batch_pages) != 0;
+			uint32_t pages[MXFS_TAUTH_WRITE_BATCH];
+			int npg = 1, q;
+			struct v5_rrq_item *nx;
+
+			pages[0] = pg;
+			while (nb < runmax - 1 && (nx = ctx->rrq_head[s]) &&
+			       nx->type == MXFS_MSG_LOCK_RELEASE && nx->sender == it->sender) {
+				uint32_t npage = mxfs_dlm_resource_page(ctx->dlm, &nx->m.rel.resource);
+
+				for (q = 0; q < npg && pages[q] != npage; q++)
+					;
+				if (q == npg) {
+					if (!any_page || npg == (int)MXFS_TAUTH_WRITE_BATCH)
+						break;
+					pages[npg++] = npage;
+				}
+				ctx->rrq_head[s] = nx->next;
+				if (!ctx->rrq_head[s])
+					ctx->rrq_tail[s] = NULL;
+				ctx->rrq_n--;
+				bat[nb++] = nx;
+			}
+		}
 		ctx->rrq_busy[s] = true;
 		/* room for a receive thread waiting on a full queue */
 		mxfs_pal_cond_broadcast(ctx->rrq_cond);
@@ -2535,20 +4457,68 @@ static void v5_rrq_worker_fn(void *arg)
 		waited = mxfs_pal_time_ms() - it->queued_ms;
 		if (waited > ctx->rrq_max_wait_ms)
 			ctx->rrq_max_wait_ms = waited;
-		v5_rrq_process(ctx, it->sender, it->type, &it->m, waited);
+		if (READ_ONCE(ctx->disklock_gone))
+			ctx->rrq_after_gone[s] += (uint64_t)(nb + 1);
+		if (unlikely(READ_ONCE(mxfs_dbg_teardown_worker_inc_probe)) && ctx->dlm &&
+		    READ_ONCE(ctx->dlm->shutting_down))
+			(void)v5_node_inc_cb(ctx, it->sender);
+		if (nb) {
+			uint64_t tw = mxfs_pal_time_ms();
+			bool td = ctx->dlm && READ_ONCE(ctx->dlm->shutting_down);
+			struct mxfs_peer_ctx *pc = READ_ONCE(ctx->peer);
+			int ph = (pc && !READ_ONCE(pc->running)) ? 1 : 0;
+
+			v5_rrq_release_run(ctx, s, it, bat, nb, rb);
+			if (td) {
+				uint64_t dw = mxfs_pal_time_ms() - tw;
+
+				ctx->rrq_td_n[s][ph] += (uint64_t)(nb + 1);
+				ctx->rrq_td_ms[s][ph] += dw;
+				if (dw > ctx->rrq_td_max_ms[s][ph])
+					ctx->rrq_td_max_ms[s][ph] = dw;
+				if (waited > ctx->rrq_td_wait_ms[s][ph])
+					ctx->rrq_td_wait_ms[s][ph] = waited;
+			}
+		} else if (ctx->dlm && READ_ONCE(ctx->dlm->shutting_down)) {
+			/* the transport is freed only after these workers are
+			 * joined, so it can be read here */
+			struct mxfs_peer_ctx *pc = READ_ONCE(ctx->peer);
+			int ph = (pc && !READ_ONCE(pc->running)) ? 1 : 0;
+			uint64_t tw = mxfs_pal_time_ms(), dw;
+
+			v5_rrq_process(ctx, it->sender, it->type, &it->m, waited);
+			dw = mxfs_pal_time_ms() - tw;
+			ctx->rrq_td_n[s][ph]++;
+			ctx->rrq_td_ms[s][ph] += dw;
+			if (dw > ctx->rrq_td_max_ms[s][ph])
+				ctx->rrq_td_max_ms[s][ph] = dw;
+			if (waited > ctx->rrq_td_wait_ms[s][ph])
+				ctx->rrq_td_wait_ms[s][ph] = waited;
+		} else {
+			uint64_t tw = mxfs_pal_time_ms(), dw;
+
+			v5_rrq_process(ctx, it->sender, it->type, &it->m, waited);
+			dw = mxfs_pal_time_ms() - tw;
+			if (waited >= 1000 || dw >= 1000)
+				v5_rrq_note_slow(ctx, s, it, waited, dw);
+		}
 		mxfs_pal_free(it);
 		mxfs_pal_mutex_lock(ctx->rrq_lock);
 		ctx->rrq_busy[s] = false;
 		mxfs_pal_cond_broadcast(ctx->rrq_cond);
 	}
 	mxfs_pal_mutex_unlock(ctx->rrq_lock);
+	mxfs_pal_free(rb);
+	mxfs_pal_free(bat);
 }
 
 static bool v5_rrq_running(struct mxfs_v5_dlm *ctx)
 {
 	int s;
 
-	for (s = 0; s < MXFS_RRQ_SHARDS; s++)
+	if (ctx->rrq_nshards < 1)
+		return false;
+	for (s = 0; s < ctx->rrq_nshards; s++)
 		if (!ctx->rrq_shard[s].thread)
 			return false;
 	return ctx->rrq_lock && ctx->rrq_cond;
@@ -2575,6 +4545,39 @@ static void v5_rrq_drain(struct mxfs_v5_dlm *ctx)
 	mxfs_pal_mutex_unlock(ctx->rrq_lock);
 }
 
+/*
+ * The requests, releases and cancels still queued as a departure's purge starts
+ * (D-RELALL-PAGE-BATCH-GOODBYE-OVERTAKES-ITS-RELEASES-SURVIVOR-PURGES-THEM, H-RB1).
+ * A GOODBYE drains them before the departure is queued (v5_rrq_drain); a departure
+ * taken up from the peer's clean slot release ('clean-release', v5_clean_depart_cb)
+ * does not, so a release of the departed node's still queued here finds its record
+ * already purged.  One line a departure.
+ */
+static void v5_rrq_log_backlog(struct mxfs_v5_dlm *ctx, mxfs_node_id_t node, const char *why)
+{
+	uint32_t queued, busy = 0, from = 0;
+	struct v5_rrq_item *it;
+	int s;
+
+	if (!ctx->rrq_lock)
+		return;
+	mxfs_pal_mutex_lock(ctx->rrq_lock);
+	queued = (uint32_t)ctx->rrq_n;
+	for (s = 0; s < MXFS_RRQ_SHARDS; s++) {
+		if (ctx->rrq_busy[s])
+			busy++;
+		for (it = ctx->rrq_head[s]; it; it = it->next)
+			if (it->sender == node)
+				from++;
+	}
+	mxfs_pal_mutex_unlock(ctx->rrq_lock);
+	mxfs_pal_log(MXFS_LOG_WARN,
+		     "mxfs: P-DEPART-PURGE-RRQ node=%u why=%s queued=%u from_node=%u busy=%u -- "
+		     "requests, releases and cancels still queued as this departure's purge "
+		     "starts; from_node of them are the departed node's",
+		     node, why ? why : "-", queued, from, busy);
+}
+
 static void v5_rrq_submit(struct mxfs_v5_dlm *ctx, mxfs_node_id_t sender, uint32_t type,
 			  const void *msg, size_t size, const struct mxfs_resource_id *res)
 {
@@ -2583,7 +4586,7 @@ static void v5_rrq_submit(struct mxfs_v5_dlm *ctx, mxfs_node_id_t sender, uint32
 	if (size <= sizeof(it->m) && v5_rrq_running(ctx) && READ_ONCE(mxfs_lock_rx_worker))
 		it = mxfs_pal_alloc(sizeof(*it));
 	if (it) {
-		int s = v5_rrq_shard_of(res);
+		int s = v5_rrq_shard_of(ctx, res);
 
 		memcpy(&it->m, msg, size);
 		it->sender = sender;
@@ -2591,7 +4594,7 @@ static void v5_rrq_submit(struct mxfs_v5_dlm *ctx, mxfs_node_id_t sender, uint32
 		it->next = NULL;
 		it->queued_ms = mxfs_pal_time_ms();
 		mxfs_pal_mutex_lock(ctx->rrq_lock);
-		while (!ctx->rrq_closed && ctx->rrq_n >= MXFS_RRQ_MAX)
+		while (!ctx->rrq_closed && ctx->rrq_n >= v5_rrq_max())
 			mxfs_pal_cond_timedwait(ctx->rrq_cond, ctx->rrq_lock, 1000);
 		if (!ctx->rrq_closed) {
 			if (ctx->rrq_tail[s])
@@ -2620,9 +4623,17 @@ static void v5_rrq_workers_start(struct mxfs_v5_dlm *ctx)
 {
 	int s;
 
+	int nsh = READ_ONCE(mxfs_lock_rx_shards);
+
+	/* lock_rx_shards, fixed for this mount's workers (v5_rrq_shard_of) */
+	if (nsh < 1)
+		nsh = 1;
+	if (nsh > MXFS_RRQ_SHARDS)
+		nsh = MXFS_RRQ_SHARDS;
+	ctx->rrq_nshards = nsh;
 	ctx->rrq_lock = mxfs_pal_mutex_create();
 	ctx->rrq_cond = mxfs_pal_cond_create();
-	for (s = 0; s < MXFS_RRQ_SHARDS && ctx->rrq_lock && ctx->rrq_cond; s++) {
+	for (s = 0; s < nsh && ctx->rrq_lock && ctx->rrq_cond; s++) {
 		ctx->rrq_shard[s].ctx = ctx;
 		ctx->rrq_shard[s].idx = s;
 		ctx->rrq_shard[s].thread = mxfs_pal_thread_create(v5_rrq_worker_fn,
@@ -2635,9 +4646,10 @@ static void v5_rrq_workers_start(struct mxfs_v5_dlm *ctx)
 }
 
 /*
- * Called once the peer transport is shut down, so nothing can be queued any
- * more, and before the engine is destroyed: the workers process what is
- * queued, then exit.
+ * Called once the peer transport is stopped (mxfs_peer_stop: its receive
+ * threads joined), so nothing can be queued any more, and before the
+ * transport is freed and the engine destroyed: the workers process what is
+ * queued, sending into the stopped transport, then exit.
  */
 static void v5_rrq_workers_stop(struct mxfs_v5_dlm *ctx)
 {
@@ -2667,6 +4679,38 @@ static void v5_rrq_workers_stop(struct mxfs_v5_dlm *ctx)
 			     (unsigned long long)ctx->rrq_max_wait_ms,
 			     (unsigned long long)ctx->rrq_dropped_purged,
 			     (unsigned long long)ctx->rrq_dropped_stale);
+	{
+		uint64_t n[2] = {0, 0}, ms[2] = {0, 0}, mx[2] = {0, 0}, wt[2] = {0, 0};
+		int ph;
+
+		for (s = 0; s < MXFS_RRQ_SHARDS; s++)
+			for (ph = 0; ph < 2; ph++) {
+				n[ph] += ctx->rrq_td_n[s][ph];
+				ms[ph] += ctx->rrq_td_ms[s][ph];
+				if (ctx->rrq_td_max_ms[s][ph] > mx[ph])
+					mx[ph] = ctx->rrq_td_max_ms[s][ph];
+				if (ctx->rrq_td_wait_ms[s][ph] > wt[ph])
+					wt[ph] = ctx->rrq_td_wait_ms[s][ph];
+			}
+		if (n[0] || n[1])
+			mxfs_pal_log(MXFS_LOG_INFO,
+				     "mxfs: P-RRQ-TEARDOWN-STATS node=%u live_n=%llu live_ms=%llu "
+				     "live_max_ms=%llu live_max_wait_ms=%llu stopped_n=%llu "
+				     "stopped_ms=%llu stopped_max_ms=%llu stopped_max_wait_ms=%llu "
+				     "shards=%d gathers=%llu gather_ms=%llu -- peers' requests, releases and cancels the workers "
+				     "processed once this node's teardown had begun, while its "
+				     "transport ran (live) and after it stopped",
+				     ctx->node_id,
+				     (unsigned long long)n[0], (unsigned long long)ms[0],
+				     (unsigned long long)mx[0], (unsigned long long)wt[0],
+				     (unsigned long long)n[1], (unsigned long long)ms[1],
+				     (unsigned long long)mx[1], (unsigned long long)wt[1],
+				     ctx->rrq_nshards, (unsigned long long)ctx->rrq_gathers,
+				     (unsigned long long)ctx->rrq_gather_ms);
+	}
+	v5_rrq_relbatch_log(ctx, "teardown");
+	if (ctx->dlm)
+		mxfs_dlm_log_teardown_costs(ctx->dlm);
 	if (mxfs_atomic32_get(&ctx->agnb_unanswered))
 		mxfs_pal_log(MXFS_LOG_INFO,
 			     "mxfs: P-AGNB-MUTE-STATS unanswered=%d muted=%d -- no-queue AG "
@@ -2686,6 +4730,30 @@ static void v5_rrq_workers_stop(struct mxfs_v5_dlm *ctx)
 
 static void v5_peer_msg_cb_tcp_dispatch(struct mxfs_v5_dlm *ctx, mxfs_node_id_t sender,
 					void *msg, size_t len);
+
+/*
+ * The suspect-table entry for `node` (see mxfs_tcp_suspect_exact): with the
+ * switch on, the armed entry that names it, else with `alloc` the first free
+ * one, else -1; with it off, node % MXFS_MAX_NODES as before, whoever holds it.
+ * Caller holds tcp_suspect_lock.  An entry is armed while its since is non-0.
+ */
+static int v5_tcp_suspect_entry(struct mxfs_v5_dlm *ctx, mxfs_node_id_t node,
+				bool alloc)
+{
+	int i, spare = -1;
+
+	if (!READ_ONCE(mxfs_tcp_suspect_exact))
+		return (int)(node % MXFS_MAX_NODES);
+	for (i = 0; i < MXFS_MAX_NODES; i++) {
+		if (ctx->tcp_suspect_since[i] != 0) {
+			if (ctx->tcp_suspect_node[i] == node)
+				return i;
+		} else if (spare < 0) {
+			spare = i;
+		}
+	}
+	return alloc ? spare : -1;
+}
 
 /*
  * The receive thread's entry: times each message's processing by type, for
@@ -2849,6 +4917,21 @@ static void v5_peer_msg_cb_tcp_dispatch(struct mxfs_v5_dlm *ctx, mxfs_node_id_t 
 	 * those pages.  FROZEN, which would hand a page TO the leaving mount,
 	 * stays dropped here.
 	 */
+	/*
+	 * dl_depart_route_around: a peer's announcement that it is leaving is
+	 * routing bookkeeping (it marks the peer, and wakes the requests sent to
+	 * it to re-route), with no lock state and no XFS re-entry, so it is
+	 * processed here, on arrival, mounted or not: not behind queued page
+	 * hand-offs, and not dropped by the teardown quiesce below (a node that
+	 * is leaving too must still know, to answer that peer's asks).
+	 */
+	if (hdr->type == MXFS_MSG_PAGE_HANDOFF &&
+	    len >= sizeof(struct mxfs_dlm_page_handoff) &&
+	    ((const struct mxfs_dlm_page_handoff *)msg)->kind == MXFS_HANDOFF_DEPARTING) {
+		if (ctx->dlm)
+			mxfs_dlm_process_page_handoff(ctx->dlm, sender, msg);
+		return;
+	}
 	if (!READ_ONCE(ctx->mounted) && hdr->type == MXFS_MSG_PAGE_HANDOFF &&
 	    len >= sizeof(struct mxfs_dlm_page_handoff) &&
 	    ((const struct mxfs_dlm_page_handoff *)msg)->kind == MXFS_HANDOFF_FREEZE_REQ) {
@@ -2924,6 +5007,15 @@ static void v5_peer_msg_cb_tcp_dispatch(struct mxfs_v5_dlm *ctx, mxfs_node_id_t 
 			mxfs_dlm_process_owner_seal_ack(ctx->dlm, sender, s);
 		break;
 	}
+	case MXFS_MSG_RECOV_HINT: {
+		/* scheduling only: wakes the disklock monitor (see the type) */
+		const struct mxfs_dlm_recov_hint *h = msg;
+
+		if (len >= sizeof(*h) && ctx->disklock && READ_ONCE(ctx->mounted))
+			mxfs_disklock_recov_hint(ctx->disklock, h->slot, h->victim,
+						 h->victim_inc, h->phase);
+		break;
+	}
 	case MXFS_MSG_LOCK_RELEASE: {
 		const struct mxfs_dlm_lock_release *rel = msg;
 		if (len >= sizeof(*rel))
@@ -2986,8 +5078,64 @@ static void v5_peer_msg_cb_tcp_dispatch(struct mxfs_v5_dlm *ctx, mxfs_node_id_t 
 		/* the sender's hand-offs, requests and releases before its
 		 * goodbye are processed first, as they were when the receive
 		 * thread processed them itself */
-		v5_hrx_drain(ctx);
-		v5_rrq_drain(ctx);
+		{
+			/* P-GOODBYE-DRAIN: what the two drains waited on and for how
+			 * long, on this receive thread (D-2TCP-SURVIVOR-RX-THREAD-HELD-
+			 * IN-GOODBYE-DRAIN-UNMOUNT-OVER-30S); logging only */
+			uint32_t hq = 0, hfrom = 0, rq = 0, rfrom = 0;
+			uint64_t p0 = 0, d0 = 0, pms0 = 0, t0, t1, t2;
+			bool hbusy = false;
+			struct v5_hrx_item *hi;
+			struct v5_rrq_item *ri;
+			int s;
+
+			if (ctx->hrx_lock) {
+				mxfs_pal_mutex_lock(ctx->hrx_lock);
+				hq = ctx->hrx_n;
+				for (s = 0; s < ctx->hrx_nshards; s++) {
+					if (ctx->hrx_shard[s].busy)
+						hbusy = true;
+					for (hi = ctx->hrx_shard[s].head; hi; hi = hi->next)
+						if (hi->sender == sender)
+							hfrom++;
+					for (hi = ctx->hrx_shard[s].ask_head; hi; hi = hi->next)
+						if (hi->sender == sender)
+							hfrom++;
+				}
+				p0 = ctx->hrx_proc_n;
+				pms0 = ctx->hrx_proc_ms;
+				d0 = ctx->hrx_td_dropped;
+				mxfs_pal_mutex_unlock(ctx->hrx_lock);
+			}
+			if (ctx->rrq_lock) {
+				mxfs_pal_mutex_lock(ctx->rrq_lock);
+				rq = (uint32_t)ctx->rrq_n;
+				for (s = 0; s < MXFS_RRQ_SHARDS; s++)
+					for (ri = ctx->rrq_head[s]; ri; ri = ri->next)
+						if (ri->sender == sender)
+							rfrom++;
+				mxfs_pal_mutex_unlock(ctx->rrq_lock);
+			}
+			t0 = mxfs_pal_time_ms();
+			v5_hrx_drain(ctx);
+			t1 = mxfs_pal_time_ms();
+			v5_rrq_drain(ctx);
+			t2 = mxfs_pal_time_ms();
+			mxfs_pal_log(MXFS_LOG_INFO,
+				     "mxfs: P-GOODBYE-DRAIN node=%u hrx_queued=%u hrx_from=%u hrx_busy=%d "
+				     "hrx_ms=%llu hrx_processed=%llu hrx_proc_ms=%llu hrx_dropped=%llu "
+				     "rrq_queued=%u rrq_from=%u rrq_ms=%llu mounted=%d -- the GOODBYE's "
+				     "drains on the receive thread: queue depths at its arrival and "
+				     "what the hand-off worker did meanwhile",
+				     sender, hq, hfrom, hbusy ? 1 : 0,
+				     (unsigned long long)(t1 - t0),
+				     (unsigned long long)(READ_ONCE(ctx->hrx_proc_n) - p0),
+				     (unsigned long long)(READ_ONCE(ctx->hrx_proc_ms) - pms0),
+				     (unsigned long long)(READ_ONCE(ctx->hrx_td_dropped) - d0),
+				     rq, rfrom, (unsigned long long)(t2 - t1),
+				     READ_ONCE(ctx->mounted) ? 1 : 0);
+		}
+		v5_rrq_relbatch_log(ctx, "goodbye");
 		{
 			int d = READ_ONCE(mxfs_dbg_goodbye_rx_delay_ms);
 
@@ -3019,10 +5167,11 @@ static void v5_peer_msg_cb_tcp_dispatch(struct mxfs_v5_dlm *ctx, mxfs_node_id_t 
 		mxfs_pal_log(MXFS_LOG_INFO,
 			     "mxfs: P-GOODBYE-RX node %u departed cleanly", sender);
 		if (ctx->tcp_suspect_lock) {
-			int gslot = (int)(sender % MXFS_MAX_NODES);
+			int gslot;
 
 			mxfs_pal_mutex_lock(ctx->tcp_suspect_lock);
-			if (ctx->tcp_suspect_node[gslot] == sender)
+			gslot = v5_tcp_suspect_entry(ctx, sender, false);
+			if (gslot >= 0 && ctx->tcp_suspect_node[gslot] == sender)
 				ctx->tcp_suspect_since[gslot] = 0;
 			mxfs_pal_mutex_unlock(ctx->tcp_suspect_lock);
 		}
@@ -3135,7 +5284,7 @@ static void v5_note_dead_inc(struct mxfs_v5_dlm *ctx, mxfs_node_id_t node,
  * that lost its slot mid-recovery and re-claimed it is alive under a NEW
  * epoch while the descriptor still names its OLD one.  The earlier test
  * ("owner_node is alive => wait") then blocked every survivor, and the owner
- * itself, for ever: chain-7 takeover arm, tests/evidence/20260829T024351Z_
+ * itself, for ever: chain-7 takeover arm, /mxfs/evidence/20260829T024351Z_
  * radv_takeover — P238-RECOV-OWNED every 30 s on R with owner_node == R.
  *
  *   LIVE     the exact tuple is heartbeating (or is our own current one)
@@ -3282,6 +5431,43 @@ static void v5_note_dead_node(struct mxfs_v5_dlm *ctx, mxfs_node_id_t node_id)
 	mxfs_pal_mutex_lock(ctx->member_lock);
 	v5_note_dead_node_locked(ctx, node_id);
 	mxfs_pal_mutex_unlock(ctx->member_lock);
+}
+
+/* clean_depart_retire_id: see departed_nodes in the ctx and the comment at
+ * v5_clean_depart_cb.  1 (default): a clean departure seen on the platter
+ * marks the id departed, and the registration paths (discovery announce,
+ * inbound connect) check and register under member_lock; 0 = as before, the
+ * same-build control. */
+static int mxfs_clean_depart_retire_id = 1;
+module_param_named(clean_depart_retire_id, mxfs_clean_depart_retire_id, int, 0644);
+MODULE_PARM_DESC(clean_depart_retire_id,
+		 "a peer's clean departure seen on the platter marks its node id departed, so its late announces, connects and join sightings cannot join it back; its queued messages and GOODBYE are still processed (1, default); 0 = as before (the control)");
+
+static bool v5_node_is_departed(struct mxfs_v5_dlm *ctx, mxfs_node_id_t node_id)
+{
+	int i;
+
+	if (!node_id)
+		return false;
+	for (i = 0; i < MXFS_V5_DEAD_SET; i++)
+		if (ctx->departed_nodes[i] == node_id)
+			return true;
+	return false;
+}
+
+/* a membership (re)admission entry point refuses an identity that is dead
+ * or whose clean departure was seen on the platter */
+static bool v5_node_no_rejoin(struct mxfs_v5_dlm *ctx, mxfs_node_id_t node_id)
+{
+	return v5_node_is_dead(ctx, node_id) || v5_node_is_departed(ctx, node_id);
+}
+
+static void v5_note_departed_node_locked(struct mxfs_v5_dlm *ctx,
+					 mxfs_node_id_t node_id)
+{
+	if (!node_id || v5_node_is_departed(ctx, node_id))
+		return;
+	ctx->departed_nodes[ctx->departed_next++ % MXFS_V5_DEAD_SET] = node_id;
 }
 
 static void v5_refresh_active_nodes(struct mxfs_v5_dlm *ctx)
@@ -3443,13 +5629,31 @@ static void v5_bast_cb_tcp(struct mxfs_dlm_ctx *dlm_ctx,
  * peer invalidations) has to be armed from the first moment two nodes share
  * the volume, and it never clears for the life of the mount.
  */
+/*
+ * The callback runs after the view lock is dropped, so the count it reads is
+ * the LATEST view's: a peer that joined and left before this ran (two updates
+ * from two threads) reads as one member, and a mount that no hot path asked
+ * mxfs_v5_dlm_is_single_node() in between stayed "never multi" although a peer
+ * had been a member and could have written.  memb_cb_view_bit=1 (default):
+ * the bit is taken from the lock manager's own record that a view of two or
+ * more was installed, written under the view lock; 0 = the count read here, as
+ * before (the same-build control).
+ */
+static int mxfs_memb_cb_view_bit = 1;
+#ifdef __KERNEL__
+module_param_named(memb_cb_view_bit, mxfs_memb_cb_view_bit, int, 0644);
+MODULE_PARM_DESC(memb_cb_view_bit,
+		 "the membership callback marks the mount ever-multi from the lock manager's record of an installed view of two or more members (1, default); 0 = from the member count it reads after the view lock is dropped, as before (the control)");
+#endif
+
 static void v5_membership_cb_tcp(struct mxfs_dlm_ctx *dlm_ctx)
 {
 	struct mxfs_v5_dlm *ctx = (struct mxfs_v5_dlm *)dlm_ctx->cb_data;
 
 	if (!ctx)
 		return;
-	if (!mxfs_dlm_is_single_node(dlm_ctx))
+	if (!mxfs_dlm_is_single_node(dlm_ctx) ||
+	    (READ_ONCE(mxfs_memb_cb_view_bit) && mxfs_dlm_view_was_multi(dlm_ctx)))
 		ctx->ever_multi = true;
 }
 
@@ -3465,6 +5669,10 @@ static mxfs_node_id_t v5_slot_node_cb(void *data, int slot, uint64_t *inc_out)
 
 	if (inc_out)
 		*inc_out = 0;
+	if (ctx && READ_ONCE(ctx->disklock_gone)) {
+		mxfs_atomic32_inc(&ctx->disklock_late_use);
+		return 0;
+	}
 	if (!ctx || !ctx->disklock || slot < 0 || slot >= MXFS_DISKLOCK_HB_SLOTS)
 		return 0;
 	if (slot == ctx->disklock->local_slot) {
@@ -3603,6 +5811,29 @@ module_param_named(bootstrap_skip_unadmitted, mxfs_bootstrap_skip_unadmitted, in
 MODULE_PARM_DESC(bootstrap_skip_unadmitted,
     "the bootstrap election passes over a recovered slot's new tenant until it is in the view (default 1; 0 restores the old election for A/B)");
 
+/*
+ * D-SURVIVOR-LOCK-REQS-TO-A-DEPARTING-MASTER-WAIT-OUT-ITS-TEARDOWN, H-DRA2
+ * (lapq_dra1, 2026-11-06).  With dl_depart_route_around=1 a survivor's requests
+ * are routed around an announced departer, but a create on an UNOWNED ledger
+ * page still asks the bootstrap node for it, and the election below kept the
+ * departer (the lowest slot) as that node until it left the view.  Its
+ * teardown does not answer the ask: in all three R1 laps the survivor's creates
+ * parked about 1.7 s an attempt (P-ACQ-ATTEMPT-SLOW why=4 site=9,
+ * DLM_PREP_UNOWNED_ASKED) and went through 24-102 ms after the departer left
+ * the view (P-DEPART-ROUTE-DONE): survivor operations of 1.26-3.76 s.
+ * 1 = the election also passes over a member that announced its clean
+ * departure, from the announcement on, so the next lowest live slot claims
+ * UNOWNED pages itself; two nodes claiming at once is the case the ledger's
+ * conditional commit already makes safe (v5_bootstrap_ready).  It acts only
+ * while dl_depart_route_around=1 (mxfs_dlm_departing_nodes is empty
+ * otherwise).  1 is the default.  0 = the departer stays the bootstrap node
+ * until it leaves the view: the control.
+ */
+int mxfs_dl_depart_bootstrap_skip = 1;
+module_param_named(dl_depart_bootstrap_skip, mxfs_dl_depart_bootstrap_skip, int, 0644);
+MODULE_PARM_DESC(dl_depart_bootstrap_skip,
+    "with dl_depart_route_around=1, the bootstrap election passes over a member that announced its clean departure (1, the default); 0 = the departer stays the bootstrap node until it leaves the view (the control)");
+
 static int v5_bootstrap_slot(struct mxfs_v5_dlm *ctx)
 {
 	struct mxfs_disklock_ctx *dl = ctx->disklock;
@@ -3618,6 +5849,22 @@ static int v5_bootstrap_slot(struct mxfs_v5_dlm *ctx)
 		if (dl->slot_node_id[slot] == node ||
 		    (inc && (uint64_t)dl->node_track[slot].last_epoch == inc))
 			skip |= 1ULL << slot;
+	}
+	if (READ_ONCE(mxfs_dl_depart_bootstrap_skip) && ctx->dlm) {
+		mxfs_node_id_t dep[MXFS_MAX_NODES];
+		int nd = mxfs_dlm_departing_nodes(ctx->dlm, dep, MXFS_MAX_NODES), i;
+
+		for (i = 0; i < nd; i++)
+			for (slot = 0; slot < MXFS_DISKLOCK_HB_SLOTS; slot++)
+				if (slot != dl->local_slot && dl->slot_node_id[slot] == dep[i] &&
+				    !((skip >> slot) & 1ULL)) {
+					skip |= 1ULL << slot;
+					pr_warn_ratelimited(
+					    "mxfs: P-BOOTSTRAP-SKIP-DEPARTING slot=%d node=%u local_slot=%d -- "
+					    "the bootstrap election passes over a member that announced its "
+					    "clean departure (dl_depart_bootstrap_skip)\n",
+					    slot, dep[i], dl->local_slot);
+				}
 	}
 	if (ctx->mphase_lock && READ_ONCE(mxfs_bootstrap_skip_unadmitted)) {
 		mxfs_pal_mutex_lock(ctx->mphase_lock);
@@ -3678,6 +5925,10 @@ static uint64_t v5_node_inc_cb(void *data, mxfs_node_id_t node)
 	uint64_t inc = 0;
 	int slot;
 
+	if (ctx && READ_ONCE(ctx->disklock_gone)) {
+		mxfs_atomic32_inc(&ctx->disklock_late_use);
+		return 0;
+	}
 	if (!ctx || !ctx->disklock || !node)
 		return 0;
 	if (node == ctx->node_id)
@@ -3704,6 +5955,10 @@ static bool v5_occupant_cb(void *data, mxfs_node_id_t node, uint64_t inc)
 	struct mxfs_v5_dlm *ctx = data;
 	int slot;
 
+	if (ctx && READ_ONCE(ctx->disklock_gone)) {
+		mxfs_atomic32_inc(&ctx->disklock_late_use);
+		return true;    /* undecidable, as inc 0: never steal on it */
+	}
 	if (!ctx || !ctx->disklock || !node)
 		return false;
 	if (!inc)
@@ -3842,10 +6097,34 @@ static void v5_recov_retention_released(struct mxfs_v5_dlm *ctx,
  * stays where it is, deliberately, and every gate that asks about the
  * slice keeps reading the descriptor rather than the ledger.
  */
+/*
+ * The platter scan in v5_recovery_judging_cb below read the 64 heartbeat
+ * records one command each, and dlm_takeover_page asks it before every page it
+ * takes over.  Under the host write storm on the 2-node TCP rig that was ~11-12 s
+ * a page (lapq_mnt1 mnt1_c1: P-TAUTH-ONDEMAND-SLOW ms=13176 for the root inode's
+ * page while that page's own transition took 1171 ms, P-TAUTH-TAKEOVER-SELF-SLOW),
+ * and a remount's root lookup was refused at its 25 s deadline waiting for it
+ * (D-2TCP-REMOUNT-ROOT-INODE-EIO-AT-25S-DEADLINE).  1 = the scan reads the whole
+ * table in one command (mxfs_disklock_read_hb_table) and classifies every record
+ * from its copy with unchanged decisions; a RECOVERY_GUARD record's descriptor is
+ * still read on its own, and a failed table read falls back to the per-slot
+ * reads.  0 = one read a slot, as before (the same-build control).  Default 1
+ * since lapq_mnt3 (storm: a remount's takeover of the departed peer's pages
+ * 3.7 s against 41.5 s for the control on the same build, with the other
+ * mount-path read cuts).
+ */
+int mxfs_dl_judging_table_read = 1;
+#ifdef __KERNEL__
+module_param_named(dl_judging_table_read, mxfs_dl_judging_table_read, int, 0644);
+MODULE_PARM_DESC(dl_judging_table_read,
+		 "the ledger-retention judgement's platter scan reads the heartbeat table in one command (1, default); 0 = one read a slot (the control)");
+#endif
+
 static bool v5_recovery_judging_cb(void *data, mxfs_node_id_t node, uint64_t inc)
 {
 	struct mxfs_v5_dlm *ctx = data;
 	struct mxfs_disklock_heartbeat *hb;
+	uint8_t *tbl;
 	struct mxfs_recov_desc d;
 	int slot, rc, guard_slot = -1;
 	bool unknown = false;
@@ -3947,8 +6226,24 @@ static bool v5_recovery_judging_cb(void *data, mxfs_node_id_t node, uint64_t inc
 	hb = mxfs_pal_alloc(sizeof(*hb));
 	if (!hb)
 		return true;            /* cannot look: protect */
+	/* dl_judging_table_read: every record from one table read; NULL = one
+	 * read a slot (the control, or the table read failed) */
+	tbl = NULL;
+	if (READ_ONCE(mxfs_dl_judging_table_read)) {
+		tbl = mxfs_pal_alloc_io(MXFS_DISKLOCK_HB_SIZE);
+		if (tbl && mxfs_disklock_read_hb_table(ctx->disklock, tbl) < 0) {
+			mxfs_pal_free_io(tbl);
+			tbl = NULL;
+		}
+	}
 	for (slot = 0; slot < MXFS_DISKLOCK_HB_SLOTS && guard_slot < 0; slot++) {
-		rc = mxfs_disklock_read_record(ctx->disklock, slot, hb);
+		if (tbl) {
+			memcpy(hb, tbl + (size_t)slot * MXFS_DISKLOCK_RECORD_SIZE,
+			       sizeof(*hb));
+			rc = 0;
+		} else {
+			rc = mxfs_disklock_read_record(ctx->disklock, slot, hb);
+		}
 		if (rc < 0) {
 			unknown = true;
 			continue;
@@ -3995,6 +6290,8 @@ static bool v5_recovery_judging_cb(void *data, mxfs_node_id_t node, uint64_t inc
 		}
 	}
 	mxfs_pal_free(hb);
+	if (tbl)
+		mxfs_pal_free_io(tbl);
 	if (guard_slot >= 0)
 		return true;
 	if (unknown) {
@@ -4048,19 +6345,19 @@ static bool v5_slot_retained_cb(void *data, int slot, mxfs_node_id_t *node,
  * lets only the bootstrap node write (-EPERM elsewhere, silent).  0 pages
  * is the normal answer for a node that owned none.
  */
-static void v5_handoff_takeover(struct mxfs_v5_dlm *ctx, mxfs_node_id_t node,
-				uint64_t inc, const char *why, bool settled)
+static int v5_handoff_takeover(struct mxfs_v5_dlm *ctx, mxfs_node_id_t node,
+			       uint64_t inc, const char *why, bool settled)
 {
 	int rc;
 
 	if (!ctx->dlm || !ctx->tauth_open)
-		return;
+		return 0;
 	if (!inc) {
 		mxfs_pal_log(MXFS_LOG_WARN,
 			     "mxfs: P-TAUTH-TAKEOVER-NOINC node=%u why=%s -- departed "
 			     "incarnation unknown; its pages (if any) wait for the "
 			     "next survivor that can name it", node, why);
-		return;
+		return 0;
 	}
 	rc = mxfs_dlm_handoff_takeover(ctx->dlm, node, inc);
 	if (rc == -EPERM) {
@@ -4082,12 +6379,13 @@ static void v5_handoff_takeover(struct mxfs_v5_dlm *ctx, mxfs_node_id_t node,
 				     node, (unsigned long long)inc, why,
 				     ctx->disklock ? v5_bootstrap_slot(ctx) : -1,
 				     ctx->disklock ? ctx->disklock->local_slot : -1);
-		return;
+		return rc;
 	}
 	if (rc != 0)
 		mxfs_pal_log(MXFS_LOG_DEBUG,
 			     "mxfs: P-TAUTH-TAKEOVER-RUN node=%u inc=%llu why=%s rc=%d",
 			     node, (unsigned long long)inc, why, rc);
+	return rc;
 }
 
 /*
@@ -4139,6 +6437,31 @@ MODULE_PARM_DESC(dl_recovery_takeover_inline,
     "1 = run a dead peer's authority-page takeover inside the recovery completion (the pre-fix shape, for the control arm); 0 = on the departure worker (default)");
 MODULE_PARM_DESC(depart_purge_delay_ms,
     "DEBUG: delay (ms) before the departure worker purges a departed owner's ledger records (0=off)");
+
+/*
+ * The whole-cluster bootstrap finish and an OPEN obligation case
+ * (D-BOOTSTRAP-TERM-CANNOT-FINISH-WITH-AN-OPEN-OBLIGATION-CASE-EVERY-MOUNT-
+ * REFUSED).  1 (default): a sealed victim whose OPEN case this owner's ladder
+ * retired is handed to the live completion and does not hold the term open
+ * (v5_boot_handed_cases).  0: the earlier finish, which refuses every mount
+ * while such a case stands; it exists for the control arm, which must run on
+ * the same build.
+ */
+int mxfs_boot_finish_handed = 1;
+module_param_named(boot_finish_handed, mxfs_boot_finish_handed, int, 0644);
+MODULE_PARM_DESC(boot_finish_handed,
+    "1 = the bootstrap finish hands a retired OPEN obligation case to the live completion (default); 0 = refuse the mount while one stands (control arm)");
+
+/*
+ * K never names a slice that was already replayed as a foreign slice
+ * (v5_boot_k_replayed_foreign).  1 (default): such a victim is passed over
+ * when K is chosen.  0: the earlier choice (the lowest certified slot), for
+ * the control arm on the same build.
+ */
+int mxfs_boot_k_exclude_replayed = 1;
+module_param_named(boot_k_exclude_replayed, mxfs_boot_k_exclude_replayed, int, 0644);
+MODULE_PARM_DESC(boot_k_exclude_replayed,
+    "1 = never adopt as K a sealed victim whose slice another node already replayed (default); 0 = the earlier lowest-slot choice (control arm)");
 
 /* DEBUG: pin this node's DLM identity (0 = the generated random id).  The
  * id decides where the node sorts in the active list and therefore which
@@ -4219,7 +6542,7 @@ static void v5_orphan_sweep_queue(struct mxfs_v5_dlm *ctx);
 static void v5_depart_run(struct mxfs_v5_dlm *ctx, const struct v5_depart_req *r)
 {
 	uint64_t t0 = mxfs_pal_time_ms(), t1, t2, t3;
-	int prc;
+	int prc, trc;
 
 	if (!ctx->dlm)
 		return;
@@ -4331,16 +6654,18 @@ static void v5_depart_run(struct mxfs_v5_dlm *ctx, const struct v5_depart_req *r
 						  ctx->refused_ag_mask[r->slot] : 0),
 					 prc);
 	} else {
+		v5_rrq_log_backlog(ctx, r->node, r->why);
 		prc = mxfs_dlm_ledger_purge_owner(ctx->dlm, r->node, r->slot);
 		t2 = mxfs_pal_time_ms();
 		mxfs_dlm_purge_node(ctx->dlm, r->node);
 		t3 = mxfs_pal_time_ms();
 	}
-	v5_handoff_takeover(ctx, r->node, r->inc, r->why, r->settled);
+	trc = v5_handoff_takeover(ctx, r->node, r->inc, r->why, r->settled);
 	if (ctx->depart_lock) {
 		mxfs_pal_mutex_lock(ctx->depart_lock);
 		ctx->depart_done[ctx->depart_done_n % 64].node = r->node;
 		ctx->depart_done[ctx->depart_done_n % 64].inc = r->inc;
+		ctx->depart_done[ctx->depart_done_n % 64].left = (trc == -EAGAIN);
 		ctx->depart_done_n++;
 		mxfs_pal_mutex_unlock(ctx->depart_lock);
 	}
@@ -4404,6 +6729,32 @@ static void v5_depart_worker_fn(void *arg)
 	mxfs_pal_log(MXFS_LOG_DEBUG, "mxfs: P-DEPART-WORKER exiting");
 }
 
+/*
+ * D-2TCP-SURVIVOR-RX-THREAD-HELD-IN-GOODBYE-DRAIN-UNMOUNT-OVER-30S.  A clean
+ * departer's GOODBYE arrives while its heartbeat record is still ACTIVE (it
+ * releases the slot after), so the GOODBYE run's takeover skips every page of
+ * it as under judgement (-EAGAIN), and the retire settle or the clean-release
+ * observation that follows a few seconds later -- the moment the record is
+ * gone and the pages may be taken -- was answered "already run" and dropped.
+ * Nothing came back for the pages: each was taken over on demand by the first
+ * request that needed it, two serial commits (activation, then the grant) on
+ * that request's path.  Measured at the 5 s ledger-commit stand-in (lapq_est2
+ * e1, the last node out, 30.8 s): umount's own stat of the root (page 2346,
+ * activated on demand 4.7 s after the settle, granted 5.1 s later) and then
+ * put_super's summary-key acquire (page 7054, PREPARED to this node by the
+ * departer after its GOODBYE closed the connection, so its FROZEN never came;
+ * activated only when that acquire asked, 5.1 s, granted 5.1 s later): four of
+ * the six serial commits.
+ * 1 = such a request, finding the run done with pages left, queues the orphan
+ * sweep, which takes every page of an authority that is dead and no longer
+ * judged (so the PREPARED-to-us page too) on the departure worker, ahead of the
+ * requests.  0 = dropped as before (the control, default).
+ */
+static int mxfs_dl_settle_resweep;
+module_param_named(dl_settle_resweep, mxfs_dl_settle_resweep, int, 0644);
+MODULE_PARM_DESC(dl_settle_resweep,
+    "a departed incarnation's settle or clean release, arriving after its departure ran with pages left under judgement, queues the orphan sweep (1); 0 = dropped as already run (the control, default)");
+
 static int v5_depart_queue2(struct mxfs_v5_dlm *ctx, mxfs_node_id_t node,
 			    uint64_t inc, int slot, const char *why,
 			    bool takeover_only, bool settled, bool refused)
@@ -4432,11 +6783,26 @@ static int v5_depart_queue2(struct mxfs_v5_dlm *ctx, mxfs_node_id_t node,
 	 * after the GOODBYE run, or the reverse) */
 	for (i = 0; i < ctx->depart_done_n && i < 64; i++) {
 		if (ctx->depart_done[i].node == node && ctx->depart_done[i].inc == inc) {
+			bool resweep = ctx->depart_done[i].left &&
+				       READ_ONCE(mxfs_dl_settle_resweep);
+
+			if (resweep)
+				ctx->depart_done[i].left = false;
 			mxfs_pal_mutex_unlock(ctx->depart_lock);
 			mxfs_pal_log(MXFS_LOG_INFO,
-				     "mxfs: P-DEPART-DONE-ALREADY node=%u inc=%llu why=%s -- "
+				     "mxfs: P-DEPART-DONE-ALREADY node=%u inc=%llu why=%s resweep=%d -- "
 				     "this mount already ran that incarnation's departure",
-				     node, (unsigned long long)inc, why);
+				     node, (unsigned long long)inc, why, resweep ? 1 : 0);
+			if (resweep) {
+				mxfs_pal_log(MXFS_LOG_INFO,
+					     "mxfs: P-DEPART-RESWEEP node=%u inc=%llu why=%s -- "
+					     "that run's takeover left pages under judgement "
+					     "while the record was ACTIVE; the record is gone "
+					     "now, so the orphan sweep takes them "
+					     "(dl_settle_resweep)",
+					     node, (unsigned long long)inc, why);
+				v5_orphan_sweep_queue(ctx);
+			}
 			return 0;
 		}
 	}
@@ -4675,6 +7041,34 @@ static void v5_recovery_takeover_queue(struct mxfs_v5_dlm *ctx,
 	mxfs_pal_flag_set(&ctx->depart_kick, 1);
 }
 
+/*
+ * dl_shutdown_wake_workers (D-SURVIVOR-LOCK-REQS-TO-A-DEPARTING-MASTER-WAIT-
+ * OUT-ITS-TEARDOWN, hypothesis H-DRA3): a teardown that raises a worker's stop
+ * flag also wakes the worker out of its idle sleep (mxfs_pal_thread_wake), so
+ * the join that follows waits for what the worker is doing, not for the rest
+ * of its 50-500 ms slice.  mxfs_v5_dlm_shutdown_defer_release joins the
+ * withdraw (100 ms slices), TCP-death (500), handoff (500), PR (250) and
+ * departure (50) workers one after another before a clean departure announces
+ * itself, and every request a peer sends here from 'DLM shutting down' to that
+ * announcement is dropped and waits for it: 335-1143 ms in lapq_dra2's six
+ * laps, the survivor's slowest operation tracking it.  Each worker tests its
+ * flag right after each sleep, so an early wake changes only when the flag is
+ * seen.  P-SHUTDOWN-JOINS prints each join's end either way.  1 is the
+ * default: in four laps a ~96,000-grant departure announced itself 0 ms after
+ * 'DLM shutting down' with it, against 654-737 ms with 0.  0 = the joins wait
+ * out the sleeps, as before: the same-build control.
+ */
+int mxfs_dl_shutdown_wake_workers = 1;
+module_param_named(dl_shutdown_wake_workers, mxfs_dl_shutdown_wake_workers, int, 0644);
+MODULE_PARM_DESC(dl_shutdown_wake_workers,
+		 "a teardown wakes each worker it stops out of its idle sleep, so the joins before a clean departure's announcement do not wait out 50-500 ms slices (1, the default); 0 = the joins wait out the sleeps (the control)");
+
+static void v5_stop_wake(mxfs_thread_t *t)
+{
+	if (READ_ONCE(mxfs_dl_shutdown_wake_workers))
+		mxfs_pal_thread_wake(t);
+}
+
 static int v5_depart_worker_start(struct mxfs_v5_dlm *ctx)
 {
 	if (ctx->depart_thread)
@@ -4731,6 +7125,7 @@ static int v5_depart_worker_stop(struct mxfs_v5_dlm *ctx, bool bounded)
 	if (ctx->depart_quarantined)
 		return -ETIMEDOUT;
 	mxfs_pal_flag_set(&ctx->depart_stop, 1);
+	v5_stop_wake(ctx->depart_thread);
 	if (!bounded) {
 		for (;;) {
 			rc = mxfs_pal_thread_join_timeout(ctx->depart_thread, V5_DEPART_JOIN_MS);
@@ -4839,6 +7234,9 @@ static int v5_key_state_map(int st)
  */
 struct v5_retire_cas_arg {
 	struct mxfs_v5_dlm             *ctx;
+	struct mxfs_scsipr_ctx         *pr;         /* the context that minted the
+							 * token: ctx->scsipr, or a
+							 * shared mount's reader */
 	uint32_t                        slot;
 	uint64_t                        token;
 	struct mxfs_disklock_heartbeat *img;
@@ -4848,12 +7246,12 @@ struct v5_retire_cas_arg {
 static int v5_retire_validate(void *data)
 {
 	struct v5_retire_cas_arg *a = data;
-	int rc = mxfs_scsipr_proof_consume(a->ctx->scsipr, a->token);
+	int rc = mxfs_scsipr_proof_consume(a->pr, a->token);
 
 	/* D9 injector: a second consume of the same token must be refused
 	 * (proof replay); the CAS then goes ahead on the FIRST answer only. */
 	if (rc == 0 && mxfs_pal_dbg_settle_double_consume_take()) {
-		int second = mxfs_scsipr_proof_consume(a->ctx->scsipr, a->token);
+		int second = mxfs_scsipr_proof_consume(a->pr, a->token);
 
 		mxfs_pal_log(second ? MXFS_LOG_WARN : MXFS_LOG_ERR,
 			     "mxfs: P-DBG-SETTLE-DOUBLE-CONSUME second consume rc=%d "
@@ -4879,19 +7277,272 @@ static int v5_retire_cas(void *data, uint64_t token)
 	}
 }
 
+/*
+ * A mount on the shared attachment holds no PR context, so a scsipr
+ * incarnation's clean release (RETIRE_PENDING without the DRBD/shared marker,
+ * whose own release is not its retirement) could never be settled from one:
+ * every admission round answered WAITING and the mount failed at the
+ * barrier's bound, on any volume a scsipr mount had ever used
+ * (D-SHARED-ATTACHMENT-MOUNT-FAILS-ON-A-VOLUME-LAST-MOUNTED-UNDER-SCSIPR-FENCING:
+ * both nodes, every lap, P304-RETIRE-UNKNOWN-STALLED and P-BARRIER-CLOCK
+ * result=bound).  The release itself says the incarnation's I/O is over; what
+ * it still owes is the end of its registration.  So the mount reads the
+ * device's registrations for the one settlement, on a PR context that
+ * registers and reserves nothing and lives only for that read, and the
+ * record goes EMPTY when its key is in neither read of a coherent bracket
+ * (mxfs_scsipr_settle_released).  A key still registered, or a device that
+ * cannot answer READ KEYS (a multi-writer VMDK, where such a history cannot
+ * arise), holds as before.  shared_retire_pr_read=0 issues no PR command and
+ * never settles such a record from a shared mount: the control.
+ */
+static int mxfs_shared_retire_pr_read = 1;
+module_param_named(shared_retire_pr_read, mxfs_shared_retire_pr_read, int, 0644);
+MODULE_PARM_DESC(shared_retire_pr_read,
+    "a shared-attachment mount settles a scsipr incarnation's clean release by reading the device's PR registrations: EMPTY when its key is in neither read of a coherent bracket, held as before when it is registered or the device cannot answer (1, default); 0 = never settled from a shared mount, admission holds to the barrier's bound (test control)");
+
+/*
+ * D-SHARED-MOUNT-REFUSING-A-REGISTERED-LEGACY-KEY-BLOCKS-31S-BEFORE-EBUSY.  A
+ * key the shared settle reads REGISTERED holds admission, and nothing a
+ * shared mount does can remove it: it leaves the device only by its owner's
+ * unregister (a clean scsipr unmount's completes before its umount returns)
+ * or an administrator's clear.  So once a legacy slot's key has read
+ * REGISTERED on every read for this long, the barrier refuses the mount at
+ * its next poll instead of re-reading the same answer until its 30 s bound
+ * (measured: the mount call failed EBUSY after 31.8-32.4 s, lapq_ssh2's kept
+ * arm).  The window covers an owner's unregister still in flight; a key that
+ * leaves inside it is settled EMPTY as before.  Nothing is admitted that the
+ * wait to the bound would have refused.  5000 (the default since lapq_srk1:
+ * a kept key refused at 7.2-7.3 s against 31.8 s at the bound, a cleared
+ * volume mounted with no early refusal); 0 = no early refusal, the wait to
+ * the bound (the control).
+ */
+static unsigned int mxfs_shared_registered_refuse_ms = 5000;
+module_param_named(shared_registered_refuse_ms, mxfs_shared_registered_refuse_ms, uint, 0644);
+MODULE_PARM_DESC(shared_registered_refuse_ms,
+    "a shared-attachment mount whose settle has read a legacy slot's PR key REGISTERED on every read for this many ms is refused at the barrier's next poll (EBUSY, P-ADMIT-SHARED-KEY-REGISTERED) instead of at the admission bound (5000, default); 0 = wait to the bound (the control)");
+
+/*
+ * D-UNPROVEN-TARGET-VICTIMS-REMOUNT-WAITS-74S-ON-A-FINAL-REFUSAL-THEN-EBUSY,
+ * part 1.  A PREEMPT AND ABORT whose target did not state the retirement class
+ * (kind 34) has an ESTABLISHED outcome: the victim's registration is gone, and
+ * no retry can change what the target states, so nothing re-drives it.  The
+ * prover blocked the slice in its own memory only, so no other node could tell
+ * it from recovery still in progress: a peer's import (v5_fence_blocked_import)
+ * never saw it, and the victim's host, rebooted, waited its whole admission
+ * bound for a recovery that had already been refused (measured: the mount
+ * failed EBUSY at 73.8 s, lapq_lfr4).  With this on, the kind-34 branch also
+ * writes MXFS_RECOV_F_FENCE_BLOCKED under the attempt lease.  The descriptor
+ * then carries FENCE_BLOCKED beside the current term's FENCE_CMD_MAY_HAVE_RUN,
+ * which no other path writes together: blocked, after a submitted command,
+ * with no automatic retry.  1 (default); 0 = in this node's memory only (the
+ * control).
+ */
+static unsigned int mxfs_fence_class_unproven_durable = 1;
+module_param_named(fence_class_unproven_durable, mxfs_fence_class_unproven_durable, uint, 0644);
+MODULE_PARM_DESC(fence_class_unproven_durable,
+    "a fence that excluded its victim but ended kind 34 (the target did not state the retirement class) writes the slice's RECOVERY_BLOCKED verdict on the platter (P304-FENCE-BLOCKED-DURABLE), so peers fail fast on the victim's grants and a joining mount can tell the slice is blocked for good (1, default); 0 = in this node's memory only (the control)");
+
+/*
+ * D-BLOCKED-SLICE-RETURN-WAITS-TO-BOUND-ON-AMBIGUOUS-FENCE-OR-GONE-PROVER, the
+ * ambiguous shape.  A fence whose PREEMPT-family command may have reached the
+ * target with its outcome never established (P238-FENCE-UNPROVEN: a transport
+ * timeout, a lost response) is refused for good too: nothing re-drives it,
+ * because a second command against a victim key whose predecessor may still be
+ * in flight is the hazard the submission boundary exists for, and nothing
+ * reconciles it later.  That branch blocked the slice in the prover's memory
+ * only, so a peer could not import the verdict and a returning node's mount
+ * waited out its whole admission bound for a recovery that would never come.
+ * With this on, the branch writes the verdict the kind-34 branch writes
+ * (MXFS_RECOV_F_FENCE_BLOCKED beside the term's FENCE_CMD_MAY_HAVE_RUN, under
+ * the attempt lease): peers import it and fail fast on the victim's grants, and
+ * a joining mount's barrier refuses on it (barrier_final_block_refuse_ms).
+ * 1 (default); 0 = in this node's memory only (the control).
+ */
+static unsigned int mxfs_fence_ambiguous_durable = 1;
+module_param_named(fence_ambiguous_durable, mxfs_fence_ambiguous_durable, uint, 0644);
+MODULE_PARM_DESC(fence_ambiguous_durable,
+    "a fence whose PREEMPT-family command may have run with its outcome never established (P238-FENCE-UNPROVEN) writes the slice's RECOVERY_BLOCKED verdict on the platter (P304-FENCE-BLOCKED-DURABLE), as kind 34 does, so peers fail fast on the victim's grants and a joining mount is refused on it (1, default); 0 = in this node's memory only (the control)");
+
+/*
+ * A kind-34 attempt ends at phase VERIFIED: its PREEMPT AND ABORT ran and its
+ * outcome was established (the victim's registration removed and verified),
+ * yet nothing certifies it, so the term's durable FENCE_CMD_MAY_HAVE_RUN arm
+ * stays on the descriptor.  The PR worker's sweep re-arms a standing arm of
+ * this node's own unless this incarnation remembers crossing the command
+ * boundary under it (fence_boundary), and that memory was written for
+ * MAY_HAVE_SUBMITTED only.  So ~30 s after every kind-34 verdict the sweep
+ * re-armed the attempt (P304-FENCE-RETRY-FOUND) and 30 s later re-drove it as
+ * an arm whose own answer was lost (P304-FENCE-RETRY-ARMLANDED): READ KEYS
+ * found the key this node's own fence had removed, the attempt was recorded as
+ * a retryable KEY_ABSENT_UNPROVEN ("the victim key is intact", which it was
+ * not), the slot's verdict lost kind 34, a retry series was armed against a
+ * target whose statement no retry changes, and the read-only grants of
+ * rblk_shadow_read, which then stood only on a kind-34 verdict of this node's
+ * own, were all given back (lapq_srd1 lap 1: B's 16 dead-mastered files read on A
+ * after the death, EIO again after 155 s).  1 (default): VERIFIED counts as
+ * crossed; 0 = MAY_HAVE_SUBMITTED only, as before (the control).
+ */
+static unsigned int mxfs_fence_verified_boundary = 1;
+module_param_named(fence_verified_boundary, mxfs_fence_verified_boundary, uint, 0644);
+MODULE_PARM_DESC(fence_verified_boundary,
+    "a fencing attempt that ended at phase VERIFIED without a certificate (kind 34) is remembered as having crossed the command boundary, so the PR worker's sweep does not re-arm and re-drive it as a lost answer (1, default); 0 = only MAY_HAVE_SUBMITTED is remembered, as before (the control)");
+
+/*
+ * The same record, part 2.  A mount whose admission sweep reads a pending
+ * slice blocked that way (FENCING, FENCE_BLOCKED and the current term's
+ * FENCE_CMD_MAY_HAVE_RUN), proved by a foreign prover whose own record still
+ * stands ACTIVE in its slot, for this long, is refused at the barrier's next
+ * poll instead of at its bound: that prover does not re-drive the attempt, and
+ * no takeover is possible while its record stands, so every later read gives
+ * the same answer.  Nothing is admitted that the wait would have admitted.
+ * 5000 (default, as shared_registered_refuse_ms); 0 = wait to the bound (the
+ * control).
+ */
+static unsigned int mxfs_barrier_final_block_refuse_ms = 5000;
+module_param_named(barrier_final_block_refuse_ms, mxfs_barrier_final_block_refuse_ms, uint, 0644);
+MODULE_PARM_DESC(barrier_final_block_refuse_ms,
+    "a mount whose admission sweep has read a pending slice durably blocked after a submitted fence command, by a foreign prover whose record still stands, for this many ms is refused at the barrier's next poll (EBUSY, P-ADMIT-FINAL-BLOCK) instead of at the admission bound (5000, default); 0 = wait to the bound (the control)");
+
+/*
+ * D-BLOCKED-SLICE-RETURN-WAITS-TO-BOUND-VIA-A-NON-PROVER-MEMBER-AT-3-NODES.  The
+ * same refusal for an attempt a survivor has taken over.  A takeover starts a
+ * term under which nothing has been submitted: it keeps FENCE_BLOCKED, folds the
+ * dead term's FENCE_CMD_MAY_HAVE_RUN into FENCE_PRIOR_TERM_MAY_HAVE_RUN and
+ * clears the term's own bit, and the taker re-drives the attempt.  The predicate
+ * above rests on "nothing re-drives it", so it stopped applying: on 3 nodes,
+ * after the prover of a kind-34 verdict unmounted cleanly and the other survivor
+ * took the attempt over, the returning node waited out its whole admission
+ * bound and failed EBUSY (lapq_tni1 lap 3: 72.9 s; lapq_snc2 laps 1 and 3).
+ *
+ * Those re-drives certify nothing while the victim's key is absent from the
+ * target: a PREEMPT needs a key to name, so each re-drive returns before any
+ * command, and every route that certifies with the key absent is either refused
+ * in this build or closed by the joining mount itself.  Self succession refuses
+ * without a retirement basis.  The sole-survivor gate certifies nothing.  The LU
+ * reset needs one live member and no other registrant, and the joining mount is
+ * registered and heartbeating.  Boot succession through the joining mount's own
+ * new boot needs a retirement basis, and mxfs_scsipr_retire_proof gives none.
+ * So, beside the prior-term mark and a foreign prover that stands, the slot
+ * counts only on this mount's own reading at that poll: one READ RESERVATION and
+ * one complete READ KEYS (mxfs_scsipr_exclusion_observe) showing a reservation
+ * that excludes non-registrants, this mount's key registered, and the
+ * descriptor's victim key absent, with no retirement basis for the victim.  A
+ * key still registered is the case where the dead term's command may never
+ * have landed, and the taker's next re-drive may yet PREEMPT it and certify on a
+ * target that states the class.  Any other answer, or none, restarts the clock.
+ * Nothing is admitted that the wait would have admitted.
+ * 1 (default); 0 = only the current term's command counts, as before (the
+ * control).
+ */
+static unsigned int mxfs_barrier_final_block_taken_over = 1;
+module_param_named(barrier_final_block_taken_over, mxfs_barrier_final_block_taken_over, uint, 0644);
+MODULE_PARM_DESC(barrier_final_block_taken_over,
+    "1 (default): the admission barrier's final-block refusal also counts a pending slice whose blocked fencing attempt a standing foreign survivor took over (FENCE_PRIOR_TERM_MAY_HAVE_RUN, no command of its own term) when this mount's own READ KEYS, at that poll, shows the victim's key absent under a reservation that excludes non-registrants, with this mount's key registered and no retirement basis for the victim (P-ADMIT-FINAL-BLOCK-SEEN via=taken-over); 0: only the current term's command counts, as before (the control)");
+
+/* Caller holds the departure mutex (the admission barrier's settle,
+ * v5_disklock_settle_absent's immediate arm).  Returns a disklock RETIRE_*
+ * code, never PRESENT: a shared mount has no fence that could retire a key,
+ * so a registered key holds admission exactly as an unanswered read does. */
+static int v5_shared_retire_settle(struct mxfs_v5_dlm *ctx, uint32_t slot,
+				   uint64_t key,
+				   struct mxfs_disklock_heartbeat *img)
+{
+	struct v5_retire_cas_arg a = { .ctx = ctx, .slot = slot, .img = img,
+				       .rc = MXFS_DISKLOCK_RETIRE_WAITING };
+	enum mxfs_scsipr_settle out = MXFS_SCSIPR_SETTLE_UNKNOWN;
+	struct mxfs_scsipr_ctx *reader;
+	uint32_t node = img->node_id;
+	uint64_t inc = (uint64_t)img->epoch;
+	int rc, res;
+
+	if (!v5_shared_attach(ctx) || !READ_ONCE(mxfs_shared_retire_pr_read))
+		return MXFS_DISKLOCK_RETIRE_WAITING;
+	reader = mxfs_scsipr_create(ctx->dev, "mxfs-shared-retire", 0);
+	if (!reader) {
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-SHARED-RETIRE-PR-READ slot=%u node=%u inc=%llu "
+			     "key=0x%llx result=NOMEM -- no PR context for the read; "
+			     "the record stays RETIRE_PENDING",
+			     slot, node, (unsigned long long)inc,
+			     (unsigned long long)key);
+		return MXFS_DISKLOCK_RETIRE_WAITING;
+	}
+	a.pr = reader;
+	rc = mxfs_scsipr_settle_released(reader, key, v5_retire_cas, &a, &out);
+	mxfs_scsipr_destroy(reader);
+	/* the early refusal's clock (shared_registered_refuse_ms): how long this
+	 * slot's record, as read now, has had its key read REGISTERED; any other
+	 * answer restarts it */
+	if (slot < MXFS_DISKLOCK_HB_SLOTS) {
+		if (out == MXFS_SCSIPR_SETTLE_PRESENT) {
+			uint64_t now = mxfs_pal_time_ms();
+
+			if (!ctx->shared_reg_since_ms[slot] ||
+			    ctx->shared_reg_node[slot] != node ||
+			    ctx->shared_reg_inc[slot] != inc ||
+			    ctx->shared_reg_key[slot] != key) {
+				ctx->shared_reg_node[slot] = node;
+				ctx->shared_reg_inc[slot] = inc;
+				ctx->shared_reg_key[slot] = key;
+				WRITE_ONCE(ctx->shared_reg_since_ms[slot],
+					   now ? now : 1);
+			}
+		} else {
+			WRITE_ONCE(ctx->shared_reg_since_ms[slot], 0);
+		}
+	}
+	switch (out) {
+	case MXFS_SCSIPR_SETTLE_DONE:
+	case MXFS_SCSIPR_SETTLE_MOVED:
+	case MXFS_SCSIPR_SETTLE_DEFERRED:
+		res = a.rc;
+		break;
+	default:
+		res = MXFS_DISKLOCK_RETIRE_WAITING;
+		break;
+	}
+	mxfs_pal_log(out == MXFS_SCSIPR_SETTLE_DONE ? MXFS_LOG_INFO : MXFS_LOG_WARN,
+		     "mxfs: P-SHARED-RETIRE-PR-READ slot=%u node=%u inc=%llu "
+		     "key=0x%llx rc=%d result=%s -- %s",
+		     slot, node, (unsigned long long)inc, (unsigned long long)key,
+		     rc,
+		     out == MXFS_SCSIPR_SETTLE_DONE ? "EMPTY" :
+		     out == MXFS_SCSIPR_SETTLE_MOVED ? "CHANGED" :
+		     out == MXFS_SCSIPR_SETTLE_DEFERRED ? "DEFERRED" :
+		     out == MXFS_SCSIPR_SETTLE_PRESENT ? "REGISTERED" : "UNKNOWN",
+		     out == MXFS_SCSIPR_SETTLE_DONE ?
+		     "a scsipr incarnation's clean release whose key is no longer "
+		     "registered on the device; slot published EMPTY" :
+		     out == MXFS_SCSIPR_SETTLE_MOVED ?
+		     "the record moved before the swap (another settler or a "
+		     "claimant); read again" :
+		     out == MXFS_SCSIPR_SETTLE_PRESENT ?
+		     "a scsipr incarnation's clean release whose key is still "
+		     "registered on the device: a shared mount registers nothing "
+		     "and removes nothing, so admission holds; clear the device's "
+		     "registrations (no mount using them) and mount again" :
+		     "the device's registrations could not be read in one coherent "
+		     "bracket of complete views (see the scsipr line above); "
+		     "admission holds");
+	return res;
+}
+
 /* Caller holds the departure mutex.  Returns a disklock RETIRE_* code
  * (PRESENT when the bracket shows the key registered) or <0. */
 static int v5_retire_settle_run(struct mxfs_v5_dlm *ctx, uint32_t slot,
 				uint64_t key,
 				struct mxfs_disklock_heartbeat *img)
 {
-	struct v5_retire_cas_arg a = { .ctx = ctx, .slot = slot, .img = img,
+	struct v5_retire_cas_arg a = { .ctx = ctx, .pr = ctx->scsipr, .slot = slot,
+				       .img = img,
 				       .rc = MXFS_DISKLOCK_RETIRE_WAITING };
 	enum mxfs_scsipr_settle out = MXFS_SCSIPR_SETTLE_UNKNOWN;
 	int rc;
 
-	if (!ctx->scsipr || !ctx->disklock)
+	if (!ctx->disklock)
 		return MXFS_DISKLOCK_RETIRE_WAITING;
+	if (!ctx->scsipr)
+		return v5_shared_retire_settle(ctx, slot, key, img);
 	rc = mxfs_scsipr_settle_absent(ctx->scsipr, key, v5_retire_cas, &a, &out);
 	switch (out) {
 	case MXFS_SCSIPR_SETTLE_PRESENT:  return MXFS_DISKLOCK_RETIRE_PRESENT;
@@ -5104,6 +7755,8 @@ static void v5_quarantine_free(struct mxfs_v5_dlm *ctx)
 		mxfs_pal_mutex_destroy(ctx->mphase_lock);
 	if (ctx->closure_lock)
 		mxfs_pal_mutex_destroy(ctx->closure_lock);
+	if (ctx->pr_worker_lock)
+		mxfs_pal_mutex_destroy(ctx->pr_worker_lock);
 	if (ctx->bast_park_lock)
 		mxfs_pal_mutex_destroy(ctx->bast_park_lock);
 	{
@@ -5180,6 +7833,7 @@ static int v5_retire_worker_stop(struct mxfs_v5_dlm *ctx)
 		return -ETIMEDOUT;
 	}
 	mxfs_pal_flag_set(&ctx->retire_stop, 1);
+	v5_stop_wake(ctx->retire_thread);
 	rc = mxfs_pal_thread_join_timeout(ctx->retire_thread, MXFS_SCSIPR_JOIN_MS);
 	if (rc == 0) {
 		ctx->retire_thread = NULL;
@@ -5758,6 +8412,25 @@ static int v5_bootstrap_peek(struct mxfs_v5_dlm *ctx)
  * the bootstrap is refused: an unexplained key can write under WE-AR.
  * Appends the class-3/4 entries; *nreg counts class 3.
  */
+/*
+ * pr_residue_boot=1: a key with no heartbeat record and no owned ledger entry,
+ * but a FENCED or RETIRED entry, is classified a slotless registrant (class 3)
+ * and fenced at phase 3 with the bootstrap's own certified PREEMPT AND ABORT,
+ * instead of refusing the bootstrap as unclassifiable.  It is a REGISTER that
+ * executed after its key was fenced or retired (dlm/prledger.h residue); the
+ * refusal held a whole-cluster restart off for every node until an operator
+ * removed the key by hand
+ * (D-REGISTER-OF-UNKNOWN-OUTCOME-CAN-LAND-AFTER-THE-NODES-FENCE-AND-IS-TRUSTED,
+ * part (c)).  A slotless REGISTERED entry gets that same fence today.  0 is
+ * the control (refused).
+ */
+static int mxfs_pr_residue_boot = 1;
+#ifdef __KERNEL__
+module_param_named(pr_residue_boot, mxfs_pr_residue_boot, int, 0644);
+MODULE_PARM_DESC(pr_residue_boot,
+		 "1 (default): a whole-cluster bootstrap fences, as a slotless registrant, a registered key whose only PR ledger entry records it FENCED or RETIRED; 0: the bootstrap is refused on it as unclassifiable (the control)");
+#endif
+
 static int v5_boot_classify_keys(struct mxfs_v5_dlm *ctx,
 				 struct mxfs_bootstrap_mf_entry *e,
 				 unsigned int *n, unsigned int max,
@@ -5777,6 +8450,11 @@ static int v5_boot_classify_keys(struct mxfs_v5_dlm *ctx,
 		rc = -ENOMEM;
 		goto out;
 	}
+	/* an offline resize's short-lived key an interruption left is no victim and
+	 * no ledger registrant: this bootstrap read the superblock with no offline
+	 * mark, so no run holds the volume.  Retired first, before the registrant set
+	 * (and the PR generation) below is read */
+	(void)mxfs_v5_dlm_retire_tool_keys(ctx, "bootstrap");
 	rc = mxfs_scsipr_read_keys(ctx->scsipr, keys, 256, &nkeys, prgen_out,
 				   &total);
 	if (rc) {
@@ -5823,7 +8501,7 @@ static int v5_boot_classify_keys(struct mxfs_v5_dlm *ctx,
 	for (k = 0; k < nkeys; k++) {
 		uint64_t key = keys[k];
 		struct mxfs_bootstrap_mf_entry *me;
-		bool explained = false;
+		bool explained = false, residue;
 
 		if (!key || key == ctx->pr_key)
 			continue;
@@ -5835,7 +8513,22 @@ static int v5_boot_classify_keys(struct mxfs_v5_dlm *ctx,
 		}
 		if (explained)
 			continue;
+		residue = false;
 		rc = mxfs_prledger_find_by_key(ctx->prledger, key, le);
+		if (rc == -ENOENT && READ_ONCE(mxfs_pr_residue_boot)) {
+			rc = mxfs_prledger_find_residue_by_key(ctx->prledger, key, le);
+			residue = rc == 0;
+			if (residue)
+				mxfs_pal_log(MXFS_LOG_WARN,
+					     "mxfs: P-BOOT-KEY-RESIDUE key=0x%llx node=%u "
+					     "state=%s -- registered, but its only ledger "
+					     "entry records it %s (a REGISTER that executed "
+					     "after that); fenced with the slotless "
+					     "registrants at phase 3",
+					     (unsigned long long)key, le->node_id,
+					     mxfs_prledger_state_name(le->state),
+					     mxfs_prledger_state_name(le->state));
+		}
 		if (rc == -ENOENT) {
 			mxfs_pal_log(MXFS_LOG_ERR,
 				     "mxfs: P-BOOT-KEY-UNCLASSIFIED key=0x%llx -- READ KEYS "
@@ -5862,7 +8555,8 @@ static int v5_boot_classify_keys(struct mxfs_v5_dlm *ctx,
 		me->succ_of = MXFS_BOOT_MF_NO_INDEX;
 		memcpy(me->host_uuid, le->host_uuid, 16);
 		memcpy(me->boot_uuid, le->boot_uuid, 16);
-		if (le->succ_old_key) {
+		/* a residue key is a target whatever its entry once succeeded */
+		if (le->succ_old_key && !residue) {
 			for (j = 0; j + 1 < *n; j++) {
 				if (e[j].pr_key == le->succ_old_key &&
 				    (e[j].cls == MXFS_BOOT_MF_VICTIM_SLICE ||
@@ -5953,10 +8647,37 @@ static int v5_boot_fence_registrant(struct mxfs_v5_dlm *ctx,
 					     MXFS_SELF_FENCE_PR_KEY_LOST_FENCING);
 		return -ESTALE;
 	}
-	if (rc || fres.kind != MXFS_FENCE_KIND_PREEMPT_ABORT_PROVEN_V1)
+	if (rc || (fres.kind != MXFS_FENCE_KIND_PREEMPT_ABORT_RETIRE_PROVEN_V2 &&
+		   fres.kind != MXFS_FENCE_KIND_PREEMPT_ABORT_STANDARD_SCOPE_V1))
 		return rc ? rc : -EPERM;
 	mxfs_prledger_mark_fenced(ctx->prledger, e[i].pr_key, ctx->node_id);
 	return 0;
+}
+
+/*
+ * A sealed victim whose slice another node already replayed as a FOREIGN
+ * slice (its descriptor at or past IMAGES_REPLAYED: that replayer died before
+ * publishing it) is never K.  K's slice mounts as our own log with FULL
+ * replay, so adopting this one would run its log a second time: its images
+ * over metadata other incarnations wrote since the first replay (the
+ * cross-slice LSN gate means nothing), and every intent its census left
+ * undischarged again in our own log recovery, after the obligation path freed
+ * those extents or while it frees them -- one extent freed twice.  The claim
+ * would also overwrite the heartbeat sector that holds the slot's obligation
+ * record.  Such a slot finishes on the ladder from the milestone it reached.
+ * A descriptor that does not read (a predecessor term's ACTIVE|PENDING K has
+ * none) is not judged here; the adoption's own read below refuses an
+ * unreadable K exactly as before.
+ */
+static bool v5_boot_k_replayed_foreign(struct mxfs_v5_dlm *ctx, int slot,
+				       unsigned int *stage)
+{
+	struct mxfs_recov_desc d;
+
+	if (mxfs_disklock_recovery_read(ctx->disklock, slot, &d))
+		return false;
+	*stage = d.stage;
+	return d.stage >= MXFS_RECOV_STAGE_IMAGES_REPLAYED;
 }
 
 /* §6.5: select K, escrow its evidence, claim it. */
@@ -5964,7 +8685,8 @@ static int v5_bootstrap_adopt(struct mxfs_v5_dlm *ctx)
 {
 	struct mxfs_bootstrap_escrow *esc;
 	struct mxfs_bootstrap_mf_entry *me = NULL;
-	unsigned int i;
+	unsigned int i, stage = 0;
+	uint64_t passed = 0;
 	int k = -1, rc;
 	uint32_t old_crc = 0;
 
@@ -5976,6 +8698,19 @@ static int v5_bootstrap_adopt(struct mxfs_v5_dlm *ctx)
 			continue;
 		if (!(ctx->recov_auth_mask & (1ULL << e->slot)))
 			continue;                   /* not certified/leased: never K */
+		if (mxfs_boot_k_exclude_replayed &&
+		    v5_boot_k_replayed_foreign(ctx, e->slot, &stage)) {
+			passed |= 1ULL << e->slot;
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P-BOOT-ADOPT-PASS-OVER slot=%u victim=%u/%llu "
+				     "stage=%u -- its slice was already replayed as a "
+				     "foreign slice; never K (a second replay as our own "
+				     "log would re-apply its images and re-run its "
+				     "undischarged intents); it finishes on the ladder",
+				     e->slot, e->node_id, (unsigned long long)e->epoch,
+				     stage);
+			continue;
+		}
 		if (e->rec_flags & MXFS_BOOT_MF_RECF_PENDING) {
 			me = e;                     /* predecessor term's K: preferred */
 			break;
@@ -5983,8 +8718,16 @@ static int v5_bootstrap_adopt(struct mxfs_v5_dlm *ctx)
 		if (!me || e->slot < me->slot)
 			me = e;
 	}
-	if (!me)
+	if (!me) {
+		if (passed)
+			mxfs_pal_log(MXFS_LOG_ERR,
+				     "mxfs: P-BOOT-ADOPT-NONE passed_over=0x%016llx -- "
+				     "every certified victim slice was already replayed "
+				     "as a foreign slice; there is no slice this owner "
+				     "may mount as its own log",
+				     (unsigned long long)passed);
 		return -ENOSPC;
+	}
 	k = me->slot;
 	esc = mxfs_pal_alloc(sizeof(*esc));
 	if (!esc)
@@ -6111,6 +8854,19 @@ static int v5_bootstrap_adopt_resume(struct mxfs_v5_dlm *ctx)
 							      &ctx->boot_adopt_mptr);
 		if (rc)
 			goto out;
+		/* an escrow prepared before K was screened for a foreign replay
+		 * (v5_boot_k_replayed_foreign): its claim never landed, so the
+		 * sector is intact -- refuse rather than mount that slice as ours */
+		if (mxfs_boot_k_exclude_replayed &&
+		    ctx->boot_adopt_desc.stage >= MXFS_RECOV_STAGE_IMAGES_REPLAYED) {
+			mxfs_pal_log(MXFS_LOG_ERR,
+				     "mxfs: P-BOOT-RESUME-K-REPLAYED slot=%d stage=%u -- the "
+				     "escrowed K was already replayed as a foreign slice; "
+				     "it is never mounted as our own log (record left as "
+				     "it stands)", k, ctx->boot_adopt_desc.stage);
+			rc = -EUCLEAN;
+			goto out;
+		}
 		ne = mxfs_pal_alloc(sizeof(*ne));
 		if (!ne) {
 			rc = -ENOMEM;
@@ -6742,9 +9498,11 @@ static int v5_drbd_tk_fence(struct mxfs_v5_dlm *ctx,
 /*
  * Fence a slotless key (the old owner when K was never adopted, or a stale
  * contender): present ⇒ our own PREEMPT AND ABORT, certified only as
- * PREEMPT_ABORT_PROVEN_V1, ledger FENCED.  Absent ⇒ the witnessed LU reset,
- * certified only as LU_RESET_WITNESSED_V1, ledger FENCED; a reset that does
- * not certify refuses the takeover with -ENOKEY.  On DRBD: the attachment's
+ * PREEMPT_ABORT_RETIRE_PROVEN_V2, ledger FENCED.  Absent ⇒ the witnessed LU
+ * reset, certified only as LU_RESET_RETIRE_PROVEN_V2, ledger FENCED; a reset
+ * that does not certify refuses the takeover with -ENOKEY.  On a target that
+ * does not state its retirement class (RETIRE_CLASS_UNPROVEN) neither route
+ * certifies, so the takeover is refused there.  On DRBD: the attachment's
  * fence, kind 25 (v5_drbd_tk_fence).
  */
 static int v5_boot_tk_fence_key(struct mxfs_v5_dlm *ctx,
@@ -6786,10 +9544,11 @@ static int v5_boot_tk_fence_key(struct mxfs_v5_dlm *ctx,
 						     MXFS_SELF_FENCE_PR_KEY_LOST_FENCING);
 			return -ESTALE;
 		}
-		if (rc || fres.kind != MXFS_FENCE_KIND_PREEMPT_ABORT_PROVEN_V1)
+		if (rc || (fres.kind != MXFS_FENCE_KIND_PREEMPT_ABORT_RETIRE_PROVEN_V2 &&
+			   fres.kind != MXFS_FENCE_KIND_PREEMPT_ABORT_STANDARD_SCOPE_V1))
 			return rc ? rc : -EPERM;
 		mxfs_prledger_mark_fenced(ctx->prledger, who->pr_key, ctx->node_id);
-		*kind_out = MXFS_FENCE_KIND_PREEMPT_ABORT_PROVEN_V1;
+		*kind_out = fres.kind;      /* 32 or 35, whichever the fence minted */
 		*gen_out = fres.pr_generation;
 		return 0;
 	}
@@ -6901,7 +9660,7 @@ static int v5_boot_tk_fence_key(struct mxfs_v5_dlm *ctx,
 		return lrc;
 	}
 	certified = lf->certified &&
-		    lf->result.kind == MXFS_FENCE_KIND_LU_RESET_WITNESSED_V1;
+		    lf->result.kind == MXFS_FENCE_KIND_LU_RESET_RETIRE_PROVEN_V2;
 	mxfs_pal_log(certified ? MXFS_LOG_WARN : MXFS_LOG_ERR,
 		     "mxfs: P-BOOT-TAKEOVER-FENCE-LURESET what=%s key=0x%llx "
 		     "node=%u inc=%llu contender=%d certified=%d verdict=%s "
@@ -6930,7 +9689,7 @@ static int v5_boot_tk_fence_key(struct mxfs_v5_dlm *ctx,
 		return -ENOKEY;
 	}
 	mxfs_prledger_mark_fenced(ctx->prledger, who->pr_key, ctx->node_id);
-	*kind_out = MXFS_FENCE_KIND_LU_RESET_WITNESSED_V1;
+	*kind_out = MXFS_FENCE_KIND_LU_RESET_RETIRE_PROVEN_V2;
 	*gen_out = lf->result.pr_generation;
 	mxfs_pal_free(lf);
 	return 0;
@@ -7855,6 +10614,45 @@ static void v5_drbd_name_victims(struct mxfs_bootstrap_mf_entry *e, uint32_t n)
 }
 
 /*
+ * D-TOTAL-OUTAGE-BOOTSTRAP-SCANS-TWO-60S-LEASE-WINDOWS-NOT-THE-12S-DEATH-WINDOW.
+ * The survivor scan (docs/whole-cluster-restart.md section 6.1) watches the
+ * heartbeat table for "one full dead window", and the bootstrap runs it twice,
+ * at entry and again after its claim.  It was handed lease_timeout_ms, the
+ * lease subsystem's 60 s timeout: on a SCSI attachment, whose death window is
+ * 12 s, the first node back after a total outage spent 128 of its 137 s mount
+ * in the two scans.  1: each scan waits this node's own death window, or the
+ * longest one an occupied record's writer published (a record that published
+ * none held to its attachment's legacy window), the rule the live monitor
+ * declares by (hb_dead_threshold_for), and ends only at a read pass that
+ * started that long after the baseline.  0: the lease_timeout_ms window and
+ * the old end test (same-build control).  The scan decides nothing about
+ * safety: every victim is fenced and certified before its slice is replayed.
+ */
+static int mxfs_boot_scan_peer_window = 1;
+module_param_named(boot_scan_peer_window, mxfs_boot_scan_peer_window, int, 0644);
+MODULE_PARM_DESC(boot_scan_peer_window,
+		 "the whole-cluster bootstrap's heartbeat-table scans wait the death window the live monitor would (own, or the longest a record published) instead of the lease timeout (1, default); 0 = the lease timeout (same-build control)");
+
+/*
+ * D-BOOTSTRAP-MOUNT-HAS-A-25S-SCAN-FLOOR-AND-RAN-35-41S-WHEN-SHARED-STORAGE-
+ * SLOWED.  The seal after the claim ran a second whole survivor scan (its own
+ * baseline, its own window), so every bootstrap mount spent two death windows,
+ * 25.5 s of a 30 s budget at the 12 s SCSI window, before anything else.  The
+ * design's terms are one dead window, two samples, and a seal from a fresh
+ * read after winning the claim.  1: the seal reads all 64 records once after
+ * the claim and compares them with the entry scan's baseline, which was read
+ * under the term the claim advanced and at least a window earlier; any
+ * difference or unreadable slot refuses as before (mxfs_bootstrap_seal_rescan).
+ * 0: the second full scan (same-build control).  Either way every victim is
+ * fenced and certified before its slice is replayed, and every key READ KEYS
+ * returns is classified at the seal.
+ */
+static int mxfs_boot_seal_rescan_bounded = 1;
+module_param_named(boot_seal_rescan_bounded, mxfs_boot_seal_rescan_bounded, int, 0644);
+MODULE_PARM_DESC(boot_seal_rescan_bounded,
+		 "the bootstrap's seal confirms from one post-claim read of the heartbeat table compared with the entry scan's baseline (1, default); 0 = a second full survivor scan (same-build control)");
+
+/*
  * THE SURVIVOR SCAN'S WINDOW ON A DRBD ATTACHMENT.  The scan waits a whole
  * dead window for a heartbeat to move because on a shared LUN any host could
  * be running a member nothing has heard from.  On DRBD the pair's other
@@ -7905,6 +10703,18 @@ static uint32_t v5_boot_scan_window(struct mxfs_v5_dlm *ctx, uint32_t full,
 }
 
 static void v5_fence_retry_one(struct mxfs_v5_dlm *ctx, int slot);
+static int v5_fence_retry_arm(struct mxfs_v5_dlm *ctx, int slot,
+			      mxfs_node_id_t victim, mxfs_epoch_t epoch,
+			      bool nonproving, uint16_t kind);
+static uint64_t v5_boot_fence_wait_bound_ms(void);
+
+/* a sealed victim of this node's own bootstrap term, still open: phase 3
+ * drives its fence and waits for its certificate inside mount(2) */
+static bool v5_boot_open_victim(const struct mxfs_v5_dlm *ctx, int slot)
+{
+	return ctx->bootstrap_owner && !ctx->boot_finished &&
+	       slot >= 0 && slot < 64 && (ctx->boot_victims & (1ULL << slot));
+}
 
 static int v5_bootstrap_run(struct mxfs_v5_dlm *ctx)
 {
@@ -7917,9 +10727,16 @@ static int v5_bootstrap_run(struct mxfs_v5_dlm *ctx)
 	unsigned int nwait = 0;
 	uint64_t victims = 0, hash = 0;
 	uint32_t window, prgen = 0, refuse_reason = 0, refuse_slot;
+	uint32_t legacy = 0, sw;
 	int rc, pass, attempt;
 	bool k_resumed = false;
+	/* the entry scan's baseline, for the seal's bounded rescan */
+	struct mxfs_bootstrap_scan_base base;
+	struct mxfs_bootstrap_rec *brec;
+	uint64_t term0 = 0;
+	bool have_term0 = false, bounded;
 
+	memset(&base, 0, sizeof(base));
 	if (!ctx->bootstrap || !ctx->disklock) {
 		/* Silent until 0.89.19, and it is the one early return that means
 		 * the whole-cluster path was never consulted at all. */
@@ -7934,6 +10751,24 @@ static int v5_bootstrap_run(struct mxfs_v5_dlm *ctx)
 	 * duration never shortens it (ruling Q1) */
 	window = (ctx->lease_timeout_ms ? ctx->lease_timeout_ms : 60000) +
 		 MXFS_BOOTSTRAP_SCAN_EARLY_MS;
+	/* boot_scan_peer_window: the monitor's own death window instead, and the
+	 * scan ends at a pass that started a window after its baseline, so the
+	 * poll the old end test needed as margin is not added */
+	if (READ_ONCE(mxfs_boot_scan_peer_window) && ctx->disklock->dead_threshold) {
+		uint32_t lease_window = window;
+
+		window = ctx->disklock->dead_threshold * MXFS_DISKLOCK_HB_INTERVAL_MS;
+		legacy = (ctx->disklock->attach_drbd ?
+			  MXFS_DISKLOCK_DEAD_THRESHOLD :
+			  MXFS_DISKLOCK_SCSI_LEGACY_DEAD_THRESHOLD) *
+			 MXFS_DISKLOCK_HB_INTERVAL_MS;
+		mxfs_pal_log(MXFS_LOG_INFO,
+			     "mxfs: P-BOOT-SCAN-POLICY own_window_ms=%u legacy_ms=%u "
+			     "lease_window_ms=%u -- the bootstrap's scans wait the death "
+			     "window the live monitor would declare by, not the lease "
+			     "timeout (boot_scan_peer_window=1)",
+			     window, legacy, lease_window);
+	}
 	e = mxfs_pal_alloc(sizeof(*e) * MXFS_BOOT_MF_MAX);
 	done = mxfs_pal_alloc(MXFS_BOOT_MF_MAX);
 	if (!e || !done) {
@@ -7974,13 +10809,32 @@ static int v5_bootstrap_run(struct mxfs_v5_dlm *ctx)
 		/* rc == 1: the term ended (IDLE / COMPLETE) while we watched; the
 		 * ordinary path decides */
 	}
+	/*
+	 * The seal's bounded rescan compares against this scan's baseline, so the
+	 * baseline must belong to the term the claim then advances: read the
+	 * record's term BEFORE the baseline, and the rescan runs only when the
+	 * claim lands on exactly term0 + 1 (a claim, completion and release by
+	 * another node in between would be term0 + 2 or more for ours).
+	 */
+	bounded = READ_ONCE(mxfs_boot_seal_rescan_bounded) != 0;
+	if (bounded) {
+		brec = mxfs_pal_alloc(sizeof(*brec));
+		if (brec && mxfs_bootstrap_read(ctx->bootstrap, brec) == 0) {
+			term0 = brec->term;
+			have_term0 = true;
+		}
+		mxfs_pal_free(brec);
+	}
+	/* a DRBD witness's one poll is never stretched by published windows */
+	sw = v5_boot_scan_window(ctx, window, "entry");
 	rc = mxfs_bootstrap_survivor_scan(ctx->dev, ctx->disklock_offset,
 					  ctx->disklock->fs_gen,
-					  ctx->log_node_count,
-					  v5_boot_scan_window(ctx, window, "entry"),
-					  MXFS_BOOTSTRAP_SCAN_EARLY_MS, e,
+					  ctx->log_node_count, sw,
+					  MXFS_BOOTSTRAP_SCAN_EARLY_MS,
+					  sw == window ? legacy : 0, e,
 					  MXFS_BOOT_MF_MAX, &n, &victims, &moved,
-					  &unread, &noident);
+					  &unread, &noident,
+					  have_term0 ? &base : NULL);
 	if (rc) {
 		mxfs_pal_log(MXFS_LOG_ERR,
 			     "mxfs: P-BOOT-SCAN-FAILED rc=%d -- refusing to mount "
@@ -8143,13 +10997,49 @@ static int v5_bootstrap_run(struct mxfs_v5_dlm *ctx)
 	/* ── §6.3 SEAL from a FRESH scan after winning CLAIMED ── */
 sealscan:
 	n = 0;
-	rc = mxfs_bootstrap_survivor_scan(ctx->dev, ctx->disklock_offset,
-					  ctx->disklock->fs_gen,
-					  ctx->log_node_count,
-					  v5_boot_scan_window(ctx, window, "seal"),
-					  MXFS_BOOTSTRAP_SCAN_EARLY_MS, e,
-					  MXFS_BOOT_MF_MAX, &n, &victims, &moved,
-					  &unread, &noident);
+	rc = 1;                             /* 1: the full scan decides */
+	/*
+	 * boot_seal_rescan_bounded: the fresh sample after the claim is taken
+	 * against the entry scan's baseline (mxfs_bootstrap_seal_rescan), never
+	 * a second whole window.  Only when this call ran the entry scan (a
+	 * takeover reaching here holds no baseline) and the claim is the one
+	 * that advanced the term read before that baseline.
+	 */
+	if (base.rec) {
+		const struct mxfs_bootstrap_rec *img = &ctx->bootstrap->img;
+
+		if (img->term == term0 + 1 && img->owner_node == id.node_id &&
+		    img->owner_epoch == id.epoch) {
+			rc = mxfs_bootstrap_seal_rescan(ctx->dev,
+							ctx->disklock_offset,
+							ctx->disklock->fs_gen,
+							ctx->log_node_count,
+							&base, e, MXFS_BOOT_MF_MAX,
+							&n, &victims, &moved,
+							&unread, &noident);
+			if (rc == -ERANGE)
+				rc = 1;
+		} else {
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P-BOOT-RESCAN-TERM-MOVED term0=%llu "
+				     "claimed_term=%llu owner=%u/%llu -- the claim did "
+				     "not advance the term the entry baseline was read "
+				     "under; the seal runs the full scan",
+				     (unsigned long long)term0,
+				     (unsigned long long)img->term, img->owner_node,
+				     (unsigned long long)img->owner_epoch);
+		}
+	}
+	if (rc == 1) {
+		sw = v5_boot_scan_window(ctx, window, "seal");
+		rc = mxfs_bootstrap_survivor_scan(ctx->dev, ctx->disklock_offset,
+						  ctx->disklock->fs_gen,
+						  ctx->log_node_count, sw,
+						  MXFS_BOOTSTRAP_SCAN_EARLY_MS,
+						  sw == window ? legacy : 0, e,
+						  MXFS_BOOT_MF_MAX, &n, &victims,
+						  &moved, &unread, &noident, NULL);
+	}
 	if (rc == 0 && v5_noscsi(ctx))
 		v5_drbd_name_victims(e, n);
 	if (rc == 0 && (moved || unread || (noident && ctx->drbd_minor < 0) ||
@@ -8212,6 +11102,10 @@ phase3:
 		ndefer = 0;
 		for (i = 0; i < n && rc == 0; i++) {
 			struct mxfs_bootstrap_mf_entry *me = &ctx->boot_mf[i];
+			/* this victim's certificate wait: start, bound, rounds */
+			uint64_t w0 = 0, wbound = 0, pmax = 0;
+			uint32_t vw = 0;
+			bool wdeadline = false;
 
 			if (done[i])
 				continue;
@@ -8226,6 +11120,54 @@ phase3:
 					    ctx->disklock, (int)me->slot, me->node_id, me->epoch,
 					    me->pr_key, me->key_gen, me->host_uuid, me->boot_uuid);
 				rc = mxfs_v5_dlm_recovery_acquire(ctx, me->slot);
+				/*
+				 * A RESUMED term meets the attempt its own earlier mount left
+				 * standing: P-BOOT-FENCE-BLOCKED refuses a mount "for a
+				 * resume", and P-BOOT-RESUME takes the term back under the
+				 * SAME provisional identity, so the attempt's prover is this
+				 * incarnation and the acquire only reports it held by a live
+				 * holder.  This mount's context is new, so nothing armed the
+				 * retry and the slot fell to FENCE_UNPROVEN, which REFUSES the
+				 * volume until chk_mxfs repairs it.  MEASURED lapq_smob1 lap 4
+				 * (fence=manual, own earlier boot): the first mount waited out
+				 * its series and was refused for a resume; the operator
+				 * confirmed; the next mount printed P238-FENCE-HOLDER-STATE
+				 * why='our current incarnation' and P-BOOT-FENCE-UNPROVEN in
+				 * the same millisecond, never asked whether the boot was
+				 * confirmed, and left the volume REFUSED.  An attempt of ours
+				 * known never to have submitted a command (retryable answer 1:
+				 * FENCING with may_have_run clear, or our SNAPSHOTTING) is the
+				 * set the PR worker's sweep re-arms on a live mount; arm it here
+				 * so the wait below re-drives it under the same bound.  Answer 2
+				 * (may have run) is left alone: whether a command went out under
+				 * that arm was the refused mount's memory, and it is gone.
+				 */
+				if (rc != 0 && rc != -EBUSY &&
+				    !ctx->fence_retry[me->slot].armed) {
+					mxfs_node_id_t rv = 0;
+					mxfs_epoch_t re = 0;
+					int ra = mxfs_disklock_recovery_fence_retryable(
+					    ctx->disklock, (int)me->slot, &rv, &re, NULL);
+
+					if (ra == 1 && rv == me->node_id && re == me->epoch) {
+						mxfs_pal_log(MXFS_LOG_WARN,
+							     "mxfs: P-BOOT-FENCE-RESUME-OWN slot=%u "
+							     "node=%u inc=%llu rc=%d -- the standing "
+							     "attempt is this incarnation's own and "
+							     "submitted no command (left by a mount "
+							     "refused for a resume); re-driving it "
+							     "under the bootstrap's bounded wait",
+							     me->slot, me->node_id,
+							     (unsigned long long)me->epoch, rc);
+						ctx->fence_retry[me->slot].attempts = 0;
+						v5_fence_retry_arm(ctx, (int)me->slot, rv, re,
+								   false, 0);
+						/* due now: the confirmation, the key or the
+						 * nexus it waited for may already be there */
+						ctx->fence_retry[me->slot].next_ms =
+						    mxfs_pal_time_ms();
+					}
+				}
 				/*
 				 * An attempt that submitted no command (PRECOMMAND) is
 				 * re-driven by the PR worker; until its series is BLOCKED
@@ -8251,19 +11193,70 @@ phase3:
 				while (rc != 0 && rc != -EBUSY &&
 				       ctx->fence_retry[me->slot].armed &&
 				       !ctx->fence_retry[me->slot].blocked) {
+					if (!vw++) {
+						w0 = mxfs_pal_time_ms();
+						wbound = v5_boot_fence_wait_bound_ms();
+					}
+					/* the wait's own bound (boot_fence_wait_max_ms):
+					 * checked before each round, so a series that goes
+					 * BLOCKED in the round that crosses it still says so.
+					 * Two of the longest re-drives seen are allowed on top:
+					 * the series can start only when one returns (an
+					 * attempt resumed from an earlier mount) and flips only
+					 * when the one crossing the threshold returns. */
+					if (wbound &&
+					    mxfs_pal_time_ms() - w0 >= wbound + 2 * pmax) {
+						wdeadline = true;
+						rc = -ETIMEDOUT;
+						break;
+					}
 					/* the PR worker re-drives only once the mount is
 					 * live, so the retry is driven from here */
-					if (mxfs_pal_time_ms() >= ctx->fence_retry[me->slot].next_ms)
+					if (mxfs_pal_time_ms() >= ctx->fence_retry[me->slot].next_ms) {
+						uint64_t p0 = mxfs_pal_time_ms(), pd;
+
 						v5_fence_retry_one(ctx, (int)me->slot);
+						pd = mxfs_pal_time_ms() - p0;
+						if (pd > pmax)
+							pmax = pd;
+					}
+					/* boot_fence_drive_all: the other armed victims
+					 * too, each under its own series (see the switch) */
+					if (READ_ONCE(mxfs_boot_fence_drive_all)) {
+						uint32_t j;
+
+						for (j = 0; j < n; j++) {
+							struct mxfs_bootstrap_mf_entry *oe =
+							    &ctx->boot_mf[j];
+
+							if (j == i || done[j] ||
+							    oe->cls != MXFS_BOOT_MF_VICTIM_SLICE ||
+							    !ctx->fence_retry[oe->slot].armed ||
+							    ctx->fence_retry[oe->slot].blocked ||
+							    mxfs_pal_time_ms() <
+							    ctx->fence_retry[oe->slot].next_ms)
+								continue;
+							/* WARN, as the P-BOOT-FENCE-* lines around it:
+							 * a DEBUG line is pr_debug, which a node
+							 * insmodded after a reboot (no dyndbg) drops,
+							 * and lapq_bfw4's witness clause read nothing */
+							mxfs_pal_log(MXFS_LOG_WARN,
+								     "mxfs: P-BOOT-FENCE-DRIVE-OTHER waiting_slot=%u slot=%u node=%u -- re-driving another armed victim's fence during this wait",
+								     me->slot, oe->slot, oe->node_id);
+							v5_fence_retry_one(ctx, (int)oe->slot);
+						}
+					}
 					if (!nwait++)
 						mxfs_pal_log(MXFS_LOG_WARN,
 							     "mxfs: P-BOOT-FENCE-WAIT slot=%u node=%u "
 							     "rc=%d -- the victim's fence submitted no "
 							     "command and is being retried; waiting "
 							     "for its certificate (BLOCKED after %d ms "
-							     "ends the wait)",
+							     "ends the wait; its bound is %llu ms, 0 "
+							     "none)",
 							     me->slot, me->node_id, rc,
-							     mxfs_fence_blocked_after_ms);
+							     mxfs_fence_blocked_after_ms,
+							     (unsigned long long)wbound);
 					mxfs_pal_sleep_ms(V5_FENCE_RETRY_TICK_MS);
 					if (ctx->boot_hb_lost) {
 						rc = -ESTALE;
@@ -8271,6 +11264,28 @@ phase3:
 					}
 					rc = mxfs_v5_dlm_recovery_acquire(ctx, me->slot);
 				}
+				/* the witness: why this victim's wait ended, and when */
+				if (vw)
+					mxfs_pal_log(MXFS_LOG_WARN,
+						     "mxfs: P-BOOT-FENCE-WAIT-END slot=%u node=%u "
+						     "reason=%s rc=%d elapsed_ms=%llu bound_ms=%llu "
+						     "redrive_max_ms=%llu rounds=%u attempts=%u "
+						     "np_count=%d blocked_after_ms=%d",
+						     me->slot, me->node_id,
+						     rc == 0 ? "proved" :
+						     (rc == -ESTALE && ctx->boot_hb_lost) ? "hb_lost" :
+						     wdeadline ? "deadline" :
+						     ctx->fence_retry[me->slot].blocked ? "blocked" :
+						     rc == -EBUSY ? "busy" :
+						     !ctx->fence_retry[me->slot].armed ? "disarmed" :
+						     "other",
+						     rc,
+						     (unsigned long long)(mxfs_pal_time_ms() - w0),
+						     (unsigned long long)wbound,
+						     (unsigned long long)pmax, vw,
+						     ctx->fence_retry[me->slot].attempts,
+						     READ_ONCE(mxfs_boot_fence_np_count),
+						     mxfs_fence_blocked_after_ms);
 				if (rc == 0) {
 					done[i] = 1;
 					ncert++;
@@ -8278,17 +11293,48 @@ phase3:
 					v5_note_dead_inc(ctx, me->node_id, me->epoch);
 				} else if (rc == -ESTALE && ctx->boot_hb_lost) {
 					break;
+				} else if (wdeadline) {
+					/* nothing was certified or consumed: as for BLOCKED,
+					 * a later mount resumes the term */
+					mxfs_pal_log(MXFS_LOG_ERR,
+						     "mxfs: P-BOOT-FENCE-DEADLINE slot=%u node=%u "
+						     "inc=%llu bound_ms=%llu attempts=%u -- this "
+						     "victim's fence was not certified within the "
+						     "wait's bound (plus two of its longest "
+						     "re-drives); the mount is refused and the "
+						     "term stays RECOVERING for a resume",
+						     me->slot, me->node_id,
+						     (unsigned long long)me->epoch,
+						     (unsigned long long)wbound,
+						     ctx->fence_retry[me->slot].attempts);
 				} else if (rc != -EBUSY &&
 					   ctx->fence_retry[me->slot].blocked) {
-					/* nothing was consumed: a later mount resumes */
+					/* blocked either by a bounded series that submitted
+					 * nothing, or by an attempt that submitted its command
+					 * and ended without a certificate (kind 34, or an
+					 * outcome never established): say which, from the
+					 * slot's blocked record (lapq_srd1 lap 4 printed
+					 * "returned before submitting a command" for a kind-34
+					 * PREEMPT AND ABORT that had removed the victim's key) */
+					const struct mxfs_recov_blocked *bb = &ctx->blocked[me->slot];
+					bool sent = bb->reason == MXFS_RBLK_FENCE_UNPROVEN;
+
 					mxfs_pal_log(MXFS_LOG_ERR,
 						     "mxfs: P-BOOT-FENCE-BLOCKED slot=%u node=%u "
-						     "inc=%llu rc=%d -- every fence attempt for "
-						     "this victim returned before submitting a "
-						     "command; the mount is refused and the term "
-						     "stays RECOVERING for a resume",
+						     "inc=%llu rc=%d reason=%s kind=%s(%u) -- %s; "
+						     "the mount is refused and the term stays "
+						     "RECOVERING for a resume",
 						     me->slot, me->node_id,
-						     (unsigned long long)me->epoch, rc);
+						     (unsigned long long)me->epoch, rc,
+						     mxfs_recov_blocked_reason(bb->reason),
+						     mxfs_fence_kind_name(
+							 (enum mxfs_fence_kind)bb->fence_kind),
+						     (unsigned int)bb->fence_kind,
+						     sent ? "a fence attempt for this victim "
+							    "submitted its command and ended "
+							    "without a certificate"
+							  : "every fence attempt for this victim "
+							    "returned before submitting a command");
 				} else if (rc == -EBUSY && pass == 0) {
 					/* a descriptor owned by another victim's dead
 					 * incarnation: fence that victim first, retry */
@@ -8414,6 +11460,7 @@ phase3:
 	 * manifest stays in memory for the finish, and the mount continues
 	 * into the CAW engine / xfs_mountfs with node_slot = K */
 	mxfs_pal_free(done);
+	mxfs_pal_free(base.rec);
 	return 0;
 stop:
 	/*
@@ -8435,6 +11482,7 @@ stop:
 out:
 	mxfs_pal_free(e);
 	mxfs_pal_free(done);
+	mxfs_pal_free(base.rec);
 	return rc;
 }
 
@@ -8631,6 +11679,7 @@ static int v5_same_boot_scan(struct mxfs_v5_dlm *ctx,
 			     bool refuse_dirty)
 {
 	struct mxfs_disklock_heartbeat *r;
+	struct mxfs_disklock_hbscan scan;
 	uint32_t slot;
 	int rc = 0;
 
@@ -8640,10 +11689,19 @@ static int v5_same_boot_scan(struct mxfs_v5_dlm *ctx,
 	if (!r)
 		return -ENOMEM;
 	ctx->p305_retire_mask = 0;
+	/* dl_prelude_table_read: every slot from one table read */
+	mxfs_disklock_hbscan_begin(&scan, ctx->dev, ctx->disklock_offset,
+				   MXFS_HBSCAN_PRELUDE, "same-boot");
 	for (slot = 0; slot < MXFS_DISKLOCK_HB_SLOTS; slot++) {
-		rc = mxfs_pal_bdev_read_prio(ctx->dev, ctx->disklock_offset +
-					     (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE,
-					     r, sizeof(*r));
+		if (scan.tbl) {
+			memcpy(r, mxfs_disklock_hbscan_rec(&scan, slot), sizeof(*r));
+			rc = 0;
+		} else {
+			rc = mxfs_pal_bdev_read_prio(ctx->dev, ctx->disklock_offset +
+						     (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE,
+						     r, sizeof(*r));
+			scan.slot_reads++;
+		}
 		if (rc)
 			break;
 		if (r->magic != MXFS_DISKLOCK_MAGIC ||
@@ -8707,8 +11765,255 @@ static int v5_same_boot_scan(struct mxfs_v5_dlm *ctx,
 		rc = 1;
 		break;
 	}
+	mxfs_disklock_hbscan_end(&scan);
 	mxfs_pal_free(r);
 	return rc;
+}
+
+/*
+ * RESIDUE REGISTRATIONS OF THIS HOST'S PREVIOUS BOOTS
+ * (D-REGISTER-OF-UNKNOWN-OUTCOME-CAN-LAND-AFTER-THE-NODES-FENCE-AND-IS-TRUSTED,
+ * part (c)).  A REGISTER can execute at the target after its key was fenced or
+ * retired (measured on the lab's SCST target, lapq_prlate3: told failed after
+ * ~2.7 s, executed ~25 s later, after a peer's PREEMPT AND ABORT), leaving the
+ * key on one nexus of this host while the PR ledger says FENCED or RETIRED.
+ * Nothing removed it: after a reboot the new boot's mount was refused while that
+ * path was up (its REGISTER conflicts there and self-succession accepts only a
+ * REGISTERED predecessor), and with the path down at mount the old key stayed
+ * registered, so writes multipath sent down the path when it returned were
+ * accepted under it until the path fill's next look, and a fence of the new key
+ * did not cover that nexus.
+ *
+ * Only this host's own previous boots are acted on (mxfs_prledger_own_residue):
+ * a previous boot cannot be registering now, so nothing legitimate is
+ * registered under such a key.  Another host's residue is left to that host's
+ * next boot and to a whole-cluster bootstrap: a peer cannot tell it from that
+ * host's same-boot remount, which re-derives the same key and holds it between
+ * its REGISTER and its ledger publish.
+ *
+ * pr_residue_self_unregister=1: a mount whose REGISTER conflicted on a nexus,
+ * with no REGISTERED predecessor to succeed, takes the residue keys off its own
+ * nexuses (REGISTER rk=K sark=0, which fences nobody) and registers again.
+ * pr_residue_self_preempt=1: a registered mount removes the residue keys still
+ * on the target -- on a nexus whose path is down -- with PREEMPT AND ABORT,
+ * before its ledger publish.  A failure there does not refuse the mount (the
+ * path fill's quarantine still meets the path).  0 is each one's control.
+ */
+static int mxfs_pr_residue_self_unregister = 1;
+static int mxfs_pr_residue_self_preempt = 1;
+#ifdef __KERNEL__
+module_param_named(pr_residue_self_unregister, mxfs_pr_residue_self_unregister, int, 0644);
+MODULE_PARM_DESC(pr_residue_self_unregister,
+		 "1 (default): a mount whose REGISTER conflicted on its own nexus with a key a previous boot of this host left after the PR ledger recorded it FENCED or RETIRED takes that key off its own nexuses and registers again; 0: refused as before (the control)");
+module_param_named(pr_residue_self_preempt, mxfs_pr_residue_self_preempt, int, 0644);
+MODULE_PARM_DESC(pr_residue_self_preempt,
+		 "1 (default): a registered mount removes, with PREEMPT AND ABORT before its ledger publish, any key a previous boot of this host left registered after the PR ledger recorded it FENCED or RETIRED; 0: left registered (the control)");
+#endif
+
+/*
+ * pr_succession_register_rest=1: after self-succession swaps the previous boot's
+ * key for this boot's on the paths that held it, this boot's key is registered on
+ * the map's other paths too.  The swap reaches only nexuses holding the old key;
+ * a previous boot's key left on one nexus alone (a late REGISTER after its
+ * clean departure) made the new mount register on that one path, and the path
+ * fill then took every other path offline as holding no registration.  0 is the
+ * control.
+ */
+static int mxfs_pr_succession_register_rest = 1;
+#ifdef __KERNEL__
+module_param_named(pr_succession_register_rest, mxfs_pr_succession_register_rest, int, 0644);
+MODULE_PARM_DESC(pr_succession_register_rest,
+		 "1 (default): after self-succession swaps the previous boot's PR key on the paths that held it, this boot's key is registered on the other paths of the multipath map; 0: the swapped paths only (the control)");
+#endif
+
+#define V5_RESIDUE_MAX 8
+
+static int v5_residue_unregister(struct mxfs_v5_dlm *ctx)
+{
+	uint64_t keys[V5_RESIDUE_MAX];
+	uint32_t n = 0, i;
+	int rc, gave = 0;
+
+	rc = mxfs_prledger_own_residue(ctx->prledger, v5_prkey_present_cb, ctx,
+				       false, keys, NULL, V5_RESIDUE_MAX, &n);
+	if (rc || !n) {
+		mxfs_pal_log(MXFS_LOG_INFO,
+			     "mxfs: P305-PR-RESIDUE-NONE rc=%d -- no key of a previous "
+			     "boot of this host is registered with a FENCED or RETIRED "
+			     "ledger entry", rc);
+		return -ENOENT;
+	}
+	for (i = 0; i < n; i++) {
+		int u = mxfs_scsipr_unregister_nexus_key(ctx->scsipr, keys[i]);
+
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P305-PR-RESIDUE-NEXUS-KEY key=0x%llx rc=%d -- %s",
+			     (unsigned long long)keys[i], u,
+			     u == 0 ? "a previous boot of this host left this key on "
+			     "this host's nexus after the ledger recorded it gone; "
+			     "taken off it" : u == -ENOKEY ? "not on this host's "
+			     "nexuses" : "the unregister did not answer");
+		if (u == 0)
+			gave++;
+	}
+	if (!gave)
+		return -ENOENT;
+	rc = mxfs_scsipr_register(ctx->scsipr, false);
+	mxfs_pal_log(rc ? MXFS_LOG_ERR : MXFS_LOG_WARN,
+		     "mxfs: P305-PR-RESIDUE-UNREGISTERED keys=%u register_rc=%d -- "
+		     "the registration on this host's nexus was a previous boot's "
+		     "residue, not a predecessor to succeed%s", n, rc,
+		     rc ? "; refusing" : "; registered");
+	return rc;
+}
+
+/*
+ * pr_residue_clean_departure=1: the preempt also removes a key whose previous
+ * boot's entry is still REGISTERED, when no heartbeat record names it.  A clean
+ * departure leaves its entry REGISTERED -- its unregister follows its last
+ * ledger write, which an unregistered initiator could not make under the
+ * cluster's reservation -- and its slot record EMPTY; a late REGISTER after it
+ * leaves the key registered with nothing to recover and nobody to fence it
+ * (measured, lapq_prres_d line 1: the key stayed on path a's nexus through the
+ * new boot's mount, and a write down the path when it returned was accepted).
+ * A record that still names the key is a dirty slot: its recovery owns the key
+ * (fence, or self-succession's proof), so it is left alone.  0 is the control:
+ * FENCED and RETIRED entries only.
+ */
+static int mxfs_pr_residue_clean_departure = 1;
+#ifdef __KERNEL__
+module_param_named(pr_residue_clean_departure, mxfs_pr_residue_clean_departure, int, 0644);
+MODULE_PARM_DESC(pr_residue_clean_departure,
+		 "1 (default): the residue preempt also removes a key a previous boot of this host left registered whose ledger entry is still REGISTERED (a clean departure's) when no heartbeat record names it; 0: FENCED and RETIRED entries only (the control)");
+#endif
+
+/* Does a heartbeat record that is not EMPTY name `key`?  An unreadable slot
+ * answers yes: the key is then left to whatever owns it. */
+static bool v5_key_in_records(struct mxfs_v5_dlm *ctx, uint64_t key)
+{
+	struct mxfs_disklock_heartbeat *r;
+	bool named = false;
+	uint32_t slot;
+
+	if (!ctx->disklock_offset)
+		return true;
+	r = mxfs_pal_alloc(sizeof(*r));
+	if (!r)
+		return true;
+	for (slot = 0; slot < MXFS_DISKLOCK_HB_SLOTS && !named; slot++) {
+		if (mxfs_pal_bdev_read_prio(ctx->dev, ctx->disklock_offset +
+					    (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE,
+					    r, sizeof(*r))) {
+			named = true;
+			break;
+		}
+		if (r->magic == MXFS_DISKLOCK_MAGIC &&
+		    r->flags != MXFS_DISKLOCK_FLAG_EMPTY &&
+		    mxfs_hb_identity_valid(r, slot) && r->ident.pr_key == key)
+			named = true;
+	}
+	mxfs_pal_free(r);
+	return named;
+}
+
+/* Called registered, after the offline-run check, before the ledger publish. */
+static void v5_residue_self_preempt(struct mxfs_v5_dlm *ctx, const char *path)
+{
+	const struct mxfs_host_identity *hid = mxfs_host_identity();
+	struct mxfs_prledger_entry *le;
+	uint64_t keys[V5_RESIDUE_MAX];
+	uint16_t states[V5_RESIDUE_MAX];
+	bool clean = READ_ONCE(mxfs_pr_residue_clean_departure);
+	uint32_t n = 0, i, j;
+	int rc;
+
+	if (!READ_ONCE(mxfs_pr_residue_self_preempt) || !ctx->prledger ||
+	    !ctx->scsipr || !mxfs_scsipr_registered(ctx->scsipr) || !hid)
+		return;
+	rc = mxfs_prledger_own_residue(ctx->prledger, v5_prkey_present_cb, ctx,
+				       clean, keys, states, V5_RESIDUE_MAX, &n);
+	if (rc) {
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-PR-RESIDUE-SCAN-FAILED path=%s rc=%d -- residue "
+			     "keys of previous boots of this host not looked for",
+			     path, rc);
+		return;
+	}
+	/* a key a heartbeat record names belongs to that slot's recovery */
+	for (i = j = 0; i < n; i++) {
+		bool owned = states[i] == MXFS_PRLEDGER_REGISTERED ||
+			     states[i] == MXFS_PRLEDGER_PREPARED;
+
+		if (owned && v5_key_in_records(ctx, keys[i])) {
+			mxfs_pal_log(MXFS_LOG_INFO,
+				     "mxfs: P-PR-RESIDUE-SLOT-NAMED path=%s key=0x%llx "
+				     "state=%s -- a heartbeat record names the key: its "
+				     "slot's recovery owns it; not preempted", path,
+				     (unsigned long long)keys[i],
+				     mxfs_prledger_state_name(states[i]));
+			continue;
+		}
+		keys[j] = keys[i];
+		states[j++] = states[i];
+	}
+	n = j;
+	if (!n)
+		return;
+	/*
+	 * "This host" is a host_uuid, and two machines can share one (a cloned VM,
+	 * a duplicated machine-id).  Such a twin's same-boot remount re-registers
+	 * the key its RETIRED entry carries and is live under it before its publish,
+	 * and this preempt is no certified fence.  So, as self-succession does,
+	 * refuse to act beside a heartbeat that advances under our host_uuid.
+	 */
+	rc = v5_self_succession_clone_scan(ctx, hid);
+	if (rc) {
+		mxfs_pal_log(MXFS_LOG_ERR,
+			     "mxfs: P-PR-RESIDUE-CLONE-LIVE path=%s keys=%u rc=%d -- a "
+			     "live heartbeat carries this host's identity under "
+			     "another boot; no residue key preempted", path, n, rc);
+		return;
+	}
+	le = mxfs_pal_alloc(sizeof(*le));
+	if (!le)
+		return;
+	for (i = 0; i < n; i++) {
+		int prc, st;
+
+		/* the walk's view is a moment old: an owned entry of anything but a
+		 * previous boot of this host now carrying the key makes it that
+		 * entry's registration, and so does a record now naming it */
+		rc = mxfs_prledger_find_by_key(ctx->prledger, keys[i], le);
+		if ((rc != -ENOENT &&
+		     !(rc == 0 && clean &&
+		       memcmp(le->host_uuid, hid->host_uuid, 16) == 0 &&
+		       memcmp(le->boot_uuid, hid->boot_uuid, 16) != 0)) ||
+		    (rc == 0 && v5_key_in_records(ctx, keys[i]))) {
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P-PR-RESIDUE-OWNED path=%s key=0x%llx rc=%d -- "
+				     "the key's owner changed since the walk (or the "
+				     "ledger did not read); not preempted", path,
+				     (unsigned long long)keys[i], rc);
+			continue;
+		}
+		prc = mxfs_scsipr_preempt_residue(ctx->scsipr, keys[i]);
+		st = mxfs_scsipr_key_state_sync(ctx->scsipr, keys[i]);
+		mxfs_pal_log(st == MXFS_SCSIPR_KEY_ABSENT ? MXFS_LOG_WARN :
+			     MXFS_LOG_ERR,
+			     "mxfs: P-PR-RESIDUE-PREEMPTED path=%s key=0x%llx "
+			     "state=%s preempt_rc=%d after=%s -- a previous boot of "
+			     "this host left this key registered with no slot or "
+			     "ledger owner to answer for it%s", path,
+			     (unsigned long long)keys[i],
+			     mxfs_prledger_state_name(states[i]), prc,
+			     st == MXFS_SCSIPR_KEY_ABSENT ? "ABSENT" :
+			     st == MXFS_SCSIPR_KEY_PRESENT ? "PRESENT" : "UNKNOWN",
+			     st != MXFS_SCSIPR_KEY_ABSENT ? "; NOT removed (the path "
+			     "fill's quarantine still meets its path)" :
+			     prc == 0 ? "; removed with PREEMPT AND ABORT" :
+			     "; already gone (the preempt found it unregistered)");
+	}
+	mxfs_pal_free(le);
 }
 
 static int v5_self_succeed(struct mxfs_v5_dlm *ctx)
@@ -8723,6 +12028,12 @@ static int v5_self_succeed(struct mxfs_v5_dlm *ctx)
 		return -EEXIST;
 	rc = mxfs_prledger_find_predecessor(ctx->prledger, v5_prkey_present_cb,
 					    ctx, &old_key, old_boot, &old_gen);
+	if (rc == -ENOENT && READ_ONCE(mxfs_pr_residue_self_unregister)) {
+		int rr = v5_residue_unregister(ctx);
+
+		if (rr != -ENOENT)
+			return rr;      /* registered, or the re-REGISTER's own error */
+	}
 	if (rc) {
 		mxfs_pal_log(MXFS_LOG_ERR,
 			     "mxfs: P305-PR-SELF-SUCCESSION-REFUSED rc=%d -- %s; the "
@@ -8742,6 +12053,16 @@ static int v5_self_succeed(struct mxfs_v5_dlm *ctx)
 	rc = mxfs_scsipr_register_succeed(ctx->scsipr, old_key);
 	if (rc)
 		return rc;
+	if (READ_ONCE(mxfs_pr_succession_register_rest)) {
+		int rr = mxfs_scsipr_register_rest(ctx->scsipr);
+
+		mxfs_pal_log(rr ? MXFS_LOG_WARN : MXFS_LOG_INFO,
+			     "mxfs: P305-PR-SUCCESSION-REST rc=%d -- %s", rr,
+			     rr ? "the key could not be registered on the paths the "
+			     "swap did not reach; the mount goes on with the swapped "
+			     "ones" : "this boot's key registered on every path the "
+			     "swap did not reach");
+	}
 	ctx->pr_succ.old_key = old_key;
 	ctx->pr_succ.old_key_gen = old_gen;
 	memcpy(ctx->pr_succ.old_boot, old_boot, 16);
@@ -8833,6 +12154,345 @@ out:
 }
 
 /*
+ * An offline run's reservation, read between this mount's REGISTER and its
+ * first write (D-MOUNT-READ-BEFORE-AN-OFFLINE-MARK-WRITES-ITS-PR-LEDGER-UNDER-
+ * THE-RUN).  A mount that read the superblock before an offline run marked it
+ * reaches its REGISTER after the run took the LUN's reservation: Write
+ * Exclusive - Registrants Only under the run's MXOR key, or a resize's MXRZ key
+ * (dlm/scsipr.h mxfs_tool_key).  REGISTER is allowed under any reservation and a
+ * registrant may write under that one, so the PR-ledger publish that follows
+ * landed inside a region the run may be rewriting (mkfs_mxfs above all), and
+ * only the RESERVE after it was refused.  Held by a tool key, the mount now
+ * refuses before writing anything and the caller's unwind unregisters; a
+ * reservation that cannot be read refuses too (that no run holds the LUN cannot
+ * be shown).  A device answering no PR IN at all has no reservation to meet.
+ * prledger_tool_resv_check=0 is the control: publish, then the RESERVE refuses,
+ * as before.
+ */
+static int mxfs_prledger_tool_resv_check = 1;
+#ifdef __KERNEL__
+module_param_named(prledger_tool_resv_check, mxfs_prledger_tool_resv_check, int, 0644);
+MODULE_PARM_DESC(prledger_tool_resv_check,
+		 "1 (default): a mount reads the LUN's reservation after its REGISTER and refuses, before its PR-ledger publish writes anything, when an offline tool's key holds it; 0: publish first and let the RESERVE refuse, as before");
+#endif
+
+/*
+ * A RUN KEY HOLDING THE LUN OVER AN UNMARKED SUPERBLOCK.  An offline run takes its
+ * reservation (Write Exclusive - Registrants Only under its MXOR key) BEFORE it
+ * marks the superblock (tools/mxfs_offline.h mxfs_off_claim_take,
+ * MXFS_OFF_RESERVE_FIRST), so that no unregistered writer can write between its
+ * mark and its reservation.  The cost is a state that did not exist before: a run
+ * stopped between its RESERVE and its mark (killed, crashed, its host lost) leaves
+ * the run key holding the LUN with no mark, and every mount refused at the check
+ * below with nothing to finish (no mark for -r to take over).  The run's key goes
+ * before its mark at every end, so "run key holds type 5, superblock unmarked"
+ * means only that: a run between its RESERVE and its mark, live or stopped.
+ *
+ * tool_resv_unmarked_ms > 0: a mount meeting that state waits that long, reads
+ * the reservation and the superblock again, and when the same key still holds it
+ * unmarked, removes it with PREEMPT AND ABORT (this mount becomes the holder, as
+ * its own RESERVE would make it) and goes on.  The wait buys liveness, not
+ * safety: a run that is still live when its key goes has written nothing (its
+ * mark comes after), and its mark's COMPARE AND WRITE then fails at the target,
+ * so it refuses; one whose mark landed just before the preempt is met by this
+ * mount's post-claim recheck, which refuses, and the mark is the existing
+ * stopped-run state that chk_mxfs -y -r finishes.  Only a run key (MXOR) is
+ * treated so: a resize key (MXRZ) refuses as before.  0 is the control: refuse.
+ */
+static int mxfs_tool_resv_unmarked_ms = 2000;
+#ifdef __KERNEL__
+module_param_named(tool_resv_unmarked_ms, mxfs_tool_resv_unmarked_ms, int, 0644);
+MODULE_PARM_DESC(tool_resv_unmarked_ms,
+		 "an offline run's key holding the LUN's reservation over an unmarked superblock (a run stopped between its RESERVE and its mark) is re-read after this many ms and, unchanged, removed with PREEMPT AND ABORT (2000, default); 0: refuse the mount as before (the control)");
+#endif
+
+/* the primary superblock's mark: 1 set, 0 clear, <0 unread or not a superblock */
+static int v5_sb_marked(struct mxfs_v5_dlm *ctx)
+{
+	uint8_t *s;
+	uint32_t magic;
+	int rc;
+
+	if (!ctx->sb_sectsize || !ctx->dev ||
+	    ctx->sb_sectsize <= MXFS_OFFRUN_INPROGRESS_OFF)
+		return -EINVAL;
+	s = mxfs_pal_alloc_io(ctx->sb_sectsize);
+	if (!s)
+		return -ENOMEM;
+	rc = mxfs_pal_bdev_read_prio(ctx->dev, ctx->sb_offset, s, ctx->sb_sectsize);
+	if (!rc) {
+		magic = ((uint32_t)s[0] << 24) | ((uint32_t)s[1] << 16) |
+			((uint32_t)s[2] << 8) | s[3];
+		rc = magic != MXFS_OFFRUN_SB_MAGIC_BE ? -EUCLEAN :
+		     s[MXFS_OFFRUN_INPROGRESS_OFF] ? 1 : 0;
+	}
+	mxfs_pal_free_io(s);
+	return rc;
+}
+
+/* 0: the unmarked run key was removed (or its reservation went), go on; else the
+ * mount refuses as before.  Logged either way. */
+static int v5_tool_resv_unmarked_clear(struct mxfs_v5_dlm *ctx, const char *path,
+				       const struct mxfs_pal_pr_reservation *first)
+{
+	struct mxfs_pal_pr_reservation again, after;
+	int ms = READ_ONCE(mxfs_tool_resv_unmarked_ms);
+	int m0, m1, rr, prc = 0, st;
+
+	if (ms <= 0 || first->type != MXFS_PAL_PR_TYPE_WR_EX_RO ||
+	    (first->key & MXFS_TOOL_KEY_MASK) != MXFS_RUN_KEY_PREFIX)
+		return -EBUSY;
+	m0 = v5_sb_marked(ctx);
+	if (m0 != 0)
+		return -EBUSY;          /* marked, or unread: a run in progress */
+	/*
+	 * THE WAIT IS NOT TAKEN HERE.  This runs under the host-wide departure lock,
+	 * which every PR OUT of every other MXFS mount on this host also takes (a
+	 * fence's PREEMPT, a path fill, an unmount's late phase: dlm/scsipr.c), so a
+	 * sleep here would hold all of them (fresh-context review of the linger key,
+	 * T4).  The wait ran before the lock (v5_tool_resv_unmarked_prewait), from a
+	 * first look at the same state; this is the look after it.  The same key and
+	 * type over the still-unmarked superblock, at least the wait apart, is what the
+	 * removal needs.  No first look, another key, or too soon: a run reached this
+	 * state after the mount began, so it is live -- refuse as before.
+	 */
+	if (ctx->tool_resv_pre_key != first->key ||
+	    ctx->tool_resv_pre_type != first->type ||
+	    mxfs_pal_time_ms() - ctx->tool_resv_pre_ms < (uint64_t)ms) {
+		mxfs_pal_log(MXFS_LOG_ERR,
+			     "mxfs: P-PRLEDGER-TOOL-RESV-UNMARKED-NOWAIT path=%s key=0x%llx "
+			     "pre_key=0x%llx waited_ms=%llu wait_ms=%d -- an offline run's key "
+			     "holds the LUN over an unmarked superblock, but not the one this "
+			     "mount saw before the wait (or not for the whole wait): the run is "
+			     "live; refusing", path, (unsigned long long)first->key,
+			     (unsigned long long)ctx->tool_resv_pre_key,
+			     (unsigned long long)(ctx->tool_resv_pre_key ?
+				mxfs_pal_time_ms() - ctx->tool_resv_pre_ms : 0), ms);
+		return -EBUSY;
+	}
+	memset(&again, 0, sizeof(again));
+	rr = mxfs_scsipr_read_reservation(ctx->scsipr, &again);
+	m1 = v5_sb_marked(ctx);
+	if (rr == 0 && !again.held) {
+		mxfs_pal_log(MXFS_LOG_INFO,
+			     "mxfs: P-PRLEDGER-TOOL-RESV-UNMARKED-GONE path=%s key=0x%llx -- the "
+			     "reservation went during the wait (the run refused or ended); going on",
+			     path, (unsigned long long)first->key);
+		return 0;
+	}
+	if (rr || !again.held || again.key != first->key ||
+	    again.type != first->type || m1 != 0) {
+		mxfs_pal_log(MXFS_LOG_ERR,
+			     "mxfs: P-PRLEDGER-TOOL-RESV path=%s key=0x%llx type=0x%x marked=%d "
+			     "rr=%d -- after the wait the run %s; refusing before the ledger "
+			     "publish writes anything (retry the mount once the run has ended)",
+			     path, (unsigned long long)again.key, again.type, m1, rr,
+			     m1 == 1 ? "has marked the superblock (it is live)" :
+			     rr ? "could not be re-read" :
+			     "holds the LUN under another key or type");
+		return rr ? rr : -EBUSY;
+	}
+	prc = mxfs_scsipr_preempt_residue(ctx->scsipr, first->key);
+	st = mxfs_scsipr_key_state_sync(ctx->scsipr, first->key);
+	memset(&after, 0, sizeof(after));
+	rr = mxfs_scsipr_read_reservation(ctx->scsipr, &after);
+	if (st == MXFS_SCSIPR_KEY_ABSENT && rr == 0 &&
+	    !(after.held && mxfs_tool_key(after.key))) {
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-PRLEDGER-TOOL-RESV-UNMARKED-PREEMPTED path=%s key=0x%llx "
+			     "preempt_rc=%d after_type=0x%x -- the run key held the LUN over an "
+			     "unmarked superblock through the wait: removed with PREEMPT AND "
+			     "ABORT (a run still live there writes nothing: its mark now fails "
+			     "at the target); going on", path,
+			     (unsigned long long)first->key, prc, after.held ? after.type : 0);
+		return 0;
+	}
+	mxfs_pal_log(MXFS_LOG_ERR,
+		     "mxfs: P-PRLEDGER-TOOL-RESV path=%s key=0x%llx preempt_rc=%d key_state=%d "
+		     "rr=%d -- the unmarked run key could not be removed; refusing before the "
+		     "ledger publish writes anything", path,
+		     (unsigned long long)first->key, prc, st, rr);
+	return -EBUSY;
+}
+
+/*
+ * The first look and the wait of v5_tool_resv_unmarked_clear, taken BEFORE the
+ * host-wide departure lock (see there): a run key holding Write Exclusive -
+ * Registrants Only over an unmarked superblock is recorded with the time, and
+ * the mount sleeps tool_resv_unmarked_ms here, where no other mount's PR OUT
+ * waits on it.  Anything else records nothing and costs one PR IN.
+ */
+static void v5_tool_resv_unmarked_prewait(struct mxfs_v5_dlm *ctx, const char *path)
+{
+	struct mxfs_pal_pr_reservation r;
+	int ms = READ_ONCE(mxfs_tool_resv_unmarked_ms);
+
+	ctx->tool_resv_pre_key = 0;
+	ctx->tool_resv_pre_type = 0;
+	ctx->tool_resv_pre_ms = 0;
+	if (ms <= 0 || !mxfs_prledger_tool_resv_check || !ctx->scsipr)
+		return;
+	memset(&r, 0, sizeof(r));
+	if (mxfs_scsipr_read_reservation(ctx->scsipr, &r) != 0 || !r.held ||
+	    r.type != MXFS_PAL_PR_TYPE_WR_EX_RO ||
+	    (r.key & MXFS_TOOL_KEY_MASK) != MXFS_RUN_KEY_PREFIX ||
+	    v5_sb_marked(ctx) != 0)
+		return;
+	mxfs_pal_log(MXFS_LOG_WARN,
+		     "mxfs: P-PRLEDGER-TOOL-RESV-UNMARKED path=%s key=0x%llx wait_ms=%d -- an "
+		     "offline run's key holds the LUN but the superblock is not marked: a "
+		     "run between its reservation and its mark, or one stopped there; "
+		     "reading both again after the wait (taken before the host's PR "
+		     "departure lock)", path, (unsigned long long)r.key, ms);
+	ctx->tool_resv_pre_key = r.key;
+	ctx->tool_resv_pre_type = r.type;
+	ctx->tool_resv_pre_ms = mxfs_pal_time_ms();
+	mxfs_pal_sleep_ms((uint32_t)ms);
+}
+
+static int v5_tool_reservation_refuses(struct mxfs_v5_dlm *ctx, const char *path)
+{
+	struct mxfs_pal_pr_reservation resv;
+	int rr;
+
+	if (!mxfs_prledger_tool_resv_check || !ctx->scsipr)
+		return 0;
+	memset(&resv, 0, sizeof(resv));
+	rr = mxfs_scsipr_read_reservation(ctx->scsipr, &resv);
+	if (rr == -EOPNOTSUPP)
+		return 0;
+	if (rr) {
+		mxfs_pal_log(MXFS_LOG_ERR,
+			     "mxfs: P-PRLEDGER-RESV-UNREAD path=%s rc=%d -- the reservation "
+			     "could not be read after REGISTER, so that no offline run holds "
+			     "the LUN cannot be shown; refusing before the ledger publish",
+			     path, rr);
+		return rr;
+	}
+	if (resv.held && mxfs_tool_key(resv.key) &&
+	    v5_tool_resv_unmarked_clear(ctx, path, &resv) == 0)
+		return 0;
+	if (resv.held && mxfs_tool_key(resv.key)) {
+		mxfs_pal_log(MXFS_LOG_ERR,
+			     "mxfs: P-PRLEDGER-TOOL-RESV path=%s key=0x%llx type=0x%x -- an "
+			     "offline run (%s) holds this LUN's reservation; refusing before "
+			     "the ledger publish writes anything (retry the mount once the run "
+			     "has ended)", path, (unsigned long long)resv.key, resv.type,
+			     (resv.key & MXFS_TOOL_KEY_MASK) == MXFS_RUN_KEY_PREFIX ?
+				"chk_mxfs, mxfs_admin, mkfs_mxfs or resize_mxfs" : "resize_mxfs");
+		return -EBUSY;
+	}
+	return 0;
+}
+
+/*
+ * THIS BOOT'S KEY UNDER A RECOVERY (D-RECOVERY-EXCLUSION-RECHECK-LOOKS-FOR-THE-
+ * VICTIMS-NODE-ID-NOT-ITS-KEY).  The PR key is per boot, so a mount of a host
+ * whose earlier mount was fenced registers the very key the survivor's fence
+ * certificate names.  With the recheck looking for that key
+ * (excl_recheck_victim_key=1) the survivor then refuses every irreversible step
+ * while the key stands, and this mount, parked at its barrier behind its own
+ * old slot's recovery, holds the key until its mount times out: forced-order
+ * laps lapq_rxk5p/rxk5, 4 of 4, the survivor's longest stall 34 s longer than
+ * the control's.  So the mount does not register while a recovery whose fence
+ * names this key is in progress: before REGISTER it reads the slot table
+ * (mxfs_disklock_recovery_peek_key) and waits, every 500 ms, until no
+ * descriptor names the key, for at most 36 s (twice the longest survivor stall
+ * of a 2-node fenced return, 18018 ms, lapq_rxk4's eight rows: the whole span
+ * from the fence intent to the record's release), then goes on as before, the
+ * survivor's recheck still the guard.  The survivor writes the key into the
+ * descriptor at its fence intent, before its PREEMPT AND ABORT, so a recovery
+ * that started after the first read is seen by the read after REGISTER, which
+ * refuses the mount (EBUSY) before it writes anything; the unwind unregisters.
+ * own_key_recovery_wait=0 is the control.
+ */
+#define MXFS_OWN_KEY_RECOVERY_WAIT_MS	36000
+#define MXFS_OWN_KEY_RECOVERY_POLL_MS	500
+static int mxfs_own_key_recovery_wait = 1;
+#ifdef __KERNEL__
+module_param_named(own_key_recovery_wait, mxfs_own_key_recovery_wait, int, 0644);
+MODULE_PARM_DESC(own_key_recovery_wait,
+		 "1 (default): a mount whose PR key a recovery in progress names as its fenced victim waits (up to 36 s) before its REGISTER, and refuses after it if such a recovery appeared in between; 0: register regardless, as before");
+#endif
+
+/* before REGISTER (after=false): wait out a recovery naming this key; 0 to go
+ * on, -EINTR on a fatal signal.  After REGISTER (after=true): -EBUSY when one
+ * names it now and none did before (*seen=false), else 0. */
+static int v5_own_key_recovery(struct mxfs_v5_dlm *ctx, const char *path,
+			       bool after, bool *seen)
+{
+	struct mxfs_recov_desc d;
+	uint64_t t0 = mxfs_pal_time_ms(), waited = 0;
+	uint32_t slot = 0, torn = 0;
+	int rc;
+
+	if (!mxfs_own_key_recovery_wait || !ctx->scsipr || !ctx->pr_key ||
+	    !ctx->disklock_offset)
+		return 0;
+	for (;;) {
+		memset(&d, 0, sizeof(d));
+		rc = mxfs_disklock_recovery_peek_key(ctx->dev, ctx->disklock_offset,
+						     ctx->pr_key, &slot, &d, &torn);
+		if (rc < 0) {
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P-OWNKEY-RECOV-UNREAD path=%s after=%d rc=%d -- "
+				     "the slot table could not be read; going on (the "
+				     "survivor's recheck still refuses a recovery step "
+				     "while this key stands)", path, after, rc);
+			return 0;
+		}
+		if (rc == 0) {
+			if (waited)
+				mxfs_pal_log(MXFS_LOG_WARN,
+					     "mxfs: P-OWNKEY-RECOV-CLEAR path=%s waited_ms=%llu "
+					     "torn=%u -- no recovery in progress names this "
+					     "boot's key any longer; registering",
+					     path, (unsigned long long)waited, torn);
+			return 0;
+		}
+		if (after) {
+			if (seen && *seen)
+				return 0;       /* waited out to the bound already */
+			mxfs_pal_log(MXFS_LOG_ERR,
+				     "mxfs: P-OWNKEY-RECOV-AFTER-REGISTER path=%s slot=%u "
+				     "victim=%u stage=%u owner=%u key=0x%llx -- a recovery "
+				     "whose fence names this boot's key began between the "
+				     "read before REGISTER and now; refusing before anything "
+				     "is written (retry the mount once it completes)",
+				     path, slot, d.victim_node, (unsigned)d.stage, d.owner_node,
+				     (unsigned long long)ctx->pr_key);
+			return -EBUSY;
+		}
+		if (seen)
+			*seen = true;
+		if (!waited)
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P-OWNKEY-RECOV-WAIT path=%s slot=%u victim=%u "
+				     "stage=%u owner=%u key=0x%llx -- a recovery in progress "
+				     "names this boot's key as its fenced victim (an earlier "
+				     "mount of this host); not registering until it ends "
+				     "(bound %u ms)", path, slot, d.victim_node,
+				     (unsigned)d.stage, d.owner_node,
+				     (unsigned long long)ctx->pr_key,
+				     MXFS_OWN_KEY_RECOVERY_WAIT_MS);
+		if (waited >= MXFS_OWN_KEY_RECOVERY_WAIT_MS) {
+			mxfs_pal_log(MXFS_LOG_ERR,
+				     "mxfs: P-OWNKEY-RECOV-BOUND path=%s slot=%u stage=%u "
+				     "owner=%u waited_ms=%llu -- the recovery naming this "
+				     "boot's key outlasted the bound; registering as before "
+				     "(the survivor's recheck refuses its steps while this "
+				     "key stands)", path, slot, (unsigned)d.stage,
+				     d.owner_node, (unsigned long long)waited);
+			return 0;
+		}
+		mxfs_pal_sleep_ms_interruptible(MXFS_OWN_KEY_RECOVERY_POLL_MS);
+		if (mxfs_pal_fatal_signal_pending())
+			return -EINTR;
+		waited = mxfs_pal_time_ms() - t0;
+	}
+}
+
+/*
  * Why a mount's PR registration failed, said in the operator's terms, for
  * the two causes a deployment can get wrong: an initiator shared with a
  * live peer (-EEXIST, above), and a device that implements no reservations
@@ -8855,7 +12515,7 @@ static void v5_pr_failure_diag(struct mxfs_v5_dlm *ctx, int rc)
 			     "OPERATION CODE: it implements no SCSI reservations, so no "
 			     "node using it can be fenced by the storage (fence=scsipr). "
 			     " A VMware multi-writer VMDK forwards none: mount it with "
-			     "fence=quorum, fence=vcenter or fence=manual and "
+			     "fence=vcenter or fence=manual and "
 			     "peers=<this node>/<the other node> "
 			     "(docs/shared-disk-attachment.md), or give the "
 			     "nodes an initiator inside each guest.");
@@ -9097,7 +12757,7 @@ static void v5_self_succession_consume(struct mxfs_v5_dlm *ctx, int slot,
  * KEY_ABSENT_UNPROVEN, no self-succession record existed (the plain REGISTER
  * had succeeded — nothing to replace), the sole-survivor gate does not apply
  * with two live members, and every attempt series ended FENCE_BLOCKED
- * (tests/evidence/20260908T234712Z_ghost_s559c: six victims, 83-86 attempts,
+ * (/mxfs/evidence/20260908T234712Z_ghost_s559c: six victims, 83-86 attempts,
  * three P238-FENCE-BLOCKED per node, no slice recovered, no bootstrap node,
  * both mounts parked for good).  With two hosts every dead incarnation that
  * is not the peer-while-alone is a previous boot of one of the two hosts.
@@ -9319,24 +12979,189 @@ static int v5_live_members_excluding(struct mxfs_v5_dlm *ctx,
 	return nlive < 1 ? 1 : nlive;      /* self is always live here */
 }
 
+/*
+ * D-PR-TOPOLOGY-CHECK-COUNTS-DEAD-MEMBERS-AS-LIVE-SO-A-LATER-DEATH-IS-NEVER-
+ * FENCED.  The fence's topology test refuses to preempt when fewer
+ * registrations than live members are on the target (a shared I_T nexus), and
+ * it was handed lease-ACTIVE-minus-the-victim as "live".  A member whose death
+ * this node has already declared stays ACTIVE in the lease while its recovery
+ * runs or is RECOVERY_BLOCKED, and its key is legitimately gone once a
+ * concurrent fence preempted it or something removed it out of band; two such
+ * members and every later death's fence submitted nothing for its whole series
+ * and ended RECOVERY_BLOCKED (8 nodes: 'has 6 key(s) for 7 live member(s)' x22,
+ * the survivors stalled behind both victims 45-146 s).  With fence_topo_excl_dead
+ * the test counts like with like: the live side drops every member this node
+ * has declared dead (its slot recovery-pending, incarnation-bound in the
+ * durable descriptor), and the registration side drops the victim's key and
+ * those members' expected keys (mxfs_scsipr_fence_node_ex).  It changes which
+ * attempts may submit, never what proves a fence.  0 = the plain count, the
+ * same-build control.
+ */
+static int mxfs_fence_topo_excl_dead = 1;
+#ifdef __KERNEL__
+module_param_named(fence_topo_excl_dead, mxfs_fence_topo_excl_dead, int, 0644);
+MODULE_PARM_DESC(fence_topo_excl_dead,
+		 "the PR fence's topology test leaves out members already declared dead, on both sides (default 1); 0 = count every lease-ACTIVE member but the victim against every registration (same-build control)");
+#endif
+
+/*
+ * The topology test's inputs for a fence of `victim`.  Returns the live count
+ * (self included, the victim and every member this node has declared dead
+ * excluded, never below 1) and fills keys[0..*nkeys) with the declared-dead
+ * members' expected keys; *nkeys = -1 with the switch off (the plain count:
+ * lease-ACTIVE minus the victim).  nlive_all is that plain count, passed so
+ * the caller's other uses of it stay as they were.
+ */
+/*
+ * pnode is already named by a recovery-pending slot below `slot`.  A rescan
+ * rather than a list of the members seen: this runs inside the fence prover,
+ * whose frame the SCSI submission sits on, so it keeps no per-member arrays on
+ * the stack (two of 64 ids each took that frame to 1536 bytes).
+ */
+static bool v5_fence_topo_pending_before(struct mxfs_v5_dlm *ctx, int slot,
+					 mxfs_node_id_t pnode)
+{
+	mxfs_node_id_t n = 0;
+	int s = -1;
+
+	while ((s = mxfs_disklock_recovery_pending_iter(ctx->disklock, s, &n)) >= 0 &&
+	       s < slot)
+		if (n == pnode)
+			return true;
+	return false;
+}
+
+static int v5_fence_topo_live(struct mxfs_v5_dlm *ctx, mxfs_node_id_t victim,
+			      int nlive_all, uint64_t *keys, int maxkeys,
+			      int *nkeys)
+{
+	int nseen = 0, tlive = nlive_all, slot = -1;
+
+	*nkeys = -1;
+	if (!READ_ONCE(mxfs_fence_topo_excl_dead) || !ctx->disklock)
+		return nlive_all;
+	*nkeys = 0;
+	for (;;) {
+		mxfs_node_id_t pnode = 0;
+		uint64_t pkey;
+
+		slot = mxfs_disklock_recovery_pending_iter(ctx->disklock, slot,
+							   &pnode);
+		if (slot < 0)
+			break;
+		if (!pnode || pnode == victim || pnode == ctx->node_id ||
+		    v5_fence_topo_pending_before(ctx, slot, pnode))
+			continue;
+		nseen++;
+		/* counted live (lease ACTIVE or JOINING) in the plain count */
+		if (mxfs_lease_is_active(ctx->lease, pnode))
+			tlive--;
+		pkey = mxfs_disklock_victim_key(ctx->disklock, slot, pnode,
+						mxfs_disklock_pending_epoch(ctx->disklock,
+									    slot),
+						NULL);
+		if (pkey && *nkeys < maxkeys)
+			keys[(*nkeys)++] = pkey;
+	}
+	if (tlive < 1)
+		tlive = 1;
+	if (nseen)
+		mxfs_pal_log(MXFS_LOG_INFO,
+			     "mxfs: P-PR-TOPO-EXCL victim=%u live_plain=%d live=%d "
+			     "declared_dead=%d keys=%d -- the fence's topology test "
+			     "leaves out members this node has declared dead, on both "
+			     "sides (fence_topo_excl_dead=1)",
+			     victim, nlive_all, tlive, nseen, *nkeys);
+	return tlive;
+}
+
+/*
+ * D-PR-SURRENDER-RE-REGISTERS-A-FENCED-KEY-AFTER-ITS-FENCE-CLEARED.  A node
+ * whose own authority over the LUN has CLOSED (fenced, withdrawn, its lease
+ * expired) is out of the cluster, and so is every death it declares.  Measured
+ * on 2/net/mesh/direct in a sustained lock-network partition: the peer
+ * preempted this node, this node shut down and v5_pr_surrender_tick registered
+ * its key again; 5 s later this node's own TCP death grace for the peer
+ * expired and the bare death fence preempted the peer with that key, so
+ * neither node kept the filesystem (5 of 5 laps with the grace skewed past the
+ * surrender, tests/net_partition_sustained.sh).  A closed incarnation never
+ * fences: the authority is sticky-closed, and a remount brings a new one.
+ * NOT_ADMITTED (a mount still recovering) is not closed: the bootstrap fences
+ * run there.  fence_closed_guard=0: fence regardless, as before (the
+ * same-build control).
+ */
+static int mxfs_fence_closed_guard = 1;
+#ifdef __KERNEL__
+module_param_named(fence_closed_guard, mxfs_fence_closed_guard, int, 0644);
+MODULE_PARM_DESC(fence_closed_guard,
+		 "a node whose own authority over the LUN has closed never fences a peer (default 1); 0 fences regardless (same-build control)");
+#endif
+
+static bool v5_fencer_closed(struct mxfs_v5_dlm *ctx, mxfs_node_id_t victim,
+			     const char *site)
+{
+	if (!READ_ONCE(mxfs_fence_closed_guard) || !ctx->authority)
+		return false;
+	/*
+	 * dl_auth_deep_suspend: a node riding a stall fences nobody until it is
+	 * readmitted.  A peer that declared it on the count may be fencing it
+	 * at this moment; if this node's intent on that peer landed as well,
+	 * both would be fenced.  Without deep suspension such a node had closed
+	 * at revalidate_by_ms, before any peer could declare it, and the closed
+	 * guard below refused.  Refused, never waited out: one caller is the
+	 * heartbeat monitor itself (the version gate's fence), and a monitor
+	 * parked here stops the progress stamp the beat anchors its renewal on,
+	 * so the beat that would readmit this node never could.  Nothing is
+	 * issued, and the death is re-driven as any unproved one is (a prove
+	 * reports it not proved); after the readmission it proves.
+	 */
+	if (mxfs_authority_deep_on(ctx->authority) &&
+	    mxfs_authority_suspended(ctx->authority)) {
+		mxfs_pal_log_repeating(MXFS_LOG_WARN,
+			     "mxfs: P-FENCE-HELD-OWN-AUTHORITY-SUSPENDED node=%u "
+			     "victim=%u site=%s -- this incarnation is riding a "
+			     "storage stall (dl_auth_deep_suspend); it fences nothing "
+			     "until a beat of its own record readmits it, and this "
+			     "death is re-driven then",
+			     ctx->node_id, victim, site);
+		return true;
+	}
+	if (!mxfs_authority_closed(ctx->authority))
+		return false;
+	mxfs_pal_log(MXFS_LOG_ERR,
+		     "mxfs: P-FENCE-REFUSED-OWN-AUTHORITY-CLOSED node=%u victim=%u "
+		     "site=%s reason=%d -- this incarnation's own authority over "
+		     "the LUN has closed, so it is out of the cluster and so is "
+		     "the death it declared; NOTHING WAS ISSUED",
+		     ctx->node_id, victim, site,
+		     (int)READ_ONCE(ctx->authority->close_reason));
+	return true;
+}
+
 static int v5_pr_fence_dead_node_rc(struct mxfs_v5_dlm *ctx,
 				    mxfs_node_id_t dead_node,
 				    uint64_t victim_key)
 {
 	struct mxfs_fence_result fres;
-	int nlive, fret;
+	uint64_t tkeys[MXFS_DISKLOCK_HB_SLOTS];
+	int nlive, tlive, ntkeys, fret;
 
 	memset(&fres, 0, sizeof(fres));
 
 	if (!ctx->scsipr)
 		return 0;
+	if (v5_fencer_closed(ctx, dead_node, "death"))
+		return -EPERM;  /* not fenced: its slice must not be replayed */
 	nlive = v5_live_members_excluding(ctx, dead_node);
+	tlive = v5_fence_topo_live(ctx, dead_node, nlive, tkeys,
+				   MXFS_DISKLOCK_HB_SLOTS, &ntkeys);
 	/* NULL arm: this is the BARE fence, for a node that owns no heartbeat slot
 	 * and therefore has no durable attempt record in which to make the
 	 * command-submission boundary durable.  Nothing downstream replays a
 	 * journal slice on its strength (see this function's header). */
-	fret = mxfs_scsipr_fence_node(ctx->scsipr, dead_node, victim_key, nlive,
-				      NULL, NULL, &fres);
+	fret = mxfs_scsipr_fence_node_ex(ctx->scsipr, dead_node, victim_key,
+					 tlive, ntkeys >= 0 ? tkeys : NULL,
+					 ntkeys, NULL, NULL, &fres);
 	/*
 	 * TRANSITIONAL: the typed outcome is now produced but the
 	 * replay gates still consume the int, so behaviour here is unchanged
@@ -9441,6 +13266,16 @@ const char *mxfs_recov_blocked_reason(uint32_t reason)
  * unrecovered.  Abandoning it on an attempt count is exactly the defect.
  */
 #define V5_FENCE_RETRY_FULLSCAN_MS  60000
+
+/* The fence-retry sweep reads the whole heartbeat table in one command and
+ * answers every slot from it; one locked command per slot kept the heartbeat
+ * waiting behind the sweep under sustained I/O. */
+static int mxfs_dl_fence_sweep_table_read = 1;
+module_param_named(dl_fence_sweep_table_read, mxfs_dl_fence_sweep_table_read, int, 0644);
+MODULE_PARM_DESC(dl_fence_sweep_table_read,
+		 "the fence-retry sweep reads all heartbeat records in one command "
+		 "(1, default); 0 reads them one slot at a time, as before "
+		 "(same-build control)");
 /* 0.90.11: how often a survivor that is NOT the prover re-reads a pending
  * slot's descriptor for a FENCE_BLOCKED verdict (one priority read of one
  * heartbeat sector per pending slot).  The fail-fast the verdict promises is
@@ -9483,6 +13318,44 @@ static const uint32_t v5_fence_retry_backoff_ms[] = {
 };
 #define V5_FENCE_RETRY_BACKOFF_N \
 	((int)(sizeof(v5_fence_retry_backoff_ms) / sizeof(v5_fence_retry_backoff_ms[0])))
+
+/*
+ * The bootstrap's bound on one victim's certificate wait (see
+ * boot_fence_wait_max_ms).  Derived: the longer of the BLOCKED threshold and
+ * the whole backoff table at its jitter ceiling (BLOCKED needs both), plus two
+ * of the slowest retry intervals v5_fence_retry_arm schedules (the last
+ * backoff step at its jitter ceiling, base - base/5 + base/2 = 13/10 of it) --
+ * the threshold can pass just after one retry was scheduled, and the retry
+ * that then crosses it is the one that flips the series.  The series begins
+ * at the victim's first non-proving attempt, before this wait starts, or when
+ * the first re-drive of an attempt resumed from an earlier mount returns; the
+ * wait adds two of its longest observed re-drives for that and for the
+ * crossing one.  So a series that goes BLOCKED does so inside the bound, and
+ * one that has not is refused at it with the same outcome: nothing certified,
+ * the term left for a resume.
+ */
+static uint64_t v5_boot_fence_wait_bound_ms(void)
+{
+	int v = READ_ONCE(mxfs_boot_fence_wait_max_ms);
+	int after = READ_ONCE(mxfs_fence_blocked_after_ms);
+	uint64_t slow = (uint64_t)v5_fence_retry_backoff_ms[V5_FENCE_RETRY_BACKOFF_N - 1] *
+			13 / 10;
+	uint64_t table = 0, base;
+	int i;
+
+	if (v > 0)
+		return (uint64_t)v;
+	if (v == 0)
+		return 0;
+	if (after <= 0)
+		after = V5_FENCE_BLOCKED_AFTER_DEFAULT_MS;
+	/* BLOCKED also needs the backoff table spent: every step at its
+	 * jitter ceiling, for a fence_blocked_after_ms shorter than that */
+	for (i = 0; i < V5_FENCE_RETRY_BACKOFF_N; i++)
+		table += (uint64_t)v5_fence_retry_backoff_ms[i] * 13 / 10;
+	base = (uint64_t)after > table ? (uint64_t)after : table;
+	return base + 2 * slow;
+}
 /*
  * 0.74.0: the slow re-drive once a slot is RECOVERY_BLOCKED.  Half the
  * descriptor sweep period: a change in PR state (the victim key reappears,
@@ -9877,6 +13750,170 @@ static void v5_gate_terminal_release(struct mxfs_v5_dlm *ctx, int dead_slot)
 }
 
 /*
+ * D-TCP-DEATH-PROVER-YIELD-AND-UNWIND-WINDOWS-NOW-ON-EVERY-TCP-DEATH: with the
+ * TCP-death prover unconditional, three windows were on every TCP death.  Each
+ * part has its own switch, default 1 (the fixed behaviour; 0 = as before, the
+ * same-build control), and its own TEST-ONLY forcing injector.
+ *   1  tcp_yield_own_prove_wait: a TCP-death yield whose bound passes while
+ *      THIS node's own prove of the slot is in flight (fence_prove_busy, or a
+ *      handover still pending for the PR worker) is not yet due; the bare
+ *      PREEMPT beside its own prove ended in KEY_ABSENT_UNPROVEN, no
+ *      certificate.  Injector dbg_fence_prove_hold_ms: the next guarded prove
+ *      holds its slot that long (one-shot).
+ *   2  pr_worker_refuse_after_stop: see ctx->pr_worker_lock.  Injector
+ *      dbg_unwind_rearm_pr: the next refused-mount stop of the workers is
+ *      followed, before it returns, by a PR worker start, as a prove in that
+ *      gap does (one-shot).
+ *   3  death_fence_serialise: a second death handoff for a slot whose first
+ *      is still pending is queued behind it (ctx->death_fence_rerun) instead
+ *      of running inline on the heartbeat thread.  Injector
+ *      dbg_death_fence_drain_hold_ms: the PR worker's next drain pass waits
+ *      that long BEFORE taking a pending handover, so a second handoff meets
+ *      it pending (one-shot).
+ */
+static int mxfs_tcp_yield_own_prove_wait = 1;
+module_param_named(tcp_yield_own_prove_wait, mxfs_tcp_yield_own_prove_wait, int, 0644);
+MODULE_PARM_DESC(tcp_yield_own_prove_wait,
+		 "a TCP-death yield is not due while this node's own prove of the slot is in flight (1, default); 0 = as before (the control)");
+static int mxfs_pr_worker_refuse_after_stop = 1;
+module_param_named(pr_worker_refuse_after_stop, mxfs_pr_worker_refuse_after_stop, int, 0644);
+MODULE_PARM_DESC(pr_worker_refuse_after_stop,
+		 "a refused mount's unwind closes the PR plane and no PR worker starts after it (1, default); 0 = as before (the control)");
+static int mxfs_death_fence_serialise = 1;
+module_param_named(death_fence_serialise, mxfs_death_fence_serialise, int, 0644);
+MODULE_PARM_DESC(death_fence_serialise,
+		 "a second death handoff for a slot still pending is queued behind the first on the PR worker (1, default); 0 = it runs inline on the detector's thread, as before (the control)");
+static int mxfs_dbg_fence_prove_hold_ms;
+module_param_named(dbg_fence_prove_hold_ms, mxfs_dbg_fence_prove_hold_ms, int, 0644);
+MODULE_PARM_DESC(dbg_fence_prove_hold_ms,
+		 "TEST ONLY, one-shot: the next guarded fence prove holds its slot this many ms before proving; 0 = off (default)");
+static int mxfs_dbg_unwind_rearm_pr;
+module_param_named(dbg_unwind_rearm_pr, mxfs_dbg_unwind_rearm_pr, int, 0644);
+MODULE_PARM_DESC(dbg_unwind_rearm_pr,
+		 "TEST ONLY, one-shot: the next refused-mount stop of the workers tries a PR worker start after it, as a prove in that gap does; 0 = off (default)");
+static int mxfs_dbg_death_fence_drain_hold_ms;
+module_param_named(dbg_death_fence_drain_hold_ms, mxfs_dbg_death_fence_drain_hold_ms, int, 0644);
+MODULE_PARM_DESC(dbg_death_fence_drain_hold_ms,
+		 "TEST ONLY, one-shot: the PR worker's next death-fence drain waits this many ms before taking a pending handover; 0 = off (default)");
+/*
+ * D-NORMAL-UNMOUNT-PR-WORKER-RESTARTED-AFTER-ITS-JOIN-NEVER-JOINED-CTX-FREED:
+ * the normal shutdown joined the PR worker without closing the PR plane, and
+ * the settle worker (joined after it) or the heartbeat monitor's handoff
+ * (stopped later still) could arm a fence retry, whose v5_pr_worker_start
+ * reset fence_retry_stop and started a worker nothing ever joined, on a
+ * context about to be freed.  shutdown_pr_worker_close (default 1) closes the
+ * plane there exactly as a refused mount's unwind does (pr_worker_closed under
+ * pr_worker_lock); 0 = as before (the same-build control).  Injector
+ * dbg_shutdown_rearm_pr: right after the shutdown's PR-worker join, one PR
+ * worker start, as such a retry arm does (one-shot).
+ */
+static int mxfs_shutdown_pr_worker_close = 1;
+module_param_named(shutdown_pr_worker_close, mxfs_shutdown_pr_worker_close, int, 0644);
+MODULE_PARM_DESC(shutdown_pr_worker_close,
+		 "the normal shutdown closes the PR plane before joining the PR worker, so no worker starts after that join (1, default); 0 = as before (the control)");
+static int mxfs_dbg_shutdown_rearm_pr;
+module_param_named(dbg_shutdown_rearm_pr, mxfs_dbg_shutdown_rearm_pr, int, 0644);
+MODULE_PARM_DESC(dbg_shutdown_rearm_pr,
+		 "TEST ONLY, one-shot: the next shutdown tries a PR worker start right after its PR-worker join, as a fence retry armed then does; 0 = off (default)");
+/*
+ * D-TCP-MOUNT-REFUSAL-SKIPS-THE-RETIRE-WORKER-STOP-CTX-FREED-UNDER-IT: two TCP
+ * mount refusals after the retire worker started (P-TAUTH-MOUNT-REFUSE, and
+ * the unclaimed-slot refusal on a sliced volume) destroyed the disklock in
+ * place and jumped to err_scsipr, past err_disklock's v5_retire_worker_stop,
+ * so on a SCSI-PR mount the retire worker was never joined and ran on a freed
+ * context.  The same two arms destroyed the disklock BEFORE the unwind joined
+ * the PR worker, which the whole-cluster bootstrap's fence can already have
+ * started (v5_bootstrap_run -> mxfs_v5_dlm_recovery_acquire / v5_fence_retry_one
+ * -> v5_fence_retry_arm -> v5_pr_worker_start; measured s151a, see
+ * v5_refused_mount_stop_workers):
+ * D-TCP-MOUNT-REFUSAL-DESTROYS-DISKLOCK-BEFORE-JOINING-A-BOOTSTRAP-ARMED-PR-WORKER.
+ * tcp_refusal_err_disklock (default 1) sends both through the one teardown
+ * order every other TCP refusal uses: v5_tcp_transport_unwind (joins the PR
+ * worker and the death thread), then err_disklock (joins the retire worker,
+ * then destroys the disklock); 0 = as before (the same-build control).
+ * Injector dbg_tauth_open_fail: the next TCP mount's ledger open fails as if
+ * the device returned -EIO (one-shot; 2 = start the PR worker first, standing
+ * in for the bootstrap's arm).  Witnesses: P-REFUSAL-DESTROY-WITNESS just
+ * before the disklock is destroyed (pr_running) and P-REFUSAL-RETIRE-WITNESS
+ * at err_scsipr (retire_running); each joins what it finds still running, so
+ * the control lap shows the window without the use-after-free.
+ */
+static int mxfs_tcp_refusal_err_disklock = 1;
+module_param_named(tcp_refusal_err_disklock, mxfs_tcp_refusal_err_disklock, int, 0644);
+MODULE_PARM_DESC(tcp_refusal_err_disklock,
+		 "a TCP mount refused at the ledger open or the slot claim unwinds through err_disklock, joining the retire worker before the disklock and the context go (1, default); 0 = as before (the control)");
+/*
+ * D-TCP-LEDGER-REFUSAL-LEAVES-ITS-CLAIMED-SLOT-ACTIVE-NEXT-MOUNT-REFUSED: the
+ * ledger-open refusal (P-TAUTH-MOUNT-REFUSE) comes after the heartbeat-slot
+ * claim but tore down without releasing the slot, unlike the C7 version-gate
+ * refusal beside it.  The record stayed ACTIVE with this incarnation's
+ * identity and the boot's PR key; a peer then declared it a dead ghost and
+ * could never fence it, because the node's next mount on the same boot
+ * carries that same key (P236-FENCEKIND KEY_HELD_BY_LIVE_MEMBER), so the next
+ * mount waited out its admission bound on the unrecoverable slot and was
+ * refused at ~83 s (lapq_tdp2 laps 29 and 31, both arms of
+ * tcp_refusal_err_disklock).  tcp_refusal_release_slot (default 1) releases
+ * the slot as RETIRE_PENDING (mxfs_disklock_release_slot, after the workers
+ * are joined), which the same boot's next mount settles as its own
+ * predecessor (P305-RETIRE-SETTLED-OWN); a bootstrap owner keeps it, as the
+ * CAW refusal does, for the resume.  0 = as before (the control).
+ * Witness: P-REFUSAL-SLOT-RELEASE.
+ */
+static int mxfs_tcp_refusal_release_slot = 1;
+module_param_named(tcp_refusal_release_slot, mxfs_tcp_refusal_release_slot, int, 0644);
+MODULE_PARM_DESC(tcp_refusal_release_slot,
+		 "a TCP mount refused at the authority-ledger open releases the heartbeat slot it claimed, so the same boot's next mount settles it as its own predecessor (1, default); 0 = as before, the slot is left ACTIVE (the control)");
+static int mxfs_dbg_tauth_open_fail;
+module_param_named(dbg_tauth_open_fail, mxfs_dbg_tauth_open_fail, int, 0644);
+MODULE_PARM_DESC(dbg_tauth_open_fail,
+		 "TEST ONLY, one-shot: the next TCP mount's authority-ledger open fails with -EIO, refusing the mount (P-TAUTH-MOUNT-REFUSE); 2 = also start the PR worker first, as a bootstrap fence's retry arm does; 0 = off (default)");
+/*
+ * TEST ONLY (D-TCP-UNCLAIMED-SLOT-REFUSAL-TEARDOWN-ORDER-FIX-NEVER-FORCED):
+ * dbg_claim_slot_fail forces the other arm tcp_refusal_err_disklock covers --
+ * the refusal of a TCP mount whose heartbeat-slot claim failed on a sliced
+ * volume ('refusing to derive an unclaimed slot').  The next such mount does
+ * not issue the claim and takes it as failed with -EIO, the claim's own error
+ * for an unreadable slot table, so nothing is claimed, exactly as on a real
+ * failure.  One-shot; 2 = also start the PR worker first, as a bootstrap
+ * fence's retry arm does.  The retire worker is already up (started with the
+ * disklock).  Witnesses as dbg_tauth_open_fail's: P-REFUSAL-DESTROY-WITNESS
+ * (where=unclaimed-in-place in the control, err_disklock in the fix) and
+ * P-REFUSAL-RETIRE-WITNESS.  A bootstrap owner adopting a certified victim's
+ * slot issues no claim and is never injected.
+ */
+static int mxfs_dbg_claim_slot_fail;
+module_param_named(dbg_claim_slot_fail, mxfs_dbg_claim_slot_fail, int, 0644);
+MODULE_PARM_DESC(dbg_claim_slot_fail,
+		 "TEST ONLY, one-shot: the next TCP mount's heartbeat-slot claim on a sliced volume is taken as failed (-EIO) without being issued, refusing the mount ('refusing to derive an unclaimed slot'); 2 = also start the PR worker first, as a bootstrap fence's retry arm does; 0 = off (default)");
+
+/*
+ * D-REFUSED-MOUNT-FLUSHES-AFTER-PR-KEY-UNREGISTER-RESERVATION-CONFLICT: a
+ * refused mount unregisters its PR key itself -- at err_scsipr when the lock
+ * manager's init refuses, or in mxfs_v5_dlm_shutdown when xfs_fs_fill_super
+ * refuses later with the PR context still attached -- and the only cache flush
+ * after its writes was the device teardown's (xfs_shutdown_devices), which then
+ * meets the all-registrants reservation as a non-registrant and is refused
+ * (RESERVATION CONFLICT; lapq_trs1, every refused TCP mount).  The writes before
+ * it are compare-and-writes (the PR ledger publish, the slot claim, the refused
+ * mount's slot release) that carry no FUA bit under fua_disable=1, and a
+ * read-only envelope mount runs the same init without the durability-domain
+ * admission (target_cache_protected), so nothing made them durable.  put_super
+ * and the mount unwind flush behind the release before the key goes ("released"
+ * must mean durably released); this path did not.
+ * refusal_flush_before_unregister (default 1) flushes the device just before
+ * that unregister.  A failed flush is logged and the unregister goes ahead, as
+ * before: what the flush could not make durable is no more certain with the key
+ * kept, and a released key lets a peer certify and recover the slot.  0 = as
+ * before (the same-build control).  Witness P-REFUSAL-UNREGISTER-FLUSH, in both
+ * arms.
+ */
+static int mxfs_refusal_flush_before_unregister = 1;
+module_param_named(refusal_flush_before_unregister,
+		   mxfs_refusal_flush_before_unregister, int, 0644);
+MODULE_PARM_DESC(refusal_flush_before_unregister,
+		 "a refused mount flushes the device's cache before it unregisters its own PR key, so its compare-and-writes (PR ledger, slot claim and release) are durable while it can still write (1, default); 0 = as before, the only flush is the device teardown's, after the unregister (the control)");
+
+/*
  * The PR-plane background worker: fence retries (the durable-descriptor queue)
  * and the reservation-health invariant.  Both must be OFF the heartbeat thread
  * and both are cheap, so they share one thread.  Started at mount rather than
@@ -9884,12 +13921,41 @@ static void v5_gate_terminal_release(struct mxfs_v5_dlm *ctx, int dead_slot)
  */
 static void v5_pr_worker_start(struct mxfs_v5_dlm *ctx)
 {
+	bool locked;
+
 	if (!ctx || ctx->fence_retry_thread || !ctx->disklock ||
 	    (!ctx->scsipr && !v5_noscsi(ctx)))
 		return;
+	/* the check and the start are one step against a close
+	 * (ctx->pr_worker_lock).  Taken whatever the switches say: a closed plane
+	 * is a lifetime guard, never a policy, so pr_worker_refuse_after_stop=0
+	 * must not let a start past the shutdown's close
+	 * (shutdown_pr_worker_close) or the reverse.  Each switch decides only
+	 * whether its own path closes the plane, which is what keeps each
+	 * control arm its own.  The lock always exists here: its allocation
+	 * failing fails the DLM init (mxfs_v5_dlm_create). */
+	locked = ctx->pr_worker_lock != NULL;
+	if (locked) {
+		mxfs_pal_mutex_lock(ctx->pr_worker_lock);
+		if (ctx->pr_worker_closed || ctx->fence_retry_thread) {
+			bool closed = ctx->pr_worker_closed;
+
+			mxfs_pal_mutex_unlock(ctx->pr_worker_lock);
+			if (closed)
+				mxfs_pal_log(MXFS_LOG_WARN,
+					     "mxfs: P304-PR-WORKER-START-REFUSED node=%u -- the "
+					     "PR plane is closed (a refused mount's unwind or the "
+					     "shutdown stopped the worker); no worker starts on a "
+					     "context about to be freed (pr_worker_refuse_after_stop"
+					     " / shutdown_pr_worker_close)", ctx->node_id);
+			return;
+		}
+	}
 	ctx->fence_retry_stop = 0;
 	ctx->fence_retry_thread =
 	    mxfs_pal_thread_create(v5_fence_retry_worker_fn, ctx);
+	if (locked)
+		mxfs_pal_mutex_unlock(ctx->pr_worker_lock);
 	if (!ctx->fence_retry_thread)
 		mxfs_pal_log(MXFS_LOG_ERR,
 			     "mxfs: P304-PR-WORKER-NOTHREAD -- could not start the "
@@ -9909,6 +13975,11 @@ static void v5_fence_retry_disarm(struct mxfs_v5_dlm *ctx, int slot)
 		 * by the certify / takeover CAS that ended the series. */
 		ctx->fence_retry[slot].blocked = false;
 		mxfs_atomic32_dec(&ctx->recovery_blocked_n);
+		/* the read-only grants this node made for the victim's inodes
+		 * stand only while the verdict does (v5_rblk_shadow_tick) */
+		if (ctx->dlm)
+			mxfs_dlm_rblk_wset_drop(ctx->dlm, ctx->fence_retry[slot].victim,
+						"unblocked");
 		mxfs_pal_log(MXFS_LOG_WARN,
 			     "mxfs: P238-FENCE-UNBLOCKED slot=%d victim=%u attempts=%u "
 			     "blocked_for_ms=%llu imported=%d -- the standing attempt is "
@@ -9921,10 +13992,71 @@ static void v5_fence_retry_disarm(struct mxfs_v5_dlm *ctx, int slot)
 			     ctx->fence_retry[slot].imported ? 1 : 0);
 	}
 	ctx->fence_retry[slot].imported = false;
+	ctx->fence_retry[slot].fresh = false;
 	ctx->fence_retry[slot].armed = false;
 	ctx->fence_retry[slot].attempts = 0;
 	ctx->fence_retry[slot].series_ms = 0;
 	ctx->fence_retry[slot].last_kind = 0;
+}
+
+/*
+ * (D-FENCE-TAKEOVER-LIFTS-BLOCKED-VERDICT-NEW-PROVER-NEVER-REDECLARES)
+ * THE NEW PROVER ADOPTS THE BLOCKED VERDICT IT TOOK OVER.
+ *
+ * A fencing-attempt takeover keeps MXFS_RECOV_F_FENCE_BLOCKED on the
+ * descriptor (disklock.c, mxfs_disklock_recovery_fence_takeover): the dead
+ * prover's series proved nothing, and its death proves nothing either.  The
+ * survivor that now holds the attempt makes that verdict its own:
+ *
+ *   - blocked stays set, so this node's fail-fast never lapses;
+ *   - it is no longer an import: the attempt is this node's to re-drive, and
+ *     the import pass must not lift it because the descriptor now names this
+ *     node as the prover;
+ *   - the series starts from nothing with `fresh` set, so the re-drives keep
+ *     the backoff table's pace (250 ms .. 6 s) until this prover's own series
+ *     has run out, and only then fall to V5_FENCE_BLOCKED_REDRIVE_MS
+ *     (v5_fence_retry_arm).  A change in PR state is still picked up at once.
+ *
+ * Before this the new prover kept its imported state: measured r9cf1, its
+ * re-drives ran 33 s apart (the blocked pace), it never logged
+ * P238-FENCE-BLOCKED again, and nothing put a verdict back on the platter
+ * that the takeover had cleared.  Reached from the takeover itself and, for
+ * the moment between the takeover's CAS and that call, from the import pass.
+ */
+static void v5_fence_block_adopt(struct mxfs_v5_dlm *ctx, int slot,
+				 mxfs_node_id_t victim, mxfs_epoch_t epoch,
+				 uint32_t term, const char *via)
+{
+	bool was_blocked, was_imported;
+
+	if (!ctx || slot < 0 || slot >= MXFS_DISKLOCK_HB_SLOTS)
+		return;
+	if (ctx->fence_retry[slot].blocked && !ctx->fence_retry[slot].imported &&
+	    ctx->fence_retry[slot].fresh)
+		return;                         /* already adopted for this attempt */
+	was_blocked  = ctx->fence_retry[slot].blocked;
+	was_imported = ctx->fence_retry[slot].imported;
+	if (!was_blocked)
+		mxfs_atomic32_inc(&ctx->recovery_blocked_n);
+	ctx->fence_retry[slot].blocked   = true;
+	ctx->fence_retry[slot].imported  = false;
+	ctx->fence_retry[slot].fresh     = true;
+	ctx->fence_retry[slot].victim    = victim;
+	ctx->fence_retry[slot].epoch     = epoch;
+	ctx->fence_retry[slot].attempts  = 0;
+	ctx->fence_retry[slot].series_ms = 0;
+	v5_blocked_set(ctx, slot, MXFS_RBLK_FENCE_BLOCKED, victim, epoch, 0, NULL);
+	mxfs_pal_log(MXFS_LOG_ERR,
+		     "mxfs: P238-FENCE-BLOCKED-ADOPTED slot=%d victim=%u epoch=%llu "
+		     "term=%u was_blocked=%d was_imported=%d via=%s -- this node "
+		     "took over a fencing attempt whose dead prover had declared "
+		     "RECOVERY_BLOCKED, and the verdict stands: no attempt has "
+		     "proved the victim excluded.  Path operations that need its "
+		     "grants keep failing fast (EIO) and requests this node masters "
+		     "for them stay denied; this node now re-drives the attempt "
+		     "with a fresh series, and only a certify lifts the verdict",
+		     slot, victim, (unsigned long long)epoch, term,
+		     was_blocked ? 1 : 0, was_imported ? 1 : 0, via);
 }
 
 /*
@@ -10056,6 +14188,13 @@ static void v5_fence_block_unpublished(struct mxfs_v5_dlm *ctx, int slot,
  * the series has run mxfs_fence_blocked_after_ms with the backoff table
  * exhausted the slot becomes RECOVERY_BLOCKED: returns 1 on exactly that
  * transition (the caller makes it durable), 0 otherwise.
+ *
+ * A slot whose verdict was ADOPTED with a taken-over attempt (`fresh`, see
+ * v5_fence_block_adopt) is blocked already and its verdict already durable,
+ * so it has no transition to make; it keeps the backoff table's pace until
+ * the same condition says its own series has run out, then falls to the
+ * blocked pace and returns 1 once more so the caller re-asserts the durable
+ * verdict (idempotent: the flag is normally still on the platter).
  */
 static int v5_fence_retry_arm(struct mxfs_v5_dlm *ctx, int slot,
 			      mxfs_node_id_t victim, mxfs_epoch_t epoch,
@@ -10064,6 +14203,7 @@ static int v5_fence_retry_arm(struct mxfs_v5_dlm *ctx, int slot,
 	uint32_t base, jitter;
 	uint64_t now;
 	int idx, transitioned = 0;
+	bool spent = false;
 
 	if (!ctx || slot < 0 || slot >= MXFS_DISKLOCK_HB_SLOTS)
 		return 0;
@@ -10074,11 +14214,29 @@ static int v5_fence_retry_arm(struct mxfs_v5_dlm *ctx, int slot,
 		    !ctx->fence_retry[slot].series_ms)
 			ctx->fence_retry[slot].series_ms = now;
 		ctx->fence_retry[slot].last_kind = kind;
-		if (!ctx->fence_retry[slot].blocked &&
-		    mxfs_fence_blocked_after_ms > 0 &&
-		    (int)ctx->fence_retry[slot].attempts >= V5_FENCE_RETRY_BACKOFF_N &&
-		    now - ctx->fence_retry[slot].series_ms >=
-			(uint64_t)mxfs_fence_blocked_after_ms) {
+		spent = mxfs_fence_blocked_after_ms > 0 &&
+			(int)ctx->fence_retry[slot].attempts >= V5_FENCE_RETRY_BACKOFF_N &&
+			now - ctx->fence_retry[slot].series_ms >=
+			    (uint64_t)mxfs_fence_blocked_after_ms;
+		if (ctx->fence_retry[slot].blocked && ctx->fence_retry[slot].fresh &&
+		    spent) {
+			ctx->fence_retry[slot].fresh = false;
+			transitioned = 1;
+			mxfs_pal_log(MXFS_LOG_ERR,
+				     "mxfs: P238-FENCE-BLOCKED-RESERIES-SPENT slot=%d "
+				     "victim=%u epoch=%llu attempts=%u series_ms=%llu "
+				     "last=%s(%u) -- this node's own series under the "
+				     "verdict it adopted with the attempt proved nothing "
+				     "either; recovery of this slice stays BLOCKED and the "
+				     "attempt is re-driven every %u ms from here",
+				     slot, victim, (unsigned long long)epoch,
+				     ctx->fence_retry[slot].attempts,
+				     (unsigned long long)(now -
+							  ctx->fence_retry[slot].series_ms),
+				     mxfs_fence_kind_name((enum mxfs_fence_kind)kind),
+				     (unsigned)kind, (unsigned)V5_FENCE_BLOCKED_REDRIVE_MS);
+		}
+		if (!ctx->fence_retry[slot].blocked && spent) {
 			ctx->fence_retry[slot].blocked = true;
 			transitioned = 1;
 			mxfs_atomic32_inc(&ctx->recovery_blocked_n);
@@ -10103,7 +14261,7 @@ static int v5_fence_retry_arm(struct mxfs_v5_dlm *ctx, int slot,
 						 (unsigned)kind, (unsigned)V5_FENCE_BLOCKED_REDRIVE_MS);
 		}
 	}
-	if (ctx->fence_retry[slot].blocked) {
+	if (ctx->fence_retry[slot].blocked && !ctx->fence_retry[slot].fresh) {
 		base = V5_FENCE_BLOCKED_REDRIVE_MS;
 	} else {
 		idx = (int)ctx->fence_retry[slot].attempts;
@@ -10144,7 +14302,7 @@ static int v5_fence_retry_arm(struct mxfs_v5_dlm *ctx, int slot,
  * dead holder's grant, and the requester before waiting out its budget — reads
  * that local flag, so on every OTHER node the answer stayed "not blocked" and
  * the fail-fast the verdict promises never reached it.  MEASURED 2026-09-28 at
- * 4/tcp (tests/evidence/20260928T184427Z_tcpdr_s4c_0904probe_l1): test2
+ * 4/tcp (/mxfs/evidence/20260928T184427Z_tcpdr_s4c_0904probe_l1): test2
  * proved and reached FENCE_BLOCKED 85 s after the kill; a stat of the victim's
  * directory parked for the whole 40 s bound on test1, on test3 AND ON THE
  * PROVER ITSELF, because the root inode's master (a non-prover) queued the
@@ -10153,13 +14311,20 @@ static int v5_fence_retry_arm(struct mxfs_v5_dlm *ctx, int slot,
  *
  * The verdict is durable (P304-FENCE-BLOCKED-DURABLE writes
  * MXFS_RECOV_F_FENCE_BLOCKED on the descriptor under the attempt lease, and
- * certify / takeover clear it), and the descriptor is the one channel every
- * transport shares, so the PR worker on every node reads it for each slot
- * whose recovery is pending and adopts what it says: blocked while a FOREIGN
- * prover's series stands blocked, lifted the moment the flag is gone or the
- * slot stops being pending.  An imported block is exactly the prover's own in
- * every consumer (the DLM predicate, the xfs entry gates, debugfs); it only
- * cannot be re-driven here, because the attempt is not this node's to drive.
+ * certify clears it; a fencing-attempt takeover keeps it), and the descriptor
+ * is the one channel every transport shares, so the PR worker on every node
+ * reads it for each slot whose recovery is pending and adopts what it says:
+ * blocked while a FOREIGN prover's series stands blocked, lifted the moment the
+ * flag is gone or the slot stops being pending.  An imported block is exactly
+ * the prover's own in every consumer (the DLM predicate, the xfs entry gates,
+ * debugfs); it only cannot be re-driven here, because the attempt is not this
+ * node's to drive.
+ *
+ * When the descriptor names THIS incarnation as the prover of a kept verdict,
+ * this node has just taken the attempt over and the pass met it between the
+ * takeover's CAS and the adoption that follows it.  Lifting the import there
+ * would open exactly the unblocked interval the kept verdict exists to close,
+ * so the pass adopts the verdict instead (v5_fence_block_adopt).
  */
 static void v5_fence_blocked_import(struct mxfs_v5_dlm *ctx, uint64_t now)
 {
@@ -10171,6 +14336,7 @@ static void v5_fence_blocked_import(struct mxfs_v5_dlm *ctx, uint64_t now)
 		struct mxfs_recov_desc desc;
 		bool pending = mxfs_disklock_recovery_is_pending(ctx->disklock, slot);
 		bool foreign_blocked = false;
+		bool own_blocked = false;
 
 		/* this node's own series or verdict: not an import's business */
 		if (ctx->fence_retry[slot].armed ||
@@ -10191,6 +14357,21 @@ static void v5_fence_blocked_import(struct mxfs_v5_dlm *ctx, uint64_t now)
 					  desc.fence_prover_node &&
 					  desc.fence_prover_node != ctx->node_id &&
 					  desc.victim_node;
+			/* the attempt lease is this incarnation's, under a kept verdict */
+			own_blocked = READ_ONCE(mxfs_dl_tko_keep_blocked) &&
+				      desc.stage == MXFS_RECOV_STAGE_FENCING &&
+				      (desc.flags & MXFS_RECOV_F_FENCE_BLOCKED) &&
+				      desc.victim_node &&
+				      desc.fence_prover_node == ctx->disklock->local_node &&
+				      desc.fence_prover_epoch == ctx->disklock->epoch &&
+				      desc.owner_node == ctx->disklock->local_node &&
+				      desc.owner_epoch == ctx->disklock->epoch;
+		}
+		if (own_blocked) {
+			v5_fence_block_adopt(ctx, slot, desc.victim_node,
+					     desc.victim_epoch, desc.fence_term,
+					     "import");
+			continue;
 		}
 		if (foreign_blocked && !ctx->fence_retry[slot].imported) {
 			ctx->fence_retry[slot].imported  = true;
@@ -10319,6 +14500,9 @@ void mxfs_v5_dlm_recovery_refused(struct mxfs_v5_dlm *ctx, int slot,
 	if (ctx->dlm) {
 		uint64_t inc = victim_inc;
 
+		/* before the view moves its pages: read-only grants made for
+		 * the victim's inodes are given back (v5_rblk_shadow_tick) */
+		mxfs_dlm_rblk_wset_drop(ctx->dlm, victim, "refused");
 		if (!inc && ctx->disklock)
 			inc = (uint64_t)ctx->disklock->node_track[slot].last_epoch;
 		v5_note_dead_node(ctx, victim);
@@ -10427,10 +14611,16 @@ int mxfs_v5_dlm_other_slots_held(struct mxfs_v5_dlm *ctx)
  */
 extern int mxfs_acq_task_fallible_for(uint64_t ino);
 extern int mxfs_acq_task_fallible_for_ag(uint32_t agno);
+extern int mxfs_acq_task_fallible_plock(void);
 static int v5_acq_fallible_cb(void *data, const struct mxfs_resource_id *res)
 {
 	if (!res)
 		return 0;
+	/* cplock_queued: a POSIX-lock bucket's queued wait is at a boundary
+	 * its caller can fail (it abandons the ask and retries or returns
+	 * -EINTR), but only while the task registered the wait as such */
+	if (res->type == MXFS_LTYPE_PLOCK)
+		return mxfs_acq_task_fallible_plock();
 	/* 0.84.5 (D-...-0960): an AG acquire is at a boundary only where the
 	 * XFS layer registered it as one — the untrusted iget of an inode the
 	 * task may already fail (the mount's root inode). */
@@ -10439,6 +14629,24 @@ static int v5_acq_fallible_cb(void *data, const struct mxfs_resource_id *res)
 	if (res->type != MXFS_LTYPE_INODE)
 		return 0;
 	return mxfs_acq_task_fallible_for(res->ino);
+}
+
+/*
+ * H-JMB2: the engine's deadline oracle (acq_deadline_cb): ms the calling
+ * task's acquire may still wait, from the XFS layer's per-task registry (only
+ * the mount's root lookup registers a deadline), or -1 for none.
+ */
+extern int mxfs_acq_task_deadline_left_ms(uint64_t ino);
+extern int mxfs_acq_task_deadline_left_ms_ag(uint32_t agno);
+static int v5_acq_deadline_cb(void *data, const struct mxfs_resource_id *res)
+{
+	if (!res)
+		return -1;
+	if (res->type == MXFS_LTYPE_AG)
+		return mxfs_acq_task_deadline_left_ms_ag(res->ag_number);
+	if (res->type != MXFS_LTYPE_INODE)
+		return -1;
+	return mxfs_acq_task_deadline_left_ms(res->ino);
 }
 
 /*
@@ -10499,6 +14707,28 @@ static int v5_recovery_blocked_cb(void *data, mxfs_node_id_t node)
 }
 
 /*
+ * The DLM's member_fenced_cb (dl_seal_skip_certified): `node` holds a slot
+ * whose recovery is pending for exactly that node, and the platter carries a
+ * certificate proving the pending incarnation excluded
+ * (mxfs_v5_dlm_recovery_exclusion_durable re-reads it).  A live member, or a
+ * dead one whose fence is not yet certified, answers 0.
+ */
+static int v5_member_fenced_cb(void *data, mxfs_node_id_t node)
+{
+	struct mxfs_v5_dlm *ctx = data;
+	int slot;
+
+	if (!ctx || !ctx->disklock || !node || node == ctx->node_id)
+		return 0;
+	slot = mxfs_disklock_find_node_slot(ctx->disklock, node);
+	if (slot < 0 || slot >= MXFS_DISKLOCK_HB_SLOTS)
+		return 0;
+	if (mxfs_disklock_pending_node(ctx->disklock, slot) != node)
+		return 0;
+	return mxfs_v5_dlm_recovery_exclusion_durable(ctx, (uint32_t)slot) != 0;
+}
+
+/*
  * 0.75.115: the DLM's own-session poison oracle (local_poisoned_cb).  Lets the
  * two release primitives in dlm.c name any path that still surrenders a grant
  * after this incarnation's log has shut down — the class D-0945 belongs to,
@@ -10527,6 +14757,40 @@ static int v5_node_live_cb(void *data, mxfs_node_id_t node)
 	if (mxfs_v5_dlm_node_recovery_blocked(ctx, node))
 		return 0;
 	return (ctx->lease && mxfs_lease_is_valid(ctx->lease, node)) ? 1 : 0;
+}
+
+/*
+ * The DLM's lock-network oracle (node_link_down_cb, acq_unconfirmed_reach): the
+ * peer layer's own view of `node`'s connection (mxfs_peer_link_down), asked
+ * only when `node` is the one other live member unless any_size is set
+ * (v5_live_members_excluding counts self and leaves `node` out, so 1 is a
+ * two-member cluster).
+ */
+static int v5_node_link_down_cb(void *data, mxfs_node_id_t node, int any_size,
+				uint64_t *silent_ms, const char **why,
+				char *sample, size_t sample_len)
+{
+	struct mxfs_v5_dlm *ctx = data;
+	int others;
+
+	if (silent_ms)
+		*silent_ms = 0;
+	if (why)
+		*why = "";
+	if (sample && sample_len)
+		sample[0] = '\0';
+	if (!ctx || !node || node == ctx->node_id || !ctx->peer)
+		return 0;
+	if (!any_size) {
+		others = v5_live_members_excluding(ctx, node);
+		if (others != 1) {
+			if (sample && sample_len)
+				snprintf(sample, sample_len, "members_excluding=%d", others);
+			return 0;
+		}
+	}
+	return mxfs_peer_link_down(ctx->peer, node, silent_ms, why, sample,
+				   sample_len);
 }
 
 /* One scheduled firing.  The descriptor, not the latch, decides. */
@@ -10611,7 +14875,13 @@ static void v5_fence_retry_one(struct mxfs_v5_dlm *ctx, int slot)
 			     ctx->fence_retry[slot].attempts);
 	}
 
+	/* only THIS prove may set np: one that loses the single-prover guard
+	 * (busy) returns 1 without touching it, and must not count a value an
+	 * earlier prove (the acquire path's) left behind */
+	ctx->fence_retry[slot].np = false;
 	rc = v5_pr_fence_prove(ctx, victim, slot, epoch);
+	if (rc == MXFS_FENCE_INTENT_VICTIM_ALIVE)
+		return;         /* abandoned, and disarmed, by the prover */
 	if (rc == 0) {
 		/*
 		 * Certified.  Wake the recovery that has been waiting on this
@@ -10689,9 +14959,36 @@ static void v5_fence_retry_one(struct mxfs_v5_dlm *ctx, int slot)
 		 * and if it has disarmed by the time we fire again, retryable()
 		 * answers 0 and we disarm too.
 		 */
-		if (!ctx->fence_retry[slot].armed ||
-		    ctx->fence_retry[slot].next_ms <= mxfs_pal_time_ms())
+		/*
+		 * D-BOOTSTRAP-FENCE-WAIT-UNBOUNDED-WHEN-PROVE-RETURNS-PENDING-
+		 * NONPROVING: a pending that proved nothing (no victim key, no
+		 * durable intent, own authority closed, no PR context or slice) is
+		 * not the busy case above.  For a sealed victim of our open
+		 * bootstrap term it advances the bounded series like a PRECOMMAND
+		 * attempt (boot_fence_np_count), so mount(2) is refused at BLOCKED
+		 * instead of waiting on it for ever.  No durable BLOCKED flag is
+		 * written from here: no attempt lease is held, and the bootstrap
+		 * has no survivor to import it.
+		 */
+		if (READ_ONCE(mxfs_boot_fence_np_count) && ctx->fence_retry[slot].np &&
+		    v5_boot_open_victim(ctx, slot)) {
+			uint16_t k = ctx->fence_retry[slot].np_kind;
+
+			ctx->fence_retry[slot].np = false;
+			v5_fence_retry_arm(ctx, slot, victim, epoch, true, k);
+			mxfs_pal_log_repeating(MXFS_LOG_WARN,
+				     "mxfs: P-BOOT-FENCE-NP-COUNTED slot=%d victim=%u "
+				     "epoch=%llu kind=%s(%u) attempt=%u blocked=%d -- the "
+				     "bootstrap victim's prove returned pending having "
+				     "proved nothing; counted toward its bounded series",
+				     slot, victim, (unsigned long long)epoch,
+				     mxfs_fence_kind_name((enum mxfs_fence_kind)k),
+				     (unsigned)k, ctx->fence_retry[slot].attempts,
+				     (int)ctx->fence_retry[slot].blocked);
+		} else if (!ctx->fence_retry[slot].armed ||
+			   ctx->fence_retry[slot].next_ms <= mxfs_pal_time_ms()) {
 			v5_fence_retry_arm(ctx, slot, victim, epoch, false, 0);
+		}
 		/* else the guard holder already re-armed us with a LIVE deadline
 		 * (e.g. SNAPSHOT_PENDING) — keep the earlier one. */
 	}
@@ -10712,6 +15009,79 @@ static void v5_fence_retry_one(struct mxfs_v5_dlm *ctx, int slot)
  * successful self-heal would hide exactly that.
  */
 static void v5_resv_inspect_launch(struct mxfs_v5_dlm *ctx, const char *why);
+
+/*
+ * pr_poll_spread (D-16NODE-SUSTAINED-IO-AUTHORITY-LEASES-RUN-OUT-UNDER-FULL-DATA-LOAD):
+ * WHEN EACH NODE'S PERIODIC PR IN PROBES RUN.
+ *
+ * Two probes run on every node for the life of a mount: the reservation audit
+ * below (v5_resv_health_tick, READ KEYS / READ RESERVATION / READ KEYS) and the
+ * D8 registration self-check on the TCP death worker (the same bracket).  An
+ * SCST target executes PERSISTENT RESERVE IN serialized: while one is pending,
+ * every later command on the LU from every initiator is held
+ * (scst_lib.c __scst_check_blocked_dev, SCST_SERIALIZED -> scst_block_dev).
+ * Neither probe had a per-node phase.  The audit's interval,
+ * now + 60 s - now % 15 s, snaps the next probe onto a 15 s grid of the node's
+ * own monotonic clock, and VMs booted together share that grid; the self-check
+ * counts passes from the mount, and the nodes mount together.  Measured in
+ * lapq_lig3 (16/net/mesh/direct, sustained_io): every node logged its READ
+ * KEYS in the same second, and every cluster of heartbeat beats at the 2 s cap
+ * (7-10 nodes within one second) and every lease that ran out followed one of
+ * those fleet-wide bursts by 0-6 s, in all ten rows, both arms, while the host
+ * disk kept writing 370-510 MiB/s at 40-60 ms per write.  The beat is a
+ * COMPARE AND WRITE on the same LU, so it waits out the burst.
+ *
+ * 1: each probe fires at a fixed offset inside every cycle of the shared wall
+ * clock, set by this node's heartbeat slot (slot x cycle / slot count), the
+ * self-check half a cycle away from the audit, so the fleet's PR IN traffic is
+ * spread across the cycle instead of landing in one second: adjacent slots sit
+ * 750 ms apart for the audit and 375 ms apart for the self-check, so a second
+ * holds a few nodes' probes, never the whole fleet's.  The
+ * cycle is 4/5 of the old schedule's longest interval (audit 48 s against
+ * 60 s, self-check 24 s against 30 s), so the interval between one node's
+ * probes stays inside [1/5, 1) of that longest interval: both probes detect a
+ * missing reservation or this node's own preempted key, and a later probe
+ * would leave a fenced node writing longer whenever the reservation is also
+ * absent (WR_EX_AR excludes it otherwise).  The elected maintainer's 5 s audit
+ * and the stand-ins' rank-staggered re-checks after a safety event are
+ * unchanged.  0 (default): the schedule as before -- the same-build control.
+ */
+static int mxfs_pr_poll_spread;
+#ifdef __KERNEL__
+module_param_named(pr_poll_spread, mxfs_pr_poll_spread, int, 0644);
+MODULE_PARM_DESC(pr_poll_spread,
+		 "1: each node's periodic PR IN probes (reservation audit, D8 registration self-check) fire at an offset set by its heartbeat slot inside each cycle of the wall clock (4/5 of the old longest interval), so the fleet's probes are spread across the cycle instead of one second; 0 (default): as before, nodes that boot and mount together probe in the same second (control)");
+#endif
+
+#define V5_PR_SELFCHECK_MS          30000
+
+/*
+ * Delay from now to this node's next probe instant, for a probe whose old
+ * schedule never waited longer than max_iv: offset (slot x cycle / slot count,
+ * plus half a cycle for the self-check) inside each cycle of the real-time
+ * clock, which every node of the cluster shares, with cycle = 4/5 of max_iv.
+ * Never less than a quarter cycle away, so one probe is not followed straight
+ * by the next, and so always in [max_iv / 5, max_iv): a wall-clock step only
+ * moves the phase, since the caller schedules on the monotonic clock.
+ */
+static uint64_t v5_pr_probe_delay_ms(struct mxfs_v5_dlm *ctx, uint64_t max_iv,
+				     bool half)
+{
+	int slot = ctx->disklock ? ctx->disklock->local_slot : -1;
+	uint64_t cycle = max_iv - max_iv / 5;
+	uint64_t phase, pos, d;
+
+	if (slot < 0)
+		slot = (int)(ctx->node_id % MXFS_DISKLOCK_HB_SLOTS);
+	phase = ((uint64_t)(slot % MXFS_DISKLOCK_HB_SLOTS) *
+		 (cycle / MXFS_DISKLOCK_HB_SLOTS) + (half ? cycle / 2 : 0)) % cycle;
+	pos = mxfs_pal_time_real_ms() % cycle;
+	d = (phase + cycle - pos) % cycle;
+	if (d < cycle / 4)
+		d += cycle;
+	return d;
+}
+
 /* Defined with the rest of the withdrawal machinery; driven from the PR
  * worker's tick above it in the file. */
 static void v5_authority_withdraw_pump(struct mxfs_v5_dlm *ctx, const char *via);
@@ -10819,6 +15189,21 @@ static bool v5_resv_health_tick(struct mxfs_v5_dlm *ctx, uint64_t now)
 	h = mxfs_scsipr_check_reservation_health(ctx->scsipr, may_repair,
 						 &gen, &count);
 
+	/* (D-REGISTER-OF-UNKNOWN-OUTCOME-CAN-LAND-AFTER-THE-NODES-FENCE-AND-IS-
+	 * TRUSTED, part (b)) the key read present may be a registration a late
+	 * REGISTER made after this node's fence, on the nexus its writes now all
+	 * go down, so none conflicts and nothing launches the inspection: ask
+	 * the paths registered at mount (pr_known_path_check) */
+	if (h == MXFS_RESV_HEALTH_OK &&
+	    mxfs_scsipr_known_paths_check(ctx->scsipr) == 1) {
+		mxfs_pal_log(MXFS_LOG_ERR,
+			     "mxfs: P277-AUDIT-KNOWN-PATH-PREEMPTED node=%u -- the "
+			     "reservation audit found a path registered at mount "
+			     "refusing this node's key; asking the target whether "
+			     "this node has been fenced", ctx->node_id);
+		v5_resv_inspect_launch(ctx, "audit: a known path refuses the key");
+	}
+
 	if (h == MXFS_RESV_HEALTH_ABSENT) {
 		if (!ctx->resv_absent_since_ms)
 			ctx->resv_absent_since_ms = now;
@@ -10842,6 +15227,11 @@ static bool v5_resv_health_tick(struct mxfs_v5_dlm *ctx, uint64_t now)
 		if (iv > (uint64_t)V5_RESV_HEALTH_AUDIT_MS)
 			iv = (uint64_t)V5_RESV_HEALTH_AUDIT_MS;
 		ctx->resv_health_next_ms = now + iv;
+	} else if (READ_ONCE(mxfs_pr_poll_spread) & 1) {
+		/* from the clock after the check: its PR INs can take seconds
+		 * behind a serialized target, and 'now' predates them */
+		ctx->resv_health_next_ms = mxfs_pal_time_ms() +
+			v5_pr_probe_delay_ms(ctx, V5_RESV_HEALTH_AUDIT_MS, false);
 	} else {
 		ctx->resv_health_next_ms = now + V5_RESV_HEALTH_AUDIT_MS -
 		    (uint64_t)(now % (V5_RESV_HEALTH_AUDIT_MS / 4));
@@ -10952,9 +15342,14 @@ static bool v5_resv_health_tick(struct mxfs_v5_dlm *ctx, uint64_t now)
 
 /*
  * A path of a multipath map that holds no registration of this node — it was
- * down at mount, or the node logged in on it since — is registered here, so
- * that it can carry I/O when the path in use fails.  Looking costs no I/O;
- * the commands are sent only when such a path exists.
+ * down at mount, the node logged in on it since, or the abandoned-write
+ * fence's collapse removed its registration — is registered here, or with
+ * pr_fill_register=0 (the control) taken offline for the rest of the mount
+ * (mxfs_pal_scsi_pr_fill_paths), before multipath sends a write down it that
+ * the reservation would refuse.  A registration created after mount can
+ * execute at the target after a fence, so it is made only under the bound
+ * below, held to its own commands and quarantined on an unknown outcome.
+ * Looking costs no I/O; the commands are sent only when such a path exists.
  *
  * A peer fences this node no sooner than the death window after its last
  * landed heartbeat (mxfs_authority_fence_earliest_ms).  The fill hands that
@@ -11048,6 +15443,15 @@ module_param_named(pr_surrender, mxfs_pr_surrender, int, 0644);
 MODULE_PARM_DESC(pr_surrender,
 		 "a node whose PR key was removed with no fence of its own behind it registers it again once nothing of it can write, so a peer's PREEMPT AND ABORT proves its exclusion (default 1); 0 never registers again (same-build control)");
 #endif
+/* pr_surrender_resident=0: the slot descriptor alone decides whether to
+ * register again, as before (D-PR-SURRENDER-RE-REGISTERS-A-FENCED-KEY-AFTER-ITS-FENCE-CLEARED:
+ * the same-build control of reading the node's own heartbeat slot first) */
+static int mxfs_pr_surrender_resident = 1;
+#ifdef __KERNEL__
+module_param_named(pr_surrender_resident, mxfs_pr_surrender_resident, int, 0644);
+MODULE_PARM_DESC(pr_surrender_resident,
+		 "surrender: register again only while this node's heartbeat slot still holds its incarnation (default 1); 0 lets the slot descriptor alone decide (same-build control)");
+#endif
 /* own-slot descriptor reads that may fail (I/O, an unreadable image) before
  * the node gives the surrender up: one a PR-worker tick */
 #define V5_PR_SURRENDER_READ_TRIES	10
@@ -11059,7 +15463,11 @@ MODULE_PARM_DESC(pr_surrender,
  * prover may reach between this node's read of its slot and its REGISTER)
  * leaves it standing under a dead incarnation, and so does the slot passing to
  * another incarnation: it is given back.  A slot with no descriptor is a fence
- * not begun yet, or one already finished and cleared; it is left as it is.
+ * not begun yet, or one already finished and cleared: with
+ * pr_surrender_resident=1 the slot is read again, and one that no longer
+ * carries this incarnation was recovered after the surrender's own read (a
+ * recovery completing between that read and the REGISTER), so a key still
+ * standing is given back; otherwise it is left as it is.
  */
 static void v5_pr_surrender_watch(struct mxfs_v5_dlm *ctx)
 {
@@ -11068,7 +15476,35 @@ static void v5_pr_surrender_watch(struct mxfs_v5_dlm *ctx)
 	int slot = ctx->disklock->local_slot;
 	int rc;
 
-	if (mxfs_disklock_recovery_read(ctx->disklock, slot, &d))
+	rc = mxfs_disklock_recovery_read(ctx->disklock, slot, &d);
+	if (rc == -ENOENT && READ_ONCE(mxfs_pr_surrender_resident)) {
+		bool read_ok = false;
+
+		if (mxfs_disklock_slot_carries_incarnation(ctx->disklock, slot,
+				ctx->disklock->local_node,
+				ctx->disklock->epoch, &read_ok) || !read_ok)
+			return;
+		ctx->pr_surrender_watch = false;
+		if (!mxfs_scsipr_key_present(ctx->scsipr, key)) {
+			mxfs_pal_log(MXFS_LOG_ERR,
+				     "mxfs: P-PR-SURRENDER-PREEMPTED node=%u slot=%d "
+				     "key=0x%llx stage=0 kind=0 prover=0 -- this node's "
+				     "slot was recovered and zeroed and the key it "
+				     "registered again is gone",
+				     ctx->node_id, slot, (unsigned long long)key);
+			return;
+		}
+		rc = mxfs_scsipr_surrender_return(ctx->scsipr);
+		mxfs_pal_log(MXFS_LOG_ERR,
+			     "mxfs: P-PR-SURRENDER-RETURNED node=%u slot=%d key=0x%llx "
+			     "rc=%d stage=0 kind=0 epoch_match=0 -- this node's slot "
+			     "was recovered and zeroed after the surrender read it, "
+			     "with the key this node registered again still standing, "
+			     "so it is unregistered",
+			     ctx->node_id, slot, (unsigned long long)key, rc);
+		return;
+	}
+	if (rc)
 		return;
 	if (d.victim_epoch == (uint64_t)ctx->disklock->epoch &&
 	    d.stage < MXFS_RECOV_STAGE_FENCED)
@@ -11160,6 +15596,55 @@ static void v5_pr_surrender_tick(struct mxfs_v5_dlm *ctx)
 			     ctx->pr_surrender_read_fails);
 		return;
 	}
+	/*
+	 * D-PR-SURRENDER-RE-REGISTERS-A-FENCED-KEY-AFTER-ITS-FENCE-CLEARED.  A
+	 * descriptor is cleared when the recovery it drove completes, so an
+	 * absent one is a fence never begun OR one certified, replayed and
+	 * finished.  Measured on 2/net/mesh/mpath path_fenced_return: the
+	 * survivor's P163-RECOVERY-COMPLETE zeroed the slot 3 s before the
+	 * fenced node thawed, read no descriptor and registered its key again,
+	 * undoing the fence at the target.  The slot itself tells the two
+	 * apart: a completed recovery zeroes the whole sector
+	 * (mxfs_disklock_purge_node), while nobody declares a node whose key
+	 * went out of band, so that slot still carries this incarnation: its
+	 * last beat, or its own WITHDRAWN stamp (which a removed key normally
+	 * refuses anyway).  Register only when that is read back; a slot that
+	 * no longer carries this incarnation means a certificate existed (the
+	 * ruling's "never after a certificate for it exists"), and one that
+	 * cannot be read refuses.  pr_surrender_resident=0: the descriptor
+	 * alone decides, as before: the same-build control.
+	 */
+	if (READ_ONCE(mxfs_pr_surrender_resident)) {
+		bool read_ok = false;
+		bool held = mxfs_disklock_slot_carries_incarnation(ctx->disklock,
+				slot, ctx->disklock->local_node,
+				ctx->disklock->epoch, &read_ok);
+
+		if (!read_ok) {
+			if (++ctx->pr_surrender_read_fails <
+			    V5_PR_SURRENDER_READ_TRIES)
+				return;
+			ctx->pr_surrender_done = true;
+			mxfs_pal_log(MXFS_LOG_ERR,
+				     "mxfs: P-PR-SURRENDER-REFUSED node=%u slot=%d "
+				     "key=0x%llx -- this node's own heartbeat slot "
+				     "could not be read, so whether a peer recovered "
+				     "this incarnation is unknown; not registering",
+				     ctx->node_id, slot, (unsigned long long)key);
+			return;
+		}
+		if (!held) {
+			ctx->pr_surrender_done = true;
+			mxfs_pal_log(MXFS_LOG_ERR,
+				     "mxfs: P-PR-SURRENDER-NOT-NEEDED node=%u slot=%d "
+				     "key=0x%llx desc_rc=%d -- this node's heartbeat "
+				     "slot no longer holds this incarnation: a peer "
+				     "declared it dead and recovered it, so a fence of "
+				     "it certified; not registering",
+				     ctx->node_id, slot, (unsigned long long)key, rc);
+			return;
+		}
+	}
 	desc = rc == -ENOENT ? "none" :
 	       d.victim_epoch != (uint64_t)ctx->disklock->epoch ?
 	       "another incarnation's" : d.stage == MXFS_RECOV_STAGE_FENCING ?
@@ -11179,6 +15664,583 @@ static void v5_pr_surrender_tick(struct mxfs_v5_dlm *ctx)
 		     "proves its exclusion and aborts what its nexuses queued" :
 		     "the key could not be registered again; a peer's fence stays "
 		     "at KEY_ABSENT_UNPROVEN");
+}
+
+/*
+ * D-BLOCKED-RECOVERY-DEAD-MASTERED-FILES-EIO-ON-SURVIVORS-ROOT-INCLUDED: the
+ * dead masters whose other inodes this node may read under read-only grants of
+ * its own (dlm.c, rblk_shadow_read) are those it knows to be excluded: their
+ * registration gone, so the target refuses every new command of them, although
+ * the target did not state that the commands it had already accepted are
+ * retired.  What can still reach the platter from such a node is a write it had
+ * already submitted, under a grant the ledger shows, and the writer set read
+ * from the ledger after the exclusion refuses those inodes.
+ *
+ * This node knows it in one of two ways.  Its own fence ended kind 34
+ * (v5_rblk_own_kind34).  Or it read the exclusion itself
+ * (D-BLOCKED-RECOVERY-DEAD-MASTERED-FILES-EIO-ON-NON-PROVER-SURVIVORS-AT-3-NODES,
+ * v5_rblk_excl_observe).  A verdict imported from the platter, or adopted with a
+ * taken-over attempt, does not say which outcome blocked the slice: an
+ * ambiguous fence writes the same flags as kind 34, and its victim may still be
+ * registered and writing.  So the survivors that did not run the fence read
+ * the PR table themselves, on a slot blocked after a submitted fence command:
+ * the victim key the descriptor names, which must be the one this node froze
+ * at the death, absent; a reservation that excludes non-registrants in force;
+ * their own key registered.  Measured before this (lapq_tnp1, three nodes on LIO): the
+ * survivor that did not run the fence read 16 to 24 of the dead node's 32 files
+ * and got EIO on the rest, while the prover read all 32.
+ *
+ * rblk_shadow_observed: 1 (default) = this node's own reading qualifies a
+ * blocked slot whatever verdict it holds for it; 0 = only its own kind-34
+ * verdict, as before (the control).
+ */
+static unsigned int mxfs_rblk_shadow_observed = 1;
+module_param_named(rblk_shadow_observed, mxfs_rblk_shadow_observed, uint, 0644);
+MODULE_PARM_DESC(rblk_shadow_observed,
+    "1 (default): a survivor whose own READ KEYS shows a dead node's key absent, on a slot blocked after a submitted fence command, under a reservation that excludes non-registrants and with its own key registered, answers reads of the dead node's other inodes with read-only grants of its own, whatever verdict it holds for the slot (imported, adopted, ambiguous); 0: only on its own kind-34 verdict, as before (the control)");
+
+/* this node's own fence ended kind 34 for the slot's blocked victim */
+static bool v5_rblk_own_kind34(struct mxfs_v5_dlm *ctx, int slot)
+{
+	return ctx->fence_retry[slot].blocked &&
+	       !ctx->fence_retry[slot].imported &&
+	       ctx->fence_retry[slot].victim &&
+	       ctx->blocked[slot].victim_node == ctx->fence_retry[slot].victim &&
+	       ctx->blocked[slot].victim_epoch == (uint64_t)ctx->fence_retry[slot].epoch &&
+	       ctx->blocked[slot].fence_kind == MXFS_FENCE_KIND_RETIRE_CLASS_UNPROVEN;
+}
+
+static bool v5_rblk_shadow_eligible(struct mxfs_v5_dlm *ctx, int slot)
+{
+	if (v5_rblk_own_kind34(ctx, slot))
+		return true;
+	return READ_ONCE(mxfs_rblk_shadow_observed) &&
+	       ctx->fence_retry[slot].blocked &&
+	       ctx->fence_retry[slot].victim &&
+	       ctx->fence_retry[slot].excl_seen &&
+	       ctx->fence_retry[slot].excl_victim == ctx->fence_retry[slot].victim &&
+	       ctx->fence_retry[slot].excl_epoch == ctx->fence_retry[slot].epoch;
+}
+
+/*
+ * This node's own reading of the exclusion, for every blocked slot whose
+ * verdict is not its own kind 34; from the PR worker, before the writer-set
+ * tick, so a ledger read made for a newly qualified slot comes after the
+ * reading it rests on.  Each slot is read every V5_FENCE_IMPORT_MS, and all the
+ * slots due in one pass share one READ RESERVATION and one READ KEYS
+ * (mxfs_scsipr_exclusion_observe), so the PR load does not grow with the
+ * number of blocked slots.
+ *
+ * A slot qualifies only when its descriptor still says the exclusion was
+ * attempted with a command: FENCING and FENCE_BLOCKED for the same victim
+ * incarnation, beside this term's FENCE_CMD_MAY_HAVE_RUN or the prior-term mark
+ * a takeover leaves (FENCE_PRIOR_TERM_MAY_HAVE_RUN).  FENCE_BLOCKED alone is
+ * also what a series that never submitted a command leaves, and there the key's
+ * absence proves nothing: the target may have purged it with the session, a
+ * same-host module restart may have put another key on the same nexus, or the
+ * victim may share a nexus the fence refused to touch (ADVISORY_TOPOLOGY).
+ * Every command submitted first passed the fence's own checks: the victim key
+ * present, no live member carrying it, the registrations matching the members.
+ * The victim key must also be the one this node froze for exactly that
+ * incarnation at its death (mxfs_disklock_victim_key), and not this node's own
+ * (that one is this host's earlier mount of the same boot).  Then the reading
+ * must find the key absent, under a reservation that excludes non-registrants,
+ * with this node's key registered.
+ *
+ * A definite other answer clears the reading at once, and the tick gives back
+ * the read-only grants made for that victim: the key registered again, the
+ * reservation gone, this node's own key gone (which also starts the
+ * reservation inspection that withdraws a fenced node), the table too large to
+ * read, the descriptor no longer qualifying.  An unanswered read (a path
+ * failing over) makes no reading, and a standing one survives
+ * V5_RBLK_EXCL_UNREAD_MAX such passes before it lapses: nothing re-admits the
+ * victim in that time.  The only path that registers a removed key again is a
+ * surrender, after the node has stopped writing to the LU, and it refuses a
+ * slot whose descriptor carries the command mark; a rebooted victim registers
+ * a new key and is refused admission while its slice is blocked.
+ * P-RBLK-EXCL-SEEN and P-RBLK-EXCL-LAPSED mark each change.
+ */
+#define V5_RBLK_EXCL_UNREAD_MAX 3
+
+static void v5_rblk_excl_set(struct mxfs_v5_dlm *ctx, int slot, bool seen,
+			     uint64_t key, int rc, const char *why,
+			     const struct mxfs_fence_result *fres)
+{
+	bool was = ctx->fence_retry[slot].excl_seen;
+	mxfs_node_id_t victim = ctx->fence_retry[slot].victim;
+
+	ctx->fence_retry[slot].excl_seen   = seen;
+	ctx->fence_retry[slot].excl_unread = 0;
+	ctx->fence_retry[slot].excl_victim = victim;
+	ctx->fence_retry[slot].excl_epoch  = ctx->fence_retry[slot].epoch;
+	ctx->fence_retry[slot].excl_key    = key;
+	if (seen && !was)
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-RBLK-EXCL-SEEN slot=%d victim=%u epoch=%llu "
+			     "key=0x%llx resv=0x%x gen=%u imported=%d -- this node read "
+			     "the victim's key absent under a reservation that excludes "
+			     "non-registrants, with its own key registered, on a slot "
+			     "blocked after a submitted fence command: the target "
+			     "refuses every new command of the victim, so its other "
+			     "inodes are read here under read-only grants of this node's "
+			     "own once the ledger is read",
+			     slot, victim,
+			     (unsigned long long)ctx->fence_retry[slot].epoch,
+			     (unsigned long long)key,
+			     fres ? (unsigned)fres->resv_type : 0,
+			     fres ? fres->pr_generation : 0,
+			     ctx->fence_retry[slot].imported ? 1 : 0);
+	else if (!seen && was)
+		mxfs_pal_log(MXFS_LOG_ERR,
+			     "mxfs: P-RBLK-EXCL-LAPSED slot=%d victim=%u epoch=%llu "
+			     "key=0x%llx rc=%d why=%s -- this node no longer reads the "
+			     "victim as excluded; the read-only grants made here for it "
+			     "are given back",
+			     slot, victim,
+			     (unsigned long long)ctx->fence_retry[slot].epoch,
+			     (unsigned long long)key, rc, why);
+	else if (!seen)
+		mxfs_pal_log_repeating(MXFS_LOG_INFO,
+		    "mxfs: P-RBLK-EXCL-NOT-SEEN slot=%d victim=%u key=0x%llx rc=%d "
+		    "why=%s -- this node does not read the blocked victim as "
+		    "excluded, so it makes no read-only grant for its inodes\n",
+		    slot, victim, (unsigned long long)key, rc, why);
+}
+
+/* a pass that could not read: no reading is made, and a standing one lapses
+ * after V5_RBLK_EXCL_UNREAD_MAX passes of it */
+static void v5_rblk_excl_unread(struct mxfs_v5_dlm *ctx, int slot, int rc,
+				const char *what)
+{
+	if (!ctx->fence_retry[slot].excl_seen)
+		return;
+	if (++ctx->fence_retry[slot].excl_unread < V5_RBLK_EXCL_UNREAD_MAX) {
+		mxfs_pal_log_repeating(MXFS_LOG_WARN,
+		    "mxfs: P-RBLK-EXCL-UNREAD slot=%d victim=%u rc=%d what=%s n=%u -- "
+		    "the reading this node's read-only grants stand on could not be "
+		    "taken again; it stands for %u passes of this\n",
+		    slot, ctx->fence_retry[slot].victim, rc, what,
+		    (unsigned)ctx->fence_retry[slot].excl_unread,
+		    (unsigned)V5_RBLK_EXCL_UNREAD_MAX);
+		return;
+	}
+	v5_rblk_excl_set(ctx, slot, false, ctx->fence_retry[slot].excl_key, rc,
+			 what, NULL);
+}
+
+static void v5_rblk_excl_observe(struct mxfs_v5_dlm *ctx, uint64_t now)
+{
+	struct mxfs_fence_result fres;
+	uint64_t *keys = NULL;
+	bool *present = NULL;
+	uint64_t due = 0;
+	int slot, n = 0, i, rc;
+
+	if (!ctx)
+		return;
+	for (slot = 0; slot < MXFS_DISKLOCK_HB_SLOTS; slot++) {
+		struct mxfs_recov_desc d;
+		mxfs_node_id_t victim = ctx->fence_retry[slot].victim;
+		mxfs_epoch_t epoch = ctx->fence_retry[slot].epoch;
+		bool was = ctx->fence_retry[slot].excl_seen;
+		const char *why = NULL;
+		uint64_t frozen;
+		int drc;
+
+		if (!ctx->fence_retry[slot].blocked || !victim ||
+		    v5_rblk_own_kind34(ctx, slot) ||
+		    !READ_ONCE(mxfs_rblk_shadow_observed) ||
+		    !READ_ONCE(mxfs_rblk_shadow_read) ||
+		    !ctx->dlm || !ctx->disklock || !ctx->scsipr ||
+		    ctx->drbd_minor >= 0 || v5_shared_attach(ctx)) {
+			if (was) {
+				bool own34 = v5_rblk_own_kind34(ctx, slot);
+
+				ctx->fence_retry[slot].excl_seen = false;
+				mxfs_pal_log(MXFS_LOG_WARN,
+					     "mxfs: P-RBLK-EXCL-LAPSED slot=%d victim=%u "
+					     "why=%s -- %s",
+					     slot, ctx->fence_retry[slot].excl_victim,
+					     own34 ? "own-kind34" :
+					     !ctx->fence_retry[slot].blocked ? "unblocked" :
+					     "switch",
+					     own34 ?
+					     "this node's own kind-34 verdict now stands for "
+					     "the victim, and the read-only grants with it" :
+					     "the slot's victim is no longer read here; the "
+					     "read-only grants made here for it are given back");
+			}
+			continue;
+		}
+		if (was && (ctx->fence_retry[slot].excl_victim != victim ||
+			    ctx->fence_retry[slot].excl_epoch != epoch)) {
+			/* a reading of another incarnation answers nothing here */
+			ctx->fence_retry[slot].excl_seen = false;
+			ctx->fence_retry[slot].excl_ms = 0;
+		}
+		if (now - ctx->fence_retry[slot].excl_ms < V5_FENCE_IMPORT_MS)
+			continue;
+		ctx->fence_retry[slot].excl_ms = now;
+		memset(&d, 0, sizeof(d));
+		drc = mxfs_disklock_recovery_read(ctx->disklock, slot, &d);
+		if (drc != 0) {
+			v5_rblk_excl_unread(ctx, slot, drc, "descriptor");
+			continue;
+		}
+		frozen = mxfs_disklock_victim_key(ctx->disklock, slot, victim, epoch,
+						  NULL);
+		if (d.stage != MXFS_RECOV_STAGE_FENCING)
+			why = "stage";
+		else if (!(d.flags & MXFS_RECOV_F_FENCE_BLOCKED))
+			why = "not-blocked";
+		else if (!(d.flags & (MXFS_RECOV_F_FENCE_CMD_MAY_HAVE_RUN |
+				      MXFS_RECOV_F_FENCE_PRIOR_TERM_MAY_HAVE_RUN)))
+			why = "no-command";
+		else if (d.victim_node != victim ||
+			 d.victim_epoch != (uint64_t)epoch)
+			why = "other-victim";
+		else if (!d.fence_victim_key)
+			why = "no-key";
+		else if (d.fence_victim_key == ctx->pr_key)
+			why = "own-key";
+		else if (!frozen)
+			why = "no-frozen-key";
+		else if (frozen != d.fence_victim_key)
+			why = "frozen-key-differs";
+		if (why) {
+			v5_rblk_excl_set(ctx, slot, false, d.fence_victim_key, -ENOENT,
+					 why, NULL);
+			continue;
+		}
+		ctx->fence_retry[slot].excl_key = d.fence_victim_key;
+		due |= 1ULL << slot;
+		n++;
+	}
+	if (!n)
+		return;
+	keys = mxfs_pal_alloc((size_t)n * sizeof(*keys));
+	present = mxfs_pal_alloc((size_t)n * sizeof(*present));
+	if (!keys || !present) {
+		mxfs_pal_free(keys);
+		mxfs_pal_free(present);
+		for (slot = 0; slot < MXFS_DISKLOCK_HB_SLOTS; slot++)
+			if (due & (1ULL << slot))
+				v5_rblk_excl_unread(ctx, slot, -ENOMEM, "nomem");
+		return;
+	}
+	for (slot = 0, i = 0; slot < MXFS_DISKLOCK_HB_SLOTS; slot++)
+		if (due & (1ULL << slot))
+			keys[i++] = ctx->fence_retry[slot].excl_key;
+	rc = mxfs_scsipr_exclusion_observe(ctx->scsipr, keys, n, present, &fres);
+	if (rc == -ESTALE)
+		v5_resv_inspect_launch(ctx, "the blocked-victim reading found this "
+				       "node's own key absent");
+	for (slot = 0, i = 0; slot < MXFS_DISKLOCK_HB_SLOTS; slot++) {
+		if (!(due & (1ULL << slot)))
+			continue;
+		if (rc == 0)
+			v5_rblk_excl_set(ctx, slot, !present[i], keys[i],
+					 present[i] ? -EPERM : 0,
+					 present[i] ? "key-registered" : "excluded",
+					 &fres);
+		else if (rc == -EPERM || rc == -ESTALE)
+			v5_rblk_excl_set(ctx, slot, false, keys[i], rc,
+					 mxfs_fence_kind_name((enum mxfs_fence_kind)fres.kind),
+					 &fres);
+		else
+			v5_rblk_excl_unread(ctx, slot, rc, "pr-table");
+		i++;
+	}
+	mxfs_pal_free(keys);
+	mxfs_pal_free(present);
+}
+
+static int v5_rblk_shadow_eligible_nodes(struct mxfs_v5_dlm *ctx,
+					 mxfs_node_id_t *out)
+{
+	int slot, n = 0;
+
+	for (slot = 0; slot < MXFS_DISKLOCK_HB_SLOTS; slot++)
+		if (v5_rblk_shadow_eligible(ctx, slot))
+			out[n++] = ctx->fence_retry[slot].victim;
+	return n;
+}
+
+struct v5_rblk_collect {
+	struct mxfs_resource_id *ents;
+	uint32_t                max, n, limit;
+	mxfs_volume_id_t        volume;
+	int                     rc;
+};
+
+static void v5_rblk_collect_cb(void *data, uint32_t slot_idx,
+			       const struct mxfs_tauth_entry *e)
+{
+	struct v5_rblk_collect *c = data;
+	struct mxfs_resource_id *r;
+
+	(void)slot_idx;
+	if (c->rc || e->res_type != MXFS_LTYPE_INODE)
+		return;
+	if (c->n >= c->max) {
+		uint32_t nmax = c->max ? c->max * 2 : 4096;
+		struct mxfs_resource_id *grown;
+
+		if (nmax > c->limit)
+			nmax = c->limit;
+		if (nmax <= c->n) {
+			c->rc = -ENOSPC;        /* fail closed, never truncate */
+			return;
+		}
+		grown = mxfs_pal_alloc((size_t)nmax * sizeof(*grown));
+		if (!grown) {
+			c->rc = -ENOMEM;
+			return;
+		}
+		if (c->n)
+			memcpy(grown, c->ents, (size_t)c->n * sizeof(*grown));
+		mxfs_pal_free(c->ents);
+		c->ents = grown;
+		c->max = nmax;
+	}
+	/* the key the entry gate builds for an inode (make_inode_resource): a
+	 * record folded onto it can only refuse more inodes, never fewer */
+	r = &c->ents[c->n++];
+	memset(r, 0, sizeof(*r));
+	r->type = MXFS_LTYPE_INODE;
+	r->volume = c->volume;
+	r->ino = e->ino;
+}
+
+#define V5_RBLK_RESCAN_MS       5000    /* after a failed ledger read */
+
+/*
+ * Keep the lock manager's writer set in step with the eligible verdicts, from
+ * the PR worker (it reads every ledger page, about 120 ms on the rig, so never
+ * on a file-operation path).  Coverage no verdict supports any more is dropped
+ * at once, which asks the file layer to give back every read-only grant made
+ * for that dead master.  A dead master that became eligible gets a fresh read
+ * of the ledger, made after its verdict, or after this node read its key
+ * absent (v5_rblk_excl_observe, earlier in the same pass), and so after its
+ * registration was removed: from then on nothing it could still write can enter the ledger
+ * delivered, since every grant is verified on the platter before it is
+ * delivered.  A drop between the read and the install refuses the install
+ * (-EAGAIN), and the next tick reads again.
+ */
+/*
+ * TEST ONLY (D-READ-ONLY-SHADOW-GRANTS-UNKNOWN-TO-THE-NEW-MASTER-AFTER-A-LIFT-AT-
+ * 3-NODES; tests/lio_fence_refusal.sh LFR_C_SEAL_PROBE), one-shot:
+ * dbg_rblk_seal_probe_ms=N seals, on this node only, every dead node it holds a
+ * blocked verdict for, with the call a prover's OWNER_SEAL makes on each member
+ * (mxfs_dlm_seal_owner), holds the seal N ms, then undoes it.  On a target that
+ * cannot lift a block (LIO) no recovery ever reaches the seal barrier, so this is
+ * how a lap shows that a member holding read-only grants for the dead node gives
+ * every one back before its seal answers and makes none while sealed
+ * (rblk_seal_giveback), or with that switch off keeps them.  Sealing a blocked
+ * dead node changes nothing else here: its releases are already not sent to it
+ * (P-RBLK-RELEASE-SKIP-DEAD-MASTER) and it is not waited for by a barrier.
+ * 0 (default): nothing.
+ */
+static unsigned int mxfs_dbg_rblk_seal_probe_ms;
+module_param_named(dbg_rblk_seal_probe_ms, mxfs_dbg_rblk_seal_probe_ms, uint, 0644);
+MODULE_PARM_DESC(dbg_rblk_seal_probe_ms,
+    "TEST ONLY, one-shot: seal on this node only every dead node it holds a blocked verdict for, as a prover's OWNER_SEAL would, hold the seal this many ms, then undo it; 0 (default): nothing");
+
+static void v5_rblk_seal_probe(struct mxfs_v5_dlm *ctx, uint64_t now)
+{
+	unsigned int ms;
+	int slot, rc;
+
+	if (!ctx->dlm)
+		return;
+	if (ctx->rblk_seal_probe_mask) {
+		if (now < ctx->rblk_seal_probe_until)
+			return;
+		for (slot = 0; slot < MXFS_DISKLOCK_HB_SLOTS && slot < 64; slot++) {
+			if (!(ctx->rblk_seal_probe_mask & (1ULL << slot)))
+				continue;
+			mxfs_dlm_dbg_unseal_owner(ctx->dlm,
+						  ctx->rblk_seal_probe_node[slot]);
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P-RBLK-SEAL-PROBE-UNSEAL slot=%d victim=%u -- "
+				     "TEST ONLY: the probe's seal of the blocked victim is "
+				     "undone", slot, ctx->rblk_seal_probe_node[slot]);
+		}
+		ctx->rblk_seal_probe_mask = 0;
+		return;
+	}
+	ms = READ_ONCE(mxfs_dbg_rblk_seal_probe_ms);
+	if (!ms)
+		return;
+	WRITE_ONCE(mxfs_dbg_rblk_seal_probe_ms, 0);
+	for (slot = 0; slot < MXFS_DISKLOCK_HB_SLOTS && slot < 64; slot++) {
+		mxfs_node_id_t victim = ctx->fence_retry[slot].victim;
+		uint64_t t0;
+
+		if (!ctx->fence_retry[slot].blocked || !victim)
+			continue;
+		t0 = mxfs_pal_time_ms();
+		rc = mxfs_dlm_seal_owner(ctx->dlm, victim,
+					 (uint64_t)ctx->fence_retry[slot].epoch);
+		ctx->rblk_seal_probe_node[slot] = victim;
+		ctx->rblk_seal_probe_mask |= 1ULL << slot;
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-RBLK-SEAL-PROBE slot=%d victim=%u rc=%d ms=%llu "
+			     "hold_ms=%u giveback=%d -- TEST ONLY: this node sealed the "
+			     "blocked victim as a prover's OWNER_SEAL would",
+			     slot, victim, rc,
+			     (unsigned long long)(mxfs_pal_time_ms() - t0), ms,
+			     READ_ONCE(mxfs_rblk_seal_giveback) ? 1 : 0);
+	}
+	if (ctx->rblk_seal_probe_mask)
+		ctx->rblk_seal_probe_until = mxfs_pal_time_ms() + ms;
+	else
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-RBLK-SEAL-PROBE-NONE -- TEST ONLY: no blocked "
+			     "victim on this node to seal");
+}
+
+/*
+ * rblk_route_pin (dlm/dlm.c): every member this node holds a blocked or refused
+ * verdict for -- the members mxfs_v5_dlm_node_recovery_blocked answers for -- is
+ * pinned in the DLM's routing once this node has read the ledger for its pages,
+ * and a pin whose verdict is gone is dropped.  So the pages the DLM routes to a
+ * blocked dead master are the ones it owns, whatever the view does meanwhile.
+ * From the PR worker, before v5_rblk_shadow_tick: a read-only grant needs the
+ * pin.
+ */
+static void v5_rblk_pin_tick(struct mxfs_v5_dlm *ctx, uint64_t now)
+{
+	mxfs_node_id_t pinned[MXFS_MAX_NODES], want[2 * MXFS_DISKLOCK_HB_SLOTS];
+	bool on = READ_ONCE(mxfs_rblk_route_pin) != 0;
+	int np, nw = 0, slot, i, j;
+
+	if (!ctx->dlm)
+		return;
+	if (on && (mxfs_atomic32_get(&ctx->recovery_blocked_n) > 0 ||
+		   mxfs_atomic32_get(&ctx->recovery_refused_n) > 0)) {
+		for (slot = 0; slot < MXFS_DISKLOCK_HB_SLOTS; slot++) {
+			mxfs_node_id_t v[2];
+			int k;
+
+			v[0] = ctx->fence_retry[slot].blocked ?
+			       ctx->fence_retry[slot].victim : 0;
+			v[1] = ctx->refused_victim[slot];
+			for (k = 0; k < 2; k++) {
+				if (!v[k] || v[k] == ctx->node_id)
+					continue;
+				for (j = 0; j < nw && want[j] != v[k]; j++)
+					;
+				if (j == nw)
+					want[nw++] = v[k];
+			}
+		}
+	}
+	np = mxfs_dlm_rblk_pinned(ctx->dlm, pinned, MXFS_MAX_NODES);
+	for (i = 0; i < np; i++) {
+		for (j = 0; j < nw && want[j] != pinned[i]; j++)
+			;
+		if (j == nw)
+			mxfs_dlm_rblk_pin_drop(ctx->dlm, pinned[i],
+					       on ? "verdict-gone" : "switch-off");
+	}
+	for (j = 0; j < nw; j++) {
+		for (i = 0; i < np && pinned[i] != want[j]; i++)
+			;
+		if (i < np)
+			continue;
+		if (now < ctx->rblk_pin_next_ms)
+			return;
+		if (!ctx->tauth_open || !ctx->dlm->ledger) {
+			ctx->rblk_pin_next_ms = now + V5_RBLK_RESCAN_MS;
+			mxfs_pal_log_repeating(MXFS_LOG_WARN,
+			    "mxfs: P-RBLK-PIN-NOLEDGER node=%u -- no authority ledger is open "
+			    "here, so the blocked member's pages are routed by the view alone "
+			    "and none of them gets a read-only grant\n", want[j]);
+			return;
+		}
+		if (mxfs_dlm_rblk_pin_scan(ctx->dlm, want[j]))
+			ctx->rblk_pin_next_ms = mxfs_pal_time_ms() + V5_RBLK_RESCAN_MS;
+	}
+}
+
+static void v5_rblk_shadow_tick(struct mxfs_v5_dlm *ctx, uint64_t now)
+{
+	mxfs_node_id_t elig[MXFS_DISKLOCK_HB_SLOTS], cov[MXFS_MAX_NODES];
+	struct v5_rblk_collect c;
+	uint32_t gen, scanned = 0, bad = 0;
+	uint64_t t0;
+	int ne, nc, i, j, rc;
+	bool missing = false;
+
+	if (!ctx->dlm)
+		return;
+	ne = v5_rblk_shadow_eligible_nodes(ctx, elig);
+	nc = mxfs_dlm_rblk_covered(ctx->dlm, cov, MXFS_MAX_NODES);
+	/* first, so the install below is not refused by a drop of its own */
+	for (i = 0; i < nc; i++) {
+		for (j = 0; j < ne && elig[j] != cov[i]; j++)
+			;
+		if (j == ne)
+			mxfs_dlm_rblk_wset_drop(ctx->dlm, cov[i], "verdict-gone");
+	}
+	for (j = 0; j < ne && !missing; j++) {
+		for (i = 0; i < nc && cov[i] != elig[j]; i++)
+			;
+		if (i == nc)
+			missing = true;
+	}
+	if (!missing || now < ctx->rblk_scan_next_ms ||
+	    !READ_ONCE(mxfs_rblk_shadow_read))
+		return;
+	if (!ctx->tauth_open || !ctx->dlm->ledger) {
+		ctx->rblk_scan_next_ms = now + V5_RBLK_RESCAN_MS;
+		mxfs_pal_log_repeating(MXFS_LOG_WARN,
+		    "mxfs: P-RBLK-WSET-NOLEDGER eligible=%d -- no authority ledger is open "
+		    "here, so no read-only grant is made for the blocked dead masters\n",
+		    ne);
+		return;
+	}
+	gen = mxfs_dlm_rblk_drop_gen(ctx->dlm);
+	memset(&c, 0, sizeof(c));
+	c.volume = ctx->volume_id;
+	c.limit = ctx->tauth.npages * MXFS_TAUTH_ENTRIES_PER_PAGE;
+	t0 = mxfs_pal_time_ms();
+	rc = mxfs_tauth_ledger_collect_writers(&ctx->tauth, ctx->dlm->local_node,
+					       ctx->dlm->local_inc,
+					       v5_rblk_collect_cb, &c, &scanned,
+					       &bad);
+	if (rc == 0)
+		rc = c.rc;
+	/* a verdict lifted while the ledger was read is left out */
+	ne = v5_rblk_shadow_eligible_nodes(ctx, elig);
+	if (rc == 0 && ne)
+		rc = mxfs_dlm_rblk_wset_install(ctx->dlm, gen, elig, ne, c.ents,
+						c.n);
+	if (rc == 0 && ne)
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-RBLK-WSET-INSTALL covered=%d first=%u writers=%u "
+			     "pages=%u ms=%llu -- the inodes a grant may still be writing "
+			     "under were read from every ledger page after the dead "
+			     "masters' exclusion was known here (a kind-34 verdict of "
+			     "this node's own, or its own reading of their keys absent); "
+			     "their other inodes are now read under read-only grants of "
+			     "this node's own",
+			     ne, elig[0], c.n, scanned,
+			     (unsigned long long)(mxfs_pal_time_ms() - t0));
+	else if (rc)
+		mxfs_pal_log(MXFS_LOG_ERR,
+			     "mxfs: P-RBLK-WSET-FAIL eligible=%d first=%u writers=%u "
+			     "pages=%u bad=%u ms=%llu rc=%d -- the inodes a grant may "
+			     "still be writing under could not be listed; no read-only "
+			     "grant is made for these dead masters, and the read is "
+			     "taken again",
+			     ne, ne ? elig[0] : 0, c.n, scanned, bad,
+			     (unsigned long long)(mxfs_pal_time_ms() - t0), rc);
+	if (rc)
+		ctx->rblk_scan_next_ms = mxfs_pal_time_ms() +
+					 (rc == -EAGAIN ? 0 : V5_RBLK_RESCAN_MS);
+	mxfs_pal_free(c.ents);
 }
 
 static void v5_fence_retry_worker_fn(void *arg)
@@ -11328,6 +16390,18 @@ static void v5_fence_retry_worker_fn(void *arg)
 		/* 0.90.11: adopt (or lift) a FOREIGN prover's blocked verdict on
 		 * every pending slot — see v5_fence_blocked_import. */
 		v5_fence_blocked_import(ctx, now);
+		/* this node's own reading of each blocked victim's exclusion, for
+		 * the slots whose verdict is not its own kind 34 — see
+		 * v5_rblk_excl_observe */
+		v5_rblk_excl_observe(ctx, now);
+		/* the routing pin of every blocked dead member, which the read-only
+		 * grants below need — see v5_rblk_pin_tick */
+		v5_rblk_pin_tick(ctx, now);
+		/* the read-only grants on a blocked dead master's inodes follow
+		 * its verdict — see v5_rblk_shadow_tick */
+		v5_rblk_shadow_tick(ctx, now);
+		/* TEST ONLY: dbg_rblk_seal_probe_ms — see v5_rblk_seal_probe */
+		v5_rblk_seal_probe(ctx, now);
 
 		/* D-0904: a restore the recovery-complete ladder could not land, or
 		 * one refused because something still owed the gate.  Each attempt
@@ -11409,6 +16483,22 @@ static void v5_fence_retry_worker_fn(void *arg)
 				     "the withdrawal pump resumes", ctx->node_id);
 		}
 		v5_authority_withdraw_pump(ctx, "pr-worker");
+		/* dl_auth_readstop_prworker: this tick also takes a suspension's
+		 * mapping read stop, so it needs only one of two threads */
+		if (READ_ONCE(mxfs_dl_auth_readstop_prworker) &&
+		    mxfs_authority_take_readstop(ctx->authority) &&
+		    ctx->readstop_notify_fn) {
+			int rs = ctx->readstop_notify_fn(ctx->readstop_notify_data);
+
+			if (rs > 0)
+				mxfs_authority_readstop_incomplete(ctx->authority);
+			else if (rs == 0)
+				mxfs_authority_readstop_done(ctx->authority);
+			mxfs_pal_log(MXFS_LOG_INFO,
+				     "mxfs: P-SUSPEND-READSTOP-BY node=%u thread=pr-worker rs=%d -- the "
+				     "suspension's read stop was taken by the PR worker's tick "
+				     "(dl_auth_readstop_prworker)", ctx->node_id, rs);
+		}
 auth_pump_held:
 
 		/*
@@ -11419,8 +16509,22 @@ auth_pump_held:
 		 */
 		if (now - last_full >= V5_FENCE_RETRY_FULLSCAN_MS ||
 		    ctx->fence_retry_scan_now) {
+			/* one read of the whole table (dl_fence_sweep_table_read),
+			 * or with dl_sweep_slot_reads one command per slot, so the
+			 * sweep never overlaps two nodes' beats; a slot not read
+			 * that way is read on its own, as before */
+			uint8_t *tbl = NULL;
+			int trc = -EOPNOTSUPP;
+			uint64_t tok = 0;
+
 			ctx->fence_retry_scan_now = 0;
 			last_full = now;
+			if (mxfs_dl_fence_sweep_table_read) {
+				tbl = mxfs_pal_alloc_io(MXFS_DISKLOCK_HB_SIZE);
+				trc = tbl ? mxfs_disklock_read_hb_table_slots(ctx->disklock,
+									      tbl, &tok) :
+					    -ENOMEM;
+			}
 			for (slot = 0; slot < MXFS_DISKLOCK_HB_SLOTS; slot++) {
 				mxfs_node_id_t v = 0;
 				mxfs_epoch_t e = 0;
@@ -11431,8 +16535,13 @@ auth_pump_held:
 					break;
 				if (ctx->fence_retry[slot].armed)
 					continue;
-				ra = mxfs_disklock_recovery_fence_retryable(ctx->disklock,
-									    slot, &v, &e, &t);
+				if (trc == 0 || (tbl && (tok & (1ULL << slot))))
+					ra = mxfs_disklock_recovery_fence_retryable_rec(ctx->disklock,
+						tbl + (size_t)slot * MXFS_DISKLOCK_RECORD_SIZE,
+						&v, &e, &t);
+				else
+					ra = mxfs_disklock_recovery_fence_retryable(ctx->disklock,
+										    slot, &v, &e, &t);
 				/* 2 = ours and armed: re-drivable only if this incarnation
 				 * never crossed the boundary under it (see retry_one). */
 				if (ra == 1 ||
@@ -11448,6 +16557,8 @@ auth_pump_held:
 					v5_fence_retry_arm(ctx, slot, v, e, false, 0);
 				}
 			}
+			if (tbl)
+				mxfs_pal_free_io(tbl);
 			now = mxfs_pal_time_ms();
 		}
 
@@ -11509,7 +16620,7 @@ static void v5_blocked_set(struct mxfs_v5_dlm *ctx, int slot, uint32_t reason,
 	 */
 	/*
 	 * 0.90.11: FENCE_BLOCKED is the same kind of specific verdict.  MEASURED
-	 * 2026-09-28 at 4/tcp (tests/evidence/20260928T185129Z_tcpdr_s4d_0904probe_l1):
+	 * 2026-09-28 at 4/tcp (/mxfs/evidence/20260928T185129Z_tcpdr_s4d_0904probe_l1):
 	 * the prover was also the writer, its own workload kept visiting the
 	 * slot through the acquire path, and debugfs read
 	 * "reason=NO_CERTIFICATE ... another node is working on this recovery"
@@ -11941,6 +17052,11 @@ static void v5_tauth_collect_cb(void *data, uint32_t slot_idx,
 
 	if (c->rc)
 		return;
+	/* an application lock's grant authorizes no metadata, so it is no
+	 * replay authority (and the manifest's validator refuses any type past
+	 * ICLUSTER) */
+	if (mxfs_ltype_app_lock(e->res_type))
+		return;
 	if (c->n >= c->max) {
 		c->rc = -ENOSPC;        /* fail closed, never truncate */
 		return;
@@ -12170,6 +17286,33 @@ static int v5_rman_snapshot(struct mxfs_v5_dlm *ctx, int slot,
 		 * per lookup exactly as the pre-manifest live read did (fail
 		 * closed). */
 		flags |= MXFS_RECOV_MPTR_F_NO_CAW_TABLE;
+	}
+	/* The AGs the victim held at death (EX or PW), as this manifest records
+	 * them.  A survivor's grant of such an AG is held back to the recovery
+	 * ladder by the victim's own frozen grant (TCP) or slot bit (CAW); a
+	 * grant of an AG outside the set that is held back as long was held by
+	 * something else, which is what tells the two apart
+	 * (D-FOREIGN-REPLAY-WRITES-AG-HEADERS-WITHOUT-THE-AG-LOCK).  AG numbers
+	 * from 64 up are counted in ag_hi only. */
+	if (ents) {
+		uint64_t ag_mask = 0;
+		uint32_t e, ag_n = 0, ag_hi = 0;
+
+		for (e = 0; e < count; e++) {
+			if (ents[e].type != MXFS_LTYPE_AG)
+				continue;
+			ag_n++;
+			if (ents[e].id < 64)
+				ag_mask |= 1ULL << ents[e].id;
+			else
+				ag_hi++;
+		}
+		mxfs_pal_log(MXFS_LOG_INFO,
+			     "mxfs: P-RMAN-AGS victim_slot=%d victim=%u entries=%u "
+			     "ag_n=%u ag_mask=0x%llx ag_hi=%u -- the AGs the victim "
+			     "held at death (EX or PW), by the fence-time manifest",
+			     slot, victim, count, ag_n,
+			     (unsigned long long)ag_mask, ag_hi);
 	}
 	if (inject == 3)
 		flags |= MXFS_RECOV_MPTR_F_INJECT_TORN;
@@ -12423,13 +17566,22 @@ static int v5_drbd_fence(struct mxfs_v5_dlm *ctx, int dead_slot,
  * state could say anything about the peer, so the evidence that a victim
  * can no longer write is about its NODE: the boot that ran it has ended.
  *
- *   - an earlier boot of THIS host has ended, because this host runs a later
- *     one (one kernel per machine; a boot resets the disk controller).  Two
- *     nodes never share a host identity: the swap's attach refuses it.
+ *   - an earlier boot of THIS host: this host running a later one (one kernel
+ *     per machine; two nodes never share a host identity, the swap's attach
+ *     refuses it) proves that boot's kernel over, but NOT its queued I/O: a
+ *     warm reboot (kexec, a kdump crash kernel) starts the later boot with the
+ *     virtual hardware and its queued commands untouched.  So under
+ *     fence=vcenter with vcenter_fence_reset_only=1 (the default) an earlier
+ *     boot of this host is never shown ended here (this node never powers its
+ *     own VM off); under 0 it is ended by this boot running.
  *   - fence=vcenter: the helper asks vCenter about the VM its node tagged,
- *     from inside it, with the victim's host identity; the boot ended when
- *     that VM is powered off (by this request or already) or tagged by a
- *     later boot.
+ *     from inside it, with the victim's host identity.  Under
+ *     vcenter_fence_reset_only=1 the boot ended ONLY when vCenter shows that
+ *     VM powered off (by this request, which powers it off whenever it is not
+ *     already, or before it): a later boot's tag is never evidence, whatever
+ *     runtime.bootTime says, because bootTime is not shown to move only on a
+ *     reset and shares no clock with anything this node records.  Under 0 (the
+ *     control), also when the VM is tagged by any later boot.
  *   - fence=manual: an operator confirmed the request naming exactly that
  *     incarnation.
  *
@@ -12487,10 +17639,29 @@ static bool v5_uuid_zero(const uint8_t *u)
 }
 
 /*
+ * D-FENCE-MANUAL-CERTIFIES-OWN-EARLIER-BOOT-BY-RUNNING-WARM-REBOOT: under
+ * fence=manual this host's own earlier boot was certified ended because this
+ * boot is running.  A warm arrival (kexec, a kdump crash kernel) keeps the
+ * virtual disk controller un-reset, so that boot's queued writes can still
+ * land after this node replays its slice -- the hazard fence=vcenter's strict
+ * mode exists for.  manual_own_boot_confirm (default 1): a node's own earlier
+ * boot is ended under fence=manual exactly as any victim's is, by an
+ * operator's confirmation of THAT boot (a request is posted naming it); 0 =
+ * as before (the same-build control).  fence=vcenter keeps its own rule:
+ * strict (vcenter_fence_reset_only=1) asks vCenter, and 0 is the control.
+ */
+static int mxfs_manual_own_boot_confirm = 1;
+module_param_named(manual_own_boot_confirm, mxfs_manual_own_boot_confirm, int, 0644);
+MODULE_PARM_DESC(manual_own_boot_confirm,
+		 "fence=manual: this host's own earlier boot ends only by an operator's confirmation of that boot, like any victim's (1, default); 0 = this boot running certifies it, as before (the control)");
+
+/*
  * Has boot `boot` of host `host` ended?  1 = yes, with *obs saying how;
  * 0 = not shown (why says what is missing); never an error a caller could
  * mistake for evidence.  `act`: fence=vcenter may power the VM off first.
- * fence=manual consults only the confirmations already given.
+ * fence=manual consults only the confirmations already given, except that
+ * for this host's own earlier boot it posts the request itself
+ * (manual_own_boot_confirm): no caller holds that boot's node or incarnation.
  */
 static int v5_shared_boot_ended(struct mxfs_v5_dlm *ctx, const uint8_t *host,
 				const uint8_t *boot, bool act, uint64_t alive_ms,
@@ -12498,7 +17669,11 @@ static int v5_shared_boot_ended(struct mxfs_v5_dlm *ctx, const uint8_t *host,
 {
 	const struct mxfs_host_identity *hid = mxfs_host_identity();
 	struct mxfs_pal_fenceh_report *r;
-	int rc, ended = 0;
+	int rc, ended = 0, mode;
+	/* vcenter_fence_reset_only, read once for this attempt */
+	bool strict = ctx->fence_method == MXFS_V5_FENCE_VCENTER &&
+		      READ_ONCE(mxfs_vcenter_fence_reset_only) != 0;
+	bool own = false;
 
 	*obs = MXFS_RETIRE_OBS_UNKNOWN;
 	if (v5_uuid_zero(host) || v5_uuid_zero(boot)) {
@@ -12514,13 +17689,87 @@ static int v5_shared_boot_ended(struct mxfs_v5_dlm *ctx, const uint8_t *host,
 			snprintf(why, whylen, "the victim is this host's current boot");
 			return 0;
 		}
-		*obs = MXFS_RETIRE_OBS_HOST_BOOTED_AGAIN;
-		return 1;
+		/*
+		 * This host's own earlier boot.  This boot running proves that one
+		 * over, but not its queued I/O when this boot arrived warm (kexec,
+		 * a kdump crash kernel).  Under vcenter_fence_reset_only it is ended
+		 * only by vCenter's record of a hard end of this VM after that
+		 * boot's anchor -- the power-on of a cold or HA restart, or a reset
+		 * -- never by a power-off read (POWERED_OFF is refused for own
+		 * below: this node is running).  With no such record, the helper's
+		 * fence-reset asks vCenter to reset THIS VM once, so the next boot
+		 * finds the reset's event; that is allowed only while this node is
+		 * not yet mounted, so a mounted node is never reset from here.
+		 */
+		if (!strict) {
+			bool wait = ctx->fence_method == MXFS_V5_FENCE_MANUAL &&
+				    READ_ONCE(mxfs_manual_own_boot_confirm);
+			char hs[37], bs[37];
+
+			mxfs_uuid_format(host, hs);
+			mxfs_uuid_format(boot, bs);
+			mxfs_pal_log_repeating(MXFS_LOG_WARN,
+				     "mxfs: P-SHARED-OWN-EARLIER-BOOT host=%s boot=%s "
+				     "fence=%s manual_own_boot_confirm=%d -- this host's own "
+				     "earlier boot is judged; %s",
+				     hs, bs, mxfs_v5_fence_method_name(ctx->fence_method),
+				     READ_ONCE(mxfs_manual_own_boot_confirm),
+				     wait ? "only an operator's confirmation of that boot "
+				     "ends it" : "this boot running certifies it");
+			if (!wait) {
+				*obs = MXFS_RETIRE_OBS_HOST_BOOTED_AGAIN;
+				return 1;
+			}
+		}
+		own = true;
+		if (ctx->mounted)
+			act = false;
 	}
 	if (ctx->fence_method == MXFS_V5_FENCE_MANUAL) {
 		if (mxfs_pal_fence_req_boot_confirmed(ctx->volume_uuid, host, boot) == 1) {
 			*obs = MXFS_RETIRE_OBS_OPERATOR_CONFIRMED;
 			return 1;
+		}
+		if (own) {
+			/*
+			 * manual_own_boot_confirm: nothing this boot can observe
+			 * about itself proves the earlier one's queued writes are
+			 * gone, so the operator is asked about THAT boot, as for
+			 * any victim, and told exactly what to run.  Only an
+			 * unclean earlier boot reaches here: a clean unmount
+			 * leaves no slot, record or swap flag to judge.
+			 */
+			struct mxfs_pal_fence_req req;
+			char hs[37], bs[37];
+			uint64_t id;
+
+			memset(&req, 0, sizeof(req));
+			memcpy(req.fs_uuid, ctx->volume_uuid, 16);
+			req.slot = (uint32_t)slot;
+			memcpy(req.host, host, 16);
+			memcpy(req.boot, boot, 16);
+			snprintf(req.peer, sizeof(req.peer), "this-host-earlier-boot");
+			(void)mxfs_pal_fence_req_post(&req);
+			id = mxfs_pal_fence_req_id_for_boot(ctx->volume_uuid, host, boot);
+			mxfs_uuid_format(host, hs);
+			mxfs_uuid_format(boot, bs);
+			/* the command first: mount(8) shows the mount task's
+			 * first ERR line, cut at 256 bytes */
+			mxfs_pal_log_repeating(MXFS_LOG_ERR,
+				     "mxfs: P-FENCE-OWN-BOOT-CONFIRM-NEEDED id=%llx -- "
+				     "echo 'confirm %llx' > /proc/fs/mxfs/fence_confirm "
+				     "once this host's earlier boot can no longer write the "
+				     "disk (power-cycled or reset, NOT a warm kexec/kdump "
+				     "reboot) -- host=%s boot=%s slot=%d: fence=manual, "
+				     "that boot ended uncleanly and this boot running does "
+				     "not prove its queued writes gone, so its recovery "
+				     "waits for an operator",
+				     (unsigned long long)id, (unsigned long long)id, hs,
+				     bs, slot);
+			snprintf(why, whylen, "this host's own earlier boot needs an "
+				 "operator's confirmation (request %llx in "
+				 "/proc/fs/mxfs/fence_confirm)", (unsigned long long)id);
+			return 0;
 		}
 		snprintf(why, whylen, "no operator has confirmed that boot stopped");
 		return 0;
@@ -12600,22 +17849,60 @@ static int v5_shared_boot_ended(struct mxfs_v5_dlm *ctx, const uint8_t *host,
 		snprintf(why, whylen, "no memory for the helper's report");
 		return 0;
 	}
-	rc = mxfs_pal_fence_helper(act ? MXFS_PAL_FENCEH_FENCE : MXFS_PAL_FENCEH_CHECK,
-				   host, boot, r);
+	if (strict)
+		mode = act ? MXFS_PAL_FENCEH_FENCE_RESET : MXFS_PAL_FENCEH_CHECK_RESET;
+	else
+		mode = act ? MXFS_PAL_FENCEH_FENCE : MXFS_PAL_FENCEH_CHECK;
+	rc = mxfs_pal_fence_helper(mode, host, boot, r);
 	if (rc || !r->delivered) {
 		snprintf(why, whylen, "the vCenter helper gave no report (rc=%d %s)",
 			 rc, r->reason);
-	} else if (!strcmp(r->result, "ENDED") && !strcmp(r->how, "POWERED_OFF")) {
+	} else if (!own && !strcmp(r->result, "ENDED") && !strcmp(r->how, "POWERED_OFF")) {
 		*obs = MXFS_RETIRE_OBS_VCENTER_VM_POWERED_OFF;
 		ended = 1;
-	} else if (!strcmp(r->result, "ENDED") && !strcmp(r->how, "BOOTED_AGAIN")) {
+	} else if (strict && !strcmp(r->result, "ENDED") && !strcmp(r->how, "HARD_END_EVENT")) {
+		/* vCenter recorded a power-off, power-on or reset of the VM after
+		 * the anchor of that boot or a later one: for a peer, or for this
+		 * node's own earlier boot (a cold or HA restart, or the reset an
+		 * earlier boot of this node asked for) */
+		*obs = MXFS_RETIRE_OBS_VCENTER_HARD_END_EVENT;
+		ended = 1;
+	} else if (!strict && !strcmp(r->result, "ENDED") && !strcmp(r->how, "BOOTED_AGAIN")) {
+		/* the control only: under vcenter_fence_reset_only a later boot's
+		 * tag is no certificate, so any other ENDED answer (BOOTED_AGAIN, or
+		 * a BOOTED_AGAIN_RESET from an older helper) falls through to "not
+		 * shown" below */
 		*obs = MXFS_RETIRE_OBS_HOST_BOOTED_AGAIN;
 		ended = 1;
 	} else {
-		snprintf(why, whylen, "vCenter: result=%s how=%s vm='%s' power=%s "
-			 "vm_boot=%s detail='%s'", r->result, r->how, r->vm, r->power,
-			 r->vm_boot, r->detail);
+		snprintf(why, whylen, "vCenter%s%s: result=%s how=%s vm='%s' power=%s "
+			 "vm_boot=%s detail='%s'", strict ? " (reset only)" : "",
+			 own ? " on this node's own earlier boot" : "", r->result, r->how,
+			 r->vm, r->power, r->vm_boot, r->detail);
 	}
+	if (!strict) {
+		/* every node of a cluster must run the same value; a node at 0
+		 * certifies a warm reboot's tag: say so, once per module load */
+		static int warned;
+
+		if (!warned) {
+			warned = 1;
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P-VCENTER-RESET-ONLY-OFF slot=%d -- vcenter_fence_reset_only=0: "
+				     "fence=vcenter takes ANY later boot's tag as the end of the victim's boot, "
+				     "a warm reboot included (the same-build control, never a shipped setting)",
+				     slot);
+		}
+	}
+	/* every strict answer that ended a boot or followed an action, with the
+	 * caller's slot (-1: a bootstrap or takeover victim with no slot, or the
+	 * swap's peer question) */
+	if (strict && rc == 0 && r->delivered && (!strcmp(r->result, "ENDED") || act))
+		mxfs_pal_log(MXFS_LOG_INFO,
+			     "mxfs: P-VCENTER-RESET-ONLY slot=%d result=%s how=%s own=%d act=%d "
+			     "ended=%d detail='%s' -- fence=vcenter ends a boot only on vCenter's "
+			     "record of a hard end of its VM (vcenter_fence_reset_only=1)",
+			     slot, r->result, r->how, own ? 1 : 0, act ? 1 : 0, ended, r->detail);
 	mxfs_pal_free(r);
 	return ended;
 }
@@ -12702,6 +17989,10 @@ static int v5_shared_fence(struct mxfs_v5_dlm *ctx, int dead_slot,
 		     MXFS_FENCE_KIND_SHARED_MANUAL_V1 :
 		     ctx->fence_method == MXFS_V5_FENCE_QUORUM ?
 		     MXFS_FENCE_KIND_SHARED_QUORUM_V1 :
+		     /* the switch is fixed for the module's load (0444), so this
+		      * is the value v5_shared_boot_ended judged under */
+		     READ_ONCE(mxfs_vcenter_fence_reset_only) != 0 ?
+		     MXFS_FENCE_KIND_SHARED_VCENTER_STRICT_V1 :
 		     MXFS_FENCE_KIND_SHARED_VCENTER_V1;
 	fres->resv_type = 0;
 	fres->phase = MXFS_FENCE_PHASE_VERIFIED;
@@ -12710,6 +18001,8 @@ static int v5_shared_fence(struct mxfs_v5_dlm *ctx, int dead_slot,
 	fres->retire_claim =
 		obs == MXFS_RETIRE_OBS_VCENTER_VM_POWERED_OFF ?
 			MXFS_RETIRE_CLAIM_HYPERVISOR_REPORTS_VM_OFF :
+		obs == MXFS_RETIRE_OBS_VCENTER_HARD_END_EVENT ?
+			MXFS_RETIRE_CLAIM_HYPERVISOR_RECORDED_HARD_END :
 		obs == MXFS_RETIRE_OBS_OPERATOR_CONFIRMED ?
 			MXFS_RETIRE_CLAIM_OPERATOR_ASSERTS_NODE_STOPPED :
 		obs == MXFS_RETIRE_OBS_QUORUM_LOSER_DEADLINE_PASSED ?
@@ -12919,30 +18212,35 @@ static int v5_shared_arm(struct mxfs_v5_dlm *ctx,
 			     "off; until then what it held stays frozen",
 			     ctx->shared_peer);
 	} else if (ctx->fence_method == MXFS_V5_FENCE_QUORUM) {
-		char why[192] = "";
-
 		/*
-		 * Armed only while this node holds corosync's vote with the peer in
-		 * the membership and the QDevice voting.  From here on this host's
-		 * boot ends if it loses the vote while the filesystem is mounted
-		 * (docs/quorum-takeover.md).
+		 * NOT OFFERED ON A SHARED DISK.  The vote's takeover rests on the
+		 * loser having ended its own boot by the deadline.  A guest whose
+		 * hypervisor HOST froze has not: the commands it had handed to the
+		 * host stay queued below it and are issued when the host resumes,
+		 * and the guest's clock did not run across the freeze, so its lease
+		 * still reads valid and it writes again before anything in it can
+		 * notice.  Measured on vSphere with the nested ESXi host under one
+		 * guest paused for 76 s: its peer took it over at +75 s, and four of
+		 * the paused guest's blocks changed on disk after the replay
+		 * (D-QUORUM-FROZEN-HOST-LATE-WRITES-AFTER-TAKEOVER).  Nothing inside
+		 * a guest can stop commands queued below it, and a vote cannot
+		 * certify that a reservation barrier holds or that the victim's
+		 * accepted I/O has drained (docs/rulings/quorum-on-a-shared-disk-
+		 * needs-a-storage-barrier.md), so the method is refused here before
+		 * anything is armed or attached.  The DRBD pair's vote
+		 * (authority=quorum in /etc/mxfs/drbd-fence.conf) is not this: DRBD
+		 * itself freezes the loser's I/O until its fence-peer handler
+		 * answers.
 		 */
-		rc = mxfs_pal_quorum_arm(ctx->shared_peer, why, sizeof(why));
-		if (rc) {
-			mxfs_pal_log(MXFS_LOG_ERR,
-				     "mxfs: P-SHARED-ARM-REFUSED fence=quorum peer=%s rc=%d "
-				     "-- %s (docs/quorum-takeover.md)",
-				     ctx->shared_peer, rc, why);
-			return -EPERM;
-		}
-		ctx->quorum_armed = true;
-		mxfs_pal_log(MXFS_LOG_WARN,
-			     "mxfs: P-SHARED-ARM-QUORUM peer=%s takeover_ms=%llu -- "
-			     "fence=quorum: this host holds corosync's vote with its "
-			     "peer; if it loses the vote while mounted, its boot is "
-			     "ended at once",
-			     ctx->shared_peer,
-			     (unsigned long long)mxfs_pal_quorum_takeover_ms());
+		mxfs_pal_log(MXFS_LOG_ERR,
+			     "mxfs: P-SHARED-ARM-REFUSED fence=quorum peer=%s -- a shared "
+			     "disk cannot be fenced by the vote: a node frozen under its "
+			     "hypervisor host writes again after its peer has taken it "
+			     "over (commands queued below it, and a lease that never "
+			     "expires across the freeze).  Mount with fence=vcenter or "
+			     "fence=manual (docs/quorum-takeover.md)",
+			     ctx->shared_peer);
+		return -EPERM;
 	} else {
 		return -EINVAL;
 	}
@@ -12978,6 +18276,16 @@ static int v5_shared_arm(struct mxfs_v5_dlm *ctx,
 	return 0;
 }
 
+/* this prove returns pending (1) having proved nothing, for a reason other
+ * than a PRECOMMAND attempt: see fence_retry[].np */
+static void v5_prove_np(struct mxfs_v5_dlm *ctx, int slot, uint16_t kind)
+{
+	if (!ctx || slot < 0 || slot >= MXFS_DISKLOCK_HB_SLOTS)
+		return;
+	ctx->fence_retry[slot].np_kind = kind;
+	ctx->fence_retry[slot].np = true;
+}
+
 static int v5_pr_fence_prove_locked(struct mxfs_v5_dlm *ctx,
 				    mxfs_node_id_t dead_node,
 				    int dead_slot, mxfs_epoch_t dead_epoch,
@@ -12986,14 +18294,23 @@ static int v5_pr_fence_prove_locked(struct mxfs_v5_dlm *ctx,
 	struct mxfs_recov_fence_auth fauth;
 	struct mxfs_fence_result fres;
 	mxfs_node_id_t live[MXFS_MAX_NODES];
+	uint64_t *tkeys;
 	uint16_t slice_cnt, slice_idx;
 	uint64_t intent_key;
-	int nlive = 0, i, rc, fret;
+	int nlive = 0, tlive, ntkeys, i, rc, fret;
+	int npinj = 0;          /* dbg_boot_fence_np for this prove, 0 off */
+	bool npinj_arm = false; /* ... at its arming stage (no retry armed yet) */
 
 	if (!ctx->disklock || dead_slot < 0 ||
 	    dead_slot >= MXFS_DISKLOCK_HB_SLOTS)
 		return v5_pr_fence_dead_node_rc(ctx, dead_node,
 						v5_prkey_of_node(ctx, dead_node));
+
+	if (unlikely(READ_ONCE(mxfs_dbg_boot_fence_np)) && !resume &&
+	    v5_boot_open_victim(ctx, dead_slot)) {
+		npinj = READ_ONCE(mxfs_dbg_boot_fence_np);
+		npinj_arm = !ctx->fence_retry[dead_slot].armed;
+	}
 
 	/*
 	 * design-consult ruling Q3: a victim incarnation of 0 means NOBODY OBSERVED THIS
@@ -13040,6 +18357,7 @@ static int v5_pr_fence_prove_locked(struct mxfs_v5_dlm *ctx,
 			     dead_slot, dead_node);
 		v5_blocked_set(ctx, dead_slot, MXFS_RBLK_NO_PR, dead_node, dead_epoch,
 			       0, NULL);
+		v5_prove_np(ctx, dead_slot, MXFS_FENCE_KIND_UNSUPPORTED);
 		return 1;
 	}
 
@@ -13070,6 +18388,7 @@ static int v5_pr_fence_prove_locked(struct mxfs_v5_dlm *ctx,
 			     dead_slot, dead_node, ctx->log_node_count);
 		v5_blocked_set(ctx, dead_slot, MXFS_RBLK_NO_LOG_SLICE, dead_node,
 			       dead_epoch, -ERANGE, NULL);
+		v5_prove_np(ctx, dead_slot, MXFS_FENCE_KIND_NONE);
 		return 1;
 	} else {
 		slice_idx = (uint16_t)dead_slot;
@@ -13093,6 +18412,13 @@ static int v5_pr_fence_prove_locked(struct mxfs_v5_dlm *ctx,
 	    v5_drbd_victim_key(dead_node, dead_epoch) :
 	    mxfs_disklock_victim_key(ctx->disklock, dead_slot, dead_node,
 				     dead_epoch, NULL);
+	if (npinj == 2 && !npinj_arm) {
+		mxfs_pal_log_repeating(MXFS_LOG_WARN,
+			     "mxfs: P-BOOT-FENCE-NP-INJECT slot=%d node=%u stage=nokey "
+			     "-- TEST: this prove reads no frozen victim key "
+			     "(dbg_boot_fence_np=2)", dead_slot, dead_node);
+		intent_key = 0;
+	}
 	if (!intent_key) {
 		mxfs_pal_log(MXFS_LOG_ERR,
 			     "mxfs: P-PRKEY-FENCE-REFUSED slot=%d node=%u inc=%llu -- "
@@ -13101,6 +18427,7 @@ static int v5_pr_fence_prove_locked(struct mxfs_v5_dlm *ctx,
 			     dead_slot, dead_node, (unsigned long long)dead_epoch);
 		v5_blocked_set(ctx, dead_slot, MXFS_RBLK_NO_CERTIFICATE, dead_node,
 			       dead_epoch, -ENOKEY, NULL);
+		v5_prove_np(ctx, dead_slot, MXFS_FENCE_KIND_NO_VICTIM_KEY);
 		return 1;
 	}
 	v5_dbg_fence_cut(1, "preintent", dead_slot, dead_node, dead_epoch);
@@ -13108,6 +18435,14 @@ static int v5_pr_fence_prove_locked(struct mxfs_v5_dlm *ctx,
 						 dead_node, dead_epoch,
 						 intent_key,
 											 slice_idx, slice_cnt, 0, &fauth);
+	if (npinj == 1 && !npinj_arm &&
+	    (rc == 0 || rc == MXFS_FENCE_INTENT_SNAPSHOT_PENDING)) {
+		mxfs_pal_log_repeating(MXFS_LOG_WARN,
+			     "mxfs: P-BOOT-FENCE-NP-INJECT slot=%d node=%u stage=nointent "
+			     "intent_rc=%d -- TEST: this prove reports its intent not "
+			     "durable (dbg_boot_fence_np=1)", dead_slot, dead_node, rc);
+		rc = -EIO;
+	}
 	switch (rc) {
 	case 0:
 		/* the FENCING intent is durable — this node has the proof,
@@ -13120,6 +18455,34 @@ static int v5_pr_fence_prove_locked(struct mxfs_v5_dlm *ctx,
 		 * the fence-time manifest is outstanding.  No P&A. */
 		mxfs_disklock_protected_mask_add(ctx->disklock, dead_slot);
 		goto snapshot;
+	case MXFS_FENCE_INTENT_VICTIM_ALIVE:
+		/*
+		 * dl_death_cas_confirm: the victim beat again since the read that
+		 * declared it dead, and no intent was laid.  Nothing of this death
+		 * was durable, so it is abandoned here: no retry, no blocked
+		 * verdict, and the negative return keeps the caller from marking
+		 * the node dead or starting a slice recovery.  The monitor re-arms
+		 * the slot from the moved stamp (hb_dead_image_unchanged answers
+		 * no for it).
+		 */
+		v5_fence_retry_disarm(ctx, dead_slot);
+		v5_blocked_clear(ctx, dead_slot);
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P238-FENCE-DEATH-ABANDONED slot=%d node=%u inc=%llu -- "
+			     "the victim is beating again under the same incarnation; "
+			     "no PREEMPT AND ABORT, no recovery (dl_death_cas_confirm)",
+			     dead_slot, dead_node, (unsigned long long)dead_epoch);
+		return MXFS_FENCE_INTENT_VICTIM_ALIVE;
+	case MXFS_FENCE_INTENT_UNDECIDED:
+		/*
+		 * The intent missed and the record could not be read back: the
+		 * victim may have beaten first.  Nothing was laid and no blocked
+		 * verdict is set (path operations must not fail fast against a node
+		 * that may be a member); the death path decides it again later
+		 * (v5_node_death_fence_and_recover), every other caller reads it as
+		 * not proved.
+		 */
+		return MXFS_FENCE_INTENT_UNDECIDED;
 	case -EEXIST:
 		/*
 		 * Somebody already certified this victim.  design review correction 5: -EEXIST
@@ -13183,12 +18546,53 @@ static int v5_pr_fence_prove_locked(struct mxfs_v5_dlm *ctx,
 			     dead_slot, dead_node, (unsigned long long)dead_epoch, rc);
 		v5_blocked_set(ctx, dead_slot, MXFS_RBLK_NO_INTENT, dead_node,
 			       dead_epoch, rc, NULL);
+		v5_prove_np(ctx, dead_slot, MXFS_FENCE_KIND_ERROR);
 		return 1;
 	}
 
 	/* live member count INCLUDING self, EXCLUDING the victim — same rule as
 	 * the bare fence above. */
 	memset(&fres, 0, sizeof(fres));
+	/*
+	 * A no-SCSI certificate (DRBD, the shared attachment) preempts nothing: its
+	 * key field is a filler, the incarnation is bound by the descriptor's victim
+	 * node and epoch.  It must still equal the key the attempt was registered
+	 * against, or mxfs_disklock_recovery_fence_certify refuses it as KEY-DRIFT.
+	 * A taken-over attempt carries the dead prover's key -- for a bootstrap
+	 * victim, the key frozen from the victim's own published identity block --
+	 * which need not equal the one derived here from (node, epoch): after a warm
+	 * whole-cluster restart on vSphere every certificate of a taken-over attempt
+	 * was refused (P236-FENCE-KEY-DRIFT intended=0x1d2251ce28175a0a, the
+	 * published key, removed=0x07be89ab05030434, the derived one) and the mount
+	 * with it (lapq_vsw2 restart arm, vsw2-rs2-warm).  So a no-SCSI fence result
+	 * carries the attempt's own registered key.
+	 */
+	if (v5_noscsi(ctx) && fauth.victim_key && fauth.victim_key != intent_key) {
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P238-NOSCSI-CERT-KEY slot=%d node=%u inc=%llu derived=0x%llx "
+			     "registered=0x%llx -- the attempt was registered under another key; "
+			     "the certificate carries the registered one (no-SCSI: nothing is "
+			     "preempted, the descriptor binds the incarnation)",
+			     dead_slot, dead_node, (unsigned long long)dead_epoch,
+			     (unsigned long long)intent_key,
+			     (unsigned long long)fauth.victim_key);
+		intent_key = fauth.victim_key;
+	}
+	if (npinj && npinj_arm) {
+		/* TEST (dbg_boot_fence_np): the intent is durable and ours; return
+		 * as a PRECOMMAND attempt that proved nothing, issuing no command,
+		 * so the retry is armed and phase 3 waits on it */
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-BOOT-FENCE-NP-INJECT slot=%d node=%u stage=arm "
+			     "mode=%d -- TEST: the intent is laid; returning as a "
+			     "pre-command attempt that proved nothing, no command "
+			     "issued", dead_slot, dead_node, npinj);
+		fres.kind = MXFS_FENCE_KIND_ERROR;
+		fres.phase = MXFS_FENCE_PHASE_PRECOMMAND;
+		fres.rc = -EAGAIN;
+		fret = -EAGAIN;
+		goto unproven;
+	}
 	if (ctx->drbd_minor >= 0) {
 		/* The DRBD attachment: the witness, judged, in place of the
 		 * PREEMPT AND ABORT.  It issues no command, so an attempt that
@@ -13257,9 +18661,17 @@ static int v5_pr_fence_prove_locked(struct mxfs_v5_dlm *ctx,
 			 * before the PROUT leaves, so a crash from here on is read
 			 * conservatively and any return BEFORE it is provably harmless. */
 			struct v5_fence_arm_ctx arm = { ctx, dead_slot, &fauth };
-			uint64_t vkey = mxfs_disklock_victim_key(ctx->disklock, dead_slot,
-								 dead_node, dead_epoch,
-								 NULL);
+			/*
+			 * TCP-DEATH-HAZARD H3: ONE snapshot per prove.  The key the
+			 * command names is the key the durable intent above was laid
+			 * with, read once at the intent (this leg is the SCSI PR one, so
+			 * intent_key is mxfs_disklock_victim_key's answer, never the DRBD
+			 * identifier).  A second read here could see the snapshot
+			 * re-frozen in between (a TCP-death freeze and the monitor's
+			 * expiry race for the same tuple) and preempt a key the intent
+			 * does not name.
+			 */
+			uint64_t vkey = intent_key;
 
 			if (vkey && ctx->pr_key && vkey == ctx->pr_key) {
 				/*
@@ -13374,8 +18786,11 @@ static int v5_pr_fence_prove_locked(struct mxfs_v5_dlm *ctx,
 						enum mxfs_retire_claim rclaim =
 						    MXFS_RETIRE_CLAIM_NONE;
 						enum mxfs_retire_observation robs;
-						char rwhy[220], rwit[220];
+						char *rwhy = ctx->fence_prove_text[dead_slot].why;
+						char *rwit = ctx->fence_prove_text[dead_slot].wit;
 
+						memset(&ctx->fence_prove_text[dead_slot], 0,
+						       sizeof(ctx->fence_prove_text[dead_slot]));
 						/*
 						 * The ADMISSION half is what was re-read above.  The
 						 * RETIREMENT half is not carried in the blocked
@@ -13389,11 +18804,12 @@ static int v5_pr_fence_prove_locked(struct mxfs_v5_dlm *ctx,
 						 * fail-closed direction.
 						 */
 						robs = v5_retire_observation(ctx, dead_slot, dead_node,
-									     dead_epoch, vkey,
-									     rwit, sizeof(rwit));
+									     dead_epoch, vkey, rwit,
+									     sizeof(ctx->fence_prove_text[0].wit));
 						rbasis = mxfs_scsipr_retire_proof(
 							     ctx->scsipr, mxfs_target_retire_contract,
-							     robs, &rclaim, rwhy, sizeof(rwhy));
+							     robs, &rclaim, rwhy,
+							     sizeof(ctx->fence_prove_text[0].why));
 						if (rbasis == MXFS_RETIRE_BASIS_NONE) {
 							mxfs_pal_log(MXFS_LOG_WARN,
 								     "mxfs: P238-FENCE-REPUBLISH-NOBASIS "
@@ -13464,18 +18880,56 @@ republish_done:
 				 */
 				mxfs_pal_log(MXFS_LOG_WARN,
 					     "mxfs: P238-FENCE-BOUNDARY-HELD slot=%d node=%u "
-					     "epoch=%llu term=%u -- an attempt of this "
+					     "epoch=%llu term=%u phase=%s -- an attempt of this "
 					     "incarnation already crossed the command boundary "
-					     "under this term and its outcome is not "
-					     "established; issuing nothing under the same arm.  "
-					     "The slot stays as the ambiguity left it",
+					     "under this term and %s; issuing nothing under the "
+					     "same arm.  The slot stays as that attempt left it",
 					     dead_slot, dead_node,
-					     (unsigned long long)dead_epoch, fauth.fence_term);
+					     (unsigned long long)dead_epoch, fauth.fence_term,
+					     mxfs_fence_phase_name(
+						 ctx->fence_boundary[dead_slot].phase),
+					     ctx->fence_boundary[dead_slot].phase ==
+						 MXFS_FENCE_PHASE_VERIFIED
+					     ? "its outcome was established without a "
+					       "certificate (no retry changes what the target "
+					       "states)"
+					     : "its outcome is not established");
 				return 1;
 			} else {
-				fret = mxfs_scsipr_fence_node(ctx->scsipr, dead_node, vkey,
-							      nlive, v5_fence_arm_submit_cb,
-							      &arm, &fres);
+				/*
+				 * nlive itself stays the plain count: the
+				 * sole-survivor gate below reads it.  The
+				 * declared-dead members' keys go on the heap,
+				 * as READ KEYS' own buffer does: 64 of them
+				 * took this frame, which the SCSI submission
+				 * sits on, to 1536 bytes.  Without the buffer
+				 * the attempt is what READ KEYS' own -ENOMEM
+				 * makes it: an ERROR at PRECOMMAND, nothing
+				 * submitted, retried.
+				 */
+				tkeys = mxfs_pal_alloc(sizeof(*tkeys) *
+						       MXFS_DISKLOCK_HB_SLOTS);
+				if (!tkeys) {
+					memset(&fres, 0, sizeof(fres));
+					fres.kind = MXFS_FENCE_KIND_ERROR;
+					fres.phase = MXFS_FENCE_PHASE_PRECOMMAND;
+					fres.victim_key = vkey;
+					fres.rc = -ENOMEM;
+					fret = -ENOMEM;
+				} else {
+					tlive = v5_fence_topo_live(ctx, dead_node,
+								   nlive, tkeys,
+								   MXFS_DISKLOCK_HB_SLOTS,
+								   &ntkeys);
+					fret = mxfs_scsipr_fence_node_ex(ctx->scsipr,
+									 dead_node, vkey,
+									 tlive,
+									 ntkeys >= 0 ? tkeys : NULL,
+									 ntkeys,
+									 v5_fence_arm_submit_cb,
+									 &arm, &fres);
+					mxfs_pal_free(tkeys);
+				}
 			}
 		}
 		/*
@@ -13486,10 +18940,13 @@ republish_done:
 		 * here returns.  The retry worker reads it when the platter shows a
 		 * durable arm of ours and asks the question the arm cannot answer.
 		 */
-		if (fres.phase == MXFS_FENCE_PHASE_MAY_HAVE_SUBMITTED) {
+		if (fres.phase == MXFS_FENCE_PHASE_MAY_HAVE_SUBMITTED ||
+		    (fres.phase == MXFS_FENCE_PHASE_VERIFIED &&
+		     READ_ONCE(mxfs_fence_verified_boundary))) {
 			ctx->fence_boundary[dead_slot].victim = dead_node;
 			ctx->fence_boundary[dead_slot].epoch  = dead_epoch;
 			ctx->fence_boundary[dead_slot].term   = fauth.fence_term;
+			ctx->fence_boundary[dead_slot].phase  = (uint8_t)fres.phase;
 		}
 		/* an absent key may be a self-succession — consumable only
 		 * with the durable successor record + target corroboration. */
@@ -13538,9 +18995,12 @@ republish_done:
 				enum mxfs_retire_basis gbasis;
 				enum mxfs_retire_claim gclaim = MXFS_RETIRE_CLAIM_NONE;
 				enum mxfs_retire_observation gobs;
-				char gwhy[220], gwit[220];
+				char *gwhy = ctx->fence_prove_text[dead_slot].why;
+				char *gwit = ctx->fence_prove_text[dead_slot].wit;
 				int grc;
 
+				memset(&ctx->fence_prove_text[dead_slot], 0,
+				       sizeof(ctx->fence_prove_text[dead_slot]));
 				/*
 				 * 0.89.15 — THE GATE SUPPLIES ADMISSION ONLY, SO IT NEEDS THE
 				 * SAME BASIS BOOT SUCCESSION GOT.
@@ -13584,12 +19044,12 @@ republish_done:
 				 * exclusion, we do not take it.
 				 */
 				gobs = v5_retire_observation(ctx, dead_slot, dead_node,
-							     dead_epoch, vkey,
-							     gwit, sizeof(gwit));
+							     dead_epoch, vkey, gwit,
+							     sizeof(ctx->fence_prove_text[0].wit));
 				gbasis = mxfs_scsipr_retire_proof(ctx->scsipr,
 								  mxfs_target_retire_contract,
-								  gobs, &gclaim,
-								  gwhy, sizeof(gwhy));
+								  gobs, &gclaim, gwhy,
+								  sizeof(ctx->fence_prove_text[0].why));
 				if (gbasis == MXFS_RETIRE_BASIS_NONE) {
 					mxfs_pal_log(MXFS_LOG_DEBUG,
 						     "mxfs: P238-GATE-NO-RETIRE-BASIS slot=%d "
@@ -13962,7 +19422,8 @@ gate_done:
 			 * ledger entry is FENCED (reusable).  Best effort: the
 			 * certificate is the authority, the ledger only the owner map. */
 			if (ctx->prledger &&
-			    (fres.kind == MXFS_FENCE_KIND_PREEMPT_ABORT_PROVEN_V1 ||
+			    (fres.kind == MXFS_FENCE_KIND_PREEMPT_ABORT_RETIRE_PROVEN_V2 ||
+			     fres.kind == MXFS_FENCE_KIND_PREEMPT_ABORT_STANDARD_SCOPE_V1 ||
 			     fres.kind == MXFS_FENCE_KIND_SELF_SUCCESSION_DONE ||
 			     /* D-0904: the target removed the key and the gate's
 				  * verify saw no registration but ours */
@@ -14036,10 +19497,35 @@ snapshot:
 	 * Failure here is loss of availability only (retried), never loss of the
 	 * filesystem — nothing was consumed by the scan.
 	 */
+	/* fr_stab_cert_arm: on the survivor that will replay this slice, start its
+	 * stability proof now, so it reads while the manifest is collected */
+	if (READ_ONCE(mxfs_fr_stab_cert_arm) && ctx->excl_proven_notify_fn &&
+	    ctx->disklock &&
+	    mxfs_disklock_lowest_live_slot(ctx->disklock, dead_slot) ==
+	    ctx->disklock->local_slot) {
+		mxfs_pal_log(MXFS_LOG_INFO,
+			     "mxfs: P-FRSTAB-CERT-ARM slot=%d node=%u epoch=%llu -- "
+			     "exclusion certified; the slice's stability proof starts "
+			     "on this (elected) node before the manifest scan",
+			     dead_slot, dead_node, (unsigned long long)dead_epoch);
+		ctx->excl_proven_notify_fn(ctx->excl_proven_notify_data,
+					   (uint32_t)dead_slot, (uint64_t)dead_epoch);
+	}
 	rc = v5_rman_snapshot(ctx, dead_slot, dead_node, dead_epoch, &fauth);
 	if (rc == 0 || rc == -EEXIST) {
 		if (rc == 0)
 			v5_dbg_fence_cut(6, "sealed", dead_slot, dead_node, dead_epoch);
+		/* dl_recov_hint: FENCED is durable; the elected replayer's monitor
+		 * sees the sealed descriptor now instead of at its next pass */
+		if (rc == 0 && READ_ONCE(mxfs_dl_recov_hint) && ctx->dlm)
+			mxfs_pal_log(MXFS_LOG_INFO,
+				     "mxfs: P-RECOV-HINT-TX slot=%d node=%u phase=sealed "
+				     "sent=%d", dead_slot, dead_node,
+				     mxfs_dlm_send_recov_hint(ctx->dlm,
+							      (uint32_t)dead_slot,
+							      dead_node,
+							      (uint64_t)dead_epoch,
+							      MXFS_RECOV_HINT_SEALED));
 		v5_blocked_clear(ctx, dead_slot);
 		v5_fence_retry_disarm(ctx, dead_slot);
 		return 0;
@@ -14132,6 +19618,33 @@ unproven:
 						  mxfs_pal_time_ms()
 						: 0),
 					 ctx->fence_retry[dead_slot].attempts);
+	} else if (fres.kind == MXFS_FENCE_KIND_RETIRE_CLASS_UNPROVEN) {
+		/* 0.90.138: the operation's outcome IS established (the victim's
+		 * registration is gone, verified), but the target did not state the
+		 * retirement class that would make it a certificate (scsipr.h kind
+		 * 34; the per-path evidence is in the P-RETIRE-CLASS lines).  No
+		 * retry can change what the target states, so nothing re-drives it,
+		 * and the slice's waiters fail fast as for an ambiguous attempt.
+		 * fence_class_unproven_durable puts the verdict on the platter as
+		 * well, where peers import it and a joining mount's barrier reads
+		 * it (barrier_final_block_refuse_ms). */
+		v5_fence_retry_disarm(ctx, dead_slot);
+		v5_fence_block_ambiguous(ctx, dead_slot, dead_node, dead_epoch);
+		if (READ_ONCE(mxfs_fence_class_unproven_durable))
+			mxfs_disklock_recovery_fence_mark_blocked(ctx->disklock,
+								  dead_slot, &fauth);
+		mxfs_pal_log(MXFS_LOG_ERR,
+			     "mxfs: P238-FENCE-RETIRE-CLASS-UNPROVEN slot=%d node=%u "
+			     "epoch=%llu phase=%s rc=%d -- the victim is excluded (its "
+			     "registration is gone and the target refuses its new "
+			     "commands), but the target did not state, on every path, "
+			     "that the operation retires the commands it had already "
+			     "accepted, so this slice may not be replayed, its grants "
+			     "may not be released and its sector may not be zeroed.  "
+			     "Recovery is BLOCKED and operations on its grants fail "
+			     "with EIO; this state is NOT retried automatically",
+			     dead_slot, dead_node, (unsigned long long)dead_epoch,
+			     mxfs_fence_phase_name(fres.phase), fret);
 	} else {
 		/* Nothing re-drives an ambiguous attempt — but the slice's waiters
 		 * must fail fast rather than hang on grants that will never be
@@ -14139,6 +19652,11 @@ unproven:
 		 * the block is taken afterwards. */
 		v5_fence_retry_disarm(ctx, dead_slot);
 		v5_fence_block_ambiguous(ctx, dead_slot, dead_node, dead_epoch);
+		/* the verdict on the platter too, where peers import it and a
+		 * joining mount's barrier reads it (fence_ambiguous_durable) */
+		if (READ_ONCE(mxfs_fence_ambiguous_durable))
+			mxfs_disklock_recovery_fence_mark_blocked(ctx->disklock,
+								  dead_slot, &fauth);
 		mxfs_pal_log(MXFS_LOG_ERR,
 			     "mxfs: P238-FENCE-UNPROVEN slot=%d node=%u epoch=%llu "
 			     "kind=%s(%d) phase=%s command_may_have_run=YES rc=%d -- a "
@@ -14182,6 +19700,16 @@ static int v5_pr_fence_prove_guarded(struct mxfs_v5_dlm *ctx,
 {
 	int rc;
 
+	if (ctx && v5_fencer_closed(ctx, dead_node, "prove")) {
+		/* nothing issued; the slot stays as it is.  A node riding a stall
+		 * of its own cannot tell whether the victim is gone: undecided, so
+		 * the death path neither retires the victim nor starts a recovery
+		 * for it.  A closed fencer is out of the cluster: pending, as
+		 * before. */
+		v5_prove_np(ctx, dead_slot, MXFS_FENCE_KIND_NONE);
+		return mxfs_authority_closed(ctx->authority) ? 1 :
+		       MXFS_FENCE_INTENT_UNDECIDED;
+	}
 	if (!ctx || dead_slot < 0 || dead_slot >= MXFS_DISKLOCK_HB_SLOTS)
 		return v5_pr_fence_prove_locked(ctx, dead_node, dead_slot, dead_epoch,
 						resume);
@@ -14196,12 +19724,42 @@ static int v5_pr_fence_prove_guarded(struct mxfs_v5_dlm *ctx,
 			     dead_slot, dead_node);
 		return 1;
 	}
-	rc = v5_pr_fence_prove_locked(ctx, dead_node, dead_slot, dead_epoch,
-				      resume);
-	/* The body has a dozen return paths; the pin-to-platter handoff is
-	 * decided here, once, from what is durable rather than from which path
-	 * returned. */
-	v5_gate_pin_reconcile(ctx, dead_slot);
+	/* TEST ONLY (dbg_fence_prove_hold_ms): this prove holds its slot, as a
+	 * slow certification does, so a TCP-death yield's bound can pass beside
+	 * it (tcp_yield_own_prove_wait) */
+	if (unlikely(READ_ONCE(mxfs_dbg_fence_prove_hold_ms) > 0)) {
+		int hold = READ_ONCE(mxfs_dbg_fence_prove_hold_ms);
+
+		WRITE_ONCE(mxfs_dbg_fence_prove_hold_ms, 0);
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-FENCE-PROVE-HOLD slot=%d node=%u ms=%d -- TEST: this "
+			     "prove holds its slot before proving (dbg_fence_prove_hold_ms)",
+			     dead_slot, dead_node, hold);
+		/* in 1 s slices: one uninterruptible sleep of the whole hold is
+		 * itself a hung-task report (lapq_tdw1 laps 8/10), which would
+		 * hide a real stall behind the injected one */
+		while (hold > 0) {
+			int s = hold < 1000 ? hold : 1000;
+
+			mxfs_pal_sleep_ms(s);
+			hold -= s;
+		}
+	}
+	/* this prove's own outcome decides fence_retry[].np from here */
+	ctx->fence_retry[dead_slot].np = false;
+	{
+		/* recovery_ioprio: the certification, collect and seal at the
+		 * real-time I/O class, put back on every return path here */
+		int iotok = mxfs_v5_recov_io_raise();
+
+		rc = v5_pr_fence_prove_locked(ctx, dead_node, dead_slot, dead_epoch,
+					      resume);
+		/* The body has a dozen return paths; the pin-to-platter handoff is
+		 * decided here, once, from what is durable rather than from which
+		 * path returned. */
+		v5_gate_pin_reconcile(ctx, dead_slot);
+		mxfs_v5_recov_io_restore(iotok);
+	}
 	mxfs_atomic32_dec(&ctx->fence_prove_busy[dead_slot]);
 	return rc;
 }
@@ -14273,6 +19831,125 @@ static int v5_pr_fence_prove_resume(struct mxfs_v5_dlm *ctx,
  * A slotless identity (pre-claim death, lease-only peer) owns no slice
  * and keeps the legacy immediate purge — same rule as v5_handle_node_death.
  */
+static void v5_handle_node_death(struct mxfs_v5_dlm *ctx,
+				 mxfs_node_id_t dead_node, int dead_slot,
+				 mxfs_epoch_t dead_epoch);
+
+static int v5_tcp_grace_ms(struct mxfs_v5_dlm *ctx);
+
+/*
+ * How long a tcp_death_prove yield waits before it may fence (v5_tcp_yield_tick):
+ * one more reconnect grace, for the other node to reach its own declaration
+ * (both armed their grace at the same disconnect, give or take the detection
+ * skew), plus this node's heartbeat dead window, within which the monitor
+ * expires a peer that stopped beating when it died.  At 2 nodes on SCSI that is
+ * 2 s + 12 s.
+ */
+static uint32_t v5_tcp_yield_bound_ms(struct mxfs_v5_dlm *ctx)
+{
+	int grace = v5_tcp_grace_ms(ctx);
+	uint32_t win = ctx->disklock ?
+		       ctx->disklock->dead_threshold * MXFS_DISKLOCK_HB_INTERVAL_MS : 0;
+
+	return (uint32_t)(grace > 0 ? grace : 0) + win;
+}
+
+/*
+ * The longest dead window the heartbeat monitor may hold a silent peer in this
+ * slot to (disklock.c hb_dead_threshold_for): the larger of this node's window,
+ * the window the peer publishes, and the window a peer that publishes none is
+ * held to.  A stopped heartbeat is the monitor's until this has passed.
+ */
+static uint64_t v5_tcp_yield_monitor_window_ms(struct mxfs_v5_dlm *ctx, int slot)
+{
+	struct mxfs_disklock_ctx *dl = ctx->disklock;
+	uint64_t k, w = 0;
+
+	if (!dl || slot < 0 || slot >= MXFS_DISKLOCK_HB_SLOTS)
+		return 0;
+	k = dl->attach_drbd ? MXFS_DISKLOCK_DEAD_THRESHOLD :
+			      MXFS_DISKLOCK_SCSI_LEGACY_DEAD_THRESHOLD;
+	if (dl->dead_threshold > k)
+		k = dl->dead_threshold;
+	if (READ_ONCE(dl->ident_obs[slot].window_ms) > w)
+		w = READ_ONCE(dl->ident_obs[slot].window_ms);
+	return k * MXFS_DISKLOCK_HB_INTERVAL_MS > w ? k * MXFS_DISKLOCK_HB_INTERVAL_MS : w;
+}
+
+/*
+ * Record a tcp_death_prove yield for v5_tcp_yield_tick to bound.  One entry
+ * per peer: a second yield for the same peer refreshes nothing (the first
+ * one's clock stands).  A full table is logged; the yield is then bounded only
+ * by the heartbeat monitor, as the nlive > 1 deferral is.
+ */
+static void v5_tcp_yield_arm(struct mxfs_v5_dlm *ctx, mxfs_node_id_t node_id,
+			     int slot, mxfs_epoch_t inc)
+{
+	int i, free_i = -1;
+
+	if (!ctx->tcp_suspect_lock || !node_id) {
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-TCPDEATH-YIELD-UNBOUNDED node=%u slot=%d -- no "
+			     "grace checker on this mount; only the heartbeat monitor "
+			     "bounds this yield", node_id, slot);
+		return;
+	}
+	mxfs_pal_mutex_lock(ctx->tcp_suspect_lock);
+	for (i = 0; i < MXFS_MAX_NODES; i++) {
+		if (ctx->tcp_yield_node[i] == node_id) {
+			mxfs_pal_mutex_unlock(ctx->tcp_suspect_lock);
+			return;
+		}
+		if (!ctx->tcp_yield_node[i] && free_i < 0)
+			free_i = i;
+	}
+	if (free_i >= 0) {
+		ctx->tcp_yield_node[free_i] = node_id;
+		ctx->tcp_yield_slot[free_i] = slot;
+		ctx->tcp_yield_inc[free_i]  = inc;
+		ctx->tcp_yield_ms[free_i]   = mxfs_pal_time_ms();
+	}
+	mxfs_pal_mutex_unlock(ctx->tcp_suspect_lock);
+	if (free_i < 0)
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-TCPDEATH-YIELD-UNBOUNDED node=%u slot=%d -- the "
+			     "yield table is full; only the heartbeat monitor bounds "
+			     "this yield", node_id, slot);
+}
+
+/*
+ * The bare fence at a TCP death, the control's path: PREEMPT AND ABORT the
+ * victim by its ledger key with no attempt lease.  A slotted victim keeps its
+ * grants and mastership frozen until its slice is replayed; a slotless one
+ * (no slice) is purged at once.
+ */
+static void v5_tcp_death_bare(struct mxfs_v5_dlm *ctx, mxfs_node_id_t node_id,
+			      int slot, int nlive)
+{
+	if (!v5_pr_fence_dead_node(ctx, node_id))
+		return;
+	v5_note_dead_node(ctx, node_id);      /* fenced = retired */
+	if (slot >= 0) {
+		mxfs_pal_log(MXFS_LOG_DEBUG,
+			     "mxfs: P-TCPDEATH-DEFERRED node=%u slot=%d nlive=%d -- "
+			     "fenced as the sole other member; grants and mastership "
+			     "stay FROZEN until its journal slice is replayed "
+			     "(recovery completion purges)",
+			     node_id, slot, nlive);
+		return;
+	}
+	if (ctx->lease)
+		mxfs_lease_unregister_node(ctx->lease, node_id);
+	v5_refresh_active_nodes(ctx);
+	if (ctx->dlm) {
+		/* fenced + slotless (no slice): retire its ledger
+		 * records on the pages we master under the NEW membership, then
+		 * drop its table entries and re-evaluate the waiters. */
+		mxfs_dlm_ledger_purge_owner(ctx->dlm, node_id, -1);
+		mxfs_dlm_purge_node(ctx->dlm, node_id);
+	}
+}
+
 static void v5_tcp_declare_dead(struct mxfs_v5_dlm *ctx, mxfs_node_id_t node_id)
 {
 	int slot = -1, nlive;
@@ -14288,7 +19965,7 @@ static void v5_tcp_declare_dead(struct mxfs_v5_dlm *ctx, mxfs_node_id_t node_id)
 	 * that owns a heartbeat slot the certificate the replay needs is minted
 	 * only by the survivor holding the attempt lease (the disklock death
 	 * path, v5_node_death_fence_and_recover), and that survivor can be
-	 * ANOTHER node: MEASURED 2026-09-28 at 3 nodes (tests/evidence/
+	 * ANOTHER node: MEASURED 2026-09-28 at 3 nodes (/mxfs/evidence/
 	 * 20260928T182602Z_nftstall_s4_3node), test2's bare preempt removed the
 	 * key (PREEMPT_ABORT_PROVEN_V1, no lease), test3 held the lease, found
 	 * the key absent, was refused the sole-survivor gate (nlive=2), and the
@@ -14319,27 +19996,377 @@ static void v5_tcp_declare_dead(struct mxfs_v5_dlm *ctx, mxfs_node_id_t node_id)
 			     node_id, slot, nlive);
 		return;
 	}
-	if (!v5_pr_fence_dead_node(ctx, node_id))
-		return;
-	v5_note_dead_node(ctx, node_id);      /* fenced = retired */
-	if (slot >= 0) {
-		mxfs_pal_log(MXFS_LOG_DEBUG,
-			     "mxfs: P-TCPDEATH-DEFERRED node=%u slot=%d nlive=%d -- "
-			     "fenced as the sole other member; grants and mastership "
-			     "stay FROZEN until its journal slice is replayed "
-			     "(recovery completion purges)",
-			     node_id, slot, nlive);
-		return;
+	/*
+	 * (D-2NETMESH-PASS-KILLED-PEER-FENCE-NEVER-CERTIFIES-SURVIVOR-EIO)
+	 * tcp_death_prove: the sole other member owns a slice, so prove the fence
+	 * instead of issuing it bare.  This node is the only possible attempt-lease
+	 * holder (nlive <= 1), so the prover it runs is the one that will mint the
+	 * certificate; the heartbeat path's later expiry finds that certificate and
+	 * resumes instead of finding the key absent.  The incarnation is the one
+	 * the monitor tracks on the slot now: the intent writer lays nothing unless
+	 * the sector still carries exactly that incarnation (a later ACTIVE one is
+	 * SUPERSEDED, anything else INC-MISMATCH), so a successor cannot be guarded.
+	 * Incarnation 0 (never observed) keeps the bare fence: the prover refuses
+	 * inc 0, and the bare fence is what converts a partitioned peer here.
+	 */
+	/*
+	 * As first drafted the switch could not act: the prover needs the victim's
+	 * key frozen in the death snapshot, which only the monitor's own expiry
+	 * froze, ~10 s later, so at the TCP death it refused (NO_VICTIM_KEY), the bare
+	 * fence had already been skipped, and on a network cut (the victim keeps
+	 * beating, so no expiry ever comes) neither node fenced the other.  Now:
+	 *
+	 * ONE PROVER PER PAIR (consult 2026-11-13): on a cut BOTH nodes see the
+	 * other's TCP death at once.  Each laying a fencing intent into the other's
+	 * record would make BOTH heartbeats miscompare (an intent takes the record
+	 * out of ACTIVE, hb_own_record) and both self-fence -- worse than the bare
+	 * fences of the control, of which PR serialisation lets exactly one win.  So
+	 * only the survivor in the LOWER slot proves at the TCP death.  The other
+	 * YIELDS: it fences nothing here and leaves the death to the heartbeat
+	 * monitor, exactly as the nlive > 1 branch above does; on a cut the lower
+	 * slot's prover fences it (its next beat miscompares and it self-fences), on
+	 * a kill the monitor's expiry freezes the key and its own prover certifies.
+	 *
+	 * The lower slot freezes the victim's key now (mxfs_disklock_freeze_victim_tcp:
+	 * the same exact-incarnation rule as fire_dead's freeze) and hands the death
+	 * to the prover.  The live-victim race stays fail-closed by construction: the
+	 * intent writer refuses a record no longer of that incarnation, and a victim
+	 * still beating either self-fences on its miscompare or clobbers the intent,
+	 * after which the certify CAS fails.  No key frozen (no observation of exactly
+	 * that incarnation, a conflicted one, or a snapshot still naming an earlier
+	 * victim of the slot): the bare fence below, unchanged.  This is unconditional
+	 * (it was the switch tcp_death_prove): the rule holds only when both nodes of
+	 * the pair run it.
+	 */
+	/*
+	 * TCP-DEATH-HAZARD H1 (both nodes fence).  The yield must cover every node
+	 * that cannot decide the slot order, not only the node that knows it holds
+	 * the higher slot.  A node that has not observed the victim's incarnation
+	 * (inc 0), holds no slot of its own (my_slot < 0), or cannot find the
+	 * victim's slot (slot < 0: the victim may have claimed one this node has not
+	 * adopted yet) cannot know whether the victim is at that moment proving a
+	 * fence against it.  Its bare PREEMPT AND ABORT could then remove the lower
+	 * node's key after that node's intent landed: the prover's own command
+	 * fails, it shuts down, and this node's next beat miscompares on the intent
+	 * and it shuts down too.  So with the switch set such a node fences nothing
+	 * here, retires the identity, and leaves the death to the heartbeat monitor,
+	 * whose expiry path freezes the key and proves (fail-closed).  The same
+	 * holds for a slotless victim seen from a slotted node at nlive <= 1.
+	 * Every yield is bounded (v5_tcp_yield_tick): the peer may absorb the same
+	 * disconnect as a flap and never declare this node dead, since a retired
+	 * identity's reconnects are ignored here.
+	 */
+	if (ctx->disklock && nlive <= 1) {
+		mxfs_epoch_t inc = slot >= 0 ?
+				   READ_ONCE(ctx->disklock->node_track[slot].last_epoch) : 0;
+		int my_slot = ctx->disklock->local_slot;
+
+		if (slot < 0 || !inc || my_slot < 0) {
+			v5_note_dead_node(ctx, node_id);
+			v5_tcp_yield_arm(ctx, node_id, slot, inc);
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P-TCPDEATH-YIELD-UNDECIDED node=%u slot=%d inc=%llu "
+				     "my_slot=%d -- the sole other member is declared dead by "
+				     "the lock network, but this node cannot decide which of the "
+				     "two holds the lower slot, so it may not fence at the TCP "
+				     "death; the heartbeat monitor owns the death, bounded by "
+				     "%u ms (grants and mastership stay FROZEN)",
+				     node_id, slot, (unsigned long long)inc, my_slot,
+				     v5_tcp_yield_bound_ms(ctx));
+			return;
+		}
+		if (my_slot > slot) {
+			v5_note_dead_node(ctx, node_id);
+			v5_tcp_yield_arm(ctx, node_id, slot, inc);
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P-TCPDEATH-YIELD node=%u slot=%d inc=%llu my_slot=%d -- "
+				     "the sole other member is declared dead by the lock "
+				     "network, but it holds the lower slot, so only it may "
+				     "prove a fence at a TCP death; this node fences nothing "
+				     "here and leaves the death to the heartbeat monitor, "
+				     "bounded by %u ms (grants and mastership stay FROZEN)",
+				     node_id, slot, (unsigned long long)inc, my_slot,
+				     v5_tcp_yield_bound_ms(ctx));
+			return;
+		}
+		if (mxfs_disklock_freeze_victim_tcp(ctx->disklock, slot, node_id, inc)) {
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P-TCPDEATH-KEY-FROZEN node=%u slot=%d inc=%llu my_slot=%d -- "
+				     "the victim's PR key is frozen for exactly this incarnation "
+				     "at the TCP death",
+				     node_id, slot, (unsigned long long)inc, my_slot);
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P-TCPDEATH-PROVE node=%u slot=%d inc=%llu nlive=%d -- "
+				     "the sole other member is declared dead by the lock "
+				     "network; running the fence prover for its tracked "
+				     "incarnation (durable intent and certificate) instead of "
+				     "a bare PREEMPT AND ABORT",
+				     node_id, slot, (unsigned long long)inc, nlive);
+			/* this death fences a node that may be beating on disk, on
+			 * purpose: its intent is laid on a fresh read, never refused
+			 * on a moved stamp (dl_death_cas_confirm) */
+			mxfs_disklock_death_conf_drop(ctx->disklock, slot);
+			v5_handle_node_death(ctx, node_id, slot, inc);
+			return;
+		}
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-TCPDEATH-KEY-ABSENT node=%u slot=%d inc=%llu my_slot=%d -- "
+			     "no PR key could be frozen for exactly this incarnation (no "
+			     "observation of it, a conflicted one, or the slot's snapshot "
+			     "names an earlier victim whose recovery this node has not seen "
+			     "complete); the bare fence, as with the switch off",
+			     node_id, slot, (unsigned long long)inc, my_slot);
 	}
-	if (ctx->lease)
-		mxfs_lease_unregister_node(ctx->lease, node_id);
-	v5_refresh_active_nodes(ctx);
-	if (ctx->dlm) {
-		/* fenced + slotless (no slice): retire its ledger
-		 * records on the pages we master under the NEW membership, then
-		 * drop its table entries and re-evaluate the waiters. */
-		mxfs_dlm_ledger_purge_owner(ctx->dlm, node_id, -1);
-		mxfs_dlm_purge_node(ctx->dlm, node_id);
+	v5_tcp_death_bare(ctx, node_id, slot, nlive);
+}
+
+/*
+ * The yield table's pass, run by the TCP grace checker after its own (the
+ * same thread, so a yield and a declaration are never decided concurrently).
+ *
+ * A yield RESOLVES, and is dropped with nothing done, when the death has
+ * left this node's hands: a recovery is pending for the victim's slot (the
+ * heartbeat path declared it), the slot names another node or none, the slot
+ * carries another incarnation than the one yielded on, or (slotless) the
+ * victim has left the lease.  A slotless yield whose victim has since been
+ * found in a slot is moved onto that slot.
+ *
+ * At the bound (v5_tcp_yield_bound_ms) with the victim's heartbeat still
+ * ADVANCING, the peer is alive on the disk and has not fenced this node: had
+ * it declared this node's TCP death, it would have proved at once, and its
+ * intent in this node's record would have made this node's own beat
+ * miscompare and shut it down before the bound.  That is the case the bare
+ * fence exists for (a TCP-partitioned, disk-alive peer the heartbeat monitor
+ * can never declare), so the bare fence runs as with the switch off.  A
+ * victim whose heartbeat has stopped is the monitor's to expire, which proves;
+ * the yield waits for it the bound plus the longest dead window the monitor
+ * may apply to that slot, then takes the bare fence too, so no yield is
+ * unbounded.
+ */
+static void v5_tcp_yield_tick(struct mxfs_v5_dlm *ctx, uint64_t now)
+{
+	struct mxfs_disklock_ctx *dl = ctx->disklock;
+	uint64_t bound = v5_tcp_yield_bound_ms(ctx);
+	int i;
+
+	if (!ctx->tcp_suspect_lock)
+		return;
+	for (i = 0; i < MXFS_MAX_NODES; i++) {
+		mxfs_node_id_t node;
+		mxfs_epoch_t inc, cur = 0;
+		uint64_t since, age;
+		int slot, found = -1, nlive_now = 0;
+		bool resolved = false, advancing = false, fire = false;
+		bool deferred = false, intent_seen = false;
+		const char *why = "", *fwhy = "";
+
+		mxfs_pal_mutex_lock(ctx->tcp_suspect_lock);
+		node  = ctx->tcp_yield_node[i];
+		slot  = ctx->tcp_yield_slot[i];
+		inc   = ctx->tcp_yield_inc[i];
+		since = ctx->tcp_yield_ms[i];
+		mxfs_pal_mutex_unlock(ctx->tcp_suspect_lock);
+		if (!node)
+			continue;
+		age = now >= since ? now - since : 0;
+		if (dl)
+			found = mxfs_disklock_find_node_slot(dl, node);
+		if (slot < 0 && found >= 0) {
+			/* the victim's slot is known now: the heartbeat path applies */
+			slot = found;
+			mxfs_pal_mutex_lock(ctx->tcp_suspect_lock);
+			if (ctx->tcp_yield_node[i] == node)
+				ctx->tcp_yield_slot[i] = slot;
+			mxfs_pal_mutex_unlock(ctx->tcp_suspect_lock);
+		}
+		if (slot >= 0) {
+			if (dl)
+				cur = READ_ONCE(dl->node_track[slot].last_epoch);
+			if (!dl) {
+				resolved = true;
+				why = "no heartbeat table";
+			} else if (mxfs_disklock_recovery_is_pending(dl, slot)) {
+				resolved = true;
+				why = "a recovery is pending for the slot";
+			} else if (found != slot) {
+				resolved = true;
+				why = "the slot no longer names this node";
+			} else if (inc && cur && cur != inc) {
+				resolved = true;
+				why = "the slot carries another incarnation";
+			} else {
+				uint64_t chg = READ_ONCE(dl->node_track[slot].last_change_ms);
+
+				advancing = mxfs_disklock_slot_live(dl, slot) && chg &&
+					    now >= chg &&
+					    now - chg <= 2 * MXFS_DISKLOCK_HB_INTERVAL_MS;
+				if (!inc && cur) {
+					/* first observation of the incarnation since the yield */
+					mxfs_pal_mutex_lock(ctx->tcp_suspect_lock);
+					if (ctx->tcp_yield_node[i] == node)
+						ctx->tcp_yield_inc[i] = cur;
+					mxfs_pal_mutex_unlock(ctx->tcp_suspect_lock);
+				}
+				if (age >= bound && advancing) {
+					fire = true;
+					why = "its heartbeat is still advancing";
+				} else if ((age >= bound + v5_tcp_yield_monitor_window_ms(ctx, slot) &&
+					    (!chg || now < chg ||
+					     now - chg >= v5_tcp_yield_monitor_window_ms(ctx, slot))) ||
+					   age >= bound + 2 * v5_tcp_yield_monitor_window_ms(ctx, slot)) {
+					/*
+					 * and this node's own reads saw it stopped for
+					 * a whole window: under dl_observer_valid a gap
+					 * in this node's own beats restarts every
+					 * slot's window (last_change_ms), so a stall
+					 * both nodes shared is not taken for a stopped
+					 * heartbeat.  A stamp that moves too seldom to
+					 * read as advancing (beats landing 5-11 s apart
+					 * on a degraded path) never shows a whole still
+					 * window either, and the monitor never declares
+					 * it, so a second window past the first bound
+					 * fires whatever the samples say: the yield
+					 * always ends.
+					 */
+					fire = true;
+					why = "its heartbeat stopped but no death was declared";
+				}
+			}
+		} else if (!ctx->lease || !mxfs_lease_has_node(ctx->lease, node)) {
+			resolved = true;
+			why = "the slotless victim has left the lease";
+		} else if (age >= bound) {
+			fire = true;
+			why = "the slotless victim is still in the lease";
+		}
+		if (!resolved && !fire)
+			continue;
+		/*
+		 * tcp_yield_own_prove_wait (part 1): this node's own prove of the
+		 * slot is in flight -- the slot's prover guard is held, a handover
+		 * for it is pending or queued behind one, or a death body this node
+		 * started for the slot has not returned (death_inflight[slot] covers
+		 * the gap between the worker taking the handover and the guard; the
+		 * per-slot count, so another slot's death never holds this one, and
+		 * a lost handoff elsewhere cannot hold it for good) -- so the death is
+		 * in this node's hands already and the bound is not yet due.  The
+		 * bare PREEMPT beside it was the control's KEY_ABSENT_UNPROVEN with
+		 * no certificate.  The yield stays armed: the prove's own outcome
+		 * resolves it (a recovery pending for the slot), or, if it fails
+		 * and nothing is left in flight, the next tick fires as before.
+		 */
+		if (fire && slot >= 0 && READ_ONCE(mxfs_tcp_yield_own_prove_wait) &&
+		    (mxfs_atomic32_get(&ctx->fence_prove_busy[slot]) ||
+		     mxfs_atomic32_get(&ctx->death_fence_pending[slot]) ||
+		     mxfs_atomic32_get(&ctx->death_fence_rerun[slot]) ||
+		     mxfs_atomic32_get(&ctx->death_inflight[slot]) > 0)) {
+			/* one line per tick would be ~2/s for as long as the
+			 * prove runs; the repeating logger keeps the first few
+			 * and then one per interval, with a count */
+			mxfs_pal_log_repeating(MXFS_LOG_WARN,
+				     "mxfs: P-TCPDEATH-YIELD-OWN-PROVE node=%u slot=%d "
+				     "inc=%llu age_ms=%llu busy=%d pending=%d rerun=%d "
+				     "inflight=%d -- the yield's bound passed while this "
+				     "node's own prove of the slot is in flight; no bare "
+				     "fence beside it, the yield stays armed "
+				     "(tcp_yield_own_prove_wait)",
+				     node, slot, (unsigned long long)inc,
+				     (unsigned long long)age,
+				     mxfs_atomic32_get(&ctx->fence_prove_busy[slot]),
+				     mxfs_atomic32_get(&ctx->death_fence_pending[slot]),
+				     mxfs_atomic32_get(&ctx->death_fence_rerun[slot]),
+				     mxfs_atomic32_get(&ctx->death_inflight[slot]));
+			continue;
+		}
+		if (fire) {
+			int frc;
+
+			nlive_now = v5_live_members_excluding(ctx, node);
+			/*
+			 * TCP-DEATH-BOUND N2: the TCP death's own deferral (slot >= 0
+			 * && nlive > 1, v5_tcp_declare_dead) is re-evaluated here, at
+			 * the moment the fence would run.  A third node that joined
+			 * during the yield makes this a lease-less fence racing the
+			 * attempt-lease holder, which is
+			 * D-TCP-DEATH-BARE-FENCE-RACES-THE-ATTEMPT-LEASE-AT-3-NODES-0928
+			 * reopened; the death is the lease holder's, as there.
+			 */
+			if (slot >= 0 && nlive_now > 1) {
+				deferred = true;
+			} else if (dl) {
+				/*
+				 * TCP-DEATH-BOUND N1: the lower node may have laid its
+				 * fencing intent in this node's record at any moment of
+				 * the yield, including just before the bound.  Fencing
+				 * it now would fail its PREEMPT AND ABORT (-ESTALE,
+				 * P-PR-SELFFENCE) after its intent stands, and this
+				 * node's next beat then self-fences on that intent:
+				 * both nodes down.  So this node's own record is read
+				 * fresh from the platter (not the heartbeat's cached
+				 * image) and outside dl_ctx_lock; an intent, a FENCING
+				 * descriptor or any foreign image there means this node
+				 * is the victim of a live prove, and its heartbeat path
+				 * decides.  A read that fails leaves the yield armed for
+				 * the next tick.
+				 */
+				frc = mxfs_disklock_own_record_fenced(dl, &fwhy);
+				if (frc > 0) {
+					intent_seen = true;
+				} else if (frc < 0 && frc != -ENOENT) {
+					mxfs_pal_log(MXFS_LOG_WARN,
+						     "mxfs: P-TCPDEATH-BOUND-OWNREAD-FAILED node=%u "
+						     "slot=%d rc=%d age_ms=%llu -- this node's own "
+						     "record could not be read to rule out an intent "
+						     "naming it; no fence this tick, the yield stays armed",
+						     node, slot, frc, (unsigned long long)age);
+					continue;
+				}
+			}
+		}
+		mxfs_pal_mutex_lock(ctx->tcp_suspect_lock);
+		if (ctx->tcp_yield_node[i] != node) {
+			mxfs_pal_mutex_unlock(ctx->tcp_suspect_lock);
+			continue;
+		}
+		ctx->tcp_yield_node[i] = 0;
+		mxfs_pal_mutex_unlock(ctx->tcp_suspect_lock);
+		if (deferred) {
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P-TCPDEATH-BOUND-DEFERRED node=%u slot=%d inc=%llu "
+				     "nlive=%d age_ms=%llu -- the yield reached its bound, but "
+				     "more than one member is live now: no lease-less fence; the "
+				     "PREEMPT AND ABORT is the attempt-lease holder's (grants and "
+				     "mastership stay FROZEN until the slice is replayed)",
+				     node, slot, (unsigned long long)inc, nlive_now,
+				     (unsigned long long)age);
+			continue;
+		}
+		if (intent_seen) {
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P-TCPDEATH-BOUND-INTENT-SEEN node=%u slot=%d inc=%llu "
+				     "age_ms=%llu -- the yield reached its bound, but %s: this "
+				     "node is the victim of a live prove, so it fences nothing "
+				     "and its heartbeat path decides",
+				     node, slot, (unsigned long long)inc,
+				     (unsigned long long)age, fwhy);
+			continue;
+		}
+		if (resolved) {
+			mxfs_pal_log(MXFS_LOG_INFO,
+				     "mxfs: P-TCPDEATH-YIELD-RESOLVED node=%u slot=%d inc=%llu "
+				     "age_ms=%llu -- %s; the yield is dropped with nothing "
+				     "fenced from here",
+				     node, slot, (unsigned long long)inc,
+				     (unsigned long long)age, why);
+			continue;
+		}
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-TCPDEATH-YIELD-BOUND node=%u slot=%d inc=%llu cur=%llu "
+			     "age_ms=%llu bound_ms=%llu -- %s and the other node has not "
+			     "fenced this one; the bare fence, as with the switch off",
+			     node, slot, (unsigned long long)inc, (unsigned long long)cur,
+			     (unsigned long long)age, (unsigned long long)bound, why);
+		v5_tcp_death_bare(ctx, node, slot, v5_live_members_excluding(ctx, node));
 	}
 }
 
@@ -14423,7 +20450,7 @@ static bool v5_join_sighting_retired(struct mxfs_v5_dlm *ctx,
 				     const struct v5_join_sighting *s,
 				     const char *where)
 {
-	if (!v5_node_is_dead(ctx, s->node_id))
+	if (!v5_node_no_rejoin(ctx, s->node_id))
 		return false;
 	mxfs_pal_log(MXFS_LOG_WARN,
 		     "mxfs: P961-JOIN-SIGHTING-RETIRED node=%u peer=%u at=%s -- the "
@@ -14622,8 +20649,10 @@ static void v5_join_worker_stop(struct mxfs_v5_dlm *ctx)
 	t = ctx->join_thread;
 	ctx->join_thread = NULL;
 	mxfs_pal_mutex_unlock(ctx->join_lock);
-	if (t)
+	if (t) {
+		v5_stop_wake(t);
 		mxfs_pal_thread_join(t);
+	}
 	mxfs_pal_mutex_destroy(ctx->join_lock);
 	ctx->join_lock = NULL;
 }
@@ -14631,12 +20660,13 @@ static void v5_join_worker_stop(struct mxfs_v5_dlm *ctx)
 static void v5_peer_connect_cb_tcp(void *data, mxfs_node_id_t node_id)
 {
 	struct mxfs_v5_dlm *ctx = data;
-	int slot = (int)(node_id % MXFS_MAX_NODES);
+	int slot;
 	bool queued = false;
 
 	/* a retired identity reconnecting (zombie peer manager) must
-	 * not re-register or cancel a pending death. */
-	if (v5_node_is_dead(ctx, node_id)) {
+	 * not re-register or cancel a pending death; nor one whose clean
+	 * departure was seen on the platter (clean_depart_retire_id). */
+	if (v5_node_no_rejoin(ctx, node_id)) {
 		pr_warn_ratelimited(
 		    "mxfs: P164-DEAD-REJECT connect node=%u -- retired identity ignored\n",
 		    node_id);
@@ -14700,7 +20730,8 @@ static void v5_peer_connect_cb_tcp(void *data, mxfs_node_id_t node_id)
 	 * the disconnect was a transient flap, not a node failure. */
 	if (ctx->tcp_suspect_lock) {
 		mxfs_pal_mutex_lock(ctx->tcp_suspect_lock);
-		if (ctx->tcp_suspect_since[slot] != 0 &&
+		slot = v5_tcp_suspect_entry(ctx, node_id, false);
+		if (slot >= 0 && ctx->tcp_suspect_since[slot] != 0 &&
 		    ctx->tcp_suspect_node[slot] == node_id) {
 			ctx->tcp_suspect_since[slot] = 0;
 			/* SELF-FENCE: a flap just resolved.  Hold
@@ -14721,9 +20752,88 @@ static void v5_peer_connect_cb_tcp(void *data, mxfs_node_id_t node_id)
 
 	if (queued)
 		return;
-	if (ctx->lease)
-		mxfs_lease_register_node(ctx->lease, node_id);
+	/* clean_depart_retire_id: the check and the registration in one
+	 * member_lock section, against a departure (GOODBYE or a platter clean
+	 * release) landing in between; 0 = as before */
+	{
+		bool lk = READ_ONCE(mxfs_clean_depart_retire_id) && ctx->member_lock;
+
+		if (lk)
+			mxfs_pal_mutex_lock(ctx->member_lock);
+		if (lk && v5_node_no_rejoin(ctx, node_id)) {
+			mxfs_pal_mutex_unlock(ctx->member_lock);
+			return;
+		}
+		if (ctx->lease)
+			mxfs_lease_register_node(ctx->lease, node_id);
+		if (lk)
+			mxfs_pal_mutex_unlock(ctx->member_lock);
+	}
 	v5_refresh_active_nodes(ctx);
+}
+
+/*
+ * The grace a TCP-disconnected peer gets before its death is declared: the
+ * parameter when it is set (>= 0), else the profile's (mxfs_tcp_death_grace_ms).
+ */
+static int v5_tcp_grace_ms(struct mxfs_v5_dlm *ctx)
+{
+	int grace = READ_ONCE(mxfs_tcp_death_grace_ms);
+
+	if (grace >= 0)
+		return grace;
+	return READ_ONCE(ctx->tcp_two_node) ? MXFS_TCP_DEATH_GRACE_MS_TWO_NODE :
+					      MXFS_TCP_DEATH_GRACE_MS_WIDER;
+}
+
+/*
+ * The lock network's liveness profile, read on every pass of the TCP grace
+ * checker: two-node while the lease registers exactly two identities, this node
+ * and one peer.  It is the set v5_tcp_minority_check counts: an identity leaves
+ * it only at its recovery completion, its clean departure or a slotless purge,
+ * so a two-node cluster stays two-node through a peer's death and its rejoin
+ * under a new identity, and a cluster with more members becomes two-node only
+ * once all but one of them have left it.  A node alone (1) is wider: it has no
+ * peer to time, and its first connection is set again on the pass after that
+ * peer registers.  The first reading and every change are reported and handed
+ * to the peer layer (mxfs_peer_set_two_node: connections set up from then on);
+ * every pass then sets the connections still on the other profile
+ * (mxfs_peer_liveness_tick, which waits for nothing).
+ */
+static void v5_tcp_profile_tick(struct mxfs_v5_dlm *ctx)
+{
+	mxfs_node_id_t reg[MXFS_MAX_NODES];
+	int n, two, applied = 0, left;
+
+	if (!ctx->lease || !ctx->peer)
+		return;
+	n = mxfs_lease_get_registered_nodes(ctx->lease, reg, MXFS_MAX_NODES);
+	if (n < 1)
+		return;                 /* the lease has not registered this node yet */
+	two = n == 2;
+	if (two != READ_ONCE(ctx->tcp_two_node) || !ctx->tcp_profile_registered) {
+		int keepidle, keepintvl, keepcnt, user_timeout;
+
+		WRITE_ONCE(ctx->tcp_two_node, two);
+		ctx->tcp_profile_registered = n;
+		mxfs_peer_set_two_node(ctx->peer, two);
+		mxfs_pal_tcp_liveness_values(two, &keepidle, &keepintvl, &keepcnt,
+					     &user_timeout);
+		mxfs_pal_log(MXFS_LOG_INFO,
+			     "mxfs: P-TCP-PROFILE two_node=%d registered=%d "
+			     "keepidle_s=%d keepintvl_s=%d keepcnt=%d "
+			     "user_timeout_ms=%d grace_ms=%d -- the lock network's "
+			     "liveness timers for this cluster size; connections "
+			     "already up are set again",
+			     two, n, keepidle, keepintvl, keepcnt, user_timeout,
+			     v5_tcp_grace_ms(ctx));
+	}
+	left = mxfs_peer_liveness_tick(ctx->peer, &applied);
+	if (applied)
+		mxfs_pal_log(MXFS_LOG_INFO,
+			     "mxfs: P-TCP-PROFILE-APPLIED two_node=%d set=%d left=%d "
+			     "-- connections set up under the other profile now "
+			     "carry this one", two, applied, left);
 }
 
 /* How long `node`'s TCP reconnect grace has been running, or -1 when none is
@@ -14731,13 +20841,14 @@ static void v5_peer_connect_cb_tcp(void *data, mxfs_node_id_t node_id)
 static long long v5_tcp_grace_age_ms(struct mxfs_v5_dlm *ctx,
 				     mxfs_node_id_t node)
 {
-	int slot = (int)(node % MXFS_MAX_NODES);
+	int slot;
 	long long age = -1;
 
 	if (!ctx || !ctx->tcp_suspect_lock)
 		return -1;
 	mxfs_pal_mutex_lock(ctx->tcp_suspect_lock);
-	if (ctx->tcp_suspect_since[slot] != 0 &&
+	slot = v5_tcp_suspect_entry(ctx, node, false);
+	if (slot >= 0 && ctx->tcp_suspect_since[slot] != 0 &&
 	    ctx->tcp_suspect_node[slot] == node)
 		age = (long long)(mxfs_pal_time_ms() -
 				  ctx->tcp_suspect_since[slot]);
@@ -14745,10 +20856,32 @@ static long long v5_tcp_grace_age_ms(struct mxfs_v5_dlm *ctx,
 	return age;
 }
 
+/*
+ * D-TEARDOWN-SEND-FAILURE-FENCES-A-DEPARTING-PEER-WHOSE-GOODBYE-IS-STILL-DRAINING.
+ * Once this node's own teardown has begun (dlm->shutting_down, set first thing
+ * in mxfs_v5_dlm_shutdown_defer_release, before its release-all, its GOODBYE
+ * and its transport stop), a broken connection decides nothing about the peer:
+ * no suspect entry, no EX freeze, no death, whatever the grace.  Inside the
+ * teardown such a break is most often this node's own stop (a send through a
+ * socket its transport stop shut down fails), or a peer in its own clean
+ * unmount whose GOODBYE this node's receive thread is still draining; a death
+ * declared from it fences a live node.  A peer that really died is found by
+ * the members that stay, on their own links and heartbeats, and with this node
+ * the last member, its slice and slot by the next mount, as after any whole-
+ * cluster stop.  The positive-grace case already ended that way for most of the
+ * teardown: its death worker is joined first, so a suspect entry armed after it
+ * is never acted on.  This makes a grace of 0 and the whole window behave
+ * alike.  1 (default) = so; 0 = the callback as it was, the same-build control.
+ */
+static int mxfs_dl_teardown_no_tcp_death = 1;
+module_param_named(dl_teardown_no_tcp_death, mxfs_dl_teardown_no_tcp_death, int, 0644);
+MODULE_PARM_DESC(dl_teardown_no_tcp_death,
+		 "a lock-network disconnect inside this node's own teardown arms no grace and declares no death, whatever the grace (1, default); 0 = as before (test control)");
+
 static void v5_peer_disconnect_cb_tcp(void *data, mxfs_node_id_t node_id)
 {
 	struct mxfs_v5_dlm *ctx = data;
-	int slot = (int)(node_id % MXFS_MAX_NODES);
+	int slot;
 
 	/* v0.11.79 (D6): a peer that already broadcast NODE_LEAVE was
 	 * unregistered from the lease and purged — its socket close is the
@@ -14770,6 +20903,15 @@ static void v5_peer_disconnect_cb_tcp(void *data, mxfs_node_id_t node_id)
 			     node_id);
 		return;
 	}
+	/* this node is leaving: see mxfs_dl_teardown_no_tcp_death */
+	if (READ_ONCE(mxfs_dl_teardown_no_tcp_death) && ctx->dlm &&
+	    READ_ONCE(ctx->dlm->shutting_down)) {
+		mxfs_pal_log(MXFS_LOG_INFO,
+			     "mxfs: P-TCP-DISCONNECT-IN-TEARDOWN node=%u grace_ms=%d suspect_lock=%d -- this node's own teardown has begun: no death grace and no death declared",
+			     node_id, v5_tcp_grace_ms(ctx),
+			     READ_ONCE(ctx->tcp_suspect_lock) ? 1 : 0);
+		return;
+	}
 
 	/*
 	 * ROOT FIX: a TCP disconnect under heavy load is usually a
@@ -14778,14 +20920,31 @@ static void v5_peer_disconnect_cb_tcp(void *data, mxfs_node_id_t node_id)
 	 * dir lost-update).  Mark SUSPECT and let the grace-checker declare
 	 * death only if it fails to reconnect within the grace window.
 	 */
-	if (mxfs_tcp_death_grace_ms > 0 && ctx->tcp_suspect_lock) {
+	if (v5_tcp_grace_ms(ctx) > 0 && ctx->tcp_suspect_lock) {
+		mxfs_node_id_t holder = 0;
+		bool armed = false;
+
 		mxfs_pal_mutex_lock(ctx->tcp_suspect_lock);
-		if (ctx->tcp_suspect_since[slot] == 0 ||
-		    ctx->tcp_suspect_node[slot] == node_id) {
+		slot = v5_tcp_suspect_entry(ctx, node_id, true);
+		if (slot >= 0 && (ctx->tcp_suspect_since[slot] == 0 ||
+				  ctx->tcp_suspect_node[slot] == node_id)) {
 			ctx->tcp_suspect_since[slot] = mxfs_pal_time_ms();
 			ctx->tcp_suspect_node[slot] = node_id;
+			armed = true;
+		} else if (slot >= 0) {
+			holder = ctx->tcp_suspect_node[slot];
 		}
 		mxfs_pal_mutex_unlock(ctx->tcp_suspect_lock);
+		/* the deferral below is logged either way; this line says when
+		 * it is not true (the entry belongs to another suspect peer) */
+		if (!armed)
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P-TCP-SUSPECT-ARM-DROPPED node=%u slot=%d "
+				     "held_by=%u exact=%d -- this disconnect starts no "
+				     "grace (its suspect entry belongs to another "
+				     "peer), so this node will not declare its TCP death",
+				     node_id, slot, holder,
+				     READ_ONCE(mxfs_tcp_suspect_exact));
 		/* SELF-FENCE: a peer disconnect means the
 		 * cluster may be reconfiguring AROUND US — peers can mark us suspect and
 		 * (after their grace) declare us dead and remaster our resources while we
@@ -14803,7 +20962,7 @@ static void v5_peer_disconnect_cb_tcp(void *data, mxfs_node_id_t node_id)
 		mxfs_pal_log(MXFS_LOG_WARN,
 			     "mxfs: TCP peer %u disconnected -- deferring death "
 			     "%d ms (transient-flap tolerance); EX frozen (self-fence)",
-			     node_id, mxfs_tcp_death_grace_ms);
+			     node_id, v5_tcp_grace_ms(ctx));
 		return;
 	}
 
@@ -14846,7 +21005,7 @@ static void v5_drbd_exclusion_notice(void *data)
  */
 static void v5_drbd_exclusion_check(struct mxfs_v5_dlm *ctx)
 {
-	uint64_t now = mxfs_pal_time_ms();
+	uint64_t now = mxfs_pal_time_ms(), grace;
 	uint64_t since = READ_ONCE(ctx->drbd_excl_notice_ms);
 	mxfs_node_id_t nodes[MXFS_MAX_NODES], peer = 0;
 	enum mxfs_drbd_exclusion how = MXFS_DRBD_EXCLUSION_NONE;
@@ -14906,13 +21065,19 @@ static void v5_drbd_exclusion_check(struct mxfs_v5_dlm *ctx)
 		return;
 	}
 
-	slot = (int)(peer % MXFS_MAX_NODES);
+	grace = (uint64_t)v5_tcp_grace_ms(ctx);
 	mxfs_pal_mutex_lock(ctx->tcp_suspect_lock);
-	ctx->tcp_suspect_node[slot] = peer;
-	ctx->tcp_suspect_since[slot] =
-		now > (uint64_t)mxfs_tcp_death_grace_ms ?
-		now - (uint64_t)mxfs_tcp_death_grace_ms : 1;
+	slot = v5_tcp_suspect_entry(ctx, peer, true);
+	if (slot >= 0) {
+		ctx->tcp_suspect_node[slot] = peer;
+		ctx->tcp_suspect_since[slot] = now > grace ? now - grace : 1;
+	}
 	mxfs_pal_mutex_unlock(ctx->tcp_suspect_lock);
+	if (slot < 0)
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-TCP-SUSPECT-ARM-DROPPED node=%u slot=-1 held_by=0 "
+			     "exact=1 -- no free suspect entry for the excluded peer",
+			     peer);
 	WRITE_ONCE(ctx->drbd_excluded_node, peer);
 	WRITE_ONCE(ctx->drbd_excl_notice_ms, 0);
 	if (ctx->disklock)
@@ -14958,13 +21123,221 @@ static void v5_handoff_worker_stop(struct mxfs_v5_dlm *ctx)
 	if (!ctx->handoff_thread)
 		return;
 	WRITE_ONCE(ctx->handoff_stop, 1);
+	v5_stop_wake(ctx->handoff_thread);
 	mxfs_pal_thread_join(ctx->handoff_thread);
 	ctx->handoff_thread = NULL;
 }
 
 /*
+ * S2 (mxfs_tcp_minority_withdraw; docs/rulings/lock-network-partition-at-three-
+ * or-more-nodes.md): after a grace pass's death declarations, does this node
+ * still count a strict majority of the lock network's registered members as
+ * live?  If not, it withdraws.
+ *
+ * The denominator is fixed: every identity the lease registers -- self, peers
+ * retired here and lease-DEAD entries included.  An identity leaves it only at
+ * its recovery completion, its clean departure or a slotless purge, never
+ * because this node retired it, so no side makes itself a majority by declaring
+ * the others dead.  The numerator is the registered identities this node has
+ * not retired (v5_node_is_dead): only a TCP death grace that ran out takes a
+ * peer out of it, never a lease suspicion or a late beacon.  A tie is no
+ * majority.  In lapq_npm1 the cut node counted 1 of 4, each survivor 3 of 4.
+ *
+ * Below three registered members nothing is decided here: the two-node
+ * exception (the bare PREEMPT AND ABORT in v5_tcp_declare_dead, with the
+ * target deciding the race) is unchanged.
+ *
+ * A pass that finds no majority while a peer's slice recovery is pending here,
+ * or while a declared death's fence is still running, defers.  Those peers
+ * stopped heartbeating (a crash, not a partition), and their recovery
+ * completion unregisters them and shrinks the denominator.  Without the
+ * deferral a 4-node cluster losing two nodes at once would withdraw both
+ * survivors whenever their graces ran out before those two recoveries
+ * finished.  A deferral costs liveness only: no step here is a safety step;
+ * those are the fence, the certificate and the replay the survivors run after.
+ *
+ * The state must hold, unbroken, for MXFS_TCP_MINORITY_CONFIRM_MS of passes.
+ * A recovery's completion clears the slot's pending mark and only then
+ * unregisters the identity (disklock.c, P163-RECOVERED then recovered_cb; the
+ * replayer's recovery_complete likewise), so a pass between the two counts a
+ * retired, still-registered peer with nothing pending.  Two crashed peers
+ * completing together would read there as a tie; the run requirement keeps a
+ * gap of that size from deciding anything.  A real partition holds the state
+ * for as long as it lasts.
+ *
+ * The withdrawal is the fail-fast shutdown's (fence_notify_fn ->
+ * xfs_force_shutdown -> mxfs_dlm_shutdown_withdraw).  The filesystem is shut
+ * down and the session poisoned inside this call, so every new operation is
+ * refused at once; the withdraw work then ends the loads through resident
+ * mappings (withdraw_read_stop) BEFORE it stops the heartbeat and stamps
+ * WITHDRAWN, so no survivor can begin recovering this node while a load
+ * through a mapping can still return its pages.  A poisoned session never
+ * beats again: only a clean departure restarts beats (beat-only), and a
+ * poisoned departure is not clean.
+ */
+static void v5_tcp_minority_check(struct mxfs_v5_dlm *ctx)
+{
+	mxfs_node_id_t reg[MXFS_MAX_NODES];
+	char ids[112];
+	int n, i, retired = 0, suspect = 0, unknown = 0, live, inflight, off = 0;
+	bool pending, count_suspects = READ_ONCE(mxfs_tcp_minority_suspect) != 0;
+	bool hold_on = READ_ONCE(mxfs_tcp_minority_hold) != 0, hold;
+	uint64_t now, confirm_ms;
+
+	if (!READ_ONCE(mxfs_tcp_minority_withdraw) || !ctx->dlm || !ctx->lease ||
+	    !ctx->mounted || ctx->withdrawn || mxfs_v5_dlm_is_poisoned(ctx) ||
+	    mxfs_atomic32_get(&ctx->minority_withdraw_taken))
+		return;
+	n = mxfs_lease_get_registered_nodes(ctx->lease, reg, MXFS_MAX_NODES);
+	if (n < 3)
+		return;
+	ids[0] = '\0';
+	for (i = 0; i < n; i++) {
+		bool is_suspect = false, is_unknown = false;
+
+		if (reg[i] == ctx->node_id)
+			continue;
+		if (v5_node_is_dead(ctx, reg[i])) {
+			retired++;
+		} else if (count_suspects && ctx->disklock &&
+			   v5_tcp_grace_age_ms(ctx, reg[i]) >= 0) {
+			/* see mxfs_tcp_minority_suspect: a lost link to a
+			 * peer whose heartbeat still lands */
+			int slot = mxfs_disklock_find_node_slot(ctx->disklock,
+								reg[i]);
+
+			if (hold_on) {
+				/* see mxfs_tcp_minority_hold */
+				int ev = mxfs_disklock_slot_beat_evidence(
+					ctx->disklock, slot,
+					MXFS_TCP_MINORITY_BEAT_PROVEN_MS,
+					MXFS_TCP_MINORITY_BEAT_SILENT_MS);
+
+				if (ev == MXFS_DL_BEAT_FRESH)
+					is_suspect = true;
+				else if (ev == MXFS_DL_BEAT_UNKNOWN)
+					is_unknown = true;
+				else
+					continue;
+			} else {
+				long long beat = mxfs_disklock_slot_beat_age_ms(
+					ctx->disklock, slot);
+
+				if (beat < 0 || beat > MXFS_TCP_MINORITY_BEAT_FRESH_MS)
+					continue;
+				is_suspect = true;
+			}
+		} else {
+			continue;
+		}
+		if (is_suspect)
+			suspect++;
+		if (is_unknown)
+			unknown++;
+		if (off < (int)sizeof(ids) - 13)
+			off += snprintf(ids + off, sizeof(ids) - off, "%s%u%s",
+					off ? "," : "", reg[i],
+					is_suspect ? "s" : is_unknown ? "u" : "");
+	}
+	/* an unknown peer is counted live here; hold: the verdict turns on it */
+	live = n - retired - suspect;
+	hold = unknown && 2 * live > n && 2 * (live - unknown) <= n;
+	if (2 * live > n && !hold) {
+		ctx->minority_since_ms = 0;
+		return;
+	}
+	/* a count that rests on a suspect waits out more of a flap */
+	confirm_ms = suspect ? MXFS_TCP_MINORITY_SUSPECT_CONFIRM_MS :
+			       MXFS_TCP_MINORITY_CONFIRM_MS;
+	pending = mxfs_v5_dlm_any_recovery_pending(ctx) != 0;
+	inflight = mxfs_atomic32_get(&ctx->death_inflight_n);
+	now = mxfs_pal_time_ms();
+	if (hold && !pending && inflight <= 0) {
+		WRITE_ONCE(mxfs_tcp_minority_hold_n,
+			   READ_ONCE(mxfs_tcp_minority_hold_n) + 1);
+		if (now - ctx->minority_hold_logged_ms >= 2000) {
+			ctx->minority_hold_logged_ms = now;
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P-TCP-MINORITY-HOLD node=%u live=%d "
+				     "registered=%d retired=%d suspect=%d unknown=%d "
+				     "[%s] run_ms=%llu -- the majority verdict turns "
+				     "on a peer whose disk beat this node cannot yet "
+				     "judge (u: its reads have not come back); the "
+				     "run is held, neither reset nor decided",
+				     ctx->node_id, live, n, retired, suspect,
+				     unknown, ids,
+				     (unsigned long long)(ctx->minority_since_ms ?
+					now - ctx->minority_since_ms : 0));
+		}
+		return;
+	}
+	if (pending || inflight > 0) {
+		ctx->minority_since_ms = 0;
+		WRITE_ONCE(mxfs_tcp_minority_defer_n,
+			   READ_ONCE(mxfs_tcp_minority_defer_n) + 1);
+		if (now - ctx->minority_defer_logged_ms >= 10000) {
+			ctx->minority_defer_logged_ms = now;
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P-TCP-MINORITY-DEFER node=%u live=%d "
+				     "registered=%d retired=%d [%s] recovery_pending=%d "
+				     "death_inflight=%d -- this node sees no strict "
+				     "live majority of the lock network's registered "
+				     "members, but a peer recovery is pending or a "
+				     "declared death's fence is still running, and its "
+				     "completion can shrink the count; the withdrawal "
+				     "waits for it",
+				     ctx->node_id, live, n, retired, ids,
+				     pending ? 1 : 0, inflight);
+		}
+		return;
+	}
+	if (!ctx->minority_since_ms) {
+		ctx->minority_since_ms = now;
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-TCP-MINORITY-SEEN node=%u live=%d registered=%d "
+			     "retired=%d suspect=%d [%s] -- no strict live majority of "
+			     "the lock network's registered members (s: connection "
+			     "down, not yet retired) and no peer recovery pending; "
+			     "withdrawing if this holds for %llu ms",
+			     ctx->node_id, live, n, retired, suspect, ids,
+			     (unsigned long long)confirm_ms);
+		return;
+	}
+	if (now - ctx->minority_since_ms < confirm_ms)
+		return;
+	if (!ctx->fence_notify_fn) {
+		if (now - ctx->minority_defer_logged_ms >= 10000) {
+			ctx->minority_defer_logged_ms = now;
+			mxfs_pal_log(MXFS_LOG_ERR,
+				     "mxfs: P-TCP-MINORITY-NOHOOK node=%u live=%d "
+				     "registered=%d retired=%d [%s] -- no strict live "
+				     "majority, but the filesystem has not wired its "
+				     "shutdown hook; nothing can withdraw this mount yet",
+				     ctx->node_id, live, n, retired, ids);
+		}
+		return;
+	}
+	if (mxfs_atomic32_cmpxchg(&ctx->minority_withdraw_taken, 0, 1) != 0)
+		return;
+	WRITE_ONCE(mxfs_tcp_minority_withdraw_n,
+		   READ_ONCE(mxfs_tcp_minority_withdraw_n) + 1);
+	mxfs_pal_log(MXFS_LOG_ERR,
+		     "mxfs: P-TCP-MINORITY-WITHDRAW node=%u live=%d registered=%d "
+		     "retired=%d suspect=%d [%s] held_ms=%llu -- this node's lost "
+		     "and retired peers leave it no strict live majority of the lock "
+		     "network's registered members, and no peer recovery is under "
+		     "way; withdrawing this mount through the fail-fast shutdown (%s)",
+		     ctx->node_id, live, n, retired, suspect, ids,
+		     (unsigned long long)(now - ctx->minority_since_ms),
+		     mxfs_self_fence_reason_desc(MXFS_SELF_FENCE_LOCKNET_MINORITY));
+	ctx->fence_notify_fn(ctx->fence_notify_data,
+			     MXFS_SELF_FENCE_LOCKNET_MINORITY);
+}
+
+/*
  * grace-checker thread.  Polls the suspect table; for each node that
- * has been suspect (TCP-disconnected) longer than mxfs_tcp_death_grace_ms
+ * has been suspect (TCP-disconnected) longer than the grace (v5_tcp_grace_ms,
+ * read once a pass after v5_tcp_profile_tick has read the cluster's size)
  * without reconnecting, declares it dead (purge + recover).  Cancellation on
  * reconnect happens in v5_peer_connect_cb_tcp.
  */
@@ -14972,10 +21345,12 @@ static void v5_tcp_death_worker_fn(void *arg)
 {
 	struct mxfs_v5_dlm *ctx = arg;
 	int selfcheck_ticks = 0;
+	uint64_t selfcheck_next_ms = 0;
 	uint64_t held_logged_ms = 0;
 
 	while (!ctx->tcp_death_stop) {
-		int i, open = 0;
+		int i, open = 0, grace;
+		bool selfcheck_due;
 		uint64_t now, t_pass, t_release, t_handoff, t_selfcheck;
 
 		/* INTERRUPTIBLE: this worker is always-on for the life of a TCP
@@ -15013,8 +21388,26 @@ static void v5_tcp_death_worker_fn(void *arg)
 		 * registration (measured on QNAP QTS: purges ALL registrations
 		 * on session events with no PRgen bump) before a write bounces.
 		 * Unambiguous preemption → self-fence, never re-register. */
-		if (++selfcheck_ticks >= 60) {
-			selfcheck_ticks = 0;
+		if (READ_ONCE(mxfs_pr_poll_spread) & 1) {
+			/* pr_poll_spread: this node's own instant in each
+			 * period, half a period away from its audit's */
+			uint64_t now_sc = mxfs_pal_time_ms();
+
+			if (!selfcheck_next_ms)
+				selfcheck_next_ms = now_sc +
+					v5_pr_probe_delay_ms(ctx, V5_PR_SELFCHECK_MS,
+							     true);
+			selfcheck_due = now_sc >= selfcheck_next_ms;
+			if (selfcheck_due)
+				selfcheck_next_ms = now_sc +
+					v5_pr_probe_delay_ms(ctx, V5_PR_SELFCHECK_MS,
+							     true);
+		} else {
+			selfcheck_due = ++selfcheck_ticks >= 60;
+			if (selfcheck_due)
+				selfcheck_ticks = 0;
+		}
+		if (selfcheck_due) {
 			if (ctx->scsipr && ctx->lease && ctx->mounted) {
 				mxfs_node_id_t live[MXFS_MAX_NODES];
 				int nlive = mxfs_lease_get_active_nodes(ctx->lease, live,
@@ -15049,12 +21442,15 @@ static void v5_tcp_death_worker_fn(void *arg)
 		}
 		t_selfcheck = mxfs_pal_time_ms();
 
+		/* the cluster's size picks the liveness timers and the grace */
+		v5_tcp_profile_tick(ctx);
 		if (!ctx->tcp_suspect_lock)
 			continue;
 		if (READ_ONCE(ctx->drbd_excl_notice_ms))
 			v5_drbd_exclusion_check(ctx);
 
 		now = mxfs_pal_time_ms();
+		grace = v5_tcp_grace_ms(ctx);
 		for (i = 0; i < MXFS_MAX_NODES; i++) {
 			mxfs_node_id_t dead = 0;
 
@@ -15062,8 +21458,7 @@ static void v5_tcp_death_worker_fn(void *arg)
 			if (ctx->tcp_suspect_since[i] != 0)
 				open++;
 			if (ctx->tcp_suspect_since[i] != 0 &&
-			    (now - ctx->tcp_suspect_since[i]) >=
-				    (uint64_t)mxfs_tcp_death_grace_ms) {
+			    (now - ctx->tcp_suspect_since[i]) >= (uint64_t)grace) {
 				dead = ctx->tcp_suspect_node[i];
 				ctx->tcp_suspect_since[i] = 0;
 			}
@@ -15119,10 +21514,14 @@ static void v5_tcp_death_worker_fn(void *arg)
 				mxfs_pal_log(MXFS_LOG_WARN,
 					     "mxfs: TCP peer %u did not reconnect within "
 					     "%d ms -- declaring dead, recovering locks",
-					     dead, mxfs_tcp_death_grace_ms);
+					     dead, grace);
 				v5_tcp_declare_dead(ctx, dead);
 			}
 		}
+		/* tcp_death_prove's yields: resolved, or bounded */
+		v5_tcp_yield_tick(ctx, mxfs_pal_time_ms());
+		/* S2: this pass's declarations may have left no live majority */
+		v5_tcp_minority_check(ctx);
 		/* at most once per 10 s: a pass held a second or more before it
 		 * reached the grace check (0.90.78 withdraw-guests on the physical
 		 * pair logged its grace end 11 s past disconnect + grace) */
@@ -15213,8 +21612,11 @@ static void v5_discovery_peer_cb(void *data,
 
 	/* a retired identity (withdrawn/fenced/departed) keeps
 	 * announcing every ~500ms until its zombie mount is unmounted —
-	 * never let it back into the lease or the peer mesh. */
-	if (v5_node_is_dead(ctx, ann->node_id)) {
+	 * never let it back into the lease or the peer mesh.  Nor one whose
+	 * clean departure was seen on the platter: its announces queued while
+	 * this receiver was blocked in a connect arrive after the departure
+	 * (clean_depart_retire_id). */
+	if (v5_node_no_rejoin(ctx, ann->node_id)) {
 		pr_warn_ratelimited(
 		    "mxfs: P164-DEAD-REJECT announce node=%u -- retired identity ignored\n",
 		    ann->node_id);
@@ -15289,8 +21691,23 @@ static void v5_discovery_peer_cb(void *data,
 		return;
 	}
 
-	if (ctx->lease)
-		mxfs_lease_register_node(ctx->lease, ann->node_id);
+	/* clean_depart_retire_id: the check and the registration in one
+	 * member_lock section, against a departure landing between the check at
+	 * the top and here; 0 = as before */
+	{
+		bool lk = READ_ONCE(mxfs_clean_depart_retire_id) && ctx->member_lock;
+
+		if (lk)
+			mxfs_pal_mutex_lock(ctx->member_lock);
+		if (lk && v5_node_no_rejoin(ctx, ann->node_id)) {
+			mxfs_pal_mutex_unlock(ctx->member_lock);
+			return;
+		}
+		if (ctx->lease)
+			mxfs_lease_register_node(ctx->lease, ann->node_id);
+		if (lk)
+			mxfs_pal_mutex_unlock(ctx->member_lock);
+	}
 	v5_membership_beacon_caw(ctx);     /* v0.6.0: no-op on TCP */
 
 	if (ctx->dlm_caw)
@@ -15474,6 +21891,20 @@ static void v5_auth_withdraw_worker_fn(void *arg)
 		 * before the pump, so a close made here withdraws on this tick */
 		mxfs_authority_isolation_check(ctx->authority);
 		v5_authority_withdraw_pump(ctx, "withdraw-thread");
+		/* dl_auth_suspend_readstop: a suspension under
+		 * dl_auth_deep_suspend asks for the mapping read stop; this
+		 * thread both notices the lease past its deadline and runs it */
+		if (mxfs_authority_take_readstop(ctx->authority) &&
+		    ctx->readstop_notify_fn) {
+			/* > 0 gave up (owed again), 0 ran to its end (this
+			 * suspension may go deep), < 0 did not run (it may not) */
+			int rs = ctx->readstop_notify_fn(ctx->readstop_notify_data);
+
+			if (rs > 0)
+				mxfs_authority_readstop_incomplete(ctx->authority);
+			else if (rs == 0)
+				mxfs_authority_readstop_done(ctx->authority);
+		}
 	}
 }
 
@@ -15483,7 +21914,7 @@ static void v5_auth_withdraw_worker_fn(void *arg)
  * returns — the TCP transport's, after its membership settle, and the CAW
  * transport's at the end — and 0.89.67 started the thread before only the
  * second, so on TCP it never existed: measured s148b
- * (tests/evidence/20260922T050229Z_plwait_s148b), the closure landed and
+ * (/mxfs/evidence/20260922T050229Z_plwait_s148b), the closure landed and
  * `via=withdraw-thread` never printed.  A failure to start it is reported
  * and the mount proceeds: the PR worker's tick is still the backstop, and a
  * mount without either is the shape the withdrawal exists to contain —
@@ -15726,11 +22157,11 @@ static uint64_t v5_view_sig_provider(void *data, uint32_t *count)
 }
 
 static void v5_view_report_cb(void *data, mxfs_node_id_t node,
-			      uint32_t count, uint64_t hash)
+			      uint32_t count, uint64_t hash, bool withdrawn)
 {
 	struct mxfs_v5_dlm *ctx = data;
 
-	mxfs_dlm_report_peer_view(ctx->dlm, node, count, hash);
+	mxfs_dlm_report_peer_view(ctx->dlm, node, count, hash, withdrawn);
 }
 
 /*
@@ -16009,10 +22440,11 @@ static void v5_defer_slice_recovery(struct mxfs_v5_dlm *ctx, int dead_slot,
  * v5_note_dead_node is a set, and v5_start_slice_recovery returns immediately
  * for a slot already recovery-pending.
  */
-static void v5_node_death_fence_and_recover(struct mxfs_v5_dlm *ctx,
-					    mxfs_node_id_t dead_node,
-					    int dead_slot,
-					    mxfs_epoch_t dead_epoch)
+static int v5_node_death_fence_and_recover(struct mxfs_v5_dlm *ctx,
+					   mxfs_node_id_t dead_node,
+					   int dead_slot,
+					   mxfs_epoch_t dead_epoch,
+					   bool may_defer)
 {
 	/*
 	 * D2: DO NOT purge here.  The dead node's
@@ -16033,8 +22465,10 @@ static void v5_node_death_fence_and_recover(struct mxfs_v5_dlm *ctx,
 	 * register this callback — the pending flag doubles as the
 	 * duplicate-invocation guard.
 	 */
+	int prc;
+
 	if (!ctx->disklock || dead_slot < 0)
-		return;
+		return 0;
 
 	/*
 	 * run the PROVER, not the bare fence.  It makes the fencing
@@ -16051,8 +22485,22 @@ static void v5_node_death_fence_and_recover(struct mxfs_v5_dlm *ctx,
 	 * swallow the heartbeat monitor's later REAL detection, and the real
 	 * one is the only one that can ever produce a certificate.
 	 */
-	if (v5_pr_fence_prove(ctx, dead_node, dead_slot, dead_epoch) < 0)
-		return;
+	prc = v5_pr_fence_prove(ctx, dead_node, dead_slot, dead_epoch);
+	if (prc < 0)
+		return 0;
+	/*
+	 * Undecided (MXFS_FENCE_INTENT_UNDECIDED): nothing durable was laid and
+	 * the victim may have beaten first.  Retiring it here was permanent --
+	 * dead_nodes[] is a set nothing removes from -- while a later re-drive
+	 * that found the moved stamp abandoned the death, so a readmitted member
+	 * stayed retired with a slice recovery pending against it.  The caller
+	 * on the PR worker (may_defer) hands the death back to be decided again;
+	 * the inline arm (no PR worker, or a slot already holding two other
+	 * handovers) has nothing to hand it to and goes on as before, since
+	 * dropping the death would abandon a slice.
+	 */
+	if (prc == MXFS_FENCE_INTENT_UNDECIDED && may_defer)
+		return MXFS_FENCE_INTENT_UNDECIDED;
 
 	/* from the moment the fence lands, this identity must never
 	 * re-enter membership — its zombie mount keeps announcing until the
@@ -16073,6 +22521,7 @@ static void v5_node_death_fence_and_recover(struct mxfs_v5_dlm *ctx,
 		 */
 		v5_defer_slice_recovery(ctx, dead_slot, dead_node, dead_epoch);
 	}
+	return 0;
 }
 
 /*
@@ -16098,6 +22547,7 @@ static void v5_death_fence_handoff(struct mxfs_v5_dlm *ctx,
 				   mxfs_epoch_t dead_epoch)
 {
 	const char *why = NULL;
+	bool locked;
 
 	if (!ctx->fence_retry_thread && !ctx->fence_retry_stop)
 		v5_pr_worker_start(ctx);
@@ -16105,12 +22555,85 @@ static void v5_death_fence_handoff(struct mxfs_v5_dlm *ctx,
 	/* dropped where the fence-and-recover run for this handoff returns:
 	 * below for the inline arm, in v5_death_fence_drain for the queued one */
 	mxfs_atomic32_inc(&ctx->death_inflight_n);
+	mxfs_atomic32_inc(&ctx->death_inflight[dead_slot]);
 
-	if (!ctx->fence_retry_thread)
+	/*
+	 * death_fence_serialise: three producers (the heartbeat monitor, the TCP
+	 * death thread, the lease expiry) reach this; the check of the latch and
+	 * of the rerun entry and the claim that follows are one step under
+	 * pr_worker_lock, so two of them can never both find the slot free and
+	 * both claim it -- the PR worker would take the latch once and the other
+	 * handover, with its death_inflight count, would be lost.  The consumer
+	 * (v5_death_fence_drain) needs no lock: a producer writes the victim and
+	 * epoch only while the latch it guards is clear.  The inline fence runs
+	 * outside the lock; v5_pr_worker_start (above) takes it itself.
+	 */
+	locked = READ_ONCE(mxfs_death_fence_serialise) && ctx->pr_worker_lock;
+	if (locked)
+		mxfs_pal_mutex_lock(ctx->pr_worker_lock);
+
+	if (!ctx->fence_retry_thread) {
 		why = "this mount has no PR worker (it failed to start)";
-	else if (mxfs_atomic32_get(&ctx->death_fence_pending[dead_slot]))
-		why = "a handover for this slot is still pending";
+	} else if (mxfs_atomic32_get(&ctx->death_fence_pending[dead_slot])) {
+		if (!READ_ONCE(mxfs_death_fence_serialise)) {
+			why = "a handover for this slot is still pending";
+		} else if (ctx->death_fence_victim[dead_slot] == dead_node &&
+			   ctx->death_fence_epoch[dead_slot] == dead_epoch) {
+			/* death_fence_serialise: the pending run does exactly this */
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P309-DEATH-FENCE-COALESCED slot=%d victim=%u "
+				     "epoch=%llu -- the same death is already handed to the PR "
+				     "worker; this handover joins it (death_fence_serialise)",
+				     dead_slot, dead_node, (unsigned long long)dead_epoch);
+			mxfs_atomic32_dec(&ctx->death_inflight[dead_slot]);
+			mxfs_atomic32_dec(&ctx->death_inflight_n);
+			goto out;
+		} else if (!mxfs_atomic32_get(&ctx->death_fence_rerun[dead_slot])) {
+			/* queued behind the pending one, run by the PR worker
+			 * right after it; death_inflight is dropped there */
+			ctx->death_fence_rerun_victim[dead_slot] = dead_node;
+			ctx->death_fence_rerun_epoch[dead_slot]  = dead_epoch;
+			(void)mxfs_atomic32_xchg(&ctx->death_fence_rerun[dead_slot], 1);
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P309-DEATH-FENCE-QUEUED-BEHIND slot=%d victim=%u "
+				     "epoch=%llu pending_victim=%u pending_epoch=%llu -- a "
+				     "handover for this slot is still pending; this one runs "
+				     "on the PR worker after it, not on the detector's thread "
+				     "(death_fence_serialise)",
+				     dead_slot, dead_node, (unsigned long long)dead_epoch,
+				     ctx->death_fence_victim[dead_slot],
+				     (unsigned long long)ctx->death_fence_epoch[dead_slot]);
+			goto out;
+		} else if (ctx->death_fence_rerun_victim[dead_slot] == dead_node &&
+			   ctx->death_fence_rerun_epoch[dead_slot] == dead_epoch) {
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P309-DEATH-FENCE-COALESCED slot=%d victim=%u "
+				     "epoch=%llu -- the same death is already queued behind the "
+				     "pending one; this handover joins it (death_fence_serialise)",
+				     dead_slot, dead_node, (unsigned long long)dead_epoch);
+			mxfs_atomic32_dec(&ctx->death_inflight[dead_slot]);
+			mxfs_atomic32_dec(&ctx->death_inflight_n);
+			goto out;
+		} else {
+			why = "a handover for this slot is pending and another is queued behind it";
+		}
+	}
 
+	if (!why) {
+		ctx->death_fence_victim[dead_slot] = dead_node;
+		ctx->death_fence_epoch[dead_slot]  = dead_epoch;
+		/* Full barrier: the worker cannot see the latch before the two stores. */
+		(void)mxfs_atomic32_xchg(&ctx->death_fence_pending[dead_slot], 1);
+		mxfs_pal_log(MXFS_LOG_DEBUG,
+			     "mxfs: P309-DEATH-FENCE-QUEUED slot=%d victim=%u epoch=%llu "
+			     "-- the death is declared; the fence, the reset and the "
+			     "post-reset barrier run on the PR worker so this thread can "
+			     "go on renewing the authority lease they depend on",
+			     dead_slot, dead_node, (unsigned long long)dead_epoch);
+	}
+out:
+	if (locked)
+		mxfs_pal_mutex_unlock(ctx->pr_worker_lock);
 	if (why) {
 		mxfs_pal_log(MXFS_LOG_ERR,
 			     "mxfs: P309-DEATH-FENCE-INLINE slot=%d victim=%u "
@@ -16120,21 +22643,38 @@ static void v5_death_fence_handoff(struct mxfs_v5_dlm *ctx,
 			     "slice unfenced would abandon it, so it runs",
 			     dead_slot, dead_node, (unsigned long long)dead_epoch,
 			     why);
-		v5_node_death_fence_and_recover(ctx, dead_node, dead_slot, dead_epoch);
+		v5_node_death_fence_and_recover(ctx, dead_node, dead_slot, dead_epoch,
+						false);
+		mxfs_atomic32_dec(&ctx->death_inflight[dead_slot]);
 		mxfs_atomic32_dec(&ctx->death_inflight_n);
-		return;
 	}
+}
 
-	ctx->death_fence_victim[dead_slot] = dead_node;
-	ctx->death_fence_epoch[dead_slot]  = dead_epoch;
-	/* Full barrier: the worker cannot see the latch before the two stores. */
-	(void)mxfs_atomic32_xchg(&ctx->death_fence_pending[dead_slot], 1);
-	mxfs_pal_log(MXFS_LOG_DEBUG,
-		     "mxfs: P309-DEATH-FENCE-QUEUED slot=%d victim=%u epoch=%llu "
-		     "-- the death is declared; the fence, the reset and the "
-		     "post-reset barrier run on the PR worker so this thread can "
-		     "go on renewing the authority lease they depend on",
-		     dead_slot, dead_node, (unsigned long long)dead_epoch);
+/*
+ * An undecided death (MXFS_FENCE_INTENT_UNDECIDED: the intent missed and the
+ * record could not be read back, or this node was riding a stall of its own)
+ * goes back to the PR worker, to be decided again V5_DEATH_UNDECIDED_RETRY_MS
+ * later: a re-drive that finds the victim's stamp moved abandons it, one that
+ * finds it standing lays the intent.  The victim stays a member meanwhile.
+ * Runs on the PR worker only (its drain), so the not-before time is written
+ * before the drain can look at the latch the handoff sets.
+ */
+#define V5_DEATH_UNDECIDED_RETRY_MS 1000
+static void v5_death_fence_undecided_requeue(struct mxfs_v5_dlm *ctx,
+					     mxfs_node_id_t victim, int slot,
+					     mxfs_epoch_t epoch)
+{
+	ctx->death_fence_undecided_n[slot]++;
+	mxfs_pal_log_repeating(MXFS_LOG_WARN,
+		     "mxfs: P309-DEATH-FENCE-UNDECIDED slot=%d victim=%u epoch=%llu "
+		     "n=%u -- whether the victim beat first is not known yet; it is "
+		     "not marked dead and no slice recovery starts, and the death is "
+		     "decided again in %d ms",
+		     slot, victim, (unsigned long long)epoch,
+		     ctx->death_fence_undecided_n[slot], V5_DEATH_UNDECIDED_RETRY_MS);
+	ctx->death_fence_not_before_ms[slot] =
+		mxfs_pal_time_ms() + V5_DEATH_UNDECIDED_RETRY_MS;
+	v5_death_fence_handoff(ctx, victim, slot, epoch);
 }
 
 /*
@@ -16150,24 +22690,79 @@ static void v5_death_fence_drain(struct mxfs_v5_dlm *ctx)
 {
 	int slot;
 
+	/* TEST ONLY (dbg_death_fence_drain_hold_ms): the worker stalls BEFORE
+	 * taking a pending handover, so a second handoff for the slot meets it
+	 * still pending (death_fence_serialise) */
+	if (unlikely(READ_ONCE(mxfs_dbg_death_fence_drain_hold_ms) > 0)) {
+		for (slot = 0; slot < MXFS_DISKLOCK_HB_SLOTS; slot++)
+			if (mxfs_atomic32_get(&ctx->death_fence_pending[slot]))
+				break;
+		if (slot < MXFS_DISKLOCK_HB_SLOTS) {
+			int hold = READ_ONCE(mxfs_dbg_death_fence_drain_hold_ms);
+
+			WRITE_ONCE(mxfs_dbg_death_fence_drain_hold_ms, 0);
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P309-DEATH-FENCE-DRAIN-HOLD slot=%d ms=%d -- TEST: "
+				     "the PR worker holds a pending handover before taking it "
+				     "(dbg_death_fence_drain_hold_ms)", slot, hold);
+			/* in 1 s slices, as dbg_fence_prove_hold_ms (lapq_tdw1
+			 * lap 18's hung-task report was this sleep) */
+			while (hold > 0) {
+				int s = hold < 1000 ? hold : 1000;
+
+				mxfs_pal_sleep_ms(s);
+				hold -= s;
+			}
+		}
+	}
+
 	for (slot = 0; slot < MXFS_DISKLOCK_HB_SLOTS; slot++) {
 		mxfs_node_id_t victim;
 		mxfs_epoch_t epoch;
 
-		if (!mxfs_atomic32_get(&ctx->death_fence_pending[slot]))
-			continue;
-		victim = ctx->death_fence_victim[slot];
-		epoch  = ctx->death_fence_epoch[slot];
-		if (mxfs_atomic32_xchg(&ctx->death_fence_pending[slot], 0) == 0)
-			continue;
-		mxfs_pal_log(MXFS_LOG_DEBUG,
-			     "mxfs: P309-DEATH-FENCE-RUN slot=%d victim=%u epoch=%llu "
-			     "-- taking the handed-over death on the PR worker",
-			     slot, victim, (unsigned long long)epoch);
-		if (mxfs_dbg_death_fence_delay_ms > 0)
-			mxfs_pal_sleep_ms(mxfs_dbg_death_fence_delay_ms);
-		v5_node_death_fence_and_recover(ctx, victim, slot, epoch);
-		mxfs_atomic32_dec(&ctx->death_inflight_n);
+		if (mxfs_atomic32_get(&ctx->death_fence_pending[slot]) &&
+		    mxfs_pal_time_ms() >= ctx->death_fence_not_before_ms[slot]) {
+			victim = ctx->death_fence_victim[slot];
+			epoch  = ctx->death_fence_epoch[slot];
+			if (mxfs_atomic32_xchg(&ctx->death_fence_pending[slot], 0) != 0) {
+				int drc;
+
+				ctx->death_fence_not_before_ms[slot] = 0;
+				mxfs_pal_log(MXFS_LOG_DEBUG,
+					     "mxfs: P309-DEATH-FENCE-RUN slot=%d victim=%u epoch=%llu "
+					     "-- taking the handed-over death on the PR worker",
+					     slot, victim, (unsigned long long)epoch);
+				if (mxfs_dbg_death_fence_delay_ms > 0)
+					mxfs_pal_sleep_ms(mxfs_dbg_death_fence_delay_ms);
+				drc = v5_node_death_fence_and_recover(ctx, victim, slot, epoch,
+								      true);
+				if (drc == MXFS_FENCE_INTENT_UNDECIDED)
+					v5_death_fence_undecided_requeue(ctx, victim, slot, epoch);
+				else
+					ctx->death_fence_undecided_n[slot] = 0;
+				mxfs_atomic32_dec(&ctx->death_inflight[slot]);
+				mxfs_atomic32_dec(&ctx->death_inflight_n);
+			}
+		}
+		/* death_fence_serialise: the handover queued behind it, checked on
+		 * every pass so one queued after the pending run began is not lost */
+		if (mxfs_atomic32_get(&ctx->death_fence_rerun[slot])) {
+			victim = ctx->death_fence_rerun_victim[slot];
+			epoch  = ctx->death_fence_rerun_epoch[slot];
+			if (mxfs_atomic32_xchg(&ctx->death_fence_rerun[slot], 0) != 0) {
+				mxfs_pal_log(MXFS_LOG_WARN,
+					     "mxfs: P309-DEATH-FENCE-RERUN slot=%d victim=%u epoch=%llu "
+					     "-- the handover queued behind the slot's previous one "
+					     "runs on the PR worker (death_fence_serialise)",
+					     slot, victim, (unsigned long long)epoch);
+				if (v5_node_death_fence_and_recover(ctx, victim, slot, epoch,
+								    true) ==
+				    MXFS_FENCE_INTENT_UNDECIDED)
+					v5_death_fence_undecided_requeue(ctx, victim, slot, epoch);
+				mxfs_atomic32_dec(&ctx->death_inflight[slot]);
+				mxfs_atomic32_dec(&ctx->death_inflight_n);
+			}
+		}
 	}
 }
 
@@ -16222,6 +22817,38 @@ static void v5_handle_node_death(struct mxfs_v5_dlm *ctx,
 }
 
 /*
+ * fr_stab_cert_arm, the survivor that did not prove the fence: its monitor has
+ * just read a peer's descriptor for @slot at SNAPSHOTTING or later.  If this
+ * node will be elected to replay the slice (lowest live slot) and the exclusion
+ * re-validates strictly for exactly this incarnation, start the slice's
+ * stability proof now instead of after it sees the seal (FENCED-SEEN).  Reads
+ * only, the same exclusion the prover's arm and fr_stab_early rest on.
+ * Heartbeat context: the notify body queues work and returns.
+ */
+static void v5_excl_seen_cb(void *data, int slot, mxfs_node_id_t victim,
+			    mxfs_epoch_t victim_epoch)
+{
+	struct mxfs_v5_dlm *ctx = data;
+
+	if (!ctx || !READ_ONCE(mxfs_fr_stab_cert_arm) || !ctx->excl_proven_notify_fn ||
+	    !ctx->disklock || slot < 0 || slot >= MXFS_DISKLOCK_HB_SLOTS)
+		return;
+	if (mxfs_disklock_lowest_live_slot(ctx->disklock, slot) !=
+	    ctx->disklock->local_slot)
+		return;
+	if (!mxfs_disklock_recovery_exclusion_durable(ctx->disklock, slot, victim,
+						      victim_epoch))
+		return;
+	mxfs_pal_log(MXFS_LOG_INFO,
+		     "mxfs: P-FRSTAB-CERT-SEEN-ARM slot=%d node=%u epoch=%llu -- a "
+		     "peer's certified exclusion seen at SNAPSHOTTING; this (elected) "
+		     "node starts the slice's stability proof before the seal",
+		     slot, victim, (unsigned long long)victim_epoch);
+	ctx->excl_proven_notify_fn(ctx->excl_proven_notify_data, (uint32_t)slot,
+				   (uint64_t)victim_epoch);
+}
+
+/*
  * Lease-layer expiry: node-scoped, no slot and no observed incarnation.
  * See v5_handle_node_death for why 0 is passed rather than a resolved epoch.
  */
@@ -16240,6 +22867,57 @@ static void v5_disklock_expire_cb(void *data, mxfs_node_id_t dead_node,
 {
 	v5_handle_node_death((struct mxfs_v5_dlm *)data, dead_node, dead_slot,
 			     dead_epoch);
+}
+
+/*
+ * The elected replayer drops a dead member from its view right after it
+ * writes GRANTS_RELEASED (v5_dead_grants_retire, behind the IMAGES_REPLAYED
+ * proof that nobody replays the slice again), then purges the member's ledger
+ * and table records and zeroes the slot; every other survivor dropped it only
+ * when its monitor read the slot zeroed (v5_recovered_cb).  For that whole
+ * stretch the live members' views differ, so the membership-settle gate holds
+ * every acquire on every node: 4/net/mesh/direct, lapq_sgx1 lap 2 (shared
+ * storage under a write storm): the replayer dropped the member at 252.1, its
+ * completion came at 276.7, the others dropped it at 280.7-280.8, and each
+ * survivor's directory acquire waited 26.7-28.1 s in the gate
+ * (D-3PLUS-NODE-SURVIVOR-STALL-OVER-30S-WHEN-THE-REPLAYERS-STORAGE-IS-SLOW).
+ * 1: a survivor follows the replayer when its monitor reads GRANTS_RELEASED for
+ * exactly the incarnation it holds pending (v5_released_seen_cb): the same
+ * membership step the replayer takes at that milestone, on the same proof; the
+ * deferred local purge still waits for the zeroed slot.  0: only the zeroed
+ * slot, as before (test control).
+ */
+int mxfs_view_follow_released = 1;
+module_param_named(view_follow_released, mxfs_view_follow_released, int, 0644);
+MODULE_PARM_DESC(view_follow_released,
+		 "a survivor drops a dead member from its view when the replayer's descriptor reads GRANTS_RELEASED (1, default); 0 = only when the slot reads zeroed (test control)");
+
+/*
+ * view_follow_released, in the heartbeat thread: the monitor has read
+ * GRANTS_RELEASED for (@slot, @victim, @victim_epoch), the incarnation this
+ * node holds recovery-pending.  The descriptor's owner takes this step in its
+ * own completion ladder, so the owner does nothing here.
+ */
+static void v5_released_seen_cb(void *data, int slot, mxfs_node_id_t victim,
+				mxfs_epoch_t victim_epoch, mxfs_node_id_t owner)
+{
+	struct mxfs_v5_dlm *ctx = data;
+
+	if (!ctx || !READ_ONCE(mxfs_view_follow_released) || !victim ||
+	    owner == ctx->node_id)
+		return;
+	v5_note_dead_inc(ctx, victim, victim_epoch);
+	v5_note_dead_node(ctx, victim);
+	if (ctx->lease)
+		mxfs_lease_unregister_node(ctx->lease, victim);
+	if (ctx->dlm)
+		v5_refresh_active_nodes(ctx);
+	mxfs_pal_log(MXFS_LOG_WARN,
+		     "mxfs: P-VIEW-FOLLOW-RELEASED slot=%d node=%u epoch=%llu owner=%u -- "
+		     "the replayer's descriptor reads GRANTS_RELEASED for this "
+		     "incarnation; it leaves this node's view now, as it left the "
+		     "replayer's (the deferred local purge waits for the zeroed slot)",
+		     slot, victim, (unsigned long long)victim_epoch, owner);
 }
 
 /*
@@ -16302,22 +22980,137 @@ static void v5_recovered_cb(void *data, int slot, mxfs_node_id_t dead_node)
 }
 
 /*
+ * D-REJOIN-AFTER-A-REFUSED-JOIN-REFUSED-OR-SLOW-WITH-LINKS-RESTORED: a clean
+ * departure seen only on the platter (P163-CLEAN-DEPART, its GOODBYE lost
+ * because the lock links were down) did not retire the departed identity, as
+ * the GOODBYE receiver does.  Discovery's receiver, blocked ~2 s in each
+ * connect to the black-holed peer, still held that incarnation's queued
+ * announces; drained after the departure, they found it neither in the lease
+ * nor dead and joined it back into the view as a member that can never answer
+ * (lapq_dsc3 f laps: P-JOIN-INSTALLED peer=<the departed id> 0.4-1.0 s after its
+ * P163-CLEAN-DEPART).  The node's real next mount, a new random node id, then
+ * met a survivor whose view held that ghost, and its root lock was refused at
+ * the settle gate (P-SETTLE-GATE-REFUSED pending_live=1) until its 25 s root
+ * deadline.  clean_depart_retire_id (default 1) marks the identity departed
+ * (departed_nodes) in the same member_lock section as the lease unregister,
+ * and the registration paths check and register under that lock, so no
+ * announce or connect lands in between; 0 = as before (the control).  The
+ * departed mark gates only membership (re)admission, NOT the message receiver
+ * or the GOODBYE path (unlike dead_nodes): when the platter release is seen
+ * before the GOODBYE, the departer's queued lock and hand-off messages and its
+ * GOODBYE are still processed.  A remount never reuses the id: node ids are
+ * random per mount, and a pinned id (node_id_override) is retired by GOODBYE
+ * already.
+ * Witness: P-CLEAN-DEPART-RETIRE.  Pre-grade review:
+ * /mxfs/evidence/switch_review_1114rjd.txt.  The switch is defined with departed_nodes'
+ * helpers (v5_node_no_rejoin), ahead of its first use.
+ */
+
+/*
+ * clean_depart_reelect (D-ELECTED-REPLAYER-CLEAN-DEPARTURE-LEAVES-A-DEAD-SLOT-
+ * WITH-NO-REPLAYER).  A pending slice is replayed by the lowest live slot, and
+ * only that node's XFS worker ever asks for it: it is the one that takes over a
+ * blocked fencing attempt once the attempt's holder is gone, and the one whose
+ * takeover the admission barrier of the dead node's return reads
+ * (v5_final_block_sweep needs a FOREIGN prover that still stands).  The election
+ * was re-run only when a death was dispatched (v5_dispatch_slice_recovery's
+ * sweep), so when the elected node was also the prover and unmounted cleanly,
+ * no survivor was ever told the slot was now its own: nobody asked for it again,
+ * the returning node took the attempt over itself, its barrier could not count
+ * an attempt it holds, and it waited its whole admission bound (lapq_dst1 laps 2
+ * and 3, 4 nodes: the prover in slot 0, the return refused at 75.3 and 75.2 s;
+ * lap 1, the prover in slot 2, the slot-0 survivor took over 16 s after the
+ * departure and the return was refused at 6.2 s).
+ *
+ * At a clean departure each survivor re-runs the election for every other
+ * pending slot without the departed slot; one that was not elected before and is
+ * now hands the slot to its worker, as the death sweep does.  The callers invoke
+ * this before the departed slot's liveness is cleared, so it is skipped
+ * explicitly.  Heartbeat-thread context: the notify only sets a bit and queues
+ * the worker.  The hook is NULL until the mount is live, and the mount's settle
+ * dispatches every pending slot with a fresh election.  0 = the control: no
+ * election at a clean departure, as before.
+ */
+static int mxfs_clean_depart_reelect = 1;
+module_param_named(clean_depart_reelect, mxfs_clean_depart_reelect, int, 0644);
+MODULE_PARM_DESC(clean_depart_reelect,
+    "1 (default): when a peer unmounts cleanly, re-elect the replayer of every other pending dead slice without it, so the next-lowest survivor takes over a slice the departed node was elected to drive (P-CLEAN-DEPART-REELECT); 0: re-elect only at a death, as before (the control)");
+
+static void v5_clean_depart_reelect(struct mxfs_v5_dlm *ctx, int gone_slot)
+{
+	uint64_t gone;
+	mxfs_node_id_t pn;
+	int p, before, after;
+
+	if (!READ_ONCE(mxfs_clean_depart_reelect) || !ctx->disklock ||
+	    !ctx->dead_node_notify_fn || gone_slot < 0 || gone_slot >= 64 ||
+	    gone_slot >= MXFS_DISKLOCK_HB_SLOTS)
+		return;
+	gone = 1ULL << gone_slot;
+	for (p = mxfs_disklock_recovery_pending_iter(ctx->disklock, -1, &pn);
+	     p >= 0;
+	     p = mxfs_disklock_recovery_pending_iter(ctx->disklock, p, &pn)) {
+		if (p == gone_slot || p >= 64)
+			continue;
+		before = mxfs_disklock_lowest_live_slot(ctx->disklock, p);
+		after = mxfs_disklock_lowest_live_slot_mask(ctx->disklock,
+							    gone | (1ULL << p));
+		if (after < 0 || after != ctx->disklock->local_slot ||
+		    before == after)
+			continue;
+		if (v5_complete_terminal_for(ctx, p, NULL)) {
+			mxfs_pal_log(MXFS_LOG_ERR,
+				     "mxfs: P234-DISPATCH-TERMINAL-REFUSED slot=%d node=%u "
+				     "reason=%s -- re-election at a clean departure "
+				     "skipped; withdrawal in progress", p, pn,
+				     mxfs_recov_blocked_reason(ctx->blocked[p].reason));
+			continue;
+		}
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-CLEAN-DEPART-REELECT slot=%d node=%u gone_slot=%d "
+			     "was_elected=%d local=%d -- the replayer elected for this "
+			     "pending slice unmounted cleanly; this node is now the "
+			     "lowest live slot and takes the slice up",
+			     p, pn, gone_slot, before, after);
+		ctx->dead_node_notify_fn(ctx->dead_node_notify_data, (uint32_t)p);
+	}
+}
+
+/*
  * (#92 D-CLEAN-RELEASE-TREATED-AS-DEATH): the disklock monitor
  * FUA-confirmed a monitored peer's slot cleanly released (FLAG_EMPTY, the
  * peer's own stamp) — the peer unmounted.  Unwind membership WITHOUT the
- * death machinery: no v5_note_dead_node (a cleanly-departed node must be
- * able to remount and rejoin — its announces would otherwise be rejected
- * forever), no fence, no recovery.  Lease unregister + grant purge +
- * refresh + beacon mirror v5_recovered_cb; the XFS notify clears any
- * stale dead/torn latch for the slot.  Heartbeat-thread context.
+ * death machinery: no fence, no recovery.  The identity is marked departed
+ * (clean_depart_retire_id above) so it cannot be admitted again; the node's
+ * next mount joins under a new id.  Lease unregister + grant purge + refresh + beacon
+ * mirror v5_recovered_cb; the XFS notify clears any stale dead/torn latch for
+ * the slot.  Heartbeat-thread context.
  */
 static void v5_clean_depart_cb(void *data, int slot, mxfs_node_id_t node,
 			       mxfs_epoch_t epoch)
 {
 	struct mxfs_v5_dlm *ctx = data;
+	int retire = READ_ONCE(mxfs_clean_depart_retire_id) &&
+		     node != ctx->node_id;
 
+	/* the departed mark and the unregister in one member_lock section, as
+	 * the GOODBYE receiver does, so a registration path (which checks and
+	 * registers under the same lock) sees either both or neither */
+	if (retire && ctx->member_lock)
+		mxfs_pal_mutex_lock(ctx->member_lock);
+	if (retire)
+		v5_note_departed_node_locked(ctx, node);
 	if (ctx->lease)
 		mxfs_lease_unregister_node(ctx->lease, node);
+	if (retire && ctx->member_lock)
+		mxfs_pal_mutex_unlock(ctx->member_lock);
+	mxfs_pal_log(MXFS_LOG_INFO,
+		     "mxfs: P-CLEAN-DEPART-RETIRE node=%u slot=%d switch=%d "
+		     "retired=%d -- a clean departure seen on the platter; "
+		     "retired=1: announces, connects and join sightings of this id "
+		     "are refused (P164-DEAD-REJECT / P961-JOIN-SIGHTING-RETIRED); "
+		     "its queued messages and GOODBYE are still processed",
+		     node, slot, READ_ONCE(mxfs_clean_depart_retire_id), retire);
 	if (ctx->dlm) {
 		/* a cleanly departed node released everything; retire
 		 * any un-ACKed leftover on the pages we master, then the table.
@@ -16330,6 +23123,8 @@ static void v5_clean_depart_cb(void *data, int slot, mxfs_node_id_t node,
 	if (slot >= 0 && ctx->clean_depart_notify_fn)
 		ctx->clean_depart_notify_fn(ctx->clean_depart_notify_data,
 					    (uint32_t)slot);
+	if (node != ctx->node_id)
+		v5_clean_depart_reelect(ctx, slot);
 }
 
 /*
@@ -16744,6 +23539,225 @@ static void v5_settle_worker_fn(void *arg)
  * could not be performed (the mount continues — the failure leaks slots
  * rather than corrupting, and is logged loudly).
  */
+/*
+ * D-CAW-DEGRADED-SETTLE-LEAK-CAN-BE-CERTIFIED-CLEAN-AT-DEPARTURE: a settle
+ * whose purge failed leaves bits of this slot index that are in neither the
+ * held list nor the owed registry, which is all the CAW teardown's census
+ * reads, so the departure was certified clean over them and the next fresh
+ * claim of the index inherited them.  caw_settle_degraded_unclean=1: the
+ * teardown retries the own-slot purge before the CAW stop (no producer of
+ * this mount is left to race it but the BAST releases, which clear tracked
+ * bits only, and the purge skips tracked resources exactly as the mount-time
+ * and deferred settles do); a retry that completes clears the index, so the
+ * census that follows is complete again and the departure may be clean.  A
+ * retry that fails makes the departure not clean (no GOODBYE, the heartbeat
+ * record stays ACTIVE), so the peers recover the slot and their purge, which
+ * runs after the replay, clears the index.  The retry is what keeps a LAST
+ * node's clean unmount clean: an unclean departure with no peer mounted
+ * leaves this host's same-boot remount refused until a peer recovers it
+ * (P305-PR-SAME-BOOT-DIRTY-PREDECESSOR), and only a second purge failure on
+ * the same table leads there.  1 (default); 0 = certified as before, no retry:
+ * the control.  caw_inject_settle_degraded (test only, one-shot) makes the
+ * next settle take the degraded arm without reading the table, as an -EIO
+ * purge would: 1 = the teardown's retry runs for real, 2 = the retry fails too;
+ * 3 = the settle plants the orphan(s) and runs its purge FOR REAL, so with
+ * caw_inject_purge_fail_nth (dlm_caw.c) it ends partial through the purge's
+ * own error path.
+ */
+/*
+ * dl_relall_expiry_survivor_only: see the departure verdict in
+ * mxfs_v5_dlm_shutdown_defer_release.  Default 1 since the 8/net/mesh/pass
+ * A/B (lapq_w8ab1): with 0, every node leaving together while their release-all
+ * barriers expired left slices ACTIVE that no one recovered, and the remount
+ * was refused; with 1 those departures stayed clean and nothing they left
+ * blocked a later acquire.
+ */
+/* mxfs_dl_relall_expiry_survivor_only is defined in dlm/dlm.c, beside the
+ * release barrier that also reads it (dl_relall_nosurvivor_end), and declared
+ * in dlm/dlm.h. */
+
+static int mxfs_caw_settle_degraded_unclean = 1;
+module_param_named(caw_settle_degraded_unclean, mxfs_caw_settle_degraded_unclean, int, 0644);
+MODULE_PARM_DESC(caw_settle_degraded_unclean,
+		 "a mount whose own-slot settle purge failed retries it at unmount and departs unclean if the retry fails too, so peers recover and purge its slot index (1, default); 0 = certified clean as before, no retry (the control)");
+/*
+ * caw_settle_nopurge_retry: the same retry for a settle that SKIPPED its purge
+ * (P226-SETTLE-PASS1-NOPURGE).  That path leaves the slot index's leftovers in
+ * place on purpose -- the previous incarnation's log is replayed as this
+ * mount's own, and deferred intent replay or the iunlink sweep may still need
+ * its authority bits during the mount -- and a bootstrap owner's adoption of a
+ * victim's slot takes it too (mxfs_disklock_claim_victim_slot: slice_adopted
+ * false).  So when the last node departs unclean after a failed retry, the
+ * node that recovers it by bootstrap inherits the leaked bits on its own index
+ * and, without this, its clean departure is certified over them: the
+ * D-CAW-DEGRADED-SETTLE-LEAK-CAN-BE-CERTIFIED-CLEAN-AT-DEPARTURE certificate one
+ * tenant later.  At the teardown nothing of the mount needs them any more.
+ * 1 (default) = purge them there (untracked bits only; failure = unclean
+ * departure).  lapq_csd5 (2026-11-13, module 8C6873BC9090171B978ED45): the
+ * bootstrap control left the inherited orphan in place over A's clean
+ * departure (bc), and on a write that took it untracked a fresh claim found
+ * it again (bfwc, FRESH-LEFTOVER purged=1); both fix laps purged it at the
+ * teardown (bf1/bf2, RETRY-OK why=nopurge purged=1), and with the write the
+ * purge refused (LIVE-SKIP, PURGE-LIVE-UNPROVEN) and the departure went
+ * unclean, B recovered A and A's fresh claim found nothing (bfw).
+ * 0 = as before: the control.
+ */
+static int mxfs_caw_settle_nopurge_retry = 1;
+module_param_named(caw_settle_nopurge_retry, mxfs_caw_settle_nopurge_retry, int, 0644);
+MODULE_PARM_DESC(caw_settle_nopurge_retry,
+		 "a mount whose own-slot settle skipped its purge (own-stamp reclaim or bootstrap adoption) purges the index's untracked bits at unmount and departs unclean if that fails (1, default); 0 = as before (the control)");
+/*
+ * caw_grant_amb_resolve's unmount sweep (P-DEPART-AMB-SWEEP): its deadline.
+ * The sweep is a whole-table purge of this node's own index, armed by a hard
+ * CAW error, so it can meet a LUN that is failing; past the deadline every slot
+ * it has not examined counts as unread and the purge fails (the departure is
+ * unclean) instead of walking the rest on per-slot retry ladders.  Derived:
+ * the own-index scan at the own reclaim's width (caw_own_reclaim_threads, 16,
+ * which the sweep's MXFS_CAW_PURGE_DEADLINE flag selects) measured 8.3-8.7 s at
+ * a 4096-byte-block LUN under host-disk load (lapq_fkc3, P-CAW-PURGE-WALL
+ * flags=0x1 threads=16), doubled.  At the 8-thread purge width the same scan
+ * took 16.6-16.9 s there, which is why the sweep does not run at that width.
+ */
+/*
+ * caw_own_reclaim_cert (D-FOURKN-MERGE-CONTROL-LAPS-OVERRAN-130S-SLOW-MOUNTS-AND-
+ * BUSY-UNMOUNTS): a fresh claim of a heartbeat record that carries a valid
+ * clean-table certificate (include/mxfs/mxfs_super.h: written by mkfs_mxfs into
+ * every zero record, after reading the zeroed lock table back whole) does not
+ * run the own-slot reclaim scan: on a 4K-native LUN that scan
+ * reads 256 MiB to learn the slot left nothing, 8.6-9.1 s of a first mount
+ * under host-disk load (lapq_fkc6).  0 = run the scan on every mount (the
+ * control).  caw_own_reclaim_cert_skips counts the mounts that did not run it.
+ */
+static int mxfs_caw_own_reclaim_cert;
+module_param_named(caw_own_reclaim_cert, mxfs_caw_own_reclaim_cert, int, 0644);
+MODULE_PARM_DESC(caw_own_reclaim_cert,
+		 "1 = a fresh claim of a heartbeat record carrying a valid clean-table certificate skips the own-slot reclaim scan (the settle still runs); 0 = always scan (the control)");
+static int mxfs_caw_own_reclaim_cert_skips;
+module_param_named(caw_own_reclaim_cert_skips, mxfs_caw_own_reclaim_cert_skips, int, 0444);
+MODULE_PARM_DESC(caw_own_reclaim_cert_skips,
+		 "mounts since load whose own-slot reclaim scan was not run on a clean-table certificate");
+static int mxfs_caw_amb_sweep_deadline_ms = 18000;
+module_param_named(caw_amb_sweep_deadline_ms, mxfs_caw_amb_sweep_deadline_ms, int, 0644);
+MODULE_PARM_DESC(caw_amb_sweep_deadline_ms,
+		 "the unmount's own-index sweep after a hard CAW grant error gives up past this many ms and the departure is unclean (default 18000: twice the measured scan under load)");
+/* TEST ONLY, one-shot, with caw_inject_settle_degraded: the degraded settle
+ * also leaves one real untracked EX holder bit of this node on the slot of
+ * this inode's lock (mxfs_dlm_caw_test_inject_orphan_ex).  0 = none. */
+static unsigned long long mxfs_caw_inject_orphan_ino;
+module_param_named(caw_inject_orphan_ino, mxfs_caw_inject_orphan_ino, ullong, 0644);
+MODULE_PARM_DESC(caw_inject_orphan_ino,
+		 "TEST ONLY, one-shot: with caw_inject_settle_degraded, the degraded settle leaves one untracked EX holder bit of this node on this inode's CAW slot; 0 = none (default)");
+/* TEST ONLY, one-shot, a second orphan as caw_inject_orphan_ino plants one */
+static unsigned long long mxfs_caw_inject_orphan_ino2;
+module_param_named(caw_inject_orphan_ino2, mxfs_caw_inject_orphan_ino2, ullong, 0644);
+MODULE_PARM_DESC(caw_inject_orphan_ino2,
+		 "TEST ONLY, one-shot: a second inode whose CAW slot gets an untracked EX holder bit of this node, as caw_inject_orphan_ino; 0 = none (default)");
+static int mxfs_caw_inject_settle_degraded;
+module_param_named(caw_inject_settle_degraded, mxfs_caw_inject_settle_degraded, int, 0644);
+MODULE_PARM_DESC(caw_inject_settle_degraded,
+		 "TEST ONLY, one-shot: the next own-slot settle takes the degraded arm (-EIO) without purging; 2 = and with caw_settle_degraded_unclean the unmount's retry of that purge fails too; 3 = plant the orphan(s) and run the purge for real (pair with caw_inject_purge_fail_nth for a partial purge); 0 = off (default)");
+
+/*
+ * caw_settle_defer (D-FOURKN-MERGE-LAP-REMOUNT-HUNG-68S-AND-WORKERS-RAN-3-OF-20-
+ * ROUNDS-UNEXPLAINED, shape C, design consult 2026-11-09): the pass-2 settle's
+ * whole-table SKIP_TRACKED scan is the last thing the mount barrier does before
+ * admitting the mount (18.8 s of a loaded remount's barrier wait).  1 = it runs
+ * on its own thread after the mount instead, and until it completes the adopt
+ * window stays FORCED OPEN, so an acquire that meets an untracked bit of this
+ * slot adopts it by a guarded CAS (and re-validates against the scan's clear
+ * windows, lreq_clr_still_good) instead of taking it on the plain fast path.
+ * The scan's destructive section is unchanged: per-resource clear window, a
+ * resource with a live local attempt or tenure skipped, tracking re-tested on
+ * the fresh read.  A failed or partial scan keeps the window open and retries
+ * with backoff.  The teardown stops and joins the scan before the CAW stop;
+ * a departure whose deferred scan never completed is unclean, so peers recover
+ * the slot (the concurrency audit is on the record).  1 is the default: its
+ * completion, open-holder, unmount-wall and code-point clauses held in every
+ * deferred lap of lapq_adm2 and lapq_ort1 (every P226-SETTLE-DEFERRED followed
+ * by P226-SETTLE-DEFER-DONE purged=0 tries=1 before the next shutdown, no
+ * retry, stop or fresh leftover), and the loaded remount's barrier wait fell
+ * from ~20 s to ~4 s.  0 = the scan in the mount barrier, as before: the
+ * control.
+ */
+static int mxfs_caw_settle_defer = 1;
+module_param_named(caw_settle_defer, mxfs_caw_settle_defer, int, 0644);
+MODULE_PARM_DESC(caw_settle_defer,
+		 "the pass-2 own-slot settle scan runs after the mount on its own thread, the adopt window held open until it completes (1, default); 0 = in the mount barrier, as before (the control)");
+
+/* TEST ONLY: hold the deferred settle this long (ms, at most 60000) before its
+ * first scan, with the adopt window open, so a stress workload is certain to
+ * overlap the deferral (the stress arm of its A/B).  0 = off (default). */
+static unsigned int mxfs_dbg_settle_defer_delay_ms;
+module_param_named(dbg_settle_defer_delay_ms, mxfs_dbg_settle_defer_delay_ms, uint, 0644);
+MODULE_PARM_DESC(dbg_settle_defer_delay_ms,
+		 "TEST ONLY: with caw_settle_defer, hold the deferred settle this many ms (at most 60000) before its first scan; 0 = off (default)");
+
+static void v5_settle_defer_fn(void *arg)
+{
+	struct mxfs_v5_dlm *ctx = arg;
+	uint64_t t0 = mxfs_pal_time_ms();
+	uint32_t backoff = 1000, waited;
+	uint32_t hold = READ_ONCE(mxfs_dbg_settle_defer_delay_ms);
+	int npurged, tries = 0;
+
+	if (hold) {
+		if (hold > 60000)
+			hold = 60000;
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P226-SETTLE-DEFER-HOLD slot=%u ms=%u -- TEST: the deferred "
+			     "settle waits before its first scan, the adopt window open",
+			     ctx->node_slot, hold);
+		for (waited = 0; waited < hold && !READ_ONCE(ctx->settle_defer_stop);
+		     waited += 100)
+			mxfs_pal_sleep_ms(100);
+	}
+	for (;;) {
+		tries++;
+		/* KEEP_OWN_OPEN: this scan runs after the mount admitted users, so
+		 * an own open-holder bit may be a file open here right now
+		 * (switch_review_1113k A-2) */
+		npurged = mxfs_dlm_caw_purge_dead_nodes_ex(ctx->dlm_caw,
+							   1ULL << ctx->node_slot,
+							   MXFS_CAW_PURGE_SKIP_TRACKED |
+							   MXFS_CAW_PURGE_KEEP_OWN_OPEN);
+		if (npurged >= 0) {
+			if (npurged > 0)
+				mxfs_pal_log(MXFS_LOG_ERR,
+					     "mxfs: P226-SETTLE-FRESH-LEFTOVER slot=%u purged=%d -- "
+					     "a FRESH slot claim found un-adopted authority bits on "
+					     "our slot index (ANOMALY: a prior tenant's recovery "
+					     "published without purging them); released (deferred scan)",
+					     ctx->node_slot, npurged);
+			mxfs_dlm_caw_set_adopt_window_deferred(ctx->dlm_caw, false);
+			WRITE_ONCE(ctx->settle_defer_state, 2);
+			mxfs_pal_log(MXFS_LOG_INFO,
+				     "mxfs: P226-SETTLE-DEFER-DONE slot=%u purged=%d tries=%d ms=%llu -- "
+				     "the deferred own-slot settle completed; adopt window closed",
+				     ctx->node_slot, npurged, tries,
+				     (unsigned long long)(mxfs_pal_time_ms() - t0));
+			return;
+		}
+		mxfs_pal_log(MXFS_LOG_ERR,
+			     "mxfs: P226-SETTLE-DEFER-RETRY slot=%u rc=%d tries=%d backoff_ms=%u -- "
+			     "the deferred settle scan did not complete; the adopt window stays "
+			     "open and the scan is retried",
+			     ctx->node_slot, npurged, tries, backoff);
+		for (waited = 0; waited < backoff && !READ_ONCE(ctx->settle_defer_stop);
+		     waited += 100)
+			mxfs_pal_sleep_ms(100);
+		if (READ_ONCE(ctx->settle_defer_stop)) {
+			WRITE_ONCE(ctx->settle_defer_state, 3);
+			mxfs_pal_log(MXFS_LOG_ERR,
+				     "mxfs: P226-SETTLE-DEFER-STOPPED slot=%u tries=%d -- the teardown "
+				     "stopped the deferred settle before it completed; this "
+				     "departure will be unclean", ctx->node_slot, tries);
+			return;
+		}
+		if (backoff < 30000)
+			backoff *= 2;
+	}
+}
+
 int mxfs_v5_dlm_settle_own_slot(struct mxfs_v5_dlm *ctx)
 {
 	int npurged;
@@ -16767,6 +23781,7 @@ int mxfs_v5_dlm_settle_own_slot(struct mxfs_v5_dlm *ctx)
 	 * recovery should have purged), reported as such.
 	 */
 	if (ctx->disklock && !mxfs_disklock_slice_adopted(ctx->disklock)) {
+		ctx->settle_nopurge = true;
 		mxfs_pal_log(MXFS_LOG_WARN,
 			     "mxfs: P226-SETTLE-PASS1-NOPURGE slot=%u -- own-stamp "
 			     "reclaim path (previous incarnation's slice replayed "
@@ -16779,11 +23794,81 @@ int mxfs_v5_dlm_settle_own_slot(struct mxfs_v5_dlm *ctx)
 		return 0;
 	}
 
+	/* caw_settle_defer: the scan after the mount, the window open until then */
+	if (READ_ONCE(mxfs_caw_settle_defer) && !ctx->settle_defer_thread) {
+		/* the window is open here only if the init purge retained bits */
+		int retained0 = mxfs_dlm_caw_retained_count(ctx->dlm_caw);
+
+		mxfs_dlm_caw_set_adopt_window_deferred(ctx->dlm_caw, true);
+		WRITE_ONCE(ctx->settle_defer_stop, 0);
+		WRITE_ONCE(ctx->settle_defer_state, 1);
+		ctx->settle_defer_thread = mxfs_pal_thread_create(v5_settle_defer_fn, ctx);
+		if (ctx->settle_defer_thread) {
+			mxfs_pal_log(MXFS_LOG_INFO,
+				     "mxfs: P226-SETTLE-DEFERRED slot=%u -- caw_settle_defer: the "
+				     "own-slot settle scan runs after the mount; the adopt window "
+				     "stays open until it completes", ctx->node_slot);
+			return 0;
+		}
+		/* no thread: settle here, as before, from the window state the
+		 * init purge left (Phase 2 closes it) */
+		WRITE_ONCE(ctx->settle_defer_state, 0);
+		mxfs_dlm_caw_set_adopt_window_deferred(ctx->dlm_caw, false);
+		if (retained0 > 0)
+			mxfs_dlm_caw_set_adopt_window(ctx->dlm_caw, true);
+	}
+
 	/* ── Phase 1: reclaim our own un-adopted leftovers ───────────── */
-	npurged = mxfs_dlm_caw_purge_dead_nodes_ex(ctx->dlm_caw,
-						   1ULL << ctx->node_slot,
-						   MXFS_CAW_PURGE_SKIP_TRACKED);
+	if (unlikely(READ_ONCE(mxfs_caw_inject_settle_degraded) == 3)) {
+		/* TEST: real leftovers, then the real purge (its failure, if
+		 * caw_inject_purge_fail_nth is armed, comes from its own path) */
+		uint64_t o1 = READ_ONCE(mxfs_caw_inject_orphan_ino);
+		uint64_t o2 = READ_ONCE(mxfs_caw_inject_orphan_ino2);
+
+		WRITE_ONCE(mxfs_caw_inject_settle_degraded, 0);
+		WRITE_ONCE(mxfs_caw_inject_orphan_ino, 0);
+		WRITE_ONCE(mxfs_caw_inject_orphan_ino2, 0);
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P226-INJECT-SETTLE-REAL slot=%u orphan_ino=%llu orphan_ino2=%llu "
+			     "-- TEST: the orphans are planted and the own-slot settle purges for real",
+			     ctx->node_slot, (unsigned long long)o1,
+			     (unsigned long long)o2);
+		if (o1)
+			(void)mxfs_dlm_caw_test_inject_orphan_ex(ctx->dlm_caw,
+								 ctx->volume_id, o1);
+		if (o2)
+			(void)mxfs_dlm_caw_test_inject_orphan_ex(ctx->dlm_caw,
+								 ctx->volume_id, o2);
+		npurged = mxfs_dlm_caw_purge_dead_nodes_ex(ctx->dlm_caw,
+							   1ULL << ctx->node_slot,
+							   MXFS_CAW_PURGE_SKIP_TRACKED);
+	} else if (unlikely(READ_ONCE(mxfs_caw_inject_settle_degraded))) {
+		uint64_t oino = READ_ONCE(mxfs_caw_inject_orphan_ino);
+		int inj = READ_ONCE(mxfs_caw_inject_settle_degraded);
+
+		WRITE_ONCE(mxfs_caw_inject_settle_degraded, 0);
+		ctx->settle_inject_retry_fail = (inj == 2);
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P226-INJECT-SETTLE-DEGRADED slot=%u orphan_ino=%llu "
+			     "retry_fail=%d -- TEST: the own-slot settle takes the degraded "
+			     "arm (-EIO) without reading the table", ctx->node_slot,
+			     (unsigned long long)oino, inj == 2);
+		/* and, when asked, leaves the real leftover such a failure can
+		 * leave: one untracked EX bit of ours on that inode's slot */
+		if (oino) {
+			WRITE_ONCE(mxfs_caw_inject_orphan_ino, 0);
+			(void)mxfs_dlm_caw_test_inject_orphan_ex(ctx->dlm_caw,
+								 ctx->volume_id,
+								 oino);
+		}
+		npurged = -EIO;
+	} else {
+		npurged = mxfs_dlm_caw_purge_dead_nodes_ex(ctx->dlm_caw,
+							   1ULL << ctx->node_slot,
+							   MXFS_CAW_PURGE_SKIP_TRACKED);
+	}
 	if (npurged < 0) {
+		ctx->settle_degraded = true;
 		/*
 		 * Two failures reach here.  -EOVERFLOW: the held table
 		 * overflowed, so "untracked" no longer implies "dead" and the
@@ -17028,6 +24113,277 @@ uint64_t mxfs_v5_dlm_mount_resolved_elsewhere(struct mxfs_v5_dlm *ctx,
 	return resolved;
 }
 
+bool mxfs_v5_dlm_mount_shared_refused(struct mxfs_v5_dlm *ctx, uint32_t *slot,
+				      uint64_t *key, uint64_t *for_ms)
+{
+	if (!ctx || !ctx->shared_refused)
+		return false;
+	if (slot)
+		*slot = ctx->shared_refuse_slot;
+	if (key)
+		*key = ctx->shared_refuse_key;
+	if (for_ms)
+		*for_ms = ctx->shared_refuse_for_ms;
+	return true;
+}
+
+bool mxfs_v5_dlm_mount_final_block_refused(struct mxfs_v5_dlm *ctx, uint32_t *slot,
+					   mxfs_node_id_t *victim,
+					   mxfs_node_id_t *prover, uint32_t *term,
+					   bool *taken_over, uint64_t *for_ms)
+{
+	if (!ctx || !ctx->final_block_refused)
+		return false;
+	if (slot)
+		*slot = ctx->final_refuse_slot;
+	if (victim)
+		*victim = ctx->final_refuse_victim;
+	if (prover)
+		*prover = ctx->final_refuse_prover;
+	if (term)
+		*term = ctx->final_refuse_term;
+	if (taken_over)
+		*taken_over = ctx->final_refuse_taken;
+	if (for_ms)
+		*for_ms = ctx->final_refuse_for_ms;
+	return true;
+}
+
+/*
+ * The prover of a blocked attempt still stands: it is the descriptor's execution
+ * owner (so the descriptor names its slot) and its own record there is ACTIVE
+ * under exactly its {node, epoch}.  While that holds, no takeover of the attempt
+ * is possible (v5_holder_slot_state answers UNKNOWN for a standing record), so
+ * the prover's verdict is the one every later read returns.  Anything else (a
+ * bootstrap owner, an owner that is not the prover, an unreadable or other
+ * record) answers no, and the barrier waits as before.
+ */
+static bool v5_final_block_prover_stands(struct mxfs_v5_dlm *ctx,
+					 const struct mxfs_recov_desc *d)
+{
+	struct mxfs_disklock_heartbeat *hb;
+	bool stands = false;
+
+	if ((d->flags & MXFS_RECOV_F_OWNER_BOOTSTRAP) || !d->fence_prover_node ||
+	    d->owner_node != d->fence_prover_node ||
+	    d->owner_epoch != d->fence_prover_epoch ||
+	    d->owner_slot >= MXFS_DISKLOCK_HB_SLOTS)
+		return false;
+	hb = mxfs_pal_alloc(sizeof(*hb));
+	if (!hb)
+		return false;
+	if (mxfs_disklock_read_record(ctx->disklock, (int)d->owner_slot, hb) == 0 &&
+	    hb->magic == MXFS_DISKLOCK_MAGIC &&
+	    hb->node_id == d->fence_prover_node &&
+	    hb->epoch == d->fence_prover_epoch &&
+	    hb->flags == MXFS_DISKLOCK_FLAG_ACTIVE)
+		stands = true;
+	mxfs_pal_free(hb);
+	return stands;
+}
+
+/*
+ * barrier_final_block_taken_over: this mount's own reading, at this poll, of a
+ * taken-over attempt's victim key.  True only when one READ RESERVATION and one
+ * complete READ KEYS show a reservation that excludes non-registrants, this
+ * mount's own key registered, and the descriptor's victim key absent.  A key
+ * that is this mount's own is registered by definition and never counts.  Not on
+ * a DRBD or shared attachment, which do not fence by SCSI PR.
+ */
+static bool v5_final_block_key_gone(struct mxfs_v5_dlm *ctx, int slot,
+				    const struct mxfs_recov_desc *d)
+{
+	struct mxfs_fence_result fres;
+	uint64_t key = d->fence_victim_key;
+	bool present = true;
+	int rc;
+
+	if (!ctx->scsipr || ctx->drbd_minor >= 0 || v5_shared_attach(ctx) ||
+	    !key || key == ctx->pr_key)
+		return false;
+	memset(&fres, 0, sizeof(fres));
+	rc = mxfs_scsipr_exclusion_observe(ctx->scsipr, &key, 1, &present, &fres);
+	if (rc == 0 && !present)
+		return true;
+	mxfs_pal_log_repeating(MXFS_LOG_INFO,
+	    "mxfs: P-ADMIT-FINAL-BLOCK-KEY slot=%d victim=%u key=0x%llx rc=%d "
+	    "present=%d kind=%s resv=0x%x -- a survivor took this slice's blocked "
+	    "fencing attempt over, and this mount does not read the victim's key "
+	    "absent under a reservation that excludes non-registrants, so the "
+	    "taker's re-drive may still name it; the barrier keeps waiting\n",
+	    slot, d->victim_node, (unsigned long long)key, rc, present ? 1 : 0,
+	    mxfs_fence_kind_name((enum mxfs_fence_kind)fres.kind),
+	    (unsigned)fres.resv_type);
+	return false;
+}
+
+/*
+ * barrier_final_block_taken_over, asked once when a slot's clock would start on
+ * a taken-over attempt: no retirement basis for the victim.  Boot succession
+ * through this mount's own new boot is the one route that could still certify
+ * an absent-key slice while this mount waits, and it needs one.  This build
+ * gives none (mxfs_scsipr_retire_proof), so this answers true; a build that
+ * gives one makes the wait end in admission, and the slot is not counted.
+ */
+struct v5_final_block_text {
+	char why[160];
+	char wit[160];
+};
+
+static bool v5_final_block_no_basis(struct mxfs_v5_dlm *ctx, int slot,
+				    const struct mxfs_recov_desc *d)
+{
+	enum mxfs_retire_claim claim = MXFS_RETIRE_CLAIM_NONE;
+	enum mxfs_retire_observation obs;
+	struct v5_final_block_text *t;
+	bool none;
+
+	/* the mount thread's frame: the reasons go on the heap */
+	t = mxfs_pal_alloc(sizeof(*t));
+	if (!t)
+		return false;                   /* not asked: not counted */
+	obs = v5_retire_observation(ctx, slot, d->victim_node,
+				    (mxfs_epoch_t)d->victim_epoch,
+				    d->fence_victim_key, t->wit, sizeof(t->wit));
+	none = mxfs_scsipr_retire_proof(ctx->scsipr, mxfs_target_retire_contract,
+					obs, &claim, t->why, sizeof(t->why)) ==
+	       MXFS_RETIRE_BASIS_NONE;
+	if (!none)
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-ADMIT-FINAL-BLOCK-BASIS slot=%d victim=%u obs=%s "
+			     "-- a retirement basis stands for this slice's victim, so "
+			     "a succession through this mount's own boot may still "
+			     "certify it; the taken-over attempt is not counted and the "
+			     "barrier keeps waiting.  %s",
+			     slot, d->victim_node,
+			     mxfs_retire_observation_name((uint8_t)obs), t->wit);
+	mxfs_pal_free(t);
+	return none;
+}
+
+/*
+ * The admission barrier's final-block clock (barrier_final_block_refuse_ms).
+ * For each slot of the sweep's cut, read its descriptor: a FENCING attempt
+ * carrying MXFS_RECOV_F_FENCE_BLOCKED, proved by a foreign prover that still
+ * stands, counts when either
+ *   - this term's MXFS_RECOV_F_FENCE_CMD_MAY_HAVE_RUN is set beside it: a
+ *     recovery its owner has refused with no automatic retry (the kind-34
+ *     verdict, fence_class_unproven_durable); or
+ *   - the prover took the attempt over (FENCE_PRIOR_TERM_MAY_HAVE_RUN) and this
+ *     mount's own reading at this poll shows the victim's key absent, with no
+ *     retirement basis for it (barrier_final_block_taken_over): the taker's
+ *     re-drives can certify nothing while this mount waits.
+ * The clock restarts whenever the slot reads otherwise, names another victim,
+ * prover or term, or moves between the two; once one slot has read so for the
+ * whole window the barrier refuses the mount at its next poll.  An unreadable
+ * descriptor or an unanswered key reading stops the clock: only a read that
+ * shows the verdict counts toward it.
+ */
+static void v5_final_block_sweep(struct mxfs_v5_dlm *ctx, uint64_t mask)
+{
+	unsigned int refuse = READ_ONCE(mxfs_barrier_final_block_refuse_ms);
+	bool taken_on = READ_ONCE(mxfs_barrier_final_block_taken_over) != 0;
+	struct mxfs_recov_desc *desc;
+	uint64_t now;
+	int slot;
+
+	if (!refuse || ctx->final_block_refused || !ctx->disklock)
+		return;
+	/* the mount thread's frame: one descriptor buffer per sweep, on the heap */
+	desc = mxfs_pal_alloc(sizeof(*desc));
+	if (!desc) {
+		/* nothing read at this poll: no clock may count it */
+		for (slot = 0; slot < MXFS_DISKLOCK_HB_SLOTS && slot < 64; slot++)
+			ctx->final_block_since_ms[slot] = 0;
+		return;
+	}
+	now = mxfs_pal_time_ms();
+	for (slot = 0; slot < MXFS_DISKLOCK_HB_SLOTS && slot < 64; slot++) {
+		bool blocked, cmd, taken = false;
+
+		if (!(mask & (1ULL << slot))) {
+			ctx->final_block_since_ms[slot] = 0;
+			continue;
+		}
+		memset(desc, 0, sizeof(*desc));
+		blocked = mxfs_disklock_recovery_read(ctx->disklock, slot, desc) == 0 &&
+			  desc->stage == MXFS_RECOV_STAGE_FENCING &&
+			  (desc->flags & MXFS_RECOV_F_FENCE_BLOCKED) &&
+			  (desc->flags & (MXFS_RECOV_F_FENCE_CMD_MAY_HAVE_RUN |
+					  (taken_on ?
+					   MXFS_RECOV_F_FENCE_PRIOR_TERM_MAY_HAVE_RUN :
+					   0))) &&
+			  desc->victim_node &&
+			  desc->fence_prover_node &&
+			  desc->fence_prover_node != ctx->node_id &&
+			  v5_final_block_prover_stands(ctx, desc);
+		cmd = blocked && (desc->flags & MXFS_RECOV_F_FENCE_CMD_MAY_HAVE_RUN);
+		if (blocked && !cmd)
+			taken = v5_final_block_key_gone(ctx, slot, desc);
+		if (!cmd && !taken) {
+			ctx->final_block_since_ms[slot] = 0;
+			continue;
+		}
+		if (!ctx->final_block_since_ms[slot] ||
+		    ctx->final_block_victim[slot] != desc->victim_node ||
+		    ctx->final_block_victim_epoch[slot] != desc->victim_epoch ||
+		    ctx->final_block_prover[slot] != desc->fence_prover_node ||
+		    ctx->final_block_term[slot] != desc->fence_term ||
+		    ctx->final_block_taken[slot] != taken) {
+			if (taken && !v5_final_block_no_basis(ctx, slot, desc)) {
+				ctx->final_block_since_ms[slot] = 0;
+				continue;
+			}
+			ctx->final_block_since_ms[slot] = now;
+			ctx->final_block_victim[slot] = desc->victim_node;
+			ctx->final_block_victim_epoch[slot] = desc->victim_epoch;
+			ctx->final_block_prover[slot] = desc->fence_prover_node;
+			ctx->final_block_term[slot] = desc->fence_term;
+			ctx->final_block_taken[slot] = taken;
+			if (taken)
+				mxfs_pal_log(MXFS_LOG_WARN,
+					     "mxfs: P-ADMIT-FINAL-BLOCK-SEEN slot=%d victim=%u "
+					     "inc=%llu prover=%u term=%u refuse_ms=%u "
+					     "via=taken-over key=0x%llx -- this slice's "
+					     "recovery is durably BLOCKED and a survivor whose "
+					     "record still stands took the fencing attempt over; "
+					     "this mount reads the victim's key absent, so the "
+					     "taker's re-drives have no command to issue and no "
+					     "route can certify the slice while this mount "
+					     "waits: it is refused if it still reads so after "
+					     "the window",
+					     slot, desc->victim_node,
+					     (unsigned long long)desc->victim_epoch,
+					     desc->fence_prover_node, desc->fence_term, refuse,
+					     (unsigned long long)desc->fence_victim_key);
+			else
+				mxfs_pal_log(MXFS_LOG_WARN,
+					     "mxfs: P-ADMIT-FINAL-BLOCK-SEEN slot=%d victim=%u "
+					     "inc=%llu prover=%u term=%u refuse_ms=%u "
+					     "via=command -- this slice's recovery is durably "
+					     "BLOCKED after a submitted fence command, by a "
+					     "prover whose record still stands; nothing "
+					     "re-drives it, so this mount is refused if it "
+					     "still reads so after the window",
+					     slot, desc->victim_node,
+					     (unsigned long long)desc->victim_epoch,
+					     desc->fence_prover_node, desc->fence_term, refuse);
+			continue;
+		}
+		if (now - ctx->final_block_since_ms[slot] >= refuse) {
+			ctx->final_refuse_slot = (uint32_t)slot;
+			ctx->final_refuse_victim = desc->victim_node;
+			ctx->final_refuse_prover = desc->fence_prover_node;
+			ctx->final_refuse_term = desc->fence_term;
+			ctx->final_refuse_taken = taken;
+			ctx->final_refuse_for_ms = now - ctx->final_block_since_ms[slot];
+			ctx->final_block_refused = true;
+			break;
+		}
+	}
+	mxfs_pal_free(desc);
+}
+
 void mxfs_v5_dlm_mount_defer_late_deaths(struct mxfs_v5_dlm *ctx,
 					 uint64_t slots)
 {
@@ -17178,6 +24534,23 @@ int mxfs_v5_dlm_mount_pending_recovery(struct mxfs_v5_dlm *ctx,
 				     "beside a possibly write-capable registration",
 				     slot, rs);
 		}
+		/* the shared attachment's early refusal: a key every settle of
+		 * this record has read REGISTERED for the whole window reads the
+		 * same at the bound (shared_registered_refuse_ms) */
+		if (!ctx->shared_refused && v5_shared_attach(ctx)) {
+			unsigned int refuse =
+				READ_ONCE(mxfs_shared_registered_refuse_ms);
+			uint64_t since = READ_ONCE(ctx->shared_reg_since_ms[slot]);
+			uint64_t now = mxfs_pal_time_ms();
+
+			if (refuse && since && now >= since &&
+			    now - since >= refuse) {
+				ctx->shared_refuse_slot = (uint32_t)slot;
+				ctx->shared_refuse_key = ctx->shared_reg_key[slot];
+				ctx->shared_refuse_for_ms = now - since;
+				ctx->shared_refused = true;
+			}
+		}
 	}
 
 	for (slot = 0; slot < MXFS_DISKLOCK_HB_SLOTS && slot < 64; slot++) {
@@ -17191,6 +24564,10 @@ int mxfs_v5_dlm_mount_pending_recovery(struct mxfs_v5_dlm *ctx,
 			continue;
 		v5_mark_pending_from_record(ctx, slot, node[slot], epoch[slot]);
 	}
+
+	/* the barrier's early refusal on a recovery refused for good
+	 * (barrier_final_block_refuse_ms) */
+	v5_final_block_sweep(ctx, mask);
 
 	/*
 	 * A sealed victim of this mount's open bootstrap term owes the term its
@@ -17430,7 +24807,7 @@ int mxfs_v5_dlm_mount_settle(struct mxfs_v5_dlm *ctx)
  * 0.85.1 (D-FOREIGN-SLICE-INTENTS-ABANDONED, custodian takeover): a kind-20
  * certificate proves exclusion only while the single-holder Write Exclusive
  * gate is held by OUR key, and the gate is a per-LUN reservation that dies
- * with the node holding it.  Measured s613c (tests/evidence/
+ * with the node holding it.  Measured s613c (/mxfs/evidence/
  * 20260913T033243Z_intents2tcp_s613c, dmesg_test1_remount.txt): the custodian
  * that had certified the victim's slot under the gate was destroyed inside
  * the completion engine; its successor rebooted, found the LUN unreserved
@@ -17531,6 +24908,31 @@ static int v5_gate_reprove(struct mxfs_v5_dlm *ctx, mxfs_node_id_t victim,
 	return rc;
 }
 
+/*
+ * The key the recheck looks for is the certificate's own: the descriptor's
+ * fence_victim_key, the key the PREEMPT AND ABORT removed.  The victim's node
+ * id is not a key: every key a mount registers is 2^32 or above
+ * (mxfs_prledger_derive_key), so a look for the node id finds nothing whatever
+ * is registered, and a victim key registered again in the middle of a recovery
+ * went unseen (P239-EXCL-RETURNED could not fire; the recheck was written when
+ * the key WAS the node id).
+ * A victim key equal to this node's own is this host's earlier mount of the
+ * same boot (the key is per boot, not per mount): its presence is this mount's
+ * registration, so only the reservation and our own key are rechecked there.
+ * excl_recheck_victim_key: 1 (default) = look for the certificate's key and
+ * refuse when the descriptor names none; 0 = look for the node id, as before
+ * (the control: a victim key registered again goes unseen).  With
+ * own_key_recovery_wait=1 the victim host's same-boot remount waits out the
+ * recovery instead of being refused by it (tests/mpath/forced_return_lap.sh
+ * arm 2).
+ */
+static int mxfs_excl_recheck_victim_key = 1;
+#ifdef __KERNEL__
+module_param_named(excl_recheck_victim_key, mxfs_excl_recheck_victim_key, int, 0644);
+MODULE_PARM_DESC(excl_recheck_victim_key,
+		 "1: a recovery's exclusion recheck looks for the fence certificate's victim key among the registered keys, so a victim key registered again stops the recovery (default); 0: it looks for the victim's node id, which is never a registered key (as before)");
+#endif
+
 static int v5_exclusion_recheck(struct mxfs_v5_dlm *ctx, mxfs_node_id_t victim,
 				uint32_t dead_slot, const char *site)
 {
@@ -17625,6 +25027,7 @@ static int v5_exclusion_recheck(struct mxfs_v5_dlm *ctx, mxfs_node_id_t victim,
 	if (v5_shared_attach(ctx)) {
 		if (cert_kind == MXFS_FENCE_KIND_SHARED_MANUAL_V1 ||
 		    cert_kind == MXFS_FENCE_KIND_SHARED_VCENTER_V1 ||
+		    cert_kind == MXFS_FENCE_KIND_SHARED_VCENTER_STRICT_V1 ||
 		    cert_kind == MXFS_FENCE_KIND_SHARED_QUORUM_V1)
 			return 0;
 		mxfs_pal_log(MXFS_LOG_ERR,
@@ -17690,8 +25093,41 @@ static int v5_exclusion_recheck(struct mxfs_v5_dlm *ctx, mxfs_node_id_t victim,
 		 * member, or keep the lapse */
 		if (rc == -EPERM && fres.kind == MXFS_FENCE_KIND_NO_RESERVATION)
 			rc = v5_gate_reprove(ctx, victim, dead_slot, site, &fres);
-	} else {
+	} else if (!READ_ONCE(mxfs_excl_recheck_victim_key)) {
 		rc = mxfs_scsipr_exclusion_holds(ctx->scsipr, (uint64_t)victim, &fres);
+	} else {
+		struct mxfs_recov_desc d;
+		int drc = -ENOENT;
+
+		memset(&d, 0, sizeof(d));
+		if (ctx->disklock)
+			drc = mxfs_disklock_recovery_read(ctx->disklock,
+							  (int)dead_slot, &d);
+		if (drc == 0 && d.fence_victim_key &&
+		    d.fence_victim_key == ctx->pr_key) {
+			/* this host's earlier mount of the same boot: the key
+			 * that is registered is this mount's own */
+			rc = mxfs_scsipr_exclusion_holds(ctx->scsipr,
+							 (uint64_t)victim, &fres);
+		} else if (drc == 0 && d.fence_victim_key) {
+			rc = mxfs_scsipr_exclusion_holds(ctx->scsipr,
+							 d.fence_victim_key, &fres);
+		} else {
+			/* no key to look for is not "the key is absent": a
+			 * certificate that names none proves no exclusion */
+			memset(&fres, 0, sizeof(fres));
+			fres.kind = MXFS_FENCE_KIND_ERROR;
+			rc = drc ? drc : -EPERM;
+			fres.rc = rc;
+			mxfs_pal_log(MXFS_LOG_ERR,
+				     "mxfs: P239-EXCL-NOVKEY site=%s slot=%u victim=%u "
+				     "read_rc=%d stage=%u vkey=0x%llx -- the recovery "
+				     "descriptor could not be read or names no victim key, "
+				     "so whether the victim's key is registered again "
+				     "cannot be checked",
+				     site, dead_slot, victim, drc, (unsigned)d.stage,
+				     (unsigned long long)d.fence_victim_key);
+		}
 	}
 	if (rc == 0) {
 		/*
@@ -17772,17 +25208,23 @@ static int v5_exclusion_recheck(struct mxfs_v5_dlm *ctx, mxfs_node_id_t victim,
  * provers any more.  A fresh mount after both completers are gone is the
  * same shape, so a cached dead set can never be the whole answer.
  */
-/* The whole sector, not four header fields: a purge and mkfs write zeros end
- * to end, and a record that is zero in its header but not in its body is not
- * a published slot, it is something this judge does not understand. */
-static bool v5_hb_record_is_zero(const struct mxfs_disklock_heartbeat *hb)
+/* The whole sector, not four header fields: a purge writes zeros end to end,
+ * and a record that is zero in its header but not in its body is not a
+ * published slot, it is something this judge does not understand.  The one
+ * exception is exact: mkfs_mxfs leaves a slot never claimed since zero but for
+ * its clean-table certificate, which the disklock validates byte for byte. */
+static bool v5_hb_record_is_zero(const struct mxfs_v5_dlm *ctx,
+				 const struct mxfs_disklock_heartbeat *hb,
+				 int slot)
 {
 	const unsigned char *p = (const unsigned char *)hb;
 	size_t i;
 
 	for (i = 0; i < sizeof(*hb); i++)
 		if (p[i])
-			return false;
+			return slot >= 0 &&
+			       mxfs_disklock_hb_is_mkfs_zero(ctx->disklock, hb,
+							     (uint32_t)slot);
 	return true;
 }
 
@@ -17846,7 +25288,8 @@ static enum v5_inc_state v5_holder_slot_state(struct mxfs_v5_dlm *ctx,
 		if (rc == 0 && hb->magic == MXFS_DISKLOCK_MAGIC &&
 		    hb->node_id == holder && hb->epoch == hepoch)
 			hslot = (int)desc->owner_slot;
-		else if (rc == 0 && v5_hb_record_is_zero(hb)) {
+		else if (rc == 0 && v5_hb_record_is_zero(ctx, hb,
+							   (int)desc->owner_slot)) {
 			*why = "holder's own slot is all-zero: its recovery was published behind a certified fence";
 			st = V5_INC_REVOKED;
 			goto verdict;
@@ -17865,7 +25308,7 @@ static enum v5_inc_state v5_holder_slot_state(struct mxfs_v5_dlm *ctx,
 				*why = "a heartbeat record could not be read; the holder's record may be the unread one";
 				goto verdict;
 			}
-			if (v5_hb_record_is_zero(hb))
+			if (v5_hb_record_is_zero(ctx, hb, s))
 				continue;               /* purged, or never claimed */
 			if (!v5_hb_record_well_formed(hb)) {
 				/* The scan's negative rests on every record having been
@@ -17894,6 +25337,13 @@ static enum v5_inc_state v5_holder_slot_state(struct mxfs_v5_dlm *ctx,
 		 * retirement completed (EMPTY): the incarnation ended by its own
 		 * hand and can never present this epoch again */
 		*why = "holder released its slot: its own final image stands under its tuple";
+		st = V5_INC_REVOKED;
+	} else if (READ_ONCE(mxfs_dl_holder_cert_revoked) &&
+		   mxfs_disklock_recovery_exclusion_durable(ctx->disklock, hslot,
+							    holder, hepoch)) {
+		/* see mxfs_dl_holder_cert_revoked: the holder is itself a fenced
+		 * victim, certified for exactly this incarnation */
+		*why = "holder's own slot carries a durable certificate fencing exactly its incarnation";
 		st = V5_INC_REVOKED;
 	} else {
 		*why = "holder's own record still stands in its slot";
@@ -17972,6 +25422,25 @@ mxfs_epoch_t mxfs_v5_dlm_recovery_pending_epoch(struct mxfs_v5_dlm *ctx,
 	    !mxfs_disklock_recovery_is_pending(ctx->disklock, (int)dead_slot))
 		return 0;
 	return mxfs_disklock_pending_epoch(ctx->disklock, (int)dead_slot);
+}
+
+uint16_t mxfs_v5_dlm_recovery_cert_kind(struct mxfs_v5_dlm *ctx, uint32_t dead_slot)
+{
+	uint16_t kind = MXFS_FENCE_KIND_NONE;
+	mxfs_node_id_t victim;
+
+	if (!ctx || !ctx->disklock || dead_slot >= MXFS_DISKLOCK_HB_SLOTS ||
+	    !(ctx->recov_auth_mask & (1ULL << dead_slot)))
+		return MXFS_FENCE_KIND_NONE;
+	victim = mxfs_disklock_pending_node(ctx->disklock, (int)dead_slot);
+	if (!victim ||
+	    mxfs_disklock_recovery_replay_authorized(ctx->disklock, (int)dead_slot,
+						     victim,
+						     ctx->recov_auth[dead_slot].victim_epoch,
+						     &ctx->recov_auth[dead_slot],
+						     "frstab-trust", &kind))
+		return MXFS_FENCE_KIND_NONE;
+	return kind;
 }
 
 int mxfs_v5_dlm_recovery_acquire(struct mxfs_v5_dlm *ctx, uint32_t dead_slot)
@@ -18258,7 +25727,7 @@ int mxfs_v5_dlm_recovery_acquire_bounded(struct mxfs_v5_dlm *ctx,
 			mxfs_epoch_t hepoch = 0;
 			enum v5_inc_state hst = V5_INC_UNKNOWN;
 			uint8_t vhost[16], vboot[16];
-			bool bootlive = false, resume_due = false;
+			bool bootlive = false, resume_due = false, unowned_snap = false;
 			int drc = mxfs_disklock_recovery_read(ctx->disklock,
 							      (int)dead_slot, &desc);
 
@@ -18280,6 +25749,13 @@ int mxfs_v5_dlm_recovery_acquire_bounded(struct mxfs_v5_dlm *ctx,
 			if (hnode && hst == V5_INC_UNKNOWN)
 				hst = v5_holder_slot_state(ctx, dead_slot, &desc, hnode,
 							   hepoch, &inc_why);
+			/* recov_snap_unowned_take: a lease given back at SNAPSHOTTING
+			 * has no holder to judge; the next claimant takes it */
+			unowned_snap = drc == 0 &&
+				       desc.stage == MXFS_RECOV_STAGE_SNAPSHOTTING &&
+				       (!desc.owner_node ||
+					desc.owner_node == MXFS_RECOV_OWNER_NONE) &&
+				       READ_ONCE(mxfs_recov_snap_unowned_take);
 			if (hnode && hst != V5_INC_REVOKED)
 				mxfs_pal_log_repeating(MXFS_LOG_WARN,
 				    "mxfs: P238-FENCE-HOLDER-STATE slot=%u node=%u stage=%u "
@@ -18440,19 +25916,27 @@ int mxfs_v5_dlm_recovery_acquire_bounded(struct mxfs_v5_dlm *ctx,
 				       dead_node, dead_epoch, -EPERM, NULL);
 			return -EPERM;
 		}
-		if (hnode && hst == V5_INC_REVOKED &&
+		if (((hnode && hst == V5_INC_REVOKED) || unowned_snap) &&
 		    !v5_takeover_fits_budget(budget_ms, dead_slot, dead_node,
 					     "fence-attempt")) {
 			v5_blocked_set(ctx, (int)dead_slot, MXFS_RBLK_NO_CERTIFICATE,
 				       dead_node, dead_epoch, -EPERM, NULL);
 			return -EPERM;
 		}
-		if (hnode && hst == V5_INC_REVOKED) {
+		if ((hnode && hst == V5_INC_REVOKED) || unowned_snap) {
 			struct mxfs_recov_fence_auth fauth;
 			int frc;
 
 			memset(&fauth, 0, sizeof(fauth));
-			if (desc.stage == MXFS_RECOV_STAGE_FENCING)
+			if (unowned_snap)
+				mxfs_pal_log(MXFS_LOG_WARN,
+					 "mxfs: P-RMAN-SNAPSHOT-UNOWNED-TAKE slot=%u node=%u "
+					 "term=%u -- the attempt lease was given back UNOWNED at "
+					 "SNAPSHOTTING (exclusion proved, manifest unsealed) by "
+					 "an incarnation that left; taking it to redo the scan "
+					 "and seal (recov_snap_unowned_take)",
+					 dead_slot, dead_node, desc.fence_term);
+			else if (desc.stage == MXFS_RECOV_STAGE_FENCING)
 				mxfs_pal_log(MXFS_LOG_WARN,
 					 "mxfs: P238-FENCE-TAKEOVER slot=%u node=%u prover=%u "
 					 "term=%u -- the prover died holding the fencing "
@@ -18502,6 +25986,20 @@ int mxfs_v5_dlm_recovery_acquire_bounded(struct mxfs_v5_dlm *ctx,
 									    vkey, &fauth);
 			}
 			if (frc == 0) {
+				/*
+				 * (D-FENCE-TAKEOVER-LIFTS-BLOCKED-VERDICT-NEW-PROVER-NEVER-
+				 * REDECLARES) the dead prover had declared RECOVERY_BLOCKED and
+				 * the takeover kept it under a new term: make it this node's
+				 * own BEFORE the first attempt, so the fail-fast never lapses
+				 * here and that attempt's re-arm starts a fresh series at the
+				 * backoff pace instead of the blocked one.
+				 */
+				if (desc.stage == MXFS_RECOV_STAGE_FENCING &&
+				    fauth.fence_blocked &&
+				    fauth.fence_term != desc.fence_term)
+					v5_fence_block_adopt(ctx, (int)dead_slot, dead_node,
+							     dead_epoch, fauth.fence_term,
+							     "takeover");
 				/*
 				 * The attempt is ours now.  v5_pr_fence_prove's fence_intent
 				 * call resumes it (owner and fence_prover_node are both us
@@ -18657,6 +26155,34 @@ int mxfs_v5_dlm_recovery_relinquish(struct mxfs_v5_dlm *ctx, uint32_t dead_slot)
 	} while (0)
 
 /*
+ * (D-4TCP4K-ROOT-PARKED-AFTER-CRASH-AUDIT-UMOUNT-HUNG-90S) A held failure at a
+ * step that runs AFTER the GRANTS_RELEASED milestone is on the platter (the
+ * ledger purge, the bootstrap completion bit) named that milestone as its
+ * intended stage.  The classifier reads "descriptor stage >= intended" as "the
+ * step's CAS landed although it reported failure" and answers RETRY at once,
+ * uncharged: so a step that fails every time was retried every reap pass with
+ * no attempt counted and no deadline reached.  Measured on the 4, 8 and
+ * 16-node TCP boards on a 4096-byte LUN: 5,161, 1,341 and 5,102 completions
+ * refused at the ledger purge, the recovery never published, and only a lost
+ * LUN ended it.  1 = those steps name no milestone and are not lease-auth
+ * sites, so their failures take the bounded path every transient failure
+ * takes: a backoff of ~5 s doubling to 40 s (MXFS_V5_COMPLETE_BACKOFF0_MS,
+ * floor 1 s), and at the 120 s deadline the lease is given back and this mount
+ * withdrawn so the next survivor finishes the recovery (the default).  A step
+ * that fails the same way on every survivor (part 1 of that record off on a
+ * 4096-byte device, a bootstrap bit the sealed manifest never names) then
+ * withdraws each elected survivor in turn, ~120 s apart, where before one
+ * survivor looped forever: so tauth_page_swap_batch must stay on beside this.
+ * 0 = as before (the control).  Measured with the purge forced to
+ * fail (lapq_ca4k1 B laps): 10 failures spaced by the backoff and the
+ * deadline 120.3 s after the first, against 3,407-3,820 at once with 0.
+ */
+int mxfs_recov_post_milestone_bounded = 1;
+module_param_named(recov_post_milestone_bounded, mxfs_recov_post_milestone_bounded, int, 0644);
+MODULE_PARM_DESC(recov_post_milestone_bounded,
+		 "a completion step that fails after the GRANTS_RELEASED milestone is charged to the bounded retry deadline: 1=on (default), 0=retried at once, uncharged (the control)");
+
+/*
  * 0.85.0: retire the dead identity's grants — membership, remaster, ledger
  * purge, table purge, page handoff.  Factored out of the ladder's step 2b so
  * the OPEN-obligation case can run it BEFORE the completion engine: on the
@@ -18713,8 +26239,14 @@ static int v5_dead_grants_retire(struct mxfs_v5_dlm *ctx, uint32_t dead_slot,
 				     "-- ledger records of the dead identity remain; recovery is "
 				     "NOT published (the slot stays frozen until a complete purge)",
 				     dead_slot, dead_node, rc);
-			V5_COMPLETE_HELD_FAIL(res, rc, "ledger-purge",
-					      MXFS_RECOV_STAGE_GRANTS_RELEASED, true);
+			{
+				/* recov_post_milestone_bounded says why */
+				bool bounded = mxfs_pal_flag_get(&mxfs_recov_post_milestone_bounded);
+
+				V5_COMPLETE_HELD_FAIL(res, rc, "ledger-purge",
+						      bounded ? 0 : MXFS_RECOV_STAGE_GRANTS_RELEASED,
+						      !bounded);
+			}
 			return rc;
 		}
 		mxfs_dlm_purge_node(ctx->dlm, dead_node);
@@ -18767,6 +26299,116 @@ static int v5_dead_grants_retire(struct mxfs_v5_dlm *ctx, uint32_t dead_slot,
 	return 0;
 }
 
+/*
+ * The CAW pre-purge check (design review item 17): the dead node's sealed
+ * fence-time manifest must still match the live CAW table before anything of
+ * its authority is cleared.  A mutation is the same broken invariant the
+ * replay-time current-safety check looks for, so it is TERMINAL: publish
+ * AUTHORITY_MUTATED over the whole filesystem, purge nothing.  Returns 0 when
+ * the manifest matches; otherwise res is filled and the ladder returns rc.
+ * `site` names the caller: the ordinary purge (step 0b), or the publication of
+ * an OPEN obligation record, after which the OPEN branch clears the dead
+ * node's bits itself and no later pass can run this check again.
+ */
+static int v5_rman_prepurge_check(struct mxfs_v5_dlm *ctx, uint32_t dead_slot,
+				  mxfs_node_id_t dead_node, mxfs_epoch_t dead_epoch,
+				  struct mxfs_recov_complete_res *res,
+				  const char *site)
+{
+	uint32_t nchk = 0;
+	int rc;
+
+	rc = mxfs_v5_dlm_rman_verify_live(ctx, dead_slot, dead_node, dead_epoch,
+					  &nchk);
+	if (rc == -EPROTO) {
+		struct mxfs_recov_refusal_info info;
+		int prc;
+
+		memset(&info, 0, sizeof(info));
+		info.reason = MXFS_RECOV_REFUSAL_AUTHORITY_MUTATED;
+		info.domain_kind = MXFS_RECOV_DOMAIN_FSWIDE;
+		prc = mxfs_v5_dlm_recovery_publish_refusal(ctx, (int)dead_slot,
+							   &info, NULL);
+		mxfs_pal_log(MXFS_LOG_ERR,
+			     "mxfs: P-RMAN-MUTATED-TERMINAL slot=%u node=%u "
+			     "site=%s publish_rc=%d -- the victim's fence-time "
+			     "authority was mutated after the seal; terminal FSWIDE "
+			     "quarantine published, NOTHING purged, slice stays "
+			     "frozen (operator action)",
+			     dead_slot, dead_node, site, prc);
+		/* terminal by design: the FSWIDE quarantine is published and
+		 * imported; the ladder must not be re-armed */
+		res->outcome = MXFS_RECOV_COMPLETE_SUPERSEDED;
+		res->rc = -EPROTO;
+		res->site = "rman-mutated-terminal";
+		return -EPROTO;
+	}
+	if (rc) {
+		mxfs_pal_log(MXFS_LOG_ERR,
+			     "mxfs: P-RMAN-PREPURGE-UNDECIDED slot=%u node=%u "
+			     "site=%s rc=%d -- could not revalidate the sealed "
+			     "manifest against the live table; recovery NOT "
+			     "published, completion will be retried",
+			     dead_slot, dead_node, site, rc);
+		V5_COMPLETE_HELD_FAIL(res, rc, "rman-verify", 0, false);
+		return rc;
+	}
+	return 0;
+}
+
+/*
+ * The CAW half of retiring a dead node's grants for an OPEN obligation case
+ * (D-CAW-FOREIGN-REPLAY-REFUSES-AN-OPEN-EFI-AND-QUARANTINES-THE-AG).  The
+ * completion engine must take the obligation AGs through the ordinary CAW
+ * acquire, and the dead node may hold them, so every CAW bit of the dead slot
+ * is cleared now — exactly the purge step 1 runs after OBLIGATIONS_DONE, run
+ * earlier — and made durable.  This is safe for the same reason the TCP
+ * retirement is: at IMAGES_REPLAYED the slice is replayed and home and is
+ * never replayed again, so nothing later needs the dead node's authority
+ * evidence, and the obligation AGs stay closed to ordinary callers by the
+ * freeze the caller has already installed.  The manifest check this purge
+ * would otherwise need ran before the OPEN record was published
+ * (v5_rman_prepurge_check, site "obl-publish").
+ */
+static int v5_caw_obl_retire(struct mxfs_v5_dlm *ctx, uint32_t dead_slot,
+			     mxfs_node_id_t dead_node,
+			     struct mxfs_recov_complete_res *res)
+{
+	uint64_t t0 = mxfs_pal_time_ms();
+	int npurged, rc;
+
+	npurged = mxfs_dlm_caw_purge_node(ctx->dlm_caw, (uint8_t)dead_slot);
+	if (npurged < 0) {
+		rc = npurged;
+		mxfs_pal_log(MXFS_LOG_ERR,
+			     "mxfs: P-OBL-CAW-RETIRE-FAIL slot=%u node=%u rc=%d "
+			     "-- the dead node's CAW bits could not be cleared for "
+			     "the OPEN obligation case; nothing is completed and the "
+			     "ladder retries (the freeze stays)",
+			     dead_slot, dead_node, rc);
+		V5_COMPLETE_HELD_FAIL(res, rc, "obl-caw-purge", 0, false);
+		return rc;
+	}
+	rc = mxfs_pal_bdev_flush(ctx->dev);
+	if (rc) {
+		mxfs_pal_log(MXFS_LOG_ERR,
+			     "mxfs: P-OBL-CAW-RETIRE-FLUSHFAIL slot=%u node=%u rc=%d "
+			     "-- the CAW purge for the OPEN obligation case is not "
+			     "proven durable; nothing is completed and the ladder "
+			     "retries", dead_slot, dead_node, rc);
+		V5_COMPLETE_HELD_FAIL(res, rc, "obl-caw-flush", 0, false);
+		return rc;
+	}
+	mxfs_pal_log(MXFS_LOG_WARN,
+		     "mxfs: P-OBL-CAW-RETIRED slot=%u node=%u purged=%d ms=%llu -- "
+		     "the dead node's CAW bits are cleared and durable; its "
+		     "obligation AGs are held closed by the freeze until "
+		     "OBLIGATIONS_DONE",
+		     dead_slot, dead_node, npurged,
+		     (unsigned long long)(mxfs_pal_time_ms() - t0));
+	return 0;
+}
+
 static int v5_recovery_complete_ladder(struct mxfs_v5_dlm *ctx,
 				       uint32_t dead_slot,
 				       struct mxfs_recov_complete_res *res)
@@ -18777,6 +26419,9 @@ static int v5_recovery_complete_ladder(struct mxfs_v5_dlm *ctx,
 	/* step walls for the P163-RECOVERY-COMPLETE line */
 	uint64_t t_entry = mxfs_pal_time_ms(), t_gated = 0, t_flushed = 0,
 		 t_retired = 0, t_zeroed = 0;
+	/* the descriptor's stage and flags as step 0a read them from the platter */
+	unsigned int stage_now = 0;
+	uint32_t flags_now = 0;
 	int rc;
 
 	/* both bail paths below were SILENT — a
@@ -19005,6 +26650,22 @@ static int v5_recovery_complete_ladder(struct mxfs_v5_dlm *ctx,
 					return -EINVAL;
 				}
 				if (!ctx->obl_pend[dead_slot].zero) {
+					/*
+					 * CAW: the OPEN branch below clears the dead
+					 * node's bits before the completion, so its
+					 * manifest is checked here, before the record
+					 * that authorises that purge is published; no
+					 * later pass can tell the purge from a mutation.
+					 */
+					if (ctx->dlm_caw) {
+						rc = v5_rman_prepurge_check(ctx, dead_slot,
+									    dead_node,
+									    dead_epoch,
+									    res,
+									    "obl-publish");
+						if (rc)
+							return rc;
+					}
 					rc = mxfs_disklock_recovery_obl_write(
 						ctx->disklock, (int)dead_slot, &auth,
 						ctx->obl_pend[dead_slot].ext,
@@ -19062,33 +26723,41 @@ static int v5_recovery_complete_ladder(struct mxfs_v5_dlm *ctx,
 		struct mxfs_recov_obl rec;
 
 		rc = mxfs_disklock_recovery_read(ctx->disklock, (int)dead_slot, &dnow);
+		if (rc == 0) {
+			stage_now = dnow.stage;
+			flags_now = dnow.flags;
+		}
 		if (rc == 0 && dnow.stage == MXFS_RECOV_STAGE_IMAGES_REPLAYED) {
 			rc = mxfs_disklock_recovery_read_obl(ctx->disklock, (int)dead_slot,
-							     &rec, NULL, NULL);
+							     &rec, NULL, NULL, NULL);
 			if (rc == 0 && mxfs_recov_obl_is_open(&rec)) {
-				if ((rec.flags & MXFS_RECOV_OBL_F_FSWIDE) || !ctx->dlm) {
-					/* the CAW transport has no custody model for an OPEN
-					 * case (its verdict flip is disabled, so this is only
-					 * reachable from a record another transport wrote) */
+				if ((rec.flags & MXFS_RECOV_OBL_F_FSWIDE) ||
+				    (!ctx->dlm && !ctx->dlm_caw)) {
+					/* an FSWIDE domain has no AG mask to freeze, and
+					 * a context with neither lock transport has no
+					 * grants to retire */
 					mxfs_pal_log(MXFS_LOG_ERR,
 						     "mxfs: P-OBL-OPEN-UNSUPPORTED slot=%u node=%u "
-						     "count=%u seq=%u fswide=%d tcp=%d -- this "
-						     "build completes AG-scoped obligations on the "
-						     "TCP transport only; the ladder holds "
-						     "(nothing purged, nothing released)",
+						     "count=%u seq=%u fswide=%d tcp=%d caw=%d -- "
+						     "this build completes AG-scoped obligations "
+						     "only; the ladder holds (nothing purged, "
+						     "nothing released)",
 						     dead_slot, dead_node, rec.count, rec.pub_seq,
 						     (rec.flags & MXFS_RECOV_OBL_F_FSWIDE) ? 1 : 0,
-						     ctx->dlm ? 1 : 0);
+						     ctx->dlm ? 1 : 0, ctx->dlm_caw ? 1 : 0);
 					V5_COMPLETE_HELD_FAIL(res, -EOPNOTSUPP, "obl-unsupported",
 							      MXFS_RECOV_STAGE_OBLIGATIONS_DONE,
 							      true);
 					return -EOPNOTSUPP;
 				}
+				/* synchronous (obs_ms 0): this node just read the
+				 * durable record, so no older monitor report of the
+				 * slot may lift what it installs */
 				if (ctx->obl_cb)
-					ctx->obl_cb(ctx->obl_cb_data, (int)dead_slot,
-						    MXFS_OBL_OPEN, dead_node,
-						    (uint64_t)dead_epoch, rec.pub_seq,
-						    rec.obl_ag_mask, false);
+					(void)ctx->obl_cb(ctx->obl_cb_data, (int)dead_slot,
+							  MXFS_OBL_OPEN, dead_node,
+							  (uint64_t)dead_epoch, rec.pub_seq,
+							  rec.obl_ag_mask, false, 0);
 				/* keyed on the victim incarnation AND the publication:
 				 * the seq restarts at 1 for every case in the slot */
 				if (ctx->obl_retired_seq[dead_slot] != rec.pub_seq ||
@@ -19098,6 +26767,12 @@ static int v5_recovery_complete_ladder(struct mxfs_v5_dlm *ctx,
 								   "obligations-open", true);
 					if (rc < 0)
 						return rc;
+					if (ctx->dlm_caw) {
+						rc = v5_caw_obl_retire(ctx, dead_slot,
+								       dead_node, res);
+						if (rc < 0)
+							return rc;
+					}
 					ctx->obl_retired_seq[dead_slot] = rec.pub_seq;
 					ctx->obl_retired_epoch[dead_slot] = dead_epoch;
 				} else {
@@ -19150,44 +26825,58 @@ static int v5_recovery_complete_ladder(struct mxfs_v5_dlm *ctx,
 	/* ── 0b. the sealed manifest must still match the platter ──
 	 * (design review item 17).  A mutation here is the same broken invariant
 	 * the replay-time current-safety check looks for; it is TERMINAL —
-	 * publish AUTHORITY_MUTATED, purge nothing. */
-	if (ctx->dlm_caw) {
-		uint32_t nchk = 0;
-
-		rc = mxfs_v5_dlm_rman_verify_live(ctx, dead_slot, dead_node,
-						  dead_epoch, &nchk);
-		if (rc == -EPROTO) {
-			struct mxfs_recov_refusal_info info;
-			int prc;
-
-			memset(&info, 0, sizeof(info));
-			info.reason = MXFS_RECOV_REFUSAL_AUTHORITY_MUTATED;
-			info.domain_kind = MXFS_RECOV_DOMAIN_FSWIDE;
-			prc = mxfs_v5_dlm_recovery_publish_refusal(ctx, (int)dead_slot,
-								   &info, NULL);
-			mxfs_pal_log(MXFS_LOG_ERR,
-				     "mxfs: P-RMAN-MUTATED-TERMINAL slot=%u node=%u "
-				     "publish_rc=%d -- the victim's fence-time authority "
-				     "was mutated after the seal; terminal FSWIDE "
-				     "quarantine published, NOTHING purged, slice stays "
-				     "frozen (operator action)",
-				     dead_slot, dead_node, prc);
-			/* terminal by design: the FSWIDE quarantine is published and
-			 * imported; the ladder must not be re-armed */
-			res->outcome = MXFS_RECOV_COMPLETE_SUPERSEDED;
-			res->rc = -EPROTO;
-			res->site = "rman-mutated-terminal";
-			return -EPROTO;
-		}
+	 * publish AUTHORITY_MUTATED, purge nothing (v5_rman_prepurge_check).
+	 * An obligation case that reached OBLIGATIONS_DONE had its manifest
+	 * checked before its OPEN record was published, and its OPEN branch
+	 * cleared the dead node's bits: checking again here would read that
+	 * purge as a mutation and quarantine a completed recovery. */
+	if (ctx->dlm_caw && stage_now >= MXFS_RECOV_STAGE_OBLIGATIONS_DONE) {
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-RMAN-PREPURGE-SKIP slot=%u node=%u stage=%u -- "
+			     "obligation case: the manifest was checked before the "
+			     "OPEN record was published and the OPEN branch cleared "
+			     "the dead node's bits",
+			     dead_slot, dead_node, stage_now);
+	} else if (ctx->dlm_caw && READ_ONCE(mxfs_rman_purge_auth) &&
+		   (flags_now & MXFS_RECOV_F_PURGE_AUTHORIZED)) {
+		/*
+		 * (D-CAW-LADDER-RETRY-AFTER-THE-PURGE-READS-ITS-OWN-PURGE-AS-
+		 * AUTHORITY-MUTATED) an earlier pass over this descriptor — ours,
+		 * or a dead replayer's whose recovery we took over — checked the
+		 * manifest and authorized the purge before its first clear, so a
+		 * cleared entry is that purge.  The bit may have been read from a
+		 * cache its own flush never proved durable (a compare-and-write that
+		 * landed, then a failed flush), so make it durable before purging.
+		 */
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-RMAN-PURGE-RESUME slot=%u node=%u stage=%u -- an "
+			     "earlier pass checked this victim's manifest and authorized "
+			     "its purge, which may have partly or fully happened; the "
+			     "manifest is not checked again over it",
+			     dead_slot, dead_node, stage_now);
+		rc = mxfs_pal_bdev_flush(ctx->dev);
 		if (rc) {
 			mxfs_pal_log(MXFS_LOG_ERR,
-				     "mxfs: P-RMAN-PREPURGE-UNDECIDED slot=%u node=%u "
-				     "rc=%d -- could not revalidate the sealed manifest "
-				     "against the live table; recovery NOT published, "
-				     "completion will be retried",
+				     "mxfs: P-RMAN-PURGE-RESUME-FLUSHFAIL slot=%u node=%u "
+				     "rc=%d -- the purge authorization is not proven "
+				     "durable; nothing is purged on this pass",
 				     dead_slot, dead_node, rc);
-			V5_COMPLETE_HELD_FAIL(res, rc, "rman-verify", 0, false);
+			V5_COMPLETE_HELD_FAIL(res, rc, "purge-auth-flush", 0, false);
 			return rc;
+		}
+	} else if (ctx->dlm_caw) {
+		rc = v5_rman_prepurge_check(ctx, dead_slot, dead_node, dead_epoch,
+					    res, "prepurge");
+		if (rc)
+			return rc;
+		if (READ_ONCE(mxfs_rman_purge_auth)) {
+			rc = mxfs_disklock_recovery_purge_authorize(ctx->disklock,
+								    (int)dead_slot,
+								    &auth);
+			if (rc < 0) {
+				V5_COMPLETE_HELD_FAIL(res, rc, "purge-auth", 0, false);
+				return rc;
+			}
 		}
 	}
 
@@ -19208,8 +26897,33 @@ static int v5_recovery_complete_ladder(struct mxfs_v5_dlm *ctx,
 		}
 	}
 
+	/* TEST ONLY: see mxfs_recov_complete_inject (kind 14) */
+	if (mxfs_recov_complete_inject == 14) {
+		unsigned int n = 0;
+
+		while (READ_ONCE(mxfs_recov_complete_inject) == 14) {
+			if (n++ % 5 == 0)
+				mxfs_pal_log(MXFS_LOG_ERR,
+					     "mxfs: P234-COMPLETE-INJECT-HOLD slot=%u node=%u "
+					     "kind=14 -- TEST ONLY hold after the CAW purge, "
+					     "before its flush and GRANTS_RELEASED (clear "
+					     "mxfs.recov_complete_inject to continue)",
+					     dead_slot, dead_node);
+			mxfs_pal_sleep_ms(1000);
+		}
+	}
+
 	/* ── 2. The purge must be durable before the broadcast ── */
 	rc = mxfs_pal_bdev_flush(ctx->dev);
+	/* TEST ONLY: see mxfs_recov_complete_inject (kind 4) */
+	if (rc == 0 && mxfs_recov_complete_inject == 4) {
+		mxfs_recov_complete_inject = 0;
+		mxfs_pal_log(MXFS_LOG_ERR,
+			     "mxfs: P234-COMPLETE-INJECT slot=%u node=%u kind=4 -- "
+			     "forcing -EIO at the flush after the purge (test)",
+			     dead_slot, dead_node);
+		rc = -EIO;
+	}
 	if (rc) {
 		mxfs_pal_log(MXFS_LOG_ERR,
 			     "mxfs: P230-COMPLETE-FLUSHFAIL slot=%u node=%u rc=%d "
@@ -19308,8 +27022,14 @@ static int v5_recovery_complete_ladder(struct mxfs_v5_dlm *ctx,
 				     "-- the bootstrap record did not take the slot's "
 				     "tombstone + completion bit; the sector is NOT zeroed",
 				     dead_slot, dead_node, rc);
-			V5_COMPLETE_HELD_FAIL(res, rc, "bootstrap-bit",
-					      MXFS_RECOV_STAGE_GRANTS_RELEASED, true);
+			{
+				/* recov_post_milestone_bounded says why */
+				bool bounded = mxfs_pal_flag_get(&mxfs_recov_post_milestone_bounded);
+
+				V5_COMPLETE_HELD_FAIL(res, rc, "bootstrap-bit",
+						      bounded ? 0 : MXFS_RECOV_STAGE_GRANTS_RELEASED,
+						      !bounded);
+			}
 			return rc;
 		}
 		v5_note_dead_inc(ctx, dead_node, dead_epoch);
@@ -19397,10 +27117,19 @@ static int v5_recovery_complete_ladder(struct mxfs_v5_dlm *ctx,
 		v5_recovery_takeover_queue(ctx, dead_node, (uint64_t)dead_epoch,
 					   dead_slot, "recovery-complete");
 	v5_membership_beacon_caw(ctx);
+	/* dl_recov_hint: the slot is zeroed and durable; the other survivors'
+	 * monitors look now instead of at their next pass */
+	if (READ_ONCE(mxfs_dl_recov_hint) && ctx->dlm)
+		mxfs_pal_log(MXFS_LOG_INFO,
+			     "mxfs: P-RECOV-HINT-TX slot=%u node=%u phase=complete "
+			     "sent=%d", dead_slot, dead_node,
+			     mxfs_dlm_send_recov_hint(ctx->dlm, (uint32_t)dead_slot,
+						      dead_node, (uint64_t)dead_epoch,
+						      MXFS_RECOV_HINT_COMPLETE));
 	/*
 	 * tcp_grace: how long the victim's TCP reconnect grace had been running
 	 * when this recovery published, or -1 when no grace was open for it.  A
-	 * value under mxfs_tcp_death_grace_ms is direct proof the publication
+	 * value under the grace (v5_tcp_grace_ms) is direct proof the publication
 	 * did not wait for the grace (the completion has no dependency on it;
 	 * this makes every run show that rather than infer it from timestamps).
 	 */
@@ -19645,13 +27374,89 @@ void mxfs_v5_dlm_bootstrap_k_refused(struct mxfs_v5_dlm *ctx, int rc)
 }
 
 /*
+ * (§6.6) The unresolved sealed victims that are OPEN obligation cases this
+ * owner handed to the live completion.  Each is proved from the platter and
+ * from this mount's own ladder: the descriptor is at IMAGES_REPLAYED and
+ * leased to this incarnation, its obligation record is a valid AG-scoped OPEN
+ * case, and this owner's OPEN branch retired the dead node's grants for
+ * exactly that case (victim epoch and publication seq).  Anything else stays
+ * unresolved and holds the term open, as before.
+ *
+ * The completion does not run inside the term: its transactions would write
+ * K before RECOVERY_COMPLETE, and a takeover that replays K again would
+ * refuse records written under the provisional identity.  It runs on the
+ * post-mount worker under the freeze the OPEN branch installed, as for any
+ * survivor; a node that joins meanwhile finds the slot leased to this live
+ * incarnation and waits in its recovery barrier until the slot publishes, so
+ * the completer stays the only writer of the case's extents.
+ */
+static uint64_t v5_boot_handed_cases(struct mxfs_v5_dlm *ctx, uint64_t owed)
+{
+	uint64_t handed = 0;
+	int slot;
+
+	for (slot = 0; slot < MXFS_DISKLOCK_HB_SLOTS && slot < 64; slot++) {
+		struct mxfs_recov_desc d;
+		struct mxfs_recov_obl rec;
+		const char *why = NULL;
+		int rc;
+
+		if (!(owed & (1ULL << slot)))
+			continue;
+		memset(&d, 0, sizeof(d));
+		memset(&rec, 0, sizeof(rec));
+		rc = mxfs_disklock_recovery_read(ctx->disklock, slot, &d);
+		if (rc)
+			why = "the descriptor did not read";
+		else if (d.stage != MXFS_RECOV_STAGE_IMAGES_REPLAYED)
+			why = "the descriptor is not at IMAGES_REPLAYED";
+		else if (d.owner_node != ctx->disklock->local_node ||
+			 d.owner_epoch != (uint64_t)ctx->disklock->epoch)
+			why = "the descriptor is not leased to this incarnation";
+		if (!why) {
+			rc = mxfs_disklock_recovery_read_obl(ctx->disklock, slot,
+							     &rec, NULL, NULL, NULL);
+			if (rc)
+				why = "the obligation record did not read";
+			else if (!mxfs_recov_obl_is_open(&rec))
+				why = "no OPEN obligation case";
+			else if (rec.flags & MXFS_RECOV_OBL_F_FSWIDE)
+				why = "a filesystem-wide case";
+			else if (ctx->obl_retired_seq[slot] != rec.pub_seq ||
+				 (uint64_t)ctx->obl_retired_epoch[slot] !=
+					 d.victim_epoch)
+				why = "this owner did not retire the case's grants";
+		}
+		if (why) {
+			mxfs_pal_log(MXFS_LOG_ERR,
+				     "mxfs: P-BOOT-HANDED-NOT slot=%d rc=%d stage=%u "
+				     "seq=%u -- %s; the slot stays unresolved",
+				     slot, rc, (unsigned int)d.stage, rec.pub_seq, why);
+			continue;
+		}
+		handed |= 1ULL << slot;
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-BOOT-FINISH-HANDED slot=%d victim=%u/%llu "
+			     "count=%u ag_mask=0x%llx seq=%u -- an OPEN obligation "
+			     "case whose grants this owner retired: handed to the "
+			     "live completion (no completion bit; its sector and "
+			     "descriptor stay for the ladder)",
+			     slot, d.victim_node, (unsigned long long)d.victim_epoch,
+			     rec.count, (unsigned long long)rec.obl_ag_mask,
+			     rec.pub_seq);
+	}
+	return handed;
+}
+
+/*
  * §6.6 completion, called by the mount-recovery barrier after every foreign
  * slice of the sealed set has been replayed and completed (their sectors
- * zeroed behind durable completion bits) and our own log (K) is mounted:
- * K_REPLAY_OK → every manifest entry resolved → READ KEYS reconciliation
- * (only our key and class-4 successors may remain) → RECOVERY_COMPLETE →
- * normalise K (drop BOOTSTRAP_PENDING) → stop the record heartbeat.  Any
- * failure refuses the mount with the record as it stands.
+ * zeroed behind durable completion bits) or handed to the live completion as
+ * an OPEN obligation case (v5_boot_handed_cases), and our own log (K) is
+ * mounted: K_REPLAY_OK → every manifest entry resolved → READ KEYS
+ * reconciliation (only our key and class-4 successors may remain) →
+ * RECOVERY_COMPLETE → normalise K (drop BOOTSTRAP_PENDING) → stop the record
+ * heartbeat.  Any failure refuses the mount with the record as it stands.
  */
 int mxfs_v5_dlm_bootstrap_finish(struct mxfs_v5_dlm *ctx)
 {
@@ -19661,7 +27466,7 @@ int mxfs_v5_dlm_bootstrap_finish(struct mxfs_v5_dlm *ctx)
 	unsigned int i, unexplained = 0;
 	bool own_seen = false;
 	mxfs_node_id_t knode = 0;
-	uint64_t kinc = 0;
+	uint64_t kinc = 0, handed = 0;
 
 	if (!ctx || !ctx->bootstrap_owner)
 		return 0;
@@ -19688,22 +27493,27 @@ int mxfs_v5_dlm_bootstrap_finish(struct mxfs_v5_dlm *ctx)
 	 * next mount of this boot resumes a term whose K is already replayed */
 	if (v5_bootstrap_inject_fire(4))
 		return -EIO;
-	/* every sealed victim: K by our own replay, the rest by the ladder */
+	/* every sealed victim: K by our own replay, the rest by the ladder or
+	 * handed to the live completion as an OPEN obligation case */
 	{
 		uint64_t complete = ctx->bootstrap->img.complete_bitmap;
 
 		if (ctx->boot_adopt_slot >= 0)
 			complete |= 1ULL << ctx->boot_adopt_slot;
-		if (complete != ctx->bootstrap->img.victim_bitmap ||
+		if (mxfs_boot_finish_handed)
+			handed = v5_boot_handed_cases(ctx,
+					ctx->bootstrap->img.victim_bitmap & ~complete);
+		if ((complete | handed) != ctx->bootstrap->img.victim_bitmap ||
 		    ctx->bootstrap->img.registrants_done !=
 			ctx->bootstrap->img.registrants) {
 			mxfs_pal_log(MXFS_LOG_ERR,
 				     "mxfs: P-BOOT-FINISH-INCOMPLETE victims=0x%016llx "
-				     "complete=0x%016llx (K=%d) registrants=%u/%u -- not "
-				     "every sealed entry is resolved; the mount is refused "
-				     "and the term stands",
+				     "complete=0x%016llx handed=0x%016llx (K=%d) "
+				     "registrants=%u/%u -- not every sealed entry is "
+				     "resolved; the mount is refused and the term stands",
 				     (unsigned long long)ctx->bootstrap->img.victim_bitmap,
-				     (unsigned long long)complete, ctx->boot_adopt_slot,
+				     (unsigned long long)complete,
+				     (unsigned long long)handed, ctx->boot_adopt_slot,
 				     ctx->bootstrap->img.registrants_done,
 				     ctx->bootstrap->img.registrants);
 			return -EBUSY;
@@ -19821,7 +27631,7 @@ complete:
 		kinc = ctx->bootstrap->img.escrow.victim_epoch;
 	}
 	mxfs_pal_mutex_unlock(ctx->bootstrap->lock);
-	rc = mxfs_bootstrap_complete(ctx->bootstrap);
+	rc = mxfs_bootstrap_complete(ctx->bootstrap, handed);
 	if (rc)
 		return rc;
 	ctx->boot_finished = true;
@@ -19831,10 +27641,13 @@ complete:
 	ctx->bootstrap_owner = false;
 	mxfs_pal_log(MXFS_LOG_WARN,
 		     "mxfs: P-BOOT-RECOVERY-COMPLETE term=%llu K=%d keys=%d gen=%u "
-		     "-- the whole-cluster bootstrap is complete; this node is an "
-		     "ordinary ACTIVE member and admission is open",
+		     "handed=0x%016llx -- the whole-cluster bootstrap is complete; "
+		     "this node is an ordinary ACTIVE member and admission is open "
+		     "(a handed slot is completed by this node's live recovery and "
+		     "holds every joiner in its barrier until it publishes)",
 		     (unsigned long long)ctx->bootstrap->img.term,
-		     ctx->boot_adopt_slot, nkeys, gen);
+		     ctx->boot_adopt_slot, nkeys, gen,
+		     (unsigned long long)handed);
 	/* the records the page import kept on our slot for K
 	 * (v5_slot_retained_cb), released now as our slot's residue: the
 	 * callback answers no from here on, so nothing re-installs them */
@@ -19958,7 +27771,7 @@ static int v5_fence_capability_admit(struct mxfs_v5_dlm *ctx,
  * started, before the unwind destroys what they dereference and frees ctx.
  *
  * Measured s151a (0.89.69 7A0C5DF3088079E22768EB3, 2/tcp,
- * tests/evidence/netconsole.log): a lone survivor mounting fresh ran the
+ * /mxfs/evidence/netconsole.log): a lone survivor mounting fresh ran the
  * whole-cluster bootstrap, whose fence of the destroyed victim armed the
  * fence-retry series and thereby created the PR worker (v5_fence_retry_arm
  * -> v5_pr_worker_start); the victim's manifest snapshot then failed, the
@@ -19987,7 +27800,23 @@ static void v5_refused_mount_stop_workers(struct mxfs_v5_dlm *ctx)
 			   READ_ONCE(mxfs_auth_withdraw_threads) - 1);
 		stopped |= 1u;
 	}
-	if (ctx->fence_retry_thread) {
+	if (READ_ONCE(mxfs_pr_worker_refuse_after_stop) && ctx->pr_worker_lock) {
+		/* close the PR plane and take the worker, one step against
+		 * v5_pr_worker_start; joined outside the lock, which the worker
+		 * itself may need (it can reach v5_pr_worker_start) */
+		mxfs_thread_t *t;
+
+		mxfs_pal_mutex_lock(ctx->pr_worker_lock);
+		ctx->pr_worker_closed = true;
+		ctx->fence_retry_stop = 1;
+		t = ctx->fence_retry_thread;
+		ctx->fence_retry_thread = NULL;
+		mxfs_pal_mutex_unlock(ctx->pr_worker_lock);
+		if (t) {
+			mxfs_pal_thread_join(t);
+			stopped |= 2u;
+		}
+	} else if (ctx->fence_retry_thread) {
 		ctx->fence_retry_stop = 1;
 		mxfs_pal_thread_join(ctx->fence_retry_thread);
 		ctx->fence_retry_thread = NULL;
@@ -20030,18 +27859,64 @@ static void v5_tcp_transport_unwind(struct mxfs_v5_dlm *ctx)
 	v5_handoff_worker_stop(ctx);
 	if (v5_depart_worker_stop(ctx, true) == -ETIMEDOUT)   /* 0.75.2 */
 		return;                 /* quarantined: nothing below may be freed */
-	if (ctx->peer) {
-		mxfs_peer_shutdown(ctx->peer);
-		ctx->peer = NULL;
-	}
+	if (ctx->peer)
+		mxfs_peer_stop(ctx->peer);
 	/* nothing can queue a hand-off or a request now; the workers process
-	 * what is queued */
+	 * what is queued, and what they send meets the stopped transport */
 	v5_rrq_workers_stop(ctx);
 	v5_hrx_worker_stop(ctx);
+	/* freed after them: see the clean teardown's mxfs_peer_free */
+	if (ctx->peer) {
+		mxfs_peer_free(ctx->peer);
+		ctx->peer = NULL;
+	}
 	if (ctx->dlm) {
 		mxfs_dlm_destroy(ctx->dlm);
 		ctx->dlm = NULL;
 	}
+}
+
+/*
+ * tcp_refusal_release_slot: a TCP mount refused after its heartbeat-slot claim
+ * gives the slot back before the disklock is destroyed, as the C7 version-gate
+ * refusal does -- RETIRE_PENDING, which this boot's next mount settles as its
+ * own predecessor.  Left ACTIVE, the record is a ghost no peer can fence (the
+ * next mount carries the same boot-derived PR key) and the next mount is
+ * refused at its admission bound.  A bootstrap owner keeps the slot for the
+ * resume, as the CAW refusal does.
+ */
+static void v5_refused_mount_release_slot(struct mxfs_v5_dlm *ctx)
+{
+	int on = READ_ONCE(mxfs_tcp_refusal_release_slot);
+	bool adopted;
+	bool release;
+	int rc = 0;
+
+	if (!ctx->disklock)
+		return;
+	/*
+	 * Only a slot whose slice this claim ADOPTED (a fresh claim) is given
+	 * back.  A reclaim of a predecessor's ACTIVE record (pass-1 own stamp:
+	 * same node_id, slice not adopted) still owes that predecessor's slice
+	 * a replay at log mount, which this refusal never reached, and peers
+	 * have dropped their own recovery of it as superseded.  Released, the
+	 * same boot's next mount would settle it EMPTY and its fresh claim
+	 * would adopt the slice, skipping those records; left ACTIVE, a peer's
+	 * ordinary death recovery replays it.
+	 */
+	adopted = mxfs_disklock_slice_adopted(ctx->disklock);
+	release = on && !ctx->bootstrap_owner && adopted;
+	if (release) {
+		mxfs_disklock_stop_heartbeat(ctx->disklock);
+		rc = mxfs_disklock_release_slot(ctx->disklock);
+	}
+	mxfs_pal_log(MXFS_LOG_WARN,
+		     "mxfs: P-REFUSAL-SLOT-RELEASE node=%u slot=%d switch=%d "
+		     "bootstrap_owner=%d slice_adopted=%d released=%d rc=%d -- the "
+		     "refused mount's claimed heartbeat slot (tcp_refusal_release_slot; "
+		     "kept ACTIVE when not released, for a peer to declare dead)",
+		     ctx->node_id, ctx->node_slot, on, ctx->bootstrap_owner ? 1 : 0,
+		     adopted ? 1 : 0, (release && rc == 0) ? 1 : 0, rc);
 }
 
 /* ─── Init ─── */
@@ -20143,9 +28018,9 @@ static int v5_tcp_dead_gate_holder(struct mxfs_v5_dlm *ctx,
 	t0 = mxfs_pal_time_ms();
 	rc = mxfs_bootstrap_survivor_scan(ctx->dev, ctx->disklock_offset, fs_gen,
 					  ctx->log_node_count, window,
-					  MXFS_BOOTSTRAP_SCAN_EARLY_MS, e,
+					  MXFS_BOOTSTRAP_SCAN_EARLY_MS, 0, e,
 					  MXFS_BOOT_MF_MAX, &n, &victims, &moved,
-					  &unread, &noident);
+					  &unread, &noident, NULL);
 	if (rc || unread) {
 		mxfs_pal_log(MXFS_LOG_ERR,
 			     "mxfs: P-PR-DEADGATE-SCAN-FAILED rc=%d unread=%u "
@@ -20340,12 +28215,96 @@ static int v5_memb_unreached_live(struct mxfs_v5_dlm *ctx, uint64_t fmask,
 	return unreached;
 }
 
+/*
+ * A CAW mount starts beating as soon as its claimed slot has passed the
+ * COMPARE AND WRITE admission probe, before the own-slot reclaim scans the
+ * lock region.  Started after that scan, a joiner was silent from its claim for
+ * the whole scan, and at the 12 s default window its peer declared the fresh
+ * slot dead, fenced it and reset the node mid-join (2/disk/caw/mpath, test16,
+ * 17 s after its claim: D-CAW-JOINER-CLAIMS-SLOT-THEN-SILENT-THROUGH-MOUNT-PURGE-IS-FENCED).
+ * 0 = the heartbeat starts after the reclaim, as before: the same-build control.
+ */
+int mxfs_dl_hb_at_claim = 1;
+module_param_named(dl_hb_at_claim, mxfs_dl_hb_at_claim, int, 0644);
+MODULE_PARM_DESC(dl_hb_at_claim,
+		 "a CAW mount beats from its admitted slot claim, before the own-slot reclaim scan (1, default); 0 = after the scan (test control)");
+
+/*
+ * TEST ONLY (dbg_tauth_open_fail, tcp_refusal_err_disklock's witness for
+ * D-TCP-MOUNT-REFUSAL-DESTROYS-DISKLOCK-BEFORE-JOINING-A-BOOTSTRAP-ARMED-PR-
+ * WORKER): called just before an injected refusal destroys the disklock.
+ * pr_running=1 is the window -- the disklock goes while a PR worker (armed by
+ * the bootstrap's fence, or by the injector standing in for it) still runs
+ * and dereferences it.  With <join> the worker is joined after the line, so
+ * the control lap shows the window without the use-after-free behind it.
+ */
+static void v5_dbg_refusal_destroy_witness(struct mxfs_v5_dlm *ctx,
+					   const char *where, bool join)
+{
+	int pr = ctx->fence_retry_thread ? 1 : 0;
+
+	mxfs_pal_log(MXFS_LOG_WARN,
+		     "mxfs: P-REFUSAL-DESTROY-WITNESS node=%u where=%s pr_running=%d "
+		     "death_running=%d retire_running=%d -- TEST: the injected "
+		     "refusal is about to destroy the disklock (dbg_tauth_open_fail / "
+		     "dbg_claim_slot_fail; "
+		     "pr_running=1 = a PR worker would run on the destroyed disklock)",
+		     ctx->node_id, where, pr, ctx->tcp_death_thread ? 1 : 0,
+		     ctx->retire_thread ? 1 : 0);
+	if (join && pr) {
+		ctx->fence_retry_stop = 1;
+		v5_stop_wake(ctx->fence_retry_thread);
+		mxfs_pal_thread_join(ctx->fence_retry_thread);
+		ctx->fence_retry_thread = NULL;
+	}
+}
+
+/*
+ * refusal_flush_before_unregister: the refused mount's cache flush, just before
+ * it unregisters its own PR key, while the target still takes its commands.
+ * <where> names the teardown (init-refusal = err_scsipr, shutdown =
+ * mxfs_v5_dlm_shutdown with the key still attached); <dev> is the data device
+ * (the shutdown may have handed ctx->dev to a deferred release).  A context
+ * that holds no live registration is not flushed: its unregister does nothing
+ * (mxfs_scsipr_unregister), and a non-registrant's flush under a peer's
+ * all-registrants reservation is itself refused.
+ */
+static void v5_refused_mount_flush(struct mxfs_v5_dlm *ctx, mxfs_bdev_t *dev,
+				   const char *where)
+{
+	int on = READ_ONCE(mxfs_refusal_flush_before_unregister);
+	bool reg = mxfs_scsipr_registered(ctx->scsipr);
+	bool flushed = false;
+	int rc = 0;
+
+	if (on && dev && reg) {
+		rc = mxfs_pal_bdev_flush(dev);
+		flushed = true;
+	}
+	mxfs_pal_log(rc ? MXFS_LOG_ERR : MXFS_LOG_WARN,
+		     "mxfs: P-REFUSAL-UNREGISTER-FLUSH node=%u where=%s switch=%d "
+		     "flushed=%d rc=%d registered=%d -- the refused mount's cache "
+		     "flush before it unregisters its PR key "
+		     "(refusal_flush_before_unregister; flushed=0: the only flush "
+		     "left is the device teardown's, after the unregister)",
+		     ctx->node_id, where, on, flushed ? 1 : 0, rc, reg ? 1 : 0);
+}
+
+static void v5_set_takeover_hot(struct mxfs_v5_dlm *ctx,
+				const struct mxfs_v5_dlm_opts *opts);
+
 struct mxfs_v5_dlm *mxfs_v5_dlm_init(const struct mxfs_v5_dlm_opts *opts)
 {
 	struct mxfs_v5_dlm *ctx;
 	int ret;
 	int node_slot;
 	uint64_t dead_mask;
+
+	/* The host identity is read at the module's first mount, not at its
+	 * load (dlm/hostid.h), and before this context exists, so nothing in
+	 * it can see the identity half-written.  What a missing identity
+	 * means is decided where it is used (v5_prkey_setup refuses). */
+	(void)mxfs_host_identity_complete();
 
 	ctx = mxfs_pal_alloc(sizeof(*ctx));
 	if (!ctx)
@@ -20429,6 +28388,26 @@ struct mxfs_v5_dlm *mxfs_v5_dlm_init(const struct mxfs_v5_dlm_opts *opts)
 		mxfs_pal_free(ctx);
 		return NULL;
 	}
+	/* the PR plane's close (a refused mount's unwind, the shutdown) and
+	 * v5_pr_worker_start's check-and-start are one step under this lock.
+	 * Without it nothing keeps a start from landing after the shutdown's
+	 * join, on a context about to be freed, so a failed allocation fails
+	 * the init like the context's other locks. */
+	ctx->pr_worker_lock = mxfs_pal_mutex_create();
+	if (!ctx->pr_worker_lock) {
+		mxfs_pal_log(MXFS_LOG_ERR,
+			     "mxfs: DLM init: PR worker lock alloc failed");
+		mxfs_pal_mutex_destroy(ctx->closure_lock);
+		mxfs_pal_mutex_destroy(ctx->bast_park_lock);
+		mxfs_pal_mutex_destroy(ctx->mphase_lock);
+		mxfs_pal_mutex_destroy(ctx->join_lock);
+		mxfs_pal_mutex_destroy(ctx->gate_lock);
+		mxfs_pal_mutex_destroy(ctx->keystate_lock);
+		mxfs_pal_mutex_destroy(ctx->member_lock);
+		mxfs_authority_put(ctx->authority);
+		mxfs_pal_free(ctx);
+		return NULL;
+	}
 
 	ctx->transport = opts->transport;
 	ctx->fence_method = opts->fence_method;
@@ -20441,6 +28420,9 @@ struct mxfs_v5_dlm *mxfs_v5_dlm_init(const struct mxfs_v5_dlm_opts *opts)
 	}
 #endif
 	ctx->disklock_offset = opts->disklock_offset;
+	ctx->probe_bound = opts->probe_bound;
+	ctx->sb_offset = opts->sb_offset;
+	ctx->sb_sectsize = opts->sb_sectsize;
 	ctx->journal_offset = opts->journal_offset;
 	ctx->rman_offset = opts->rman_offset;
 	ctx->rman_size = opts->rman_size;
@@ -20721,7 +28703,7 @@ struct mxfs_v5_dlm *mxfs_v5_dlm_init(const struct mxfs_v5_dlm_opts *opts)
 	 * VMware's virtual SCSI adapter (a physical-mode RDM) has its key
 	 * registered and unregistered by ESXi: powering the VM off takes the key
 	 * off the array within 3 s, long before a peer declares the death
-	 * (tests/evidence/vsphere/probe-rdm-poweroff-key.txt).  The survivor then
+	 * (/mxfs/evidence/vsphere/probe-rdm-poweroff-key.txt).  The survivor then
 	 * finds nothing to preempt, cannot witness an LU reset through the
 	 * virtual adapter, and refuses the dead node's slice for good
 	 * (crash_audit on 2/disk/caw/pass, the cross-host RDM).  A node admitted
@@ -20743,7 +28725,7 @@ struct mxfs_v5_dlm *mxfs_v5_dlm_init(const struct mxfs_v5_dlm_opts *opts)
 				     "powering the VM off removes the key before any "
 				     "peer can fence it, and the dead node's writes can "
 				     "then never be proven ended.  fence=scsipr is "
-				     "refused here.  Mount with fence=quorum, "
+				     "refused here.  Mount with "
 				     "fence=vcenter or fence=manual and peers=<this "
 				     "node>/<the other node> "
 				     "(docs/shared-disk-attachment.md), or give "
@@ -20805,13 +28787,16 @@ struct mxfs_v5_dlm *mxfs_v5_dlm_init(const struct mxfs_v5_dlm_opts *opts)
 		ctx->dlm->membership_cb = v5_membership_cb_tcp;
 		ctx->dlm->cb_data = ctx;
 		ctx->dlm->node_live_cb = v5_node_live_cb;      /* 0.75.28 */
+	ctx->dlm->node_link_down_cb = v5_node_link_down_cb;
 		ctx->dlm->acq_fallible_cb = v5_acq_fallible_cb; /* 0.84.2 */
+		ctx->dlm->acq_deadline_cb = v5_acq_deadline_cb; /* H-JMB2 */
 		ctx->dlm->authority_lost_cb = v5_authority_lost_cb;  /* 0.89.21 */
 		/* Registered HERE, beside cb_data, and not with the ledger callbacks
 		 * below: a mount that never opens the authority ledger still releases
 		 * grants, and an oracle that answers only on the ledger path would be
 		 * silent on exactly the configurations nobody thought to check. */
 		ctx->dlm->local_poisoned_cb = v5_local_poisoned_cb;   /* 0.75.115 */
+		v5_set_takeover_hot(ctx, opts);
 
 		ctx->peer = mxfs_peer_init(ctx->node_id, ctx->node_uuid,
 					   dlm_port, ctx->volume_id);
@@ -20841,9 +28826,33 @@ struct mxfs_v5_dlm *mxfs_v5_dlm_init(const struct mxfs_v5_dlm_opts *opts)
 		 * page hand-offs to it (v5_hrx_submit) */
 		ctx->hrx_lock = mxfs_pal_mutex_create();
 		ctx->hrx_cond = mxfs_pal_cond_create();
-		if (ctx->hrx_lock && ctx->hrx_cond)
-			ctx->hrx_thread = mxfs_pal_thread_create(v5_hrx_worker_fn, ctx);
-		if (!ctx->hrx_thread)
+		ctx->hrx_nshards = 0;
+		if (ctx->hrx_lock && ctx->hrx_cond) {
+			/* handoff_rx_shards workers, or as many as start: the count is
+			 * fixed before the transport starts, so a page's worker never
+			 * changes while messages arrive */
+			int want = READ_ONCE(mxfs_handoff_rx_shards), s;
+
+			if (want < 1)
+				want = 1;
+			if (want > MXFS_HRX_SHARDS_MAX)
+				want = MXFS_HRX_SHARDS_MAX;
+			for (s = 0; s < want; s++) {
+				ctx->hrx_shard[s].ctx = ctx;
+				ctx->hrx_shard[s].idx = s;
+				ctx->hrx_shard[s].thread =
+				    mxfs_pal_thread_create(v5_hrx_worker_fn, &ctx->hrx_shard[s]);
+				if (!ctx->hrx_shard[s].thread)
+					break;
+			}
+			ctx->hrx_nshards = s;
+			ctx->hrx_running = s > 0;
+			if (s > 0 && s < want)
+				mxfs_pal_log(MXFS_LOG_WARN,
+					     "mxfs: P-HRX-SHARDS-SHORT want=%d started=%d -- page hand-offs "
+					     "run on the workers that started", want, s);
+		}
+		if (!ctx->hrx_running)
 			mxfs_pal_log(MXFS_LOG_WARN,
 				     "mxfs: P-HRX-WORKER-NOTHREAD -- peers' page hand-offs are "
 				     "processed on the receive threads");
@@ -20938,7 +28947,15 @@ struct mxfs_v5_dlm *mxfs_v5_dlm_init(const struct mxfs_v5_dlm_opts *opts)
 				struct mxfs_pal_pr_reservation pre;
 				uint32_t dead_gate_node = 0;
 				int rrc, dead_gate;
+				bool okseen = false;
 
+				/* not while a recovery's fence names this boot's key */
+				rrc = v5_own_key_recovery(ctx, "tcp", false, &okseen);
+				if (rrc) {
+					ret = rrc;
+					v5_tcp_transport_unwind(ctx);
+					goto err_scsipr;
+				}
 				memset(&pre, 0, sizeof(pre));
 				mxfs_scsipr_observe_reservation(ctx->scsipr, &pre);
 				/* 0.85.1: a single-holder gate left by a dead node — decided
@@ -20958,6 +28975,8 @@ struct mxfs_v5_dlm *mxfs_v5_dlm_init(const struct mxfs_v5_dlm_opts *opts)
 				 * not remount in the same boot (27 rounds of 'NOT replayed
 				 * (-61)', P-ADMIT-RETIRE-PENDING-HELD, mount killed at 46 s).
 				 */
+				/* an unmarked run key's wait, outside the lock */
+				v5_tool_resv_unmarked_prewait(ctx, "tcp");
 				mxfs_v5_dlm_departure_lock();
 				ctx->departure_locked = true;
 				if (mxfs_scsipr_quarantine_reap() > 0 ||
@@ -21012,6 +29031,17 @@ struct mxfs_v5_dlm *mxfs_v5_dlm_init(const struct mxfs_v5_dlm_opts *opts)
 					v5_tcp_transport_unwind(ctx);
 					goto err_scsipr;
 				}
+				/* an offline run's reservation is met here, before the
+				 * first write, not at the RESERVE after the publish */
+				rrc = v5_tool_reservation_refuses(ctx, "tcp");
+				if (!rrc)
+					rrc = v5_own_key_recovery(ctx, "tcp", true, &okseen);
+				if (rrc) {
+					ret = rrc;
+					v5_tcp_transport_unwind(ctx);
+					goto err_scsipr;
+				}
+				v5_residue_self_preempt(ctx, "tcp");
 				if (mxfs_prledger_publish(ctx->prledger, ctx->node_id,
 							  mxfs_scsipr_nexus_reused(
 							      ctx->scsipr), NULL)) {
@@ -21142,6 +29172,10 @@ struct mxfs_v5_dlm *mxfs_v5_dlm_init(const struct mxfs_v5_dlm_opts *opts)
 							  ctx->single_node_exclusive);
 				/* 0.75.0: every record of this tenure names its transport */
 				mxfs_disklock_set_transport_tcp(ctx->disklock, true);
+				/* ... and whether its flock and POSIX locks reach
+				 * across the cluster */
+				mxfs_disklock_set_app_locks(ctx->disklock,
+							    v5_app_lock_bits());
 				/* ... and a DRBD or shared tenure its attachment, which
 				 * is what lets its clean release retire it */
 				mxfs_disklock_set_attach_drbd(ctx->disklock,
@@ -21182,6 +29216,11 @@ struct mxfs_v5_dlm *mxfs_v5_dlm_init(const struct mxfs_v5_dlm_opts *opts)
 						v5_tcp_transport_unwind(ctx);
 						goto err_disklock;
 					}
+					/* the key names the incarnation the claim fixes,
+					 * not the one drawn at create */
+					if (mxfs_shared_ident_key_follows_epoch)
+						mxfs_disklock_set_ident_key_fn(ctx->disklock,
+									       v5_drbd_victim_key);
 				}
 				/* 0.75.3: the RETIRE_PENDING machinery exists BEFORE the
 				 * claim — the P305 settle of this boot's own record runs
@@ -21274,10 +29313,30 @@ tcp_bootstrap_again:
 						goto err_disklock;
 					}
 
-					if (ctx->bootstrap_owner && ctx->boot_adopt_slot >= 0)
+					if (ctx->bootstrap_owner && ctx->boot_adopt_slot >= 0) {
 						node_slot = ctx->boot_adopt_slot;   /* K, adopted */
-					else
+					} else if (unlikely(READ_ONCE(mxfs_dbg_claim_slot_fail) > 0) &&
+						   ctx->log_node_count > 0) {
+						/* TEST ONLY: the claim, failed (dbg_claim_slot_fail) */
+						int inj = READ_ONCE(mxfs_dbg_claim_slot_fail);
+
+						WRITE_ONCE(mxfs_dbg_claim_slot_fail, 0);
+						ctx->dbg_refusal_witness = true;
+						if (inj >= 2)
+							v5_pr_worker_start(ctx);
+						node_slot = -EIO;
+						mxfs_pal_log(MXFS_LOG_WARN,
+							     "mxfs: P-CLAIM-SLOT-FAIL-INJECTED node=%u "
+							     "retire_running=%d pr_running=%d "
+							     "death_running=%d -- TEST: the heartbeat-slot "
+							     "claim is taken as failed (-EIO) without being "
+							     "issued (dbg_claim_slot_fail=%d)",
+							     ctx->node_id, ctx->retire_thread ? 1 : 0,
+							     ctx->fence_retry_thread ? 1 : 0,
+							     ctx->tcp_death_thread ? 1 : 0, inj);
+					} else {
 						node_slot = mxfs_disklock_claim_slot(ctx->disklock);
+					}
 
 					if (node_slot == -ERESTART &&
 					    boot_restarts < MXFS_V5_CLAIM_BOOTSTRAP_RESTARTS) {
@@ -21312,17 +29371,58 @@ tcp_bootstrap_again:
 					 * in-memory-only master (fail closed).
 					 */
 					if (ctx->tauth_offset) {
-						int trc = mxfs_tauth_ledger_open(
-						    &ctx->tauth, ctx->dev, ctx->tauth_offset,
-						    ctx->tauth_size, ctx->volume_uuid, ctx->node_id,
-						    (uint64_t)ctx->disklock->epoch,
-						    (uint16_t)node_slot);
+						int trc;
+
+						int inj = READ_ONCE(mxfs_dbg_tauth_open_fail);
+
+						if (unlikely(inj > 0)) {
+							/* TEST ONLY: the refusal below, forced; 2
+							 * also starts the PR worker first, as a
+							 * bootstrap fence that armed a retry series
+							 * does (v5_fence_retry_arm ->
+							 * v5_pr_worker_start) */
+							WRITE_ONCE(mxfs_dbg_tauth_open_fail, 0);
+							ctx->dbg_refusal_witness = true;
+							if (inj >= 2)
+								v5_pr_worker_start(ctx);
+							trc = -EIO;
+							mxfs_pal_log(MXFS_LOG_WARN,
+								     "mxfs: P-TAUTH-OPEN-FAIL-INJECTED node=%u "
+								     "slot=%d retire_running=%d pr_running=%d "
+								     "-- TEST: the ledger open fails as -EIO "
+								     "(dbg_tauth_open_fail=%d)", ctx->node_id,
+								     node_slot, ctx->retire_thread ? 1 : 0,
+								     ctx->fence_retry_thread ? 1 : 0, inj);
+						} else {
+							trc = mxfs_tauth_ledger_open(
+							    &ctx->tauth, ctx->dev, ctx->tauth_offset,
+							    ctx->tauth_size, ctx->volume_uuid, ctx->node_id,
+							    (uint64_t)ctx->disklock->epoch,
+							    (uint16_t)node_slot);
+						}
 
 						if (trc) {
 							mxfs_pal_log(MXFS_LOG_ERR,
 								     "mxfs: P-TAUTH-MOUNT-REFUSE ledger open "
 								     "rc=%d (offset=%llu) -- refusing mount",
 								     trc, (unsigned long long)ctx->tauth_offset);
+							/* tcp_refusal_err_disklock: the one teardown
+							 * order -- the unwind joins the death thread
+							 * and the workers, err_disklock the retire
+							 * worker, and only then the disklock goes */
+							if (READ_ONCE(mxfs_tcp_refusal_err_disklock)) {
+								v5_tcp_transport_unwind(ctx);
+								/* tcp_refusal_release_slot: the
+								 * workers are joined; give the
+								 * claimed slot back before the
+								 * disklock goes */
+								v5_refused_mount_release_slot(ctx);
+								goto err_disklock;
+							}
+							if (unlikely(ctx->dbg_refusal_witness))
+								v5_dbg_refusal_destroy_witness(ctx,
+									"tauth-in-place", true);
+							v5_refused_mount_release_slot(ctx);
 							mxfs_disklock_destroy(ctx->disklock);
 							ctx->disklock = NULL;
 							v5_tcp_transport_unwind(ctx);   /* */
@@ -21343,6 +29443,10 @@ tcp_bootstrap_again:
 						 * page in one COMPARE AND WRITE; the PAL answers
 						 * per commit (mxfs_pal_bdev_span_swap_ok) */
 						ctx->tauth.store.span_commit = true;
+						/* a block larger than the ticket's sector: the
+						 * ticket protocol cannot run on this volume's
+						 * ledger pages (tauth_store.h page_swap_only) */
+						ctx->tauth.store.page_swap_only = opts->lbs > 512;
 						ctx->dlm->slot_node_cb = v5_slot_node_cb;
 						ctx->dlm->bootstrap_cb = v5_bootstrap_cb;
 						ctx->dlm->bootstrap_node_cb = v5_bootstrap_node_cb;
@@ -21352,6 +29456,7 @@ tcp_bootstrap_again:
 						ctx->dlm->recovery_judging_cb = v5_recovery_judging_cb; /* 0.89.3 */
 						ctx->dlm->slot_retained_cb = v5_slot_retained_cb;   /* 0.90.64 */
 						ctx->dlm->recovery_blocked_cb = v5_recovery_blocked_cb;
+						ctx->dlm->member_fenced_cb = v5_member_fenced_cb;
 						ctx->dlm->refused_owner_cb = v5_refused_owner_cb;  /* 0.75.30 */
 						mxfs_dlm_attach_ledger(ctx->dlm, &ctx->tauth,
 								       (uint64_t)ctx->disklock->epoch,
@@ -21368,9 +29473,23 @@ tcp_bootstrap_again:
 						     "with %u log slices -- refusing to derive an "
 						     "unclaimed slot; aborting mount",
 						     node_slot, ctx->log_node_count);
+					/* tcp_refusal_err_disklock: as the ledger refusal
+					 * above -- the unwind, then err_disklock, which joins
+					 * the retire worker before the disklock goes */
+					if (READ_ONCE(mxfs_tcp_refusal_err_disklock)) {
+						v5_tcp_transport_unwind(ctx);
+						goto err_disklock;
+					}
+					if (unlikely(ctx->dbg_refusal_witness))
+						v5_dbg_refusal_destroy_witness(ctx,
+							"unclaimed-in-place", true);
 					mxfs_disklock_destroy(ctx->disklock);
 					ctx->disklock = NULL;
-					/* the arm that panicked test32 — the death
+					/* the old order (the control): the disklock is
+					 * destroyed before the unwind joins the PR worker
+					 * and the death thread, and err_scsipr skips the
+					 * retire worker's stop.  Before the unwind was
+					 * added here this arm panicked test32 -- the death
 					 * worker ticked on the freed context 500 ms later. */
 					v5_tcp_transport_unwind(ctx);
 					goto err_scsipr;
@@ -21403,6 +29522,12 @@ tcp_bootstrap_again:
 				 * reads reclaimed (slice replay done). */
 				mxfs_disklock_set_recovered_cb(ctx->disklock,
 							       v5_recovered_cb, ctx);
+				/* fr_stab_cert_arm: the elected non-prover's early proof */
+				mxfs_disklock_set_excl_seen_cb(ctx->disklock,
+							       v5_excl_seen_cb, ctx);
+				/* view_follow_released: follow the replayer's view */
+				mxfs_disklock_set_released_seen_cb(ctx->disklock,
+								   v5_released_seen_cb, ctx);
 				/* (#92): clean-release unwind — no death machinery. */
 				mxfs_disklock_set_clean_depart_cb(ctx->disklock,
 								  v5_clean_depart_cb, ctx);
@@ -21494,6 +29619,7 @@ tcp_bootstrap_again:
 					     "mxfs: lease start failed: %d", ret);
 		}
 
+		v5_plock_init(ctx);
 		ctx->mounted = true;
 		v5_pr_worker_start(ctx);            /* */
 
@@ -21666,11 +29792,19 @@ tcp_bootstrap_again:
 			     ctx->node_id, (unsigned long long)ctx->boot_resume_epoch);
 	}
 	if (ctx->scsipr) {
+		bool okseen = false;
+
+		/* not while a recovery's fence names this boot's key */
+		ret = v5_own_key_recovery(ctx, "caw", false, &okseen);
+		if (ret)
+			goto err_scsipr;
 		/* OBSERVE FIRST.  Everything below changes the LU's PR state,
 		 * so this is the only point at which this node can report what the
 		 * cluster's fencing state actually was when it arrived. */
 		mxfs_scsipr_observe_reservation(ctx->scsipr, NULL);
 
+		/* an unmarked run key's wait, outside the lock below */
+		v5_tool_resv_unmarked_prewait(ctx, "caw");
 		/* from REGISTER through the P305 settlement no departing
 		 * unmount on this host may run its late phase (v5_mount.h). */
 		mxfs_v5_dlm_departure_lock();
@@ -21719,6 +29853,14 @@ tcp_bootstrap_again:
 				     "this nexus, see P305 above)" : "");
 			goto err_scsipr;
 		}
+		/* an offline run's reservation is met here, before the first
+		 * write, not at the RESERVE after the publish */
+		ret = v5_tool_reservation_refuses(ctx, "caw");
+		if (!ret)
+			ret = v5_own_key_recovery(ctx, "caw", true, &okseen);
+		if (ret)
+			goto err_scsipr;
+		v5_residue_self_preempt(ctx, "caw");
 		/* /439: REGISTER verified by READ KEYS (P-PRKEY-REGISTERED) —
 		 * now a registrant, so the ledger is writable under WE-AR: publish
 		 * the entry before anything else depends on the registration.  A
@@ -21831,6 +29973,8 @@ tcp_bootstrap_again:
 	mxfs_disklock_set_snlocal(ctx->disklock, ctx->single_node_exclusive);
 	/* 0.75.0: every record of this tenure names its transport (CAW) */
 	mxfs_disklock_set_transport_tcp(ctx->disklock, false);
+	/* ... and whether its flock and POSIX locks reach across the cluster */
+	mxfs_disklock_set_app_locks(ctx->disklock, v5_app_lock_bits());
 	/* identity block on every record from the claim record on */
 	if (ctx->pr_key) {
 		const struct mxfs_host_identity *hid = mxfs_host_identity();
@@ -21966,6 +30110,20 @@ bootstrap_again:
 		}
 	}
 
+	/* the claimed slot is admitted: beat from here (dl_hb_at_claim).  The
+	 * thread beats and renews only until step 6 has installed the death and
+	 * recovery callbacks: a peer death its monitor saw before then would fire
+	 * no expire_cb and leave that slot unmonitored, never recovered. */
+	if (READ_ONCE(mxfs_dl_hb_at_claim)) {
+		ctx->disklock->beat_only = true;
+		ret = mxfs_disklock_start_heartbeat(ctx->disklock);
+		if (ret)
+			ctx->disklock->beat_only = false;
+		mxfs_pal_log(ret ? MXFS_LOG_WARN : MXFS_LOG_INFO,
+			     "mxfs: P-HB-AT-CLAIM slot=%d rc=%d -- beating before the own-slot reclaim scan",
+			     node_slot, ret);
+	}
+
 	/* ASYMMETRIC MDS: static v1 — MDS = disklock slot 0. */
 	ctx->mds_node_slot = 0;
 	ctx->is_mds = (ctx->node_slot == ctx->mds_node_slot);
@@ -21981,6 +30139,7 @@ bootstrap_again:
 		mxfs_pal_log(MXFS_LOG_ERR, "mxfs: CAW DLM create failed");
 		goto err_disklock;
 	}
+	mxfs_dlm_caw_set_probe_bound(ctx->dlm_caw, ctx->probe_bound);
 
 	mxfs_dlm_caw_set_bast_cb(ctx->dlm_caw, v5_bast_cb, ctx);
 	/*  liveness oracle for the CAW wait-timeout
@@ -21991,6 +30150,21 @@ bootstrap_again:
 	/* (ruling item B): out-of-closure scrub oracle for the
 	 * CAW demand chokepoints — same 0-63 slot space. */
 	mxfs_dlm_caw_set_closure_scrub_fn(ctx->dlm_caw, v5_closure_scrub, ctx);
+	/* purge-authorized waiter strip, only under its switch: unregistered,
+	 * the wait loop does not even test for it */
+	{
+		/* one read: the arm line reports what was registered, not a later
+		 * re-read of the 0644 parameter (switch_review_1113c W4) */
+		bool wps_reg = READ_ONCE(mxfs_caw_waiter_purge_strip) != 0;
+
+		if (wps_reg)
+			mxfs_dlm_caw_set_purge_strip_fn(ctx->dlm_caw, v5_purge_strip, ctx);
+		mxfs_pal_log(MXFS_LOG_INFO,
+			     "mxfs: P-WPS-ARM waiter_purge_strip=%d registered=%d rman_purge_auth=%d boot_k_exclude_replayed=%d -- a waiter on a dead node's state strips it at PURGE_AUTHORIZED (1) or waits for the purge (0); the strip is refused (P-WPS-REFUSE) unless both gates read 1",
+			     wps_reg ? 1 : 0, wps_reg ? 1 : 0,
+			     READ_ONCE(mxfs_rman_purge_auth) ? 1 : 0,
+			     READ_ONCE(mxfs_boot_k_exclude_replayed) ? 1 : 0);
+	}
 	/* (ruling part 1): cancel waits the quarantine overtakes. */
 	mxfs_dlm_caw_set_wait_refuse_fn(ctx->dlm_caw, v5_wait_refuse, ctx);
 	/* the same authority oracle the TCP acquire asks */
@@ -22022,7 +30196,25 @@ bootstrap_again:
 	 * an untracked bit of ours CASes to adopt it (see caw_adopt_retained).
 	 */
 	dead_mask = 1ULL << node_slot;
-	{
+	/*
+	 * caw_own_reclaim_cert: the claim replaced a heartbeat image carrying a
+	 * valid clean-table certificate (include/mxfs/mxfs_super.h), so no bit of
+	 * this slot index is in the table and there is nothing to drop or retain.
+	 * Only on a pass-2 fresh claim (the certificate is read from the exact image
+	 * the claim's COMPARE AND WRITE replaced); the deferred settle still runs
+	 * its whole-table pass after the mount, unchanged.
+	 */
+	if (READ_ONCE(mxfs_caw_own_reclaim_cert) && ctx->disklock &&
+	    mxfs_disklock_slice_adopted(ctx->disklock) &&
+	    ctx->disklock->claim_cert_kind) {
+		mxfs_caw_own_reclaim_cert_skips++;
+		mxfs_pal_log(MXFS_LOG_INFO,
+			     "mxfs: P-CAW-OWN-RECLAIM-CERT slot=%d kind=%u -- the claimed record "
+			     "is the one mkfs left, certifying no bit of this slot index is in "
+			     "the lock table; the own-slot reclaim scan is not run (the settle "
+			     "still runs)",
+			     node_slot, ctx->disklock->claim_cert_kind);
+	} else {
 		int npurged = mxfs_dlm_caw_purge_dead_nodes_ex(ctx->dlm_caw,
 							       dead_mask,
 							       MXFS_CAW_PURGE_KEEP_EX);
@@ -22054,8 +30246,10 @@ bootstrap_again:
 
 	/* 6. Disklock heartbeat — start BEFORE the cross-instance stale
 	 * purge below so concurrent peer mounts see our heartbeat advance
-	 * and don't mistake us for dead. */
-	ret = mxfs_disklock_start_heartbeat(ctx->disklock);
+	 * and don't mistake us for dead.  Already running when
+	 * dl_hb_at_claim started it at the claim. */
+	ret = ctx->disklock->running ? 0 :
+	      mxfs_disklock_start_heartbeat(ctx->disklock);
 	if (ret)
 		mxfs_pal_log(MXFS_LOG_WARN,
 			     "mxfs: disk heartbeat start failed: %d", ret);
@@ -22073,6 +30267,13 @@ bootstrap_again:
 	mxfs_disklock_set_recov_obl_cb(ctx->disklock, v5_recov_obl_cb, ctx);
 	/* fence-time manifest writer guard mask. */
 	mxfs_disklock_set_protect_cb(ctx->disklock, v5_protect_cb, ctx);
+	/* the callbacks are in: the heartbeat started at the claim monitors */
+	if (ctx->disklock->beat_only) {
+		ctx->disklock->beat_only = false;
+		mxfs_pal_log(MXFS_LOG_INFO,
+			     "mxfs: P-HB-AT-CLAIM-MONITOR slot=%d -- the heartbeat started at the claim now monitors",
+			     node_slot);
+	}
 
 	/*
 	 * C7 version gate: admission.  Every live current-generation
@@ -22226,6 +30427,7 @@ bootstrap_again:
 		mxfs_journal_claim_slot(ctx->journal);
 	}
 
+	v5_plock_init(ctx);
 	ctx->mounted = true;
 	v5_pr_worker_start(ctx);                /* */
 
@@ -22315,6 +30517,34 @@ err_disklock:
 	 * here before the disklock is destroyed.  The TCP unwind above already
 	 * did this on its own paths; the call is idempotent. */
 	v5_refused_mount_stop_workers(ctx);
+	/*
+	 * TEST ONLY (dbg_unwind_rearm_pr): a prove between this last stop and the
+	 * disklock's destroy -- the heartbeat monitor still runs until then, and
+	 * on the TCP paths the death thread until v5_tcp_transport_unwind joined
+	 * it -- re-arms the PR worker on a context about to be freed.  The
+	 * witness is worker_running: 1 is the window (pr_worker_refuse_after_stop
+	 * off), 0 is the refusal.  The injector then joins a worker it started
+	 * itself, so the control lap shows the window without the use-after-free
+	 * that would follow it.
+	 */
+	if (unlikely(READ_ONCE(mxfs_dbg_unwind_rearm_pr))) {
+		int running;
+
+		WRITE_ONCE(mxfs_dbg_unwind_rearm_pr, 0);
+		v5_pr_worker_start(ctx);
+		running = ctx->fence_retry_thread ? 1 : 0;
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-UNWIND-PR-REARM node=%u worker_running=%d -- TEST: a PR "
+			     "worker start after the refused mount's last stop of its "
+			     "workers, before the disklock is destroyed (dbg_unwind_rearm_pr; "
+			     "1 = a worker would run on a freed context)", ctx->node_id,
+			     running);
+		if (running) {
+			ctx->fence_retry_stop = 1;
+			mxfs_pal_thread_join(ctx->fence_retry_thread);
+			ctx->fence_retry_thread = NULL;
+		}
+	}
 	/* (D8): the worker started with the disklock; a stuck one
 	 * leaks this whole context (mxfs_v5_dlm_shutdown_defer_release does
 	 * the same), so refuse to free under it. */
@@ -22328,10 +30558,42 @@ err_disklock:
 		}
 		return NULL;
 	}
+	if (unlikely(ctx->dbg_refusal_witness))
+		v5_dbg_refusal_destroy_witness(ctx, "err_disklock", true);
 	mxfs_disklock_destroy(ctx->disklock);
 err_scsipr:
+	/*
+	 * TEST ONLY (dbg_tauth_open_fail): an injected refusal reports whether
+	 * the retire worker reached this point still running -- 1 is the window
+	 * (tcp_refusal_err_disklock off: nothing below joins it and the context
+	 * is freed under it), 0 that err_disklock joined it.  A worker still
+	 * running is joined here, so the control lap survives the window.
+	 */
+	if (unlikely(ctx->dbg_refusal_witness)) {
+		int running = ctx->retire_thread ? 1 : 0;
+
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-REFUSAL-RETIRE-WITNESS node=%u retire_running=%d "
+			     "-- TEST: the injected refusal reached err_scsipr "
+			     "(dbg_tauth_open_fail / dbg_claim_slot_fail; 1 = a retire "
+			     "worker nothing joins "
+			     "would run on the freed context)", ctx->node_id, running);
+		if (running && v5_retire_worker_stop(ctx) == -ETIMEDOUT) {
+			/* quarantined: as err_disklock, nothing below may free it */
+			mxfs_pal_log(MXFS_LOG_ERR,
+				     "mxfs: P304-RETIRE-QUARANTINE at the injected "
+				     "refusal's witness -- DLM context leaked with the "
+				     "stuck worker");
+			if (ctx->departure_locked) {
+				ctx->departure_locked = false;
+				mxfs_v5_dlm_departure_unlock();
+			}
+			return NULL;
+		}
+	}
 	v5_bootstrap_unwind(ctx);                   /* before unregister */
 	if (ctx->scsipr) {
+		v5_refused_mount_flush(ctx, ctx->dev, "init-refusal");
 		if (mxfs_scsipr_unregister(ctx->scsipr) == 0 && ctx->prledger)
 			mxfs_prledger_set_retired(ctx->prledger);   /* */
 		mxfs_scsipr_destroy(ctx->scsipr);
@@ -22369,6 +30631,8 @@ err_free:
 		mxfs_pal_mutex_destroy(ctx->mphase_lock);
 	if (ctx->closure_lock)
 		mxfs_pal_mutex_destroy(ctx->closure_lock);
+	if (ctx->pr_worker_lock)
+		mxfs_pal_mutex_destroy(ctx->pr_worker_lock);
 	if (ctx->bast_park_lock)
 		mxfs_pal_mutex_destroy(ctx->bast_park_lock);
 	mxfs_authority_put(ctx->authority);
@@ -22515,6 +30779,33 @@ bool mxfs_v5_dlm_is_poisoned(struct mxfs_v5_dlm *ctx)
 		      MXFS_V5_DEPART_POISONED;
 }
 
+/* put_super's entry: open the ledger's unmount window, printed at the
+ * ledger close as P-TAUTH-UNMOUNT-STATS (statistics only), and tell the
+ * engine the mount is leaving, so its bulk takeover passes can stop long
+ * before the teardown joins their worker (dl_umount_takeover_stop) */
+void mxfs_v5_dlm_mark_unmount(struct mxfs_v5_dlm *ctx)
+{
+	if (ctx && ctx->tauth_open)
+		mxfs_tauth_ledger_mark_unmount(&ctx->tauth);
+	if (ctx && ctx->dlm)
+		mxfs_dlm_unmount_begun(ctx->dlm);
+}
+
+/*
+ * TEST ONLY (D-4NETMESH-CLEAN-UNMOUNT-LEAVES-SLICE-ACTIVE-REMOUNT-REFUSED): a clean
+ * departure holds this many ms (at most 10000) just before its GOODBYE broadcast,
+ * with its DLM already tearing down, so a peer unmounting at the same instant has
+ * its releases to this node dropped (P-TEARDOWN-MSG-DROP) and still in flight when
+ * the GOODBYE lands: they then resolve to that peer itself as master, the ordering
+ * of the two board failures of 2026-11-18 (lapq_b2t1, lapq_b2t2), which their
+ * natural rate (0 of 6 on a fresh prep) could not give an A/B.  One
+ * P-DBG-GOODBYE-HOLD line.  0, the default, holds nothing.
+ */
+static unsigned int mxfs_dbg_goodbye_hold_ms;
+module_param_named(dbg_goodbye_hold_ms, mxfs_dbg_goodbye_hold_ms, uint, 0644);
+MODULE_PARM_DESC(dbg_goodbye_hold_ms,
+		 "TEST ONLY: a clean departure waits this many ms (at most 10000) before its GOODBYE, its DLM already tearing down; 0 = off (default)");
+
 /* review item F.1 — see the mxfs_dbg_depart_race knob above. */
 static void v5_depart_race_inject(struct mxfs_v5_dlm *ctx, int point)
 {
@@ -22527,10 +30818,22 @@ static void v5_depart_race_inject(struct mxfs_v5_dlm *ctx, int point)
 	mxfs_v5_dlm_poison(ctx, "inject");
 }
 
-void mxfs_v5_dlm_shutdown_withdraw(struct mxfs_v5_dlm *ctx)
+/*
+ * A withdrawal closes this incarnation's authority before it stops the beat
+ * (mxfs_authority_close_shutdown).  0 = only the fences that close it
+ * themselves do, as before: the same-build control.
+ */
+static int mxfs_dl_withdraw_close_auth = 1;
+module_param_named(dl_withdraw_close_auth, mxfs_dl_withdraw_close_auth, int, 0644);
+MODULE_PARM_DESC(dl_withdraw_close_auth,
+		 "a shut-down mount's withdrawal closes its authority, so an operation waiting on a suspended lease ends (1, default); 0 = it waits for a beat that never comes (test control)");
+
+/* Returns true only to the one caller whose call ran the withdrawal (stamp
+ * included), so that caller alone may act on its completion. */
+bool mxfs_v5_dlm_shutdown_withdraw(struct mxfs_v5_dlm *ctx)
 {
 	if (!ctx)
-		return;
+		return false;
 
 	/* poison first, unconditionally — the synchronous hook may
 	 * already have done it (then this is a no-op), but the two direct
@@ -22541,11 +30844,14 @@ void mxfs_v5_dlm_shutdown_withdraw(struct mxfs_v5_dlm *ctx)
 	 * an atomic test-and-set, not a plain bool two callers (workqueue,
 	 * put_super, xlog_force_shutdown) can both read as false. */
 	if (mxfs_atomic32_cmpxchg(&ctx->withdraw_once, 0, 1) != 0)
-		return;
+		return false;
 	mxfs_pal_log(MXFS_LOG_WARN,
 		     "mxfs: P-WITHDRAW -- FS shut down; declaring voluntary "
 		     "death (acquires fenced, grants FROZEN until peers "
 		     "replay our journal slice)");
+	/* ahead of the stamp, which waits on a device that may not answer */
+	if (READ_ONCE(mxfs_dl_withdraw_close_auth))
+		mxfs_authority_close_shutdown(ctx->authority);
 	/*
 	 * D2: withdraw_release_all REMOVED.  It
 	 * wire-released every grant so peers promoted IMMEDIATELY — straight
@@ -22579,6 +30885,7 @@ void mxfs_v5_dlm_shutdown_withdraw(struct mxfs_v5_dlm *ctx)
 	 * thread). */
 	if (ctx->discovery)
 		mxfs_discovery_stop(ctx->discovery);
+	return true;
 }
 
 bool mxfs_v5_dlm_is_withdrawn(struct mxfs_v5_dlm *ctx)
@@ -22586,20 +30893,79 @@ bool mxfs_v5_dlm_is_withdrawn(struct mxfs_v5_dlm *ctx)
 	return ctx && ctx->withdrawn;
 }
 
+/* The acquire oracle's question (v5_authority_lost_cb), for the XFS layer:
+ * has this incarnation's authority closed?  A SUSPENDED one has not. */
+bool mxfs_v5_dlm_authority_lost(struct mxfs_v5_dlm *ctx)
+{
+	return v5_authority_lost_cb(ctx) != 0;
+}
+
 void mxfs_v5_dlm_shutdown(struct mxfs_v5_dlm *ctx)
 {
 	mxfs_v5_dlm_shutdown_defer_release(ctx, NULL);
 }
 
+/*
+ * A clean departure's slot keeps beating from the handoff below until the
+ * slot release commit (mxfs_disklock_start_beat_only), so the authority lease
+ * covers the unmount record written after this teardown.  Without it the last
+ * beat was the mount heartbeat's join, and on 2/net/mesh/mpath chk_clean an
+ * unmount whose tail ran 12 s past it, over the 8 s lease, had its log write
+ * refused (P290-AUTH-REFUSED-LOG) and shut down
+ * (D-UNMOUNT-FINAL-LOG-WRITE-REFUSED-AFTER-LEASE-EXPIRES-SHUTS-NODE-DOWN).
+ * 0 = no beat after the join, as before: the same-build control.
+ */
+int mxfs_dl_late_beat = 1;
+module_param_named(dl_late_beat, mxfs_dl_late_beat, int, 0644);
+MODULE_PARM_DESC(dl_late_beat,
+		 "a clean unmount's heartbeat slot keeps beating until its release commit, so the lease covers the unmount record (1, default); 0 = no beat after the lock manager's teardown (test control)");
+
+/*
+ * D-TEARDOWN-SEND-FAILURE-FENCES-A-DEPARTING-PEER-WHOSE-GOODBYE-IS-STILL-DRAINING.
+ * The TCP suspect table's mutex lives until every thread that can take it is
+ * joined: the receive threads (the GOODBYE handler, the reconnect callback, a
+ * bad frame's disconnect), the request and hand-off workers, and any sender
+ * whose failed send runs the disconnect callback.  It used to be destroyed and
+ * NULLed partway through the teardown, before the release-all, the GOODBYE and
+ * the transport stop, while all of those still ran.  A disconnect then found it
+ * NULL and fell through to v5_peer_disconnect_cb_tcp's immediate-death branch,
+ * declaring and fencing a live peer that was in its own clean unmount; and a
+ * thread that had read the pointer just before the destroy locked freed memory.
+ * Kept to the end, a disconnect inside the teardown takes the grace branch, and
+ * nothing acts on the suspect entry it arms: the death worker is joined first.
+ * 1 (default) = destroyed with the context's other mutexes, after the transport
+ * stop and the workers' join; 0 = destroyed where it was, the same-build
+ * control.  Read once per teardown.
+ */
+static int mxfs_dl_suspect_lock_late_free = 1;
+module_param_named(dl_suspect_lock_late_free, mxfs_dl_suspect_lock_late_free, int, 0644);
+MODULE_PARM_DESC(dl_suspect_lock_late_free,
+		 "a teardown keeps the TCP suspect table's mutex until the transport is stopped and every thread that takes it is joined (1, default); 0 = destroyed before the release-all and the GOODBYE, as before (test control)");
+
 void mxfs_v5_dlm_shutdown_defer_release(struct mxfs_v5_dlm *ctx,
 					struct mxfs_v5_dlm_slot_release *late)
 {
 	bool depart_clean;
+	/* the departure's phases, from "DLM shutting down": release_all's end
+	 * and handoff_depart's end, printed with the GOODBYE */
+	uint64_t t_shut, t_rel = 0, t_hand = 0;
+	/* H-DRA3's instrument: each join's end, ms after "DLM shutting down",
+	 * printed as P-SHUTDOWN-JOINS ahead of the departure's announcement */
+	uint64_t j_withdraw, j_tcpdeath, j_handoff, j_pr, j_settle, j_retire;
+	uint64_t j_depart, j_inspect, j_join, j_caw;
+	bool suspect_late_free;
+	bool workers_first = false;     /* dl_teardown_workers_first acted */
 
 	if (!ctx)
 		return;
 
 	mxfs_pal_log(MXFS_LOG_DEBUG, "mxfs: DLM shutting down");
+	t_shut = mxfs_pal_time_ms();
+	/* the ledger commits from here to its close are the teardown's own:
+	 * printed at the close as P-TAUTH-TEARDOWN-STATS */
+	if (ctx->tauth_open)
+		mxfs_tauth_ledger_mark_teardown(&ctx->tauth);
+	suspect_late_free = READ_ONCE(mxfs_dl_suspect_lock_late_free) != 0;
 	ctx->mounted = false;
 
 	if (ctx->dlm)
@@ -22611,11 +30977,13 @@ void mxfs_v5_dlm_shutdown_defer_release(struct mxfs_v5_dlm *ctx,
 	 * 100 ms and it holds no lock, so the join is bounded by one notify. */
 	if (ctx->auth_withdraw_thread) {
 		ctx->auth_withdraw_stop = 1;
+		v5_stop_wake(ctx->auth_withdraw_thread);
 		mxfs_pal_thread_join(ctx->auth_withdraw_thread);
 		ctx->auth_withdraw_thread = NULL;
 		WRITE_ONCE(mxfs_auth_withdraw_threads,
 			   READ_ONCE(mxfs_auth_withdraw_threads) - 1);
 	}
+	j_withdraw = mxfs_pal_time_ms() - t_shut;
 	/* no exclusion notice may reach a context being torn down, nor a
 	 * swap's question about a dead peer */
 	if (ctx->drbd_minor >= 0)
@@ -22626,21 +30994,90 @@ void mxfs_v5_dlm_shutdown_defer_release(struct mxfs_v5_dlm *ctx,
 	 * the lease/dlm it touches. */
 	if (ctx->tcp_death_thread) {
 		ctx->tcp_death_stop = 1;
+		v5_stop_wake(ctx->tcp_death_thread);
 		mxfs_pal_thread_join(ctx->tcp_death_thread);
 		ctx->tcp_death_thread = NULL;
 	}
+	j_tcpdeath = mxfs_pal_time_ms() - t_shut;
 	/* after the death worker, which would run the pass once this is gone;
 	 * the pass stops between pages once shutting_down is up (above) */
 	v5_handoff_worker_stop(ctx);
+	j_handoff = mxfs_pal_time_ms() - t_shut;
 	/* the fence-retry worker sleeps in 250ms slices and checks the
 	 * flag between them, but a firing in progress runs a full fence round
 	 * trip, so this join can take that long.  It must be a full join: the
-	 * worker dereferences ctx throughout. */
-	if (ctx->fence_retry_thread) {
+	 * worker dereferences ctx throughout.
+	 *
+	 * shutdown_pr_worker_close: the plane is closed first, under
+	 * pr_worker_lock, as a refused mount's unwind closes it.  The settle
+	 * worker is joined only below and the heartbeat monitor runs on past
+	 * that; either can arm a fence retry, whose v5_pr_worker_start would
+	 * otherwise reset fence_retry_stop and start a worker this join never
+	 * sees -- nothing later joins it, and it runs on ctx after the free.
+	 * Closed, that start is refused (P304-PR-WORKER-START-REFUSED).  The
+	 * join stays outside the lock, which the worker itself may need. */
+	if (READ_ONCE(mxfs_shutdown_pr_worker_close) && ctx->pr_worker_lock) {
+		mxfs_thread_t *t;
+
+		mxfs_pal_mutex_lock(ctx->pr_worker_lock);
+		ctx->pr_worker_closed = true;
 		ctx->fence_retry_stop = 1;
+		t = ctx->fence_retry_thread;
+		ctx->fence_retry_thread = NULL;
+		mxfs_pal_mutex_unlock(ctx->pr_worker_lock);
+		if (t) {
+			v5_stop_wake(t);
+			mxfs_pal_thread_join(t);
+		}
+	} else if (ctx->fence_retry_thread) {
+		ctx->fence_retry_stop = 1;
+		v5_stop_wake(ctx->fence_retry_thread);
 		mxfs_pal_thread_join(ctx->fence_retry_thread);
 		ctx->fence_retry_thread = NULL;
 	}
+	/*
+	 * TEST ONLY (dbg_shutdown_rearm_pr): one PR worker start right after the
+	 * join, as a fence retry armed by the settle worker or the heartbeat
+	 * monitor's handoff in this window does.  worker_running=1 is the window
+	 * (shutdown_pr_worker_close off: a worker nothing joins), 0 the refusal.
+	 * A worker it started is joined here, so the control lap shows the
+	 * window without the use-after-free that would follow it.
+	 */
+	if (unlikely(READ_ONCE(mxfs_dbg_shutdown_rearm_pr))) {
+		int running;
+		/* every gate v5_pr_worker_start reads, sampled just before it:
+		 * lapq_tdp2 laps 25/27 logged worker_running=0 with no refusal
+		 * in BOTH arms, so the start returned at its first check */
+		int pre_thread = ctx->fence_retry_thread ? 1 : 0;
+		int has_pr = ctx->scsipr ? 1 : 0;
+		int noscsi = v5_noscsi(ctx) ? 1 : 0;
+		int closed = ctx->pr_worker_closed ? 1 : 0;
+		int lockp = ctx->pr_worker_lock ? 1 : 0;
+		int refuse = READ_ONCE(mxfs_pr_worker_refuse_after_stop);
+
+		WRITE_ONCE(mxfs_dbg_shutdown_rearm_pr, 0);
+		v5_pr_worker_start(ctx);
+		running = ctx->fence_retry_thread ? 1 : 0;
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-SHUTDOWN-PR-REARM node=%u worker_running=%d "
+			     "disklock=%d gates: thread_before=%d scsipr=%d "
+			     "noscsi=%d closed=%d lock=%d refuse_after_stop=%d "
+			     "drbd_minor=%d fence_method=%d -- TEST: a PR worker "
+			     "start after the shutdown's PR-worker join, before the "
+			     "settle worker and the heartbeat stop "
+			     "(dbg_shutdown_rearm_pr; 1 = a worker nothing joins "
+			     "would run on a freed context)",
+			     ctx->node_id, running, ctx->disklock ? 1 : 0,
+			     pre_thread, has_pr, noscsi, closed, lockp, refuse,
+			     ctx->drbd_minor, (int)ctx->fence_method);
+		if (running) {
+			ctx->fence_retry_stop = 1;
+			v5_stop_wake(ctx->fence_retry_thread);
+			mxfs_pal_thread_join(ctx->fence_retry_thread);
+			ctx->fence_retry_thread = NULL;
+		}
+	}
+	j_pr = mxfs_pal_time_ms() - t_shut;
 	/*
 	 * the settle worker may be part way through the deferred
 	 * dead-confirm.  settle_stop breaks it out between heartbeat samples
@@ -22652,25 +31089,31 @@ void mxfs_v5_dlm_shutdown_defer_release(struct mxfs_v5_dlm *ctx,
 	 */
 	if (ctx->settle_thread) {
 		ctx->settle_stop = 1;
+		v5_stop_wake(ctx->settle_thread);
 		mxfs_pal_thread_join(ctx->settle_thread);
 		ctx->settle_thread = NULL;
 	}
+	j_settle = mxfs_pal_time_ms() - t_shut;
 	/* (D8): the retire settle worker — normally already stopped by
 	 * mxfs_v5_dlm_detach_pr_key; bounded, quarantines on timeout. */
 	v5_retire_worker_stop(ctx);
+	j_retire = mxfs_pal_time_ms() - t_shut;
 	/* 0.75.2: the departure worker dereferences ctx->dlm throughout; it
 	 * stops here, before the engine is destroyed below.  D-0953: joined
 	 * without bound (see v5_depart_worker_stop); the only way this
 	 * returns -ETIMEDOUT is a quarantine the refused-mount unwind set
 	 * earlier, and the destroys below then honour it. */
 	v5_depart_worker_stop(ctx, false);
+	j_depart = mxfs_pal_time_ms() - t_shut;
 	/* the PR-conflict inspection worker sleeps in <=200ms slices
 	 * and checks this flag between them, so the join is bounded ~1s. */
 	if (ctx->resv_inspect_thread) {
 		ctx->resv_inspect_stop = 1;
+		v5_stop_wake(ctx->resv_inspect_thread);
 		mxfs_pal_thread_join(ctx->resv_inspect_thread);
 		ctx->resv_inspect_thread = NULL;
 	}
+	j_inspect = mxfs_pal_time_ms() - t_shut;
 	/* 0.83.4 (D-0959): the join worker checks join_stop between its retry
 	 * sleeps and releases any freeze it holds before it returns, so this
 	 * join is bounded by one prepare attempt.  0.90.16: this runs under
@@ -22679,10 +31122,16 @@ void mxfs_v5_dlm_shutdown_defer_release(struct mxfs_v5_dlm *ctx,
 	 * entered holds its own superblock reference (mxfs_join_sb_get), which
 	 * is what keeps this teardown from having started under it. */
 	v5_join_worker_stop(ctx);
-	if (ctx->tcp_suspect_lock) {
+	j_join = mxfs_pal_time_ms() - t_shut;
+	/* the control (dl_suspect_lock_late_free=0) only: with 1 the mutex goes
+	 * with the context's others, below, once nothing can take it */
+	if (ctx->tcp_suspect_lock && !suspect_late_free) {
 		mxfs_pal_mutex_destroy(ctx->tcp_suspect_lock);
 		ctx->tcp_suspect_lock = NULL;
 	}
+	/* every arm alike, so dbg_teardown_disconnect_cb's call lands in the
+	 * release-all and the GOODBYE in each of them */
+	WRITE_ONCE(ctx->teardown_past_suspect_destroy, true);
 
 	/*
 	 * D2: a withdrawn (post-force-shutdown)
@@ -22711,12 +31160,201 @@ void mxfs_v5_dlm_shutdown_defer_release(struct mxfs_v5_dlm *ctx,
 	 * real slot I/O and needs this node still to be a live member while
 	 * it runs.  Its verdict is then what gates the clean departure.
 	 */
+	/*
+	 * caw_settle_defer: the deferred settle scan touches the table through the
+	 * CAW ctx, so it is stopped and joined before the CAW stop (its release-all
+	 * and census).  A scan pass in progress finishes first.  Not completed by
+	 * now = the departure is unclean (below).
+	 */
+	if (ctx->settle_defer_thread) {
+		WRITE_ONCE(ctx->settle_defer_stop, 1);
+		mxfs_pal_thread_join(ctx->settle_defer_thread);
+		ctx->settle_defer_thread = NULL;
+		if (READ_ONCE(ctx->settle_defer_state) != 2)
+			ctx->settle_deferred_incomplete = true;
+	}
+	/*
+	 * caw_settle_defer: a deferred settle that did not complete gets the
+	 * synchronous retry the degraded settle gets below, while the CAW ctx
+	 * still admits operations (switch_review_1113k (2)): one transient scan
+	 * failure must not by itself turn a clean unmount unclean.  No user file
+	 * is open by now, so this purge takes our own open bits with the rest.
+	 * Completed = the index holds no untracked bit and the census decides;
+	 * failed = the departure stays unclean.  Not under an unfinished
+	 * bootstrap term, for the reason given there.
+	 */
+	if (ctx->settle_deferred_incomplete && ctx->dlm_caw && !ctx->withdrawn &&
+	    !(ctx->bootstrap_owner && !ctx->boot_finished)) {
+		uint64_t tr = mxfs_pal_time_ms();
+		int npurged = mxfs_dlm_caw_purge_dead_nodes_ex(ctx->dlm_caw,
+							       1ULL << ctx->node_slot,
+							       MXFS_CAW_PURGE_SKIP_TRACKED |
+							       MXFS_CAW_PURGE_LIVE_FAILS);
+
+		if (npurged >= 0) {
+			ctx->settle_deferred_incomplete = false;
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P-DEPART-SETTLE-DEFER-RETRY-OK node %u slot=%d purged=%d ms=%llu "
+				     "-- the deferred own-slot settle did not complete; the unmount's "
+				     "synchronous purge of this index did, so the census decides the departure",
+				     ctx->node_id, ctx->node_slot, npurged,
+				     (unsigned long long)(mxfs_pal_time_ms() - tr));
+		} else {
+			mxfs_pal_log(MXFS_LOG_ERR,
+				     "mxfs: P-DEPART-SETTLE-DEFER-RETRY-FAILED node %u slot=%d rc=%d ms=%llu "
+				     "-- the deferred own-slot settle did not complete and the unmount's "
+				     "synchronous purge of this index failed too; the departure stays unclean",
+				     ctx->node_id, ctx->node_slot, npurged,
+				     (unsigned long long)(mxfs_pal_time_ms() - tr));
+		}
+	}
+	/*
+	 * caw_settle_degraded_unclean: retry the settle purge that took the leak,
+	 * while the CAW ctx still admits operations (the purge enters through
+	 * caw_op_enter, which the stop closes).  Completed = every untracked bit
+	 * of this slot index is gone, so the census below is complete again and
+	 * the departure is decided by it alone; failed = the departure stays
+	 * unclean (see the departure verdict).
+	 */
+	/*
+	 * Each switch is read once, here (B2 above the field).  A mount that
+	 * unwinds under an UNFINISHED bootstrap term skips the purge: its
+	 * departure is unclean anyway (P-BOOT-DEPART-UNFINISHED below), and the
+	 * adopted index's bits are still owed to the same-boot resume and its
+	 * authority-evaluated replay of that slice, so stripping them gains
+	 * nothing and can only lose what the resume needs (switch_review_1113b
+	 * B-OWNER-1).  The purge counts a candidate left in place as live as a
+	 * failure (MXFS_CAW_PURGE_LIVE_FAILS): on a nopurge mount the adopt
+	 * window is closed, so an acquire of an inherited bit takes it untracked
+	 * and leaves a tenure on it, and "left in place" is then exactly the
+	 * leaked bit, not a clean index (B1).
+	 */
+	ctx->settle_unclean_degraded = ctx->settle_degraded &&
+				       READ_ONCE(mxfs_caw_settle_degraded_unclean);
+	ctx->settle_unclean_nopurge = ctx->settle_nopurge &&
+				      READ_ONCE(mxfs_caw_settle_nopurge_retry);
+	if (ctx->dlm_caw && !ctx->withdrawn &&
+	    (ctx->settle_unclean_degraded || ctx->settle_unclean_nopurge) &&
+	    ctx->bootstrap_owner && !ctx->boot_finished) {
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-DEPART-SETTLE-RETRY-SKIPPED node %u slot=%d why=boot-unfinished "
+			     "settle=%s -- the unmount's purge of this mount's own slot index is "
+			     "not run under an unfinished bootstrap term: the adopted index is "
+			     "owed to the same-boot resume, and the departure is unclean anyway",
+			     ctx->node_id, ctx->node_slot,
+			     ctx->settle_degraded ? "degraded" : "nopurge");
+	} else if (ctx->dlm_caw && !ctx->withdrawn &&
+		   (ctx->settle_unclean_degraded || ctx->settle_unclean_nopurge)) {
+		uint64_t tr = mxfs_pal_time_ms();
+		const char *why = ctx->settle_degraded ? "degraded" : "nopurge";
+		int npurged;
+
+		if (ctx->settle_inject_retry_fail) {
+			ctx->settle_inject_retry_fail = false;
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P226-INJECT-DEPART-RETRY-FAIL slot=%d -- TEST: the "
+				     "unmount's retry of the failed settle purge fails (-EIO) "
+				     "without reading the table", ctx->node_slot);
+			npurged = -EIO;
+		} else {
+			npurged = mxfs_dlm_caw_purge_dead_nodes_ex(ctx->dlm_caw,
+								   1ULL << ctx->node_slot,
+								   MXFS_CAW_PURGE_SKIP_TRACKED |
+								   MXFS_CAW_PURGE_LIVE_FAILS);
+		}
+		if (npurged >= 0) {
+			ctx->settle_degraded = false;
+			ctx->settle_nopurge = false;
+			ctx->settle_unclean_degraded = false;
+			ctx->settle_unclean_nopurge = false;
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P-DEPART-SETTLE-RETRY-OK node %u slot=%d purged=%d ms=%llu why=%s "
+				     "-- the unmount's purge of this mount's own slot index, which its "
+				     "settle did not complete (degraded) or skipped (nopurge), completed; "
+				     "its index holds no untracked bit, so the census decides the departure",
+				     ctx->node_id, ctx->node_slot, npurged,
+				     (unsigned long long)(mxfs_pal_time_ms() - tr), why);
+		} else {
+			mxfs_pal_log(MXFS_LOG_ERR,
+				     "mxfs: P-DEPART-SETTLE-RETRY-FAILED node %u slot=%d rc=%d ms=%llu why=%s "
+				     "-- the unmount's purge of this mount's own slot index, which its "
+				     "settle did not complete (degraded) or skipped (nopurge), failed; "
+				     "the departure will be unclean",
+				     ctx->node_id, ctx->node_slot, npurged,
+				     (unsigned long long)(mxfs_pal_time_ms() - tr), why);
+		}
+	}
+	/*
+	 * caw_grant_amb_resolve: an acquire's swap on this mount ended in a hard
+	 * error after it may have landed (dlm_caw.c caw_grant_hard_exit), so a
+	 * bit of this node's index may lie outside the held list and the owed
+	 * registry the census reads.  Purge the index of every untracked bit now,
+	 * while the CAW ctx still admits operations (the held slots are skipped:
+	 * the stop's release_all clears them).  A bit a live local attempt or
+	 * tenure sits on fails the purge (MXFS_CAW_PURGE_LIVE_FAILS): at this
+	 * point that is an untracked hold nothing will release, not a clean index.
+	 * Failed = the departure is unclean, so the peers recover the index.  Not
+	 * under an unfinished bootstrap term (unclean anyway, see above).
+	 */
+	if (ctx->dlm_caw && mxfs_dlm_caw_amb_sweep_begin(ctx->dlm_caw) &&
+	    !ctx->withdrawn && !(ctx->bootstrap_owner && !ctx->boot_finished)) {
+		uint64_t tr = mxfs_pal_time_ms();
+		int dl = READ_ONCE(mxfs_caw_amb_sweep_deadline_ms);
+		int npurged;
+
+		WRITE_ONCE(ctx->dlm_caw->purge_deadline_ms, dl > 0 ? tr + dl : 0);
+		npurged = mxfs_dlm_caw_purge_dead_nodes_ex(ctx->dlm_caw,
+							   1ULL << ctx->node_slot,
+							   MXFS_CAW_PURGE_SKIP_TRACKED |
+							   MXFS_CAW_PURGE_LIVE_FAILS |
+							   MXFS_CAW_PURGE_DEADLINE);
+		WRITE_ONCE(ctx->dlm_caw->purge_deadline_ms, 0);
+		ctx->amb_sweep_unclean = npurged < 0;
+		mxfs_pal_log(npurged < 0 ? MXFS_LOG_ERR : MXFS_LOG_WARN,
+			     "mxfs: P-DEPART-AMB-SWEEP node %u slot=%d rc=%d purged=%d ms=%llu -- "
+			     "an acquire's swap on this mount ended in a hard error after it may "
+			     "have landed, so the unmount purged this node's own index of untracked "
+			     "bits (%s)",
+			     ctx->node_id, ctx->node_slot, npurged < 0 ? npurged : 0,
+			     npurged < 0 ? 0 : npurged,
+			     (unsigned long long)(mxfs_pal_time_ms() - tr),
+			     npurged < 0 ? "failed: the departure will be unclean" :
+					   "completed: the census decides the departure");
+	}
 	if (ctx->dlm_caw) {
 		mxfs_dlm_caw_set_release_on_stop(ctx->dlm_caw, !ctx->withdrawn);
 		mxfs_dlm_caw_stop(ctx->dlm_caw);
 	}
+	j_caw = mxfs_pal_time_ms() - t_shut;
+	mxfs_pal_log(MXFS_LOG_INFO,
+		     "mxfs: P-SHUTDOWN-JOINS node=%u wake=%d withdrawn=%d withdraw=%llu "
+		     "tcpdeath=%llu handoff=%llu pr=%llu settle=%llu retire=%llu "
+		     "depart=%llu inspect=%llu join=%llu caw=%llu -- each worker join's "
+		     "end, ms after 'DLM shutting down'; a clean departure announces "
+		     "itself after the last (dl_shutdown_wake_workers)",
+		     ctx->node_id, READ_ONCE(mxfs_dl_shutdown_wake_workers),
+		     ctx->withdrawn ? 1 : 0,
+		     (unsigned long long)j_withdraw, (unsigned long long)j_tcpdeath,
+		     (unsigned long long)j_handoff, (unsigned long long)j_pr,
+		     (unsigned long long)j_settle, (unsigned long long)j_retire,
+		     (unsigned long long)j_depart, (unsigned long long)j_inspect,
+		     (unsigned long long)j_join, (unsigned long long)j_caw);
 	if (ctx->dlm && !ctx->withdrawn) {
+		/*
+		 * dl_depart_route_around (D-SURVIVOR-LOCK-REQS-TO-A-DEPARTING-MASTER-
+		 * WAIT-OUT-ITS-TEARDOWN): since mounted was cleared every LOCK_REQ
+		 * sent here has been dropped, and is until the GOODBYE.  A clean
+		 * departure tells its peers here, at the point where its grants may
+		 * be released (every worker above joined), so they route around it
+		 * and ask it for the pages they need, each handed with this node's
+		 * grants on it released first.  Not a withdrawn teardown: its grants
+		 * are not released, nor its pages handed, before its slice is
+		 * replayed.
+		 */
+		if (ctx->tauth_open)
+			(void)mxfs_dlm_depart_announce(ctx->dlm, mxfs_pal_time_ms() - t_shut);
 		mxfs_dlm_release_all(ctx->dlm);
+		t_rel = mxfs_pal_time_ms();
 		/* (step 4): hand every page this node serves to its owner
 		 * under the view without us, BEFORE the GOODBYE that lets peers
 		 * drop us; pages left (a target that could not be named) are
@@ -22730,6 +31368,7 @@ void mxfs_v5_dlm_shutdown_defer_release(struct mxfs_v5_dlm *ctx,
 					     "successor takeover on GOODBYE completes them",
 					     ctx->node_id, left);
 		}
+		t_hand = mxfs_pal_time_ms();
 	}
 
 	/*
@@ -22744,6 +31383,98 @@ void mxfs_v5_dlm_shutdown_defer_release(struct mxfs_v5_dlm *ctx,
 	 */
 	depart_clean = !ctx->withdrawn &&
 		       mxfs_dlm_caw_departed_clean(ctx->dlm_caw);
+	/*
+	 * dl_relall_barrier_expiry_unclean: the release-all's acknowledgement
+	 * barrier ended with releases the masters have not applied.  A GOODBYE
+	 * or a clean slot release now would let a master's purge run ahead of
+	 * them, so this departure is not clean: the peers fence, replay and
+	 * purge it, which orders the retirement after the replay.
+	 */
+	/*
+	 * dl_relall_expiry_survivor_only
+	 * (D-4NETMESH-CLEAN-UNMOUNT-LEAVES-SLICE-ACTIVE-REMOUNT-REFUSED): the
+	 * unclean verdict exists so that a SURVIVING master's purge cannot run
+	 * ahead of releases it has not applied, the recovery ordering the
+	 * retirement after the replay.  When every peer has announced its own
+	 * departure (or none is left), there is no survivor: no master will
+	 * purge or grant anything after this GOODBYE, the masters drop what they
+	 * did not apply as they leave, and an unclean departure would only leave
+	 * this slice ACTIVE with nobody to recover it, so the remount is refused
+	 * (P305-PR-SAME-BOOT-DIRTY-PREDECESSOR).  A peer announces only once its
+	 * own unmount is past the point of no return (its DLM teardown has
+	 * joined its workers), so it cannot come back as a survivor.  1 (default)
+	 * = the expiry is unclean only while some peer stays; 0 = always, as
+	 * before: the control.
+	 */
+	if (depart_clean && ctx->dlm && mxfs_dlm_relall_unclean(ctx->dlm) &&
+	    READ_ONCE(mxfs_dl_relall_expiry_survivor_only) &&
+	    !mxfs_dlm_peer_staying(ctx->dlm)) {
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-DEPART-UNACKED-NO-SURVIVOR node %u left=%d -- the "
+			     "release-all's barrier ended with releases unapplied, but every "
+			     "peer has announced its own departure: no master stays to purge "
+			     "ahead of them, so this departure stays clean",
+			     ctx->node_id, ctx->dlm->relall_left);
+	} else if (depart_clean && ctx->dlm && mxfs_dlm_relall_unclean(ctx->dlm)) {
+		mxfs_pal_log(MXFS_LOG_ERR,
+			     "mxfs: P-DEPART-UNCLEAN-UNACKED node %u left=%d skipped=%llu -- the "
+			     "release-all's acknowledgement barrier ended with releases the masters "
+			     "have not applied (left), or it skipped releases to a master it could "
+			     "not reach (skipped, dl_relall_skip_unclean); no GOODBYE and the "
+			     "heartbeat record stays ACTIVE, so the peers recover this node instead "
+			     "of purging ahead of its releases",
+			     ctx->node_id, ctx->dlm->relall_left,
+			     (unsigned long long)ctx->dlm->relall_unreachable_skips);
+		depart_clean = false;
+	}
+	/*
+	 * caw_settle_defer: a deferred settle that never completed left the adopt
+	 * window's untracked bits unscanned; the census cannot vouch for them, so
+	 * the departure is unclean whatever caw_settle_degraded_unclean says (the
+	 * deferral's own safety rests on this).
+	 */
+	if (depart_clean && ctx->settle_deferred_incomplete) {
+		mxfs_pal_log(MXFS_LOG_ERR,
+			     "mxfs: P-DEPART-UNCLEAN-SETTLE-PENDING node %u slot=%d -- this "
+			     "mount's deferred own-slot settle never completed; no GOODBYE and "
+			     "the heartbeat record stays ACTIVE, so the peers recover the slot",
+			     ctx->node_id, ctx->node_slot);
+		depart_clean = false;
+	}
+	/* caw_settle_degraded_unclean: the settle took the leak (see there) */
+	if (depart_clean && ctx->settle_unclean_degraded) {
+		mxfs_pal_log(MXFS_LOG_ERR,
+			     "mxfs: P-DEPART-UNCLEAN-SETTLE-DEGRADED node %u slot=%d -- this "
+			     "mount's own-slot settle purge failed, so bits of its slot index "
+			     "may lie outside the held list and the owed registry the census "
+			     "reads; no GOODBYE and the heartbeat record stays ACTIVE, so the "
+			     "peers recover the slot and their purge clears the index",
+			     ctx->node_id, ctx->node_slot);
+		depart_clean = false;
+	}
+	/* caw_grant_amb_resolve: the teardown's own-index sweep failed (see there) */
+	if (depart_clean && ctx->amb_sweep_unclean) {
+		mxfs_pal_log(MXFS_LOG_ERR,
+			     "mxfs: P-DEPART-UNCLEAN-AMB-SWEEP node %u slot=%d -- an acquire's swap "
+			     "on this mount may have left a bit of this node's index outside the "
+			     "held list and the owed registry, and the unmount's purge of the index "
+			     "failed; no GOODBYE and the heartbeat record stays ACTIVE, so the "
+			     "peers recover the slot and their purge clears the index",
+			     ctx->node_id, ctx->node_slot);
+		depart_clean = false;
+	}
+	/* caw_settle_nopurge_retry: the settle skipped its purge and the
+	 * teardown's purge of the index failed (see there) */
+	if (depart_clean && ctx->settle_unclean_nopurge) {
+		mxfs_pal_log(MXFS_LOG_ERR,
+			     "mxfs: P-DEPART-UNCLEAN-SETTLE-NOPURGE node %u slot=%d -- this "
+			     "mount's own-slot settle skipped its purge and the unmount's purge "
+			     "of the index failed, so bits of it may lie outside the held list "
+			     "and the owed registry the census reads; no GOODBYE and the "
+			     "heartbeat record stays ACTIVE, so the peers recover the slot",
+			     ctx->node_id, ctx->node_slot);
+		depart_clean = false;
+	}
 	/*
 	 * (§6.7, design-consult review S2): a mount that unwinds under an
 	 * UNFINISHED whole-cluster bootstrap term is never a clean departure.
@@ -22763,7 +31494,12 @@ void mxfs_v5_dlm_shutdown_defer_release(struct mxfs_v5_dlm *ctx,
 			     ctx->node_slot, ctx->boot_adopt_slot);
 		depart_clean = false;
 	}
-	if (!ctx->withdrawn && !depart_clean && !ctx->bootstrap_owner)
+	if (!ctx->withdrawn && !depart_clean && !ctx->bootstrap_owner &&
+	    !(ctx->dlm && mxfs_dlm_relall_unclean(ctx->dlm)) &&
+	    !ctx->settle_unclean_degraded &&
+	    !ctx->settle_unclean_nopurge &&
+	    !ctx->settle_deferred_incomplete &&
+	    !ctx->amb_sweep_unclean)
 		mxfs_pal_log(MXFS_LOG_ERR,
 			     "mxfs: P259-DEPART-UNCLEAN node %u -- CAW teardown could "
 			     "not account for this node's slot bits; suppressing the "
@@ -22805,6 +31541,7 @@ void mxfs_v5_dlm_shutdown_defer_release(struct mxfs_v5_dlm *ctx,
 		mxfs_journal_release_slot(ctx->journal);
 		mxfs_journal_destroy(ctx->journal);
 	}
+	v5_plock_destroy(ctx);
 
 	/* v0.11.79 (D6): clean departure says GOODBYE.  All grants are released
 	 * and the journal slot is clean at this point, so peers can drop us from
@@ -22829,14 +31566,31 @@ void mxfs_v5_dlm_shutdown_defer_release(struct mxfs_v5_dlm *ctx,
 		leave.volume_id = ctx->volume_id;
 		leave.incarnation = ctx->disklock ? (uint64_t)ctx->disklock->epoch : 0;
 		v5_depart_race_inject(ctx, 3);
+		{
+			unsigned int hold = READ_ONCE(mxfs_dbg_goodbye_hold_ms);
+
+			if (hold) {
+				if (hold > 10000)
+					hold = 10000;
+				mxfs_pal_log(MXFS_LOG_WARN,
+					     "mxfs: P-DBG-GOODBYE-HOLD node %u ms=%u -- TEST ONLY: "
+					     "the GOODBYE waits with this node's DLM tearing down",
+					     ctx->node_id, hold);
+				mxfs_pal_sleep_ms(hold);
+			}
+		}
 		mxfs_peer_broadcast(ctx->peer, &leave, sizeof(leave));
 		mxfs_pal_log(MXFS_LOG_DEBUG,
 			     "mxfs: P-GOODBYE-SENT clean departure broadcast (node %u) "
 			     "teardown_releases_served=%u teardown_local_basts_dropped=%u "
-			     "teardown_freeze_served=%u",
+			     "teardown_freeze_served=%u since_shutdown_ms=%llu "
+			     "relall_end_ms=%llu handoff_ms=%llu",
 			     ctx->node_id, ctx->teardown_releases_served,
 			     ctx->teardown_local_basts_dropped,
-			     ctx->teardown_freeze_served);
+			     ctx->teardown_freeze_served,
+			     (unsigned long long)(mxfs_pal_time_ms() - t_shut),
+			     (unsigned long long)(t_rel ? t_rel - t_shut : 0),
+			     (unsigned long long)(t_hand && t_rel ? t_hand - t_rel : 0));
 		v5_depart_race_inject(ctx, 4);
 	}
 	/* 0.90.20: what the mount phase parked and what the installation of
@@ -22883,6 +31637,23 @@ void mxfs_v5_dlm_shutdown_defer_release(struct mxfs_v5_dlm *ctx,
 		mxfs_discovery_destroy(ctx->discovery);
 	}
 
+	/*
+	 * dl_teardown_workers_first: the transport stopped (its receive threads
+	 * joined, so nothing more is queued) and the request and hand-off workers
+	 * joined here, while the disklock they read through the engine's
+	 * callbacks is still alive.  D-0953: a quarantined teardown keeps them, as
+	 * below.
+	 */
+	if (READ_ONCE(mxfs_dl_teardown_workers_first) && !ctx->depart_quarantined) {
+		if (ctx->peer)
+			mxfs_peer_stop(ctx->peer);
+		if (ctx->dlm) {
+			v5_rrq_workers_stop(ctx);
+			v5_hrx_worker_stop(ctx);
+		}
+		workers_first = true;
+	}
+
 	if (ctx->disklock) {
 		mxfs_disklock_stop_heartbeat(ctx->disklock);
 		/* v0.11.76 (D3): clean departure clears our heartbeat record so
@@ -22925,6 +31696,13 @@ void mxfs_v5_dlm_shutdown_defer_release(struct mxfs_v5_dlm *ctx,
 				late->self_retire_ok = true;
 			ctx->disklock = NULL;
 			ctx->dev = NULL;
+			if (READ_ONCE(mxfs_dl_late_beat)) {
+				int brc = mxfs_disklock_start_beat_only(late->disklock);
+
+				mxfs_pal_log(brc ? MXFS_LOG_WARN : MXFS_LOG_INFO,
+					     "mxfs: P-LATE-BEAT start rc=%d -- the departing slot beats until its release commit%s",
+					     brc, brc ? "; NOT started, the lease runs down from the last beat" : "");
+			}
 		} else if (depart_clean) {
 			mxfs_disklock_release_slot(ctx->disklock);
 			v5_depart_race_inject(ctx, 5);
@@ -22944,6 +31722,7 @@ void mxfs_v5_dlm_shutdown_defer_release(struct mxfs_v5_dlm *ctx,
 			 * inside an oracle that closes over ctx->disklock. */
 			mxfs_dlm_caw_stop(ctx->dlm_caw);
 			mxfs_dlm_caw_set_closure_scrub_fn(ctx->dlm_caw, NULL, NULL);
+			mxfs_dlm_caw_set_purge_strip_fn(ctx->dlm_caw, NULL, NULL);
 			mxfs_dlm_caw_set_wait_refuse_fn(ctx->dlm_caw, NULL, NULL);
 			mxfs_dlm_caw_set_authority_lost_fn(ctx->dlm_caw, NULL, NULL);
 			mxfs_dlm_caw_set_wait_giveup_fn(ctx->dlm_caw, NULL, NULL);
@@ -22951,8 +31730,10 @@ void mxfs_v5_dlm_shutdown_defer_release(struct mxfs_v5_dlm *ctx,
 			mxfs_dlm_caw_set_holders_alive_fn(ctx->dlm_caw, NULL, NULL);
 		}
 		if (ctx->disklock && !ctx->retire_quarantined &&
-		    !ctx->depart_quarantined)   /* D-0953: the worker reads the slot map */
+		    !ctx->depart_quarantined) {  /* D-0953: the worker reads the slot map */
+			WRITE_ONCE(ctx->disklock_gone, true);
 			mxfs_disklock_destroy(ctx->disklock);
+		}
 	}
 
 	if (ctx->dlm_caw) {
@@ -22969,17 +31750,50 @@ void mxfs_v5_dlm_shutdown_defer_release(struct mxfs_v5_dlm *ctx,
 		ctx->dlm_caw = NULL;
 	}
 
-	if (ctx->peer && !ctx->depart_quarantined) {  /* D-0953: the worker sends hand-offs */
-		mxfs_peer_shutdown(ctx->peer);
-		ctx->peer = NULL;
-	}
+	/* D-0953: the departure worker sends hand-offs, so a quarantined
+	 * teardown keeps the transport */
+	if (ctx->peer && !ctx->depart_quarantined && !workers_first)
+		mxfs_peer_stop(ctx->peer);
 
-	if (ctx->dlm && !ctx->depart_quarantined) {
+	if (ctx->dlm && !ctx->depart_quarantined && !workers_first) {
 		/* the receive threads are gone: nothing can queue a hand-off
 		 * now, and the worker processes what is queued before the
 		 * engine goes */
 		v5_rrq_workers_stop(ctx);
 		v5_hrx_worker_stop(ctx);
+	}
+	{
+		uint64_t after = 0;
+		int s;
+
+		for (s = 0; s < MXFS_RRQ_SHARDS; s++)
+			after += ctx->rrq_after_gone[s];
+		mxfs_pal_log(MXFS_LOG_INFO,
+			     "mxfs: P-TEARDOWN-ORDER node=%u workers_first=%d disklock_gone=%d "
+			     "rrq_after_gone=%llu disklock_late_use=%d -- the request and hand-off "
+			     "workers joined before (workers_first=1) or after the disklock's destroy; "
+			     "rrq_after_gone counts the peers' requests and releases they served after "
+			     "it, late_use the engine's callbacks that found it destroyed "
+			     "(dl_teardown_workers_first)",
+			     ctx->node_id, workers_first ? 1 : 0,
+			     READ_ONCE(ctx->disklock_gone) ? 1 : 0, (unsigned long long)after,
+			     mxfs_atomic32_get(&ctx->disklock_late_use));
+	}
+	/*
+	 * Freed only now (D-PEER-TRANSPORT-FREED-UNDER-A-SENDING-LOCK-WORKER-
+	 * UMOUNT-HANGS-ON-FREED-MUTEX): the workers just joined send through
+	 * ctx->peer while they process what was queued (a release's
+	 * acknowledgement, a BAST), and into the stopped transport that is
+	 * -ENOTCONN.  Freed before them, a worker still inside mxfs_peer_send
+	 * locked a send_lock already kfree'd and slept on it for good, with its
+	 * unmount joining it.
+	 */
+	if (ctx->peer && !ctx->depart_quarantined) {
+		mxfs_peer_free(ctx->peer);
+		ctx->peer = NULL;
+	}
+
+	if (ctx->dlm && !ctx->depart_quarantined) {
 		mxfs_dlm_destroy(ctx->dlm);
 		ctx->dlm = NULL;
 	}
@@ -23005,6 +31819,11 @@ void mxfs_v5_dlm_shutdown_defer_release(struct mxfs_v5_dlm *ctx,
 			     "the stuck worker; PR key 0x%llx retained",
 			     (unsigned long long)mxfs_scsipr_key(ctx->scsipr));
 	} else if (ctx->scsipr) {
+		/* still attached: a refused mount's teardown (put_super and the
+		 * mount unwind detach the key first and flush behind the release
+		 * themselves) */
+		v5_refused_mount_flush(ctx, ctx->dev ? ctx->dev :
+				       (late ? late->dev : NULL), "shutdown");
 		if (mxfs_scsipr_unregister(ctx->scsipr) == 0 && ctx->prledger)
 			mxfs_prledger_set_retired(ctx->prledger);   /* */
 		mxfs_scsipr_destroy(ctx->scsipr);
@@ -23091,8 +31910,18 @@ void mxfs_v5_dlm_shutdown_defer_release(struct mxfs_v5_dlm *ctx,
 		mxfs_pal_mutex_destroy(ctx->mphase_lock);
 	if (ctx->closure_lock)
 		mxfs_pal_mutex_destroy(ctx->closure_lock);
+	if (ctx->pr_worker_lock)
+		mxfs_pal_mutex_destroy(ctx->pr_worker_lock);
 	if (ctx->bast_park_lock)
 		mxfs_pal_mutex_destroy(ctx->bast_park_lock);
+	/* dl_suspect_lock_late_free=1: the receive threads, the request and
+	 * hand-off workers and the transport are all gone by here, and a
+	 * quarantined context, whose transport lives on, returned above with
+	 * this mutex in it */
+	if (ctx->tcp_suspect_lock) {
+		mxfs_pal_mutex_destroy(ctx->tcp_suspect_lock);
+		ctx->tcp_suspect_lock = NULL;
+	}
 
 	mxfs_authority_put(ctx->authority);
 	mxfs_pal_free(ctx);
@@ -23156,6 +31985,28 @@ bool mxfs_v5_dlm_slot_release_commit(struct mxfs_v5_dlm_slot_release *late,
 			     "(late=%d disklock=%d) -- shutdown did not hand one out",
 			     late != NULL, late && late->disklock != NULL);
 		return false;
+	}
+
+	if (unmount_clean) {
+		int d = READ_ONCE(mxfs_dbg_late_release_delay_ms);
+
+		if (d > 0) {
+			mxfs_dbg_late_release_delay_ms = 0;
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P-DBG-LATE-RELEASE-DELAY ms=%d beat_only=%d -- TEST: "
+				     "the clean unmount's slot release is held",
+				     d, late->disklock->beat_only ? 1 : 0);
+			mxfs_pal_sleep_ms(d);
+		}
+	}
+	/* the unmount tail's heartbeat ends here, before the slot is released
+	 * or left ACTIVE for the peers to fence (a no-op when none was started) */
+	if (late->disklock->beat_only) {
+		mxfs_disklock_stop_heartbeat(late->disklock);
+		mxfs_pal_log(MXFS_LOG_INFO,
+			     "mxfs: P-LATE-BEAT stop unmount_clean=%d last_ok_ms=%llu",
+			     unmount_clean,
+			     (unsigned long long)late->disklock->hb_last_ok_ms);
 	}
 
 	if (unmount_clean) {
@@ -23287,6 +32138,813 @@ static void make_ag_resource(struct mxfs_resource_id *res,
 	res->type = MXFS_LTYPE_AG;
 	res->volume = volume_id;
 	res->ag_number = agno;
+}
+
+/* An application lock's resource (MXFS_LTYPE_FLOCK: an inode's flock;
+ * MXFS_LTYPE_PLOCK: a lock-record bucket's mutex): the whole struct is hashed,
+ * pad included, so it starts zeroed like every other constructor's */
+static void make_app_resource(struct mxfs_resource_id *res, uint8_t type,
+			      mxfs_volume_id_t volume_id, uint64_t id)
+{
+	memset(res, 0, sizeof(*res));
+	res->type = type;
+	res->volume = volume_id;
+	res->ino = id;
+}
+
+/* dl_takeover_hot_first: the resources whose pages a takeover pass moves
+ * first, in the order a mount and an unmount ask for them: the summary key
+ * (the last node out's put_super), the root inode and AG 0 (a mount's root
+ * lookup), then the other AGs.  A failed allocation leaves index order. */
+static void v5_set_takeover_hot(struct mxfs_v5_dlm *ctx,
+				const struct mxfs_v5_dlm_opts *opts)
+{
+	struct mxfs_resource_id *res;
+	uint32_t n = 0, ags, a;
+
+	if (!ctx->dlm)
+		return;
+	ags = opts->hot_agcount < MXFS_V5_TAKEOVER_HOT_AGS ?
+	      opts->hot_agcount : MXFS_V5_TAKEOVER_HOT_AGS;
+	res = mxfs_pal_alloc(sizeof(*res) * (ags + 2));
+	if (!res)
+		return;
+	if (opts->hot_summary_ino)
+		make_inode_resource(&res[n++], ctx->volume_id, opts->hot_summary_ino);
+	if (opts->hot_root_ino)
+		make_inode_resource(&res[n++], ctx->volume_id, opts->hot_root_ino);
+	for (a = 0; a < ags; a++)
+		make_ag_resource(&res[n++], ctx->volume_id, a);
+	if (n)
+		mxfs_dlm_set_takeover_hot(ctx->dlm, res, n);
+	mxfs_pal_free(res);
+}
+
+/*
+ * ONE no-queue attempt at an application lock's resource (make_app_resource)
+ * in `mode` (MXFS_LOCK_PR or MXFS_LOCK_EX), made only while this node holds
+ * nothing on it.
+ *   0           granted
+ *   -EAGAIN     another node holds a conflicting mode (or its master did not
+ *               answer this attempt): try again later
+ *   -ESHUTDOWN  this mount has withdrawn
+ *   other       the lock layer failed
+ * Never the bounded wait of a metadata acquire: an application may hold a
+ * flock indefinitely, so the caller retries with its own backoff and signal
+ * checks, and a no-queue loser leaves no waiter bit and no revoke behind.
+ */
+static int v5_app_lock_release(struct mxfs_v5_dlm *ctx, uint8_t type,
+			       uint64_t id);
+
+static int v5_app_lock_try(struct mxfs_v5_dlm *ctx, uint8_t type, uint64_t id,
+			   uint8_t mode, bool demand)
+{
+	struct mxfs_resource_id res;
+	uint8_t granted = MXFS_LOCK_NL;
+	uint32_t dflag = demand ? MXFS_LKF_DEMAND : 0;
+	int ret;
+
+	if (!ctx)
+		return -EINVAL;
+	if (ctx->withdrawn)
+		return -ESHUTDOWN;
+	if (mode != MXFS_LOCK_PR && mode != MXFS_LOCK_EX)
+		return -EINVAL;
+	make_app_resource(&res, type, ctx->volume_id, id);
+	if (ctx->dlm) {
+		/* DEMAND (cplock_cache): BAST a holder that caches the grant,
+		 * without queueing this requester */
+		ret = mxfs_dlm_lock_noqueue(ctx->dlm, &res, mode, dflag, &granted,
+					    NULL);
+	} else if (ctx->dlm_caw) {
+		struct mxfs_grant_result gres;
+
+		mxfs_grant_result_init(&gres);
+		ret = mxfs_dlm_caw_lock(ctx->dlm_caw, &res, mode,
+					MXFS_LKF_NOQUEUE | dflag, &granted, &gres);
+	} else {
+		return -EINVAL;
+	}
+	/* a grant below the mode asked for covers nothing it was asked for:
+	 * hand it back and report the attempt as not granted */
+	if (ret == 0 && granted != MXFS_LOCK_NL && granted < mode) {
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-APPLOCK-PARTIAL type=%u id=%llu asked=%u granted=%u -- released, attempt reported busy",
+			     type, (unsigned long long)id, mode, granted);
+		v5_app_lock_release(ctx, type, id);
+		ret = -EAGAIN;
+	}
+	return ret;
+}
+
+/* Hand an application lock's grant back; 0, or the lock layer's error. */
+static int v5_app_lock_release(struct mxfs_v5_dlm *ctx, uint8_t type,
+			       uint64_t id)
+{
+	struct mxfs_resource_id res;
+
+	if (!ctx)
+		return -EINVAL;
+	make_app_resource(&res, type, ctx->volume_id, id);
+	if (ctx->dlm)
+		return mxfs_dlm_unlock(ctx->dlm, &res);
+	if (ctx->dlm_caw)
+		return mxfs_dlm_caw_unlock(ctx->dlm_caw, &res);
+	return -EINVAL;
+}
+
+/* flock(2) across the cluster (pal/linux/xfs_file.c, cluster_flock): one
+ * no-queue attempt at the inode's FLOCK resource, and its release */
+int mxfs_v5_dlm_flock_try(struct mxfs_v5_dlm *ctx, uint64_t ino, uint8_t mode)
+{
+	return v5_app_lock_try(ctx, MXFS_LTYPE_FLOCK, ino, mode, false);
+}
+
+int mxfs_v5_dlm_flock_release(struct mxfs_v5_dlm *ctx, uint64_t ino)
+{
+	return v5_app_lock_release(ctx, MXFS_LTYPE_FLOCK, ino);
+}
+
+/* ─── POSIX and OFD lock records (docs/cluster-posix-locks.md) ───
+ *
+ * Each node's records live in its own slot of the envelope's "journal" region,
+ * a per-node area of 512-byte units that the kernel otherwise only reads the
+ * super of: in slot S, unit 1 + b holds node S's records for bucket b, and the
+ * units past the buckets are node S's spares for a bucket whose records do not
+ * fit one unit.  Only node S writes slot S.  A unit is in force exactly while
+ * S's heartbeat record is non-empty and names the epoch the unit carries, so a
+ * dead node's records count through its fence, replay and grant purge and
+ * stop counting when recovery zeroes its heartbeat; a unit that does not
+ * validate (what mkfs left, an older incarnation's) holds nothing.  A chain is
+ * written copy-on-write: its spares first, the head that names them last, and
+ * the old chain's spares are freed only after the head is down.
+ */
+#define MXFS_PLOCK_MAGIC	0x4B4C504DU	/* "MPLK" */
+#define MXFS_PLOCK_VERSION	1
+#define MXFS_PLOCK_UNIT		512
+#define MXFS_PLOCK_FIRST_SPARE	(1 + MXFS_PLOCK_BUCKETS)
+#define MXFS_PLOCK_F_OFD	1
+
+struct mxfs_plock_unit_hdr {
+	uint32_t	magic;
+	uint16_t	version;
+	uint16_t	count;		/* records in this unit */
+	uint32_t	fs_gen;		/* the volume's folded generation */
+	uint16_t	slot;		/* the writer's heartbeat slot */
+	uint16_t	bucket;
+	uint64_t	epoch;		/* the writer's heartbeat incarnation */
+	uint64_t	seq;		/* the chain's write: every unit of one
+					 * chain carries the head's */
+	uint16_t	next;		/* the next unit of the chain, 0 = none */
+	uint16_t	index;		/* this unit's place in the chain, 0 = head */
+	uint32_t	crc;		/* crc32c of the unit with crc 0 */
+};
+
+struct mxfs_plock_disk_rec {
+	uint64_t	ino;
+	int64_t		start;
+	int64_t		end;
+	uint32_t	igen;
+	int32_t		pid;
+	uint8_t		type;
+	uint8_t		flags;		/* MXFS_PLOCK_F_OFD */
+	uint8_t		pad[6];
+};
+
+_Static_assert(sizeof(struct mxfs_plock_unit_hdr) == 40, "plock unit header");
+_Static_assert(sizeof(struct mxfs_plock_disk_rec) == 40, "plock record");
+#define MXFS_PLOCK_PER_UNIT \
+	((uint32_t)((MXFS_PLOCK_UNIT - sizeof(struct mxfs_plock_unit_hdr)) / \
+		    sizeof(struct mxfs_plock_disk_rec)))
+
+struct mxfs_plock_bucket {
+	struct mxfs_plock_rec	*recs;		/* this node's records, every inode */
+	uint32_t		nrec;
+	uint32_t		cap;
+	uint16_t		*chain;		/* the published chain past its head */
+	uint16_t		*next_chain;	/* the next publish's, cap entries */
+	uint32_t		chain_cap;
+	uint16_t		nchain;
+	uint16_t		reserved;	/* spares set aside for the next publish */
+	uint64_t		seq;
+};
+
+struct mxfs_plock {
+	mxfs_bdev_t		*dev;
+	struct mxfs_disklock_ctx *disklock;
+	uint64_t		region;		/* the journal region's first byte */
+	uint32_t		slot_units;	/* units in one journal slot */
+	uint32_t		nslots;
+	int			slot;		/* this node's heartbeat slot */
+	mxfs_epoch_t		epoch;
+	uint32_t		fs_gen;
+	mxfs_mutex_t		*spare_lock;	/* the spares, across buckets */
+	uint32_t		spare_free;	/* neither in a chain nor reserved */
+	uint8_t			*spare_used;
+	struct mxfs_plock_bucket b[MXFS_PLOCK_BUCKETS];
+};
+
+/* the byte where unit k of journal slot s starts (the region's unit 0 is the
+ * journal super, slot s's header is unit 1 + s * slot_units) */
+static uint64_t v5_plock_unit_off(const struct mxfs_plock *p, int s, uint32_t k)
+{
+	return p->region + (1 + (uint64_t)s * p->slot_units + k) *
+			   MXFS_PLOCK_UNIT;
+}
+
+uint32_t mxfs_v5_dlm_plock_bucket(uint64_t ino)
+{
+	return (uint32_t)((ino * 0x9E3779B97F4A7C15ULL) >> 54);	/* 10 bits */
+}
+
+bool mxfs_v5_dlm_plock_ready(struct mxfs_v5_dlm *ctx)
+{
+	return ctx && ctx->plock;
+}
+
+int mxfs_v5_dlm_plock_try(struct mxfs_v5_dlm *ctx, uint32_t b, bool ex)
+{
+	return v5_app_lock_try(ctx, MXFS_LTYPE_PLOCK, b,
+			       ex ? MXFS_LOCK_EX : MXFS_LOCK_PR, false);
+}
+
+/* the same attempt carrying DEMAND: a peer that caches the bucket's grant
+ * (cplock_cache) is told to let it go; this requester is not queued */
+int mxfs_v5_dlm_plock_try_demand(struct mxfs_v5_dlm *ctx, uint32_t b, bool ex)
+{
+	return v5_app_lock_try(ctx, MXFS_LTYPE_PLOCK, b,
+			       ex ? MXFS_LOCK_EX : MXFS_LOCK_PR, true);
+}
+
+/*
+ * cplock_queued: a QUEUED ask for the bucket's mutex, bounded by `retries`
+ * attempts (one MXFS_LOCK_ACQUIRE_WAIT_MS each), for a caller that holds
+ * nothing but its node-local busy bit and drives this in its own loop with its
+ * own signal checks.  The master grants queued waiters in arrival order, so a
+ * waiter is no longer overtaken by the master's own local requests or dropped
+ * as a stale no-queue ask; a timed-out last attempt keeps the request's record,
+ * so the caller's next attempt claims a grant that arrives late.
+ *   0 granted; -EAGAIN / -ETIMEDOUT not yet (try again); -ESHUTDOWN withdrawn;
+ *   other: the lock layer failed.
+ */
+/*
+ * cplock_queued: the caller gives up a queued ask without a grant (a fatal
+ * signal, a shutdown, an error): tell the master by name and retire the wait's
+ * record (mxfs_dlm_acq_abandon), so a grant the master makes later is not kept
+ * for an operation that has gone -- the master never drops a queued request as
+ * stale, and a grant nobody knows it holds would block every node on the
+ * bucket.  Nothing to do on CAW, whose wait is a no-queue attempt.
+ */
+void mxfs_v5_dlm_plock_abandon(struct mxfs_v5_dlm *ctx, uint32_t b, bool ex)
+{
+	struct mxfs_resource_id res;
+
+	if (!ctx || !ctx->dlm)
+		return;
+	make_app_resource(&res, MXFS_LTYPE_PLOCK, ctx->volume_id, b);
+	mxfs_dlm_acq_abandon(ctx->dlm, &res, ex ? MXFS_LOCK_EX : MXFS_LOCK_PR);
+}
+
+int mxfs_v5_dlm_plock_wait(struct mxfs_v5_dlm *ctx, uint32_t b, bool ex,
+			   int retries)
+{
+	struct mxfs_resource_id res;
+	uint8_t mode = ex ? MXFS_LOCK_EX : MXFS_LOCK_PR;
+	uint8_t granted = MXFS_LOCK_NL;
+	int ret;
+
+	if (!ctx)
+		return -EINVAL;
+	if (ctx->withdrawn)
+		return -ESHUTDOWN;
+	make_app_resource(&res, MXFS_LTYPE_PLOCK, ctx->volume_id, b);
+	if (ctx->dlm) {
+		ret = mxfs_dlm_lock_retries(ctx->dlm, &res, mode, 0, &granted,
+					    retries > 0 ? retries : 1);
+	} else if (ctx->dlm_caw) {
+		/* CAW: one no-queue attempt carrying DEMAND (its waiter
+		 * registration is the sticky revoke bit), as before */
+		return v5_app_lock_try(ctx, MXFS_LTYPE_PLOCK, b, mode, true);
+	} else {
+		return -EINVAL;
+	}
+	if (ret == 0 && granted != MXFS_LOCK_NL && granted < mode) {
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-APPLOCK-PARTIAL type=%u id=%llu asked=%u granted=%u -- released, attempt reported busy",
+			     MXFS_LTYPE_PLOCK, (unsigned long long)b, mode, granted);
+		v5_app_lock_release(ctx, MXFS_LTYPE_PLOCK, b);
+		ret = -EAGAIN;
+	}
+	return ret;
+}
+
+int mxfs_v5_dlm_plock_release(struct mxfs_v5_dlm *ctx, uint32_t b)
+{
+	return v5_app_lock_release(ctx, MXFS_LTYPE_PLOCK, b);
+}
+
+/*
+ * Set up this node's lock records once its heartbeat slot and incarnation are
+ * claimed.  Leaves ctx->plock NULL (and says why) when the volume's journal
+ * region has no slot for this node; the lock calls then refuse with ENOLCK.
+ */
+static void v5_plock_init(struct mxfs_v5_dlm *ctx)
+{
+	struct mxfs_journal_super *js = NULL;
+	struct mxfs_disklock_ctx *dl = ctx->disklock;
+	struct mxfs_plock *p = NULL;
+	const char *why = NULL;
+	uint32_t nspare;
+
+	if (ctx->plock)
+		return;
+	if (!ctx->dev || !ctx->journal_offset || !dl) {
+		why = "no journal region or heartbeat context";
+		goto out;
+	}
+	if (dl->local_slot < 0 || !dl->epoch) {
+		why = "heartbeat slot or incarnation not claimed";
+		goto out;
+	}
+	js = mxfs_pal_alloc_io(MXFS_PLOCK_UNIT);
+	if (!js) {
+		why = "no memory";
+		goto out;
+	}
+	if (mxfs_pal_bdev_read(ctx->dev, ctx->journal_offset, js,
+			       MXFS_PLOCK_UNIT)) {
+		why = "journal super unreadable";
+		goto out;
+	}
+	if (js->magic != MXFS_JOURNAL_MAGIC ||
+	    js->slot_size_sectors <= MXFS_PLOCK_FIRST_SPARE ||
+	    js->slot_size_sectors > 65535 ||
+	    (uint32_t)dl->local_slot >= js->slot_count) {
+		why = "journal region has no slot for this node";
+		goto out;
+	}
+	p = mxfs_pal_alloc(sizeof(*p));
+	if (!p) {
+		why = "no memory";
+		goto out;
+	}
+	memset(p, 0, sizeof(*p));
+	nspare = js->slot_size_sectors - MXFS_PLOCK_FIRST_SPARE;
+	p->spare_used = mxfs_pal_alloc(nspare);
+	p->spare_lock = mxfs_pal_mutex_create();
+	if (!p->spare_used || !p->spare_lock) {
+		why = "no memory";
+		goto out;
+	}
+	memset(p->spare_used, 0, nspare);
+	p->dev = ctx->dev;
+	p->disklock = dl;
+	p->region = ctx->journal_offset;
+	p->slot_units = js->slot_size_sectors;
+	p->nslots = js->slot_count < MXFS_DISKLOCK_HB_SLOTS ?
+		    js->slot_count : MXFS_DISKLOCK_HB_SLOTS;
+	p->slot = dl->local_slot;
+	p->epoch = dl->epoch;
+	p->fs_gen = dl->fs_gen;
+	p->spare_free = nspare;
+	ctx->plock = p;
+	p = NULL;
+	mxfs_pal_log(MXFS_LOG_INFO,
+		     "mxfs: P-PLOCK-READY slot=%d epoch=%llx units=%u spares=%u buckets=%u",
+		     ctx->plock->slot, (unsigned long long)ctx->plock->epoch,
+		     ctx->plock->slot_units, nspare, MXFS_PLOCK_BUCKETS);
+out:
+	if (why)
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-PLOCK-UNAVAILABLE why=[%s] -- with cluster_plock=1 every POSIX/OFD lock call on this mount is refused with ENOLCK",
+			     why);
+	if (p) {
+		if (p->spare_lock)
+			mxfs_pal_mutex_destroy(p->spare_lock);
+		mxfs_pal_free(p->spare_used);
+		mxfs_pal_free(p);
+	}
+	if (js)
+		mxfs_pal_free_io(js);
+}
+
+static void v5_plock_destroy(struct mxfs_v5_dlm *ctx)
+{
+	struct mxfs_plock *p = ctx->plock;
+	uint32_t b;
+
+	if (!p)
+		return;
+	ctx->plock = NULL;
+	for (b = 0; b < MXFS_PLOCK_BUCKETS; b++) {
+		mxfs_pal_free(p->b[b].recs);
+		mxfs_pal_free(p->b[b].chain);
+		mxfs_pal_free(p->b[b].next_chain);
+	}
+	mxfs_pal_mutex_destroy(p->spare_lock);
+	mxfs_pal_free(p->spare_used);
+	mxfs_pal_free(p);
+}
+
+static uint32_t v5_plock_unit_crc(const void *u)
+{
+	struct mxfs_plock_unit_hdr h;
+	uint32_t crc;
+
+	memcpy(&h, u, sizeof(h));
+	h.crc = 0;
+	crc = mxfs_pal_crc32c(~0U, &h, sizeof(h));
+	return mxfs_pal_crc32c(crc, (const uint8_t *)u + sizeof(h),
+			       MXFS_PLOCK_UNIT - sizeof(h));
+}
+
+static bool v5_plock_conflicts(const struct mxfs_plock_disk_rec *r,
+			       const struct mxfs_plock_rec *want)
+{
+	return r->ino == want->ino && r->igen == want->igen &&
+	       r->start <= want->end && want->start <= r->end &&
+	       (want->type == MXFS_PLOCK_WR || r->type == MXFS_PLOCK_WR);
+}
+
+/*
+ * Node s's chain for bucket b at incarnation e: 1 and *found on the first
+ * record that conflicts with *want, 0 when none does or the head holds nothing
+ * of this incarnation, -EIO on a read error, -EUCLEAN when a head names spares
+ * that do not hold its chain (copy-on-write never leaves one).
+ */
+static int v5_plock_scan(const struct mxfs_plock *p, int s, mxfs_epoch_t e,
+			 uint32_t b, const struct mxfs_plock_rec *want,
+			 struct mxfs_plock_rec *found, uint8_t *u)
+{
+	const struct mxfs_plock_unit_hdr *h = (const void *)u;
+	const struct mxfs_plock_disk_rec *r =
+		(const void *)(u + sizeof(struct mxfs_plock_unit_hdr));
+	uint32_t k = 1 + b, idx = 0, i;
+	uint64_t seq = 0;
+
+	for (;;) {
+		bool ours;
+
+		if (mxfs_pal_bdev_read(p->dev, v5_plock_unit_off(p, s, k), u,
+				       MXFS_PLOCK_UNIT))
+			return -EIO;
+		/* a unit that does not name this tenancy holds nothing; one that
+		 * does but does not hold together is damage, never "no locks" */
+		ours = h->magic == MXFS_PLOCK_MAGIC && h->slot == s &&
+		       h->bucket == b && h->fs_gen == p->fs_gen && h->epoch == e;
+		if (!ours && idx == 0)
+			return 0;
+		if (!ours || h->version != MXFS_PLOCK_VERSION ||
+		    h->crc != v5_plock_unit_crc(u) ||
+		    h->count > MXFS_PLOCK_PER_UNIT || h->index != idx ||
+		    (idx != 0 && h->seq != seq)) {
+			mxfs_pal_log(MXFS_LOG_ERR,
+				     "mxfs: P-PLOCK-UNIT-BAD slot=%d bucket=%u unit=%u index=%u seq=%llu ours=%d -- a unit of a live or unrecovered node's records does not hold together; the lock call fails with EIO",
+				     s, b, k, idx, (unsigned long long)seq, ours);
+			return -EUCLEAN;
+		}
+		if (idx == 0)
+			seq = h->seq;
+		for (i = 0; i < h->count; i++) {
+			if (!v5_plock_conflicts(&r[i], want))
+				continue;
+			found->ino = r[i].ino;
+			found->start = r[i].start;
+			found->end = r[i].end;
+			found->igen = r[i].igen;
+			found->pid = r[i].pid;
+			found->type = r[i].type;
+			found->ofd = (r[i].flags & MXFS_PLOCK_F_OFD) != 0;
+			return 1;
+		}
+		if (!h->next)
+			return 0;
+		if (h->next < MXFS_PLOCK_FIRST_SPARE || h->next >= p->slot_units ||
+		    ++idx >= p->slot_units) {
+			mxfs_pal_log(MXFS_LOG_ERR,
+				     "mxfs: P-PLOCK-CHAIN-BAD slot=%d bucket=%u unit=%u next=%u -- a chain pointer outside the spares; the lock call fails with EIO",
+				     s, b, k, h->next);
+			return -EUCLEAN;
+		}
+		k = h->next;
+	}
+}
+
+int mxfs_v5_dlm_plock_find(struct mxfs_v5_dlm *ctx, uint32_t b,
+			   const struct mxfs_plock_rec *want,
+			   struct mxfs_plock_rec *found)
+{
+	struct mxfs_plock *p = ctx ? ctx->plock : NULL;
+	uint8_t *hb = NULL, *u = NULL;
+	uint32_t s;
+	int rc = 0;
+
+	if (!p)
+		return -ENOLCK;
+	if (ctx->withdrawn)
+		return -ESHUTDOWN;
+	if (b >= MXFS_PLOCK_BUCKETS)
+		return -EINVAL;
+	hb = mxfs_pal_alloc_io(MXFS_DISKLOCK_HB_SIZE);
+	u = mxfs_pal_alloc_io(MXFS_PLOCK_UNIT);
+	if (!hb || !u) {
+		rc = -ENOMEM;
+		goto out;
+	}
+	/* read fresh: a writer publishes its ACTIVE record and incarnation
+	 * before its first unit, and this read follows the bucket mutex */
+	rc = mxfs_disklock_read_hb_table(p->disklock, hb);
+	if (rc)
+		goto out;
+	for (s = 0; s < p->nslots; s++) {
+		const struct mxfs_disklock_heartbeat *h =
+			(const void *)(hb + (size_t)s * MXFS_DISKLOCK_RECORD_SIZE);
+
+		if ((int)s == p->slot)
+			continue;	/* this node's own: the VFS's list */
+		if (h->magic != MXFS_DISKLOCK_MAGIC ||
+		    h->flags == MXFS_DISKLOCK_FLAG_EMPTY ||
+		    h->fs_gen != p->fs_gen || !h->epoch)
+			continue;	/* no tenancy whose records count */
+		rc = v5_plock_scan(p, (int)s, h->epoch, b, want, found, u);
+		if (rc)
+			break;
+	}
+out:
+	if (u)
+		mxfs_pal_free_io(u);
+	if (hb)
+		mxfs_pal_free_io(hb);
+	return rc;
+}
+
+static uint32_t v5_plock_spares_for(uint32_t nrec)
+{
+	return nrec <= MXFS_PLOCK_PER_UNIT ? 0 :
+	       (nrec - MXFS_PLOCK_PER_UNIT + MXFS_PLOCK_PER_UNIT - 1) /
+	       MXFS_PLOCK_PER_UNIT;
+}
+
+int mxfs_v5_dlm_plock_reserve(struct mxfs_v5_dlm *ctx, uint32_t b,
+			      uint64_t ino, uint32_t n)
+{
+	struct mxfs_plock *p = ctx ? ctx->plock : NULL;
+	struct mxfs_plock_bucket *bk;
+	uint32_t keep = 0, total, need, i;
+	int rc = 0;
+
+	if (!p)
+		return -ENOLCK;
+	if (b >= MXFS_PLOCK_BUCKETS)
+		return -EINVAL;
+	bk = &p->b[b];
+	for (i = 0; i < bk->nrec; i++)
+		if (bk->recs[i].ino != ino)
+			keep++;
+	total = keep + n;
+	need = v5_plock_spares_for(total);
+	if (total > bk->cap) {
+		uint32_t cap = total + 16;
+		struct mxfs_plock_rec *r = mxfs_pal_alloc((size_t)cap * sizeof(*r));
+
+		if (!r)
+			return -ENOMEM;
+		if (bk->nrec)
+			memcpy(r, bk->recs, (size_t)bk->nrec * sizeof(*r));
+		mxfs_pal_free(bk->recs);
+		bk->recs = r;
+		bk->cap = cap;
+	}
+	if (need > bk->chain_cap) {
+		uint32_t cap = need + 4;
+		uint16_t *c = mxfs_pal_alloc((size_t)cap * sizeof(*c));
+		uint16_t *nc = mxfs_pal_alloc((size_t)cap * sizeof(*nc));
+
+		if (!c || !nc) {
+			mxfs_pal_free(c);
+			mxfs_pal_free(nc);
+			return -ENOMEM;
+		}
+		if (bk->nchain)
+			memcpy(c, bk->chain, (size_t)bk->nchain * sizeof(*c));
+		mxfs_pal_free(bk->chain);
+		mxfs_pal_free(bk->next_chain);
+		bk->chain = c;
+		bk->next_chain = nc;
+		bk->chain_cap = cap;
+	}
+	mxfs_pal_mutex_lock(p->spare_lock);
+	if (need > bk->reserved) {
+		if (need - bk->reserved > p->spare_free)
+			rc = -ENOLCK;
+		else
+			p->spare_free -= need - bk->reserved;
+	} else {
+		p->spare_free += bk->reserved - need;
+	}
+	if (!rc)
+		bk->reserved = (uint16_t)need;
+	mxfs_pal_mutex_unlock(p->spare_lock);
+	if (rc)
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-PLOCK-FULL slot=%d bucket=%u records=%u spares_needed=%u spares_free=%u -- the lock is refused with ENOLCK",
+			     p->slot, b, total, need, p->spare_free);
+	return rc;
+}
+
+void mxfs_v5_dlm_plock_unreserve(struct mxfs_v5_dlm *ctx, uint32_t b)
+{
+	struct mxfs_plock *p = ctx ? ctx->plock : NULL;
+
+	if (!p || b >= MXFS_PLOCK_BUCKETS)
+		return;
+	mxfs_pal_mutex_lock(p->spare_lock);
+	p->spare_free += p->b[b].reserved;
+	p->b[b].reserved = 0;
+	mxfs_pal_mutex_unlock(p->spare_lock);
+}
+
+/*
+ * This node's records of `ino` become recs[0..n) in memory only: a close whose
+ * removal could not be published because the slot had no spares for the
+ * copy-on-write.  The disk keeps the older set until this bucket's next
+ * publish, which writes every record of the bucket from memory; meanwhile the
+ * other nodes see locks this node no longer holds (they are excluded too
+ * much, never too little).  Only a set no larger than the one in memory is
+ * taken (a close only removes).
+ */
+void mxfs_v5_dlm_plock_forget(struct mxfs_v5_dlm *ctx, uint32_t b, uint64_t ino,
+			      const struct mxfs_plock_rec *recs, uint32_t n)
+{
+	struct mxfs_plock *p = ctx ? ctx->plock : NULL;
+	struct mxfs_plock_bucket *bk;
+	uint32_t old = 0, i, j;
+
+	if (!p || b >= MXFS_PLOCK_BUCKETS)
+		return;
+	bk = &p->b[b];
+	for (i = 0; i < bk->nrec; i++)
+		if (bk->recs[i].ino == ino)
+			old++;
+	if (n > old) {
+		mxfs_pal_log(MXFS_LOG_ERR,
+			     "mxfs: P-PLOCK-FORGET-GROWS slot=%d bucket=%u ino=%llu old=%u new=%u -- not taken; the bucket's next publish of this inode carries it",
+			     p->slot, b, (unsigned long long)ino, old, n);
+		return;
+	}
+	for (i = 0, j = 0; i < bk->nrec; i++)
+		if (bk->recs[i].ino != ino)
+			bk->recs[j++] = bk->recs[i];
+	for (i = 0; i < n; i++)
+		bk->recs[j++] = recs[i];
+	bk->nrec = j;
+	mxfs_pal_log(MXFS_LOG_WARN,
+		     "mxfs: P-PLOCK-UNPUBLISHED-REMOVAL slot=%d bucket=%u ino=%llu records=%u was=%u -- a close's removal kept in memory; the disk shows the old records until this bucket's next publish",
+		     p->slot, b, (unsigned long long)ino, n, old);
+}
+
+/* unit `index` of bucket b's chain: its records from recs[index * per unit] */
+static void v5_plock_encode(const struct mxfs_plock *p, uint32_t b,
+			    uint64_t seq, uint32_t index, uint16_t next,
+			    const struct mxfs_plock_rec *recs, uint32_t nrec,
+			    uint8_t *u)
+{
+	struct mxfs_plock_unit_hdr *h = (void *)u;
+	struct mxfs_plock_disk_rec *r =
+		(void *)(u + sizeof(struct mxfs_plock_unit_hdr));
+	uint32_t first = index * MXFS_PLOCK_PER_UNIT, i, n;
+
+	n = nrec > first ? nrec - first : 0;
+	if (n > MXFS_PLOCK_PER_UNIT)
+		n = MXFS_PLOCK_PER_UNIT;
+	memset(u, 0, MXFS_PLOCK_UNIT);
+	h->magic = MXFS_PLOCK_MAGIC;
+	h->version = MXFS_PLOCK_VERSION;
+	h->count = (uint16_t)n;
+	h->fs_gen = p->fs_gen;
+	h->slot = (uint16_t)p->slot;
+	h->bucket = (uint16_t)b;
+	h->epoch = p->epoch;
+	h->seq = seq;
+	h->next = next;
+	h->index = (uint16_t)index;
+	for (i = 0; i < n; i++) {
+		const struct mxfs_plock_rec *s = &recs[first + i];
+
+		r[i].ino = s->ino;
+		r[i].start = s->start;
+		r[i].end = s->end;
+		r[i].igen = s->igen;
+		r[i].pid = s->pid;
+		r[i].type = s->type;
+		r[i].flags = s->ofd ? MXFS_PLOCK_F_OFD : 0;
+	}
+	h->crc = v5_plock_unit_crc(u);
+}
+
+int mxfs_v5_dlm_plock_publish(struct mxfs_v5_dlm *ctx, uint32_t b,
+			      uint64_t ino, const struct mxfs_plock_rec *recs,
+			      uint32_t n)
+{
+	struct mxfs_plock *p = ctx ? ctx->plock : NULL;
+	struct mxfs_plock_bucket *bk;
+	uint16_t *old;
+	uint32_t keep = 0, need, i, j, nspare;
+	uint8_t *u = NULL;
+	uint64_t seq;
+	int rc = 0;
+
+	if (!p)
+		return -ENOLCK;
+	if (b >= MXFS_PLOCK_BUCKETS)
+		return -EINVAL;
+	bk = &p->b[b];
+	for (i = 0; i < bk->nrec; i++)
+		if (bk->recs[i].ino != ino)
+			keep++;
+	need = v5_plock_spares_for(keep + n);
+	if (keep + n > bk->cap || need > bk->reserved || need > bk->chain_cap) {
+		mxfs_pal_log(MXFS_LOG_ERR,
+			     "mxfs: P-PLOCK-UNRESERVED slot=%d bucket=%u records=%u cap=%u spares=%u reserved=%u -- published without room set aside",
+			     p->slot, b, keep + n, bk->cap, need, bk->reserved);
+		return -EIO;
+	}
+	u = mxfs_pal_alloc_io(MXFS_PLOCK_UNIT);
+	if (!u)
+		return -EIO;
+	/* this node's records in the bucket: every other inode's, then ino's */
+	for (i = 0, j = 0; i < bk->nrec; i++)
+		if (bk->recs[i].ino != ino)
+			bk->recs[j++] = bk->recs[i];
+	for (i = 0; i < n; i++)
+		bk->recs[j++] = recs[i];
+	bk->nrec = j;
+
+	/* the new chain's spares, from this bucket's reservation */
+	nspare = p->slot_units - MXFS_PLOCK_FIRST_SPARE;
+	mxfs_pal_mutex_lock(p->spare_lock);
+	for (i = 0, j = 0; i < nspare && j < need; i++) {
+		if (p->spare_used[i])
+			continue;
+		p->spare_used[i] = 1;
+		bk->next_chain[j++] = (uint16_t)(MXFS_PLOCK_FIRST_SPARE + i);
+	}
+	mxfs_pal_mutex_unlock(p->spare_lock);
+	if (j < need) {
+		rc = -EIO;	/* a reservation the map does not hold */
+		need = j;
+		goto undo;
+	}
+	seq = bk->seq + 1;
+	/* the spares first, each naming the next; the head last */
+	for (i = need; i-- > 0;) {
+		v5_plock_encode(p, b, seq, i + 1,
+				i + 1 < need ? bk->next_chain[i + 1] : 0,
+				bk->recs, bk->nrec, u);
+		if (mxfs_pal_bdev_write_fua(p->dev,
+					    v5_plock_unit_off(p, p->slot,
+							      bk->next_chain[i]),
+					    u, MXFS_PLOCK_UNIT)) {
+			rc = -EIO;
+			goto undo;
+		}
+	}
+	v5_plock_encode(p, b, seq, 0, need ? bk->next_chain[0] : 0, bk->recs,
+			bk->nrec, u);
+	if (mxfs_pal_bdev_write_fua(p->dev, v5_plock_unit_off(p, p->slot, 1 + b),
+				    u, MXFS_PLOCK_UNIT)) {
+		rc = -EIO;
+		goto undo;
+	}
+	/* the head is down: the old chain's spares are free */
+	mxfs_pal_mutex_lock(p->spare_lock);
+	for (i = 0; i < bk->nchain; i++) {
+		p->spare_used[bk->chain[i] - MXFS_PLOCK_FIRST_SPARE] = 0;
+		p->spare_free++;
+	}
+	p->spare_free += bk->reserved - need;
+	bk->reserved = 0;
+	mxfs_pal_mutex_unlock(p->spare_lock);
+	old = bk->chain;
+	bk->chain = bk->next_chain;
+	bk->next_chain = old;
+	bk->nchain = (uint16_t)need;
+	bk->seq = seq;
+	mxfs_pal_free_io(u);
+	return 0;
+
+undo:
+	/* nothing committed: the new spares go back; the caller shuts the
+	 * mount down, since its records no longer match the disk */
+	mxfs_pal_mutex_lock(p->spare_lock);
+	for (i = 0; i < need; i++)
+		p->spare_used[bk->next_chain[i] - MXFS_PLOCK_FIRST_SPARE] = 0;
+	mxfs_pal_mutex_unlock(p->spare_lock);
+	mxfs_pal_log(MXFS_LOG_ERR,
+		     "mxfs: P-PLOCK-PUBLISH-FAIL slot=%d bucket=%u records=%u rc=%d -- this node's lock records are not on the disk",
+		     p->slot, b, bk->nrec, rc);
+	mxfs_pal_free_io(u);
+	return rc;
 }
 
 /*
@@ -23565,6 +33223,78 @@ int mxfs_v5_dlm_inode_wait_is_live(struct mxfs_v5_dlm *ctx, uint64_t ino)
 }
 
 /*
+ * Declared dead here and not yet recovered: the identity is retired
+ * (v5_note_dead_node) and still registered in the lease, which it leaves only
+ * when its recovery completes (v5_recovered_cb), when it departed cleanly, or
+ * when a slotless death purged it at once — the three paths that also release
+ * its grants.  A lease expiry marks the entry DEAD and keeps it.
+ */
+static int v5_node_frozen_cb(void *data, mxfs_node_id_t node)
+{
+	struct mxfs_v5_dlm *ctx = data;
+
+	return ctx && ctx->lease && v5_node_is_dead(ctx, node) &&
+	       mxfs_lease_has_node(ctx->lease, node);
+}
+
+/*
+ * D-PARTITION-SURVIVOR-SHUTS-DOWN-ON-ITS-OWN-WAIT-BEHIND-A-DEFERRED-DEAD-HOLDER:
+ * after wait_is_live said no — is this inode's wait held up by a party
+ * declared dead whose recovery has not run?  On TCP with more than one live
+ * member a node cut off the lock network while its disk heartbeat lands is
+ * declared dead on the deferred branch (v5_tcp_declare_dead): retired, not
+ * fenced, its grants and mastership frozen until its slice is replayed.  No
+ * dead-slot duty, recovery-pending mark or fence in flight exists for it, so
+ * none of the acquire classifier's recovery tests sees it.  TCP only: CAW
+ * reads its holders from the platter.
+ */
+int mxfs_v5_dlm_inode_wait_is_frozen(struct mxfs_v5_dlm *ctx, uint64_t ino)
+{
+	struct mxfs_resource_id res;
+
+	if (!ctx || ctx->withdrawn || !ctx->dlm)
+		return 0;
+	make_inode_resource(&res, ctx->volume_id, ino);
+	return mxfs_dlm_resource_wait_on_frozen(ctx->dlm, &res,
+						v5_node_frozen_cb, ctx);
+}
+
+/*
+ * Does this node see a strict majority of the lock-network membership as
+ * live?  The denominator is every identity the lease still registers — one
+ * declared dead and not yet recovered included, since it leaves the lease only
+ * at its recovery — and the numerator those that are lease-ACTIVE or JOINING
+ * and not retired here, this node included.
+ *
+ * A partition is declared from both sides alike: the node cut off the lock
+ * network retires every peer on the same deferred branch the survivors use for
+ * it, so "the party I wait on is frozen" holds on both sides.  This tells them
+ * apart: in lapq_npm1 each survivor saw 3 of 4, the cut node 1 of 4.  A tie (a
+ * 2-2 split, or 1-1 of two) is no majority.  *live_out and *reg_out, when
+ * given, receive the two counts.
+ */
+int mxfs_v5_dlm_sees_live_majority(struct mxfs_v5_dlm *ctx, int *live_out,
+				   int *reg_out)
+{
+	mxfs_node_id_t reg[MXFS_MAX_NODES];
+	int n = 0, i, live = 0;
+
+	if (ctx && ctx->lease) {
+		n = mxfs_lease_get_registered_nodes(ctx->lease, reg,
+						    MXFS_MAX_NODES);
+		for (i = 0; i < n; i++)
+			if (!v5_node_is_dead(ctx, reg[i]) &&
+			    mxfs_lease_is_active(ctx->lease, reg[i]))
+				live++;
+	}
+	if (live_out)
+		*live_out = live;
+	if (reg_out)
+		*reg_out = n;
+	return n > 0 && 2 * live > n;
+}
+
+/*
  * The companion question to wait_is_live: has the party we wait on actually
  * told us it has this request?  Live-and-silent is the case that made an
  * acquire wait for ever — a peer whose membership is healthy while its answer
@@ -23654,7 +33384,7 @@ void mxfs_v5_dlm_inode_unlock_free(struct mxfs_v5_dlm *ctx, uint64_t ino)
 	 * incarnation logged under it.
 	 *
 	 * Measured 2026-09-10 on the two-node TCP rig
-	 * (tests/evidence/20260910T045441Z_agshut_s570fx3): after the injected log
+	 * (/mxfs/evidence/20260910T045441Z_agshut_s570fx3): after the injected log
 	 * error, a kworker reclaimed inode 132 on the create-failure path
 	 * (P88-PUBOB-RECLAIM shutdown=1) and released its grant with no refusal
 	 * line, while the AG release beside it was correctly refused
@@ -23829,6 +33559,59 @@ int mxfs_v5_dlm_inode_unlock_open(struct mxfs_v5_dlm *ctx, uint64_t ino,
 		return rc;
 	}
 	return 0;
+}
+
+/*
+ * dl_reclaim_page_batch (dlm.c): inode reclaim's releases staged and
+ * committed one ledger page at a time, on TCP only.  begin returns NULL when
+ * the switch is off, on CAW, or with no ledger; NULL is "the single way" to
+ * every call below.  unlock_batched is mxfs_v5_dlm_inode_unlock_open with no
+ * tenure named, through the same release gate.
+ */
+struct mxfs_dlm_relbatch *mxfs_v5_dlm_relbatch_begin(struct mxfs_v5_dlm *ctx)
+{
+	if (!ctx || !ctx->dlm)
+		return NULL;
+	return mxfs_dlm_relbatch_begin(ctx->dlm);
+}
+
+int mxfs_v5_dlm_inode_unlock_batched(struct mxfs_v5_dlm *ctx,
+				     struct mxfs_dlm_relbatch *rb, uint64_t ino,
+				     int open_op)
+{
+	struct mxfs_resource_id res;
+	int grc;
+
+	if (!rb || !ctx || !ctx->dlm)
+		return mxfs_v5_dlm_inode_unlock_open(ctx, ino, 0, open_op);
+	make_inode_resource(&res, ctx->volume_id, ino);
+	if (ino <= 256 && vm_instr_on())
+		mxfs_pal_log(MXFS_LOG_DEBUG,
+		    "mxfs: P135-INO-UNLOCK ino=%llu caller=%pS",
+		    (unsigned long long)ino, __builtin_return_address(0));
+	grc = v5_tcp_release_gate(ctx, "ino", (unsigned long long)ino);
+	if (grc)
+		return grc;
+	return mxfs_dlm_unlock_batched(ctx->dlm, rb, &res, open_op);
+}
+
+void mxfs_v5_dlm_relbatch_flush(struct mxfs_v5_dlm *ctx, struct mxfs_dlm_relbatch *rb)
+{
+	if (ctx && rb)
+		mxfs_dlm_relbatch_flush(ctx->dlm, rb, MXFS_DLM_RCB_FLUSH_SLEEP);
+}
+
+void mxfs_v5_dlm_relbatch_gang_end(struct mxfs_v5_dlm *ctx, struct mxfs_dlm_relbatch *rb)
+{
+	if (ctx && rb)
+		mxfs_dlm_relbatch_flush(ctx->dlm, rb, MXFS_DLM_RCB_FLUSH_GANG);
+}
+
+void mxfs_v5_dlm_relbatch_end(struct mxfs_v5_dlm *ctx, struct mxfs_dlm_relbatch *rb)
+{
+	if (!rb)
+		return;
+	mxfs_dlm_relbatch_end(ctx ? ctx->dlm : NULL, rb);
 }
 
 /* ─── CAW tenure-token (PW/EX grant-epoch) selftest ───
@@ -24376,6 +34159,74 @@ fail:
 		     "mxfs: P275-SAMENODE FAIL run=%u mode=recycled ino=%llu rc1=%d slot_a=%u slot_b=%u b_hex=%d b_gm=%u a_w=%d a_wex=%d stale=%llu knob=%d step=%s rc=%d",
 		     run, (unsigned long long)ino, rc1, slot_a, slot_b, b_hex, gm,
 		     a_w, a_wex, (unsigned long long)stale1, knob, step, rc);
+	return rc;
+}
+
+/*
+ * TEST ONLY: the directed reproducer of
+ * D-CAW-GIVE-UP-DROP-AFTER-A-PR-TO-EX-HANDOFF-STRIPS-A-TENURED-HOLDERS-ONLY-BIT
+ * (debugfs caw_upgrade_probe, tests/caw_giveup_handoff_lap.sh).  Raw CAW
+ * operations on a pseudo-inode key no XFS allocation can mint, with this
+ * mount's BAST for that key suppressed (samenode_bast_guard), so nothing but
+ * these commands holds or releases it:
+ *   1 lock PR and keep it      2 convert to EX (the coded upgrader path)
+ *   3 unlock                   4 lock EX and keep it
+ *   5 report this node's tenures and slot bits (P-CAW-UPGPROBE-STATE)
+ * Each command logs P-CAW-UPGPROBE cmd=<n> rc=<rc> ms=<wall>; the write
+ * returns the command's rc.
+ */
+int mxfs_v5_dlm_caw_upgrade_probe(struct mxfs_v5_dlm *ctx, int cmd,
+				  uint64_t ino)
+{
+	struct mxfs_resource_id res;
+	struct mxfs_grant_result gres;
+	uint64_t t0 = mxfs_pal_time_ms();
+	uint8_t granted = 0;
+	uint32_t tmask = 0, slot = UINT32_MAX;
+	int held = -1;
+	int rc;
+
+	if (!ctx)
+		return -ENODEV;
+	if (!ctx->dlm_caw)
+		return -EOPNOTSUPP;
+	if (ctx->withdrawn)
+		return -ESHUTDOWN;
+	make_inode_resource(&res, ctx->volume_id, ino);
+	WRITE_ONCE(ctx->samenode_bast_ino, ino);
+	WRITE_ONCE(ctx->samenode_bast_guard, true);
+	mxfs_grant_result_init(&gres);
+	switch (cmd) {
+	case 1:
+		rc = mxfs_dlm_caw_lock(ctx->dlm_caw, &res, MXFS_LOCK_PR, 0,
+				       &granted, &gres);
+		break;
+	case 2:
+		rc = mxfs_dlm_caw_convert(ctx->dlm_caw, &res, MXFS_LOCK_EX,
+					  &gres);
+		break;
+	case 3:
+		rc = mxfs_dlm_caw_unlock(ctx->dlm_caw, &res);
+		break;
+	case 4:
+		rc = mxfs_dlm_caw_lock(ctx->dlm_caw, &res, MXFS_LOCK_EX, 0,
+				       &granted, &gres);
+		break;
+	case 5:
+		rc = mxfs_dlm_caw_test_state(ctx->dlm_caw, &res, &tmask,
+					     &held, &slot);
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-CAW-UPGPROBE-STATE ino=%llu tenure_mask=0x%x held=%d slot=%u rc=%d -- TEST ONLY",
+			     (unsigned long long)ino, tmask, held, slot, rc);
+		break;
+	default:
+		rc = -EINVAL;
+		break;
+	}
+	mxfs_pal_log(MXFS_LOG_WARN,
+		     "mxfs: P-CAW-UPGPROBE cmd=%d ino=%llu rc=%d granted=%u ms=%llu -- TEST ONLY",
+		     cmd, (unsigned long long)ino, rc, granted,
+		     (unsigned long long)(mxfs_pal_time_ms() - t0));
 	return rc;
 }
 
@@ -25211,6 +35062,19 @@ bool mxfs_v5_dlm_inode_grant_handoff(struct mxfs_v5_dlm *ctx, uint64_t ino,
 	return false;
 }
 
+/* Is this node's grant on `ino` a read-only grant it made for itself on a
+ * blocked dead master's inode (dlm.c, rblk_shadow_read)?  Nothing vouches for
+ * the age of what is cached under it.  TCP only. */
+bool mxfs_v5_dlm_inode_grant_shadow(struct mxfs_v5_dlm *ctx, uint64_t ino)
+{
+	struct mxfs_resource_id res;
+
+	if (!ctx || !ctx->dlm)
+		return false;
+	make_inode_resource(&res, ctx->volume_id, ino);
+	return mxfs_dlm_grant_is_rblk_shadow(ctx->dlm, &res);
+}
+
 /* (design review): the MONOTONIC cross-node handoff epoch for `ino`'s
  * currently-held grant (0 if not held / no DLM).  The XFS layer keeps
  * i_dlm_dir_valid_epoch and refreshes its cached dir base whenever this
@@ -25229,6 +35093,24 @@ uint32_t mxfs_v5_dlm_inode_dir_epoch(struct mxfs_v5_dlm *ctx, uint64_t ino)
 	if (ctx->dlm_caw)
 		return mxfs_dlm_caw_grant_dir_epoch(ctx->dlm_caw, &res);
 	return 0;
+}
+
+/*
+ * The durable id of the settled EXCLUSIVE grant this node holds on `ino`
+ * (mxfs_dlm_ex_grant_id).  TCP only: false on CAW, whose slot carries no
+ * per-grant durable id, and false when the grant is not EX or not settled.
+ */
+bool mxfs_v5_dlm_inode_ex_grant_id(struct mxfs_v5_dlm *ctx, uint64_t ino,
+				   uint64_t *auth_epoch, uint64_t *grant_seq)
+{
+	struct mxfs_resource_id res;
+
+	*auth_epoch = 0;
+	*grant_seq = 0;
+	if (!ctx || !ctx->dlm)
+		return false;
+	make_inode_resource(&res, ctx->volume_id, ino);
+	return mxfs_dlm_ex_grant_id(ctx->dlm, &res, auth_epoch, grant_seq);
 }
 
 /* (3e02e7dd) canonical dir block0 — CAW-only (see v5_mount.h). */
@@ -25751,24 +35633,97 @@ void mxfs_v5_dlm_recovery_set_census_zero(struct mxfs_v5_dlm *ctx, int dead_slot
 	ctx->obl_pend[dead_slot].zero = true;
 }
 
-/* the disklock-side observer forwards to the filesystem layer's consumer */
-static void v5_recov_obl_cb(void *data, int slot, int state,
+/*
+ * A dead node whose slice is replayed with an OPEN obligation leaves this
+ * node's view now (dl_obl_view_drop), not at recovery completion.  The
+ * custodian already dropped it at that milestone (v5_dead_grants_retire, so it
+ * can master the obligation AGs), and every other survivor kept it until the
+ * slot read reclaimed, which the open obligation defers: the views differed,
+ * each survivor's settle gate held the other as a live member reporting
+ * another view, the custodian's obligation AG EX was refused 60 s at a time,
+ * and the recovery never completed (tests/fenced_ledger_rig_lap.sh GRADE=gate,
+ * 4/net/mesh/mpath gtx4s1b: test6 dropped V at 1359.79 s, test5 kept it,
+ * 'obligation completion did not finish rc=-11';
+ * D-NETMESH-SHARED-DIR-LOCK-QUEUE-JAMS-60S-AFTER-PEER-WITHDRAWS).  Only the
+ * membership moves here; the freeze, the purge and the recovery-complete event
+ * stay where they are.  0 = the node stays in the view until the slot is
+ * reclaimed, as before: the same-build control.
+ */
+int mxfs_dl_obl_view_drop = 1;
+module_param_named(dl_obl_view_drop, mxfs_dl_obl_view_drop, int, 0644);
+MODULE_PARM_DESC(dl_obl_view_drop,
+		 "a dead node whose slice is replayed with an open obligation leaves the view at once, as on its custodian (1, default); 0 = at recovery completion (test control)");
+
+static void v5_obl_view_drop(struct mxfs_v5_dlm *ctx, uint32_t victim_node,
+			     uint64_t victim_epoch)
+{
+	mxfs_node_id_t nodes[MXFS_MAX_NODES];
+	int i, count;
+	bool member = false;
+
+	if (!READ_ONCE(mxfs_dl_obl_view_drop) || !ctx->dlm || !ctx->lease ||
+	    !victim_node || victim_node == ctx->node_id)
+		return;
+	count = mxfs_lease_get_active_nodes(ctx->lease, nodes, MXFS_MAX_NODES);
+	for (i = 0; i < count; i++)
+		if (nodes[i] == victim_node)
+			member = true;
+	if (!member)
+		return;
+	v5_note_dead_inc(ctx, victim_node, (mxfs_epoch_t)victim_epoch);
+	v5_note_dead_node(ctx, victim_node);
+	mxfs_lease_unregister_node(ctx->lease, victim_node);
+	v5_refresh_active_nodes(ctx);
+	mxfs_pal_log(MXFS_LOG_WARN,
+		     "mxfs: P-OBL-VIEW-DROP node=%u inc=%llu -- slice replayed with an open obligation; the node leaves this view as it did on its custodian",
+		     victim_node, (unsigned long long)victim_epoch);
+}
+
+/* the disklock-side observer forwards to the filesystem layer's consumer;
+ * with no consumer registered yet nothing is installed, and says so */
+static bool v5_recov_obl_cb(void *data, int slot, int state,
 			    uint32_t victim_node, uint64_t victim_epoch,
-			    uint32_t pub_seq, uint64_t ag_mask, bool fswide)
+			    uint32_t pub_seq, uint64_t ag_mask, bool fswide,
+			    uint64_t obs_ms)
 {
 	struct mxfs_v5_dlm *ctx = data;
 
+	if (ctx && state == MXFS_OBL_OPEN)
+		v5_obl_view_drop(ctx, victim_node, victim_epoch);
+	/* TEST ONLY (dlm/disklock.c dbg_obl_observe_suppress): the view drop
+	 * above goes ahead, the install below is withheld */
+	if (state != MXFS_OBL_NONE && mxfs_disklock_obl_observe_suppressed())
+		return false;
 	if (ctx && ctx->obl_cb)
-		ctx->obl_cb(ctx->obl_cb_data, slot, state, victim_node, victim_epoch,
-			    pub_seq, ag_mask, fswide);
+		return ctx->obl_cb(ctx->obl_cb_data, slot, state, victim_node,
+				   victim_epoch, pub_seq, ag_mask, fswide, obs_ms);
+	return false;
+}
+
+int mxfs_v5_dlm_obl_freeze_proof(struct mxfs_v5_dlm *ctx, int dead_slot,
+				 unsigned int budget_ms, uint64_t *unproven_out)
+{
+	if (!ctx || !ctx->disklock || dead_slot < 0 ||
+	    dead_slot >= MXFS_DISKLOCK_HB_SLOTS)
+		return -EINVAL;
+	if (!(ctx->recov_auth_mask & (1ULL << dead_slot))) {
+		mxfs_pal_log(MXFS_LOG_ERR,
+		    "mxfs: P-OBL-PROOF-NOAUTH slot=%d -- freeze proof asked for "
+		    "without the recovery execution lease; refusing", dead_slot);
+		return -EPERM;
+	}
+	return mxfs_disklock_obl_freeze_proof(ctx->disklock, dead_slot, budget_ms,
+					      unproven_out);
+}
+
+void mxfs_v5_dlm_obl_admit_held(struct mxfs_v5_dlm *ctx, bool held)
+{
+	if (ctx && ctx->disklock)
+		mxfs_disklock_obl_admit_held(ctx->disklock, held);
 }
 
 void mxfs_v5_dlm_set_obl_cb(struct mxfs_v5_dlm *ctx,
-			    void (*cb)(void *data, int slot, int state,
-				       uint32_t victim_node,
-				       uint64_t victim_epoch, uint32_t pub_seq,
-				       uint64_t ag_mask, bool fswide),
-							void *data)
+			    mxfs_disklock_recov_obl_cb cb, void *data)
 {
 	if (!ctx)
 		return;
@@ -25798,6 +35753,50 @@ int mxfs_v5_dlm_recovery_obl_done_write(struct mxfs_v5_dlm *ctx, int dead_slot,
 						     proof);
 }
 
+/* per-extent completion progress: contracts in v5_mount.h / disklock.h */
+int mxfs_v5_dlm_recovery_obl_prog_read(struct mxfs_v5_dlm *ctx, int dead_slot,
+				       struct mxfs_rman_obl_prog *prog)
+{
+	if (!ctx || !ctx->disklock || dead_slot < 0 ||
+	    dead_slot >= MXFS_DISKLOCK_HB_SLOTS)
+		return -EINVAL;
+	return mxfs_disklock_recovery_obl_prog_read(ctx->disklock, dead_slot, prog);
+}
+
+int mxfs_v5_dlm_recovery_obl_prog_write(struct mxfs_v5_dlm *ctx, int dead_slot,
+					struct mxfs_rman_obl_prog *prog)
+{
+	if (!ctx || !ctx->disklock || dead_slot < 0 ||
+	    dead_slot >= MXFS_DISKLOCK_HB_SLOTS)
+		return -EINVAL;
+	if (!(ctx->recov_auth_mask & (1ULL << dead_slot))) {
+		mxfs_pal_log(MXFS_LOG_ERR,
+		    "mxfs: P-OBL-PROG-NOAUTH slot=%d -- progress write attempted "
+		    "without the recovery execution lease; refusing", dead_slot);
+		return -EPERM;
+	}
+	return mxfs_disklock_recovery_obl_prog_write(ctx->disklock, dead_slot,
+						     &ctx->recov_auth[dead_slot],
+						     prog);
+}
+
+int mxfs_v5_dlm_recovery_obl_claim_scan(struct mxfs_v5_dlm *ctx, int dead_slot,
+					uint64_t mask, int *blocker)
+{
+	*blocker = -1;
+	if (!ctx || !ctx->disklock || dead_slot < 0 ||
+	    dead_slot >= MXFS_DISKLOCK_HB_SLOTS)
+		return -EINVAL;
+	if (!(ctx->recov_auth_mask & (1ULL << dead_slot))) {
+		mxfs_pal_log(MXFS_LOG_ERR,
+		    "mxfs: P-OBL-CLAIM-NOAUTH slot=%d -- a claim scan without the "
+		    "recovery execution lease; refusing", dead_slot);
+		return -EPERM;
+	}
+	return mxfs_disklock_recovery_obl_claim_scan(ctx->disklock, dead_slot,
+						     mask, blocker);
+}
+
 int mxfs_v5_dlm_recovery_advance_obl_done(struct mxfs_v5_dlm *ctx, int dead_slot)
 {
 	int rc;
@@ -25816,10 +35815,10 @@ int mxfs_v5_dlm_recovery_advance_obl_done(struct mxfs_v5_dlm *ctx, int dead_slot
 	/* the publisher lifts its own freeze now; peers see it on their next
 	 * monitor pass (the milestone is durable before this point) */
 	if (rc == 0 && ctx->obl_cb)
-		ctx->obl_cb(ctx->obl_cb_data, dead_slot, MXFS_OBL_NONE,
-			    ctx->recov_auth[dead_slot].victim_node,
-			    (uint64_t)ctx->recov_auth[dead_slot].victim_epoch, 0, 0,
-			    false);
+		(void)ctx->obl_cb(ctx->obl_cb_data, dead_slot, MXFS_OBL_NONE,
+				  ctx->recov_auth[dead_slot].victim_node,
+				  (uint64_t)ctx->recov_auth[dead_slot].victim_epoch,
+				  0, 0, false, 0);
 	return rc;
 }
 
@@ -25909,12 +35908,14 @@ int mxfs_v5_dlm_recovery_publish_refusal_obl(struct mxfs_v5_dlm *ctx,
 int mxfs_v5_dlm_recovery_read_obl(struct mxfs_v5_dlm *ctx, int dead_slot,
 				  struct mxfs_recov_obl *rec_out,
 				  struct mxfs_recov_obl_ext *ext_out,
-				  uint32_t *count_out)
+				  uint32_t *count_out,
+				  uint64_t *victim_epoch_out)
 {
 	if (!ctx || !ctx->disklock)
 		return -EINVAL;
 	return mxfs_disklock_recovery_read_obl(ctx->disklock, dead_slot, rec_out,
-					       ext_out, count_out);
+					       ext_out, count_out,
+					       victim_epoch_out);
 }
 
 /*
@@ -25953,6 +35954,14 @@ int mxfs_v5_dlm_recovery_read_outcome(struct mxfs_v5_dlm *ctx, int dead_slot,
 		return -EINVAL;
 	return mxfs_disklock_recovery_read_outcome(ctx->disklock, dead_slot,
 						   oc_out);
+}
+
+int mxfs_v5_dlm_recovery_read_outcomes(struct mxfs_v5_dlm *ctx, int *rc_out,
+				       struct mxfs_recov_outcome *oc_out)
+{
+	if (!ctx || !ctx->disklock)
+		return -EINVAL;
+	return mxfs_disklock_recovery_read_outcomes(ctx->disklock, rc_out, oc_out);
 }
 
 /*
@@ -26145,6 +36154,113 @@ static int v5_closure_scrub(void *data, uint8_t blocking_slot,
 }
 
 /*
+ * (D-4CAWMPATH-FENCED-RETURN-SURVIVORS-STALL-66S-AND-VICTIM-REMOUNT-TIMES-OUT)
+ * The purge-authorized waiter strip oracle (contract: purge_strip_fn in
+ * dlm_caw.h).  Leaseless, like the terminal scrub: what makes it sound is that
+ * PURGE_AUTHORIZED at IMAGES_REPLAYED is written only by the recovery's owner
+ * after its manifest check, is never cleared for that incarnation (a takeover
+ * that finds it purges without checking the manifest again, and no refusal is
+ * published at that stage), and that the dead node's heartbeat slot cannot be
+ * claimed by a new incarnation while the descriptor stands.  So once the flag
+ * is durable, stripping that incarnation's bits from any slot is the purge's
+ * own mutation, done early.
+ *
+ * Durability: the owner's CAW of the flag is visible before its flush returns.
+ * The first time this mount sees the flag for a victim incarnation it flushes
+ * the device itself and authorizes nothing until that flush has completed.
+ *
+ * probe=true may answer from a negative read under 500 ms old; probe=false
+ * (asked on the authoritative slot image, right before the CAS) always reads.
+ * Every "cannot prove" is 0; only an I/O error on the gate read is <0.
+ */
+static int v5_purge_strip(void *data, uint8_t blocking_slot,
+			  const struct mxfs_resource_id *res, bool probe)
+{
+	struct mxfs_v5_dlm *ctx = data;
+	mxfs_node_id_t victim = 0;
+	mxfs_epoch_t vep = 0;
+	uint64_t now;
+	int rc;
+
+	if (!ctx || !ctx->disklock || !res)
+		return 0;
+	if (blocking_slot >= MXFS_DISKLOCK_HB_SLOTS)
+		return 0;
+	if (res->volume != ctx->volume_id)
+		return 0;
+	if (!READ_ONCE(mxfs_caw_waiter_purge_strip))
+		return 0;
+	/*
+	 * (switch_review_1113c W2) only while the replay ladder itself purges on
+	 * PURGE_AUTHORIZED (the same gate, rman_purge_auth): with it written 0
+	 * after a replayer set the flag and its purge failed, the retry's prepurge
+	 * check would read entries stripped here as AUTHORITY_MUTATED and publish a
+	 * terminal FSWIDE refusal over grants that are no longer frozen.
+	 * (W3) never with boot_k_exclude_replayed off: a bootstrap adopter may
+	 * then take a RECOVERY_GUARD slot at IMAGES_REPLAYED under KEEP_EX without
+	 * writing the lock table, and the EX bits it keeps as its replay authority
+	 * would still match a waiter's whole-image CAS.
+	 */
+	if (!READ_ONCE(mxfs_rman_purge_auth) || !READ_ONCE(mxfs_boot_k_exclude_replayed)) {
+		static int wps_refuse_n;
+
+		if (wps_refuse_n++ < 64)
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P-WPS-REFUSE slot=%u why=%s -- the waiter strip is refused: %s",
+				     blocking_slot,
+				     !READ_ONCE(mxfs_rman_purge_auth) ? "purge_auth" : "keep_ex",
+				     !READ_ONCE(mxfs_rman_purge_auth)
+					? "rman_purge_auth=0, so the replay ladder does not purge on PURGE_AUTHORIZED and a strip could become a terminal refusal"
+					: "boot_k_exclude_replayed=0, so a bootstrap adopter may hold a replayed slot's EX bits as replay authority");
+		return 0;
+	}
+	now = mxfs_pal_time_ms();
+	if (probe && ctx->pstrip_neg_ms[blocking_slot] &&
+	    now - ctx->pstrip_neg_ms[blocking_slot] < 500)
+		return 0;
+
+	rc = mxfs_disklock_purge_auth_gate_check(ctx->disklock, blocking_slot,
+						 &victim, &vep);
+	switch (rc) {
+	case 0:
+		break;
+	case -EBUSY:        /* our monitor calls it live: no I/O was done */
+		return 0;
+	case -EAGAIN:       /* replaying, or its manifest check is running */
+	case -ESTALE:       /* no descriptor: not fenced yet, or long done */
+	case -EPROTO:       /* the descriptor does not bind to this slot */
+	case -EINVAL:       /* terminal, obligation case, or another stage */
+		ctx->pstrip_neg_ms[blocking_slot] = now ? now : 1;
+		return 0;
+	default:
+		return rc;  /* gate read failed: abort, never "strip" */
+	}
+
+	/* a zero incarnation never matches the cache's empty state */
+	if (vep == 0 ||
+	    ctx->pstrip_flushed_node[blocking_slot] != (uint32_t)victim ||
+	    ctx->pstrip_flushed_epoch[blocking_slot] != (uint64_t)vep) {
+		uint64_t t0 = mxfs_pal_time_ms();
+		int frc = mxfs_pal_bdev_flush(ctx->dev);
+
+		mxfs_pal_log(frc ? MXFS_LOG_ERR : MXFS_LOG_WARN,
+			     "mxfs: P-WPS-AUTH slot=%u victim=%u/%llu flush_rc=%d flush_ms=%llu -- the dead node's CAW purge is authorized on the platter; %s",
+			     blocking_slot, (unsigned int)victim,
+			     (unsigned long long)vep, frc,
+			     (unsigned long long)(mxfs_pal_time_ms() - t0),
+			     frc ? "the flush failed, so nothing is stripped on this ask"
+				 : "waiters on its state may strip it from their own slots");
+		if (frc) {
+			ctx->pstrip_neg_ms[blocking_slot] = now ? now : 1;
+			return 0;
+		}
+		ctx->pstrip_flushed_epoch[blocking_slot] = (uint64_t)vep;
+		ctx->pstrip_flushed_node[blocking_slot] = (uint32_t)victim;
+	}
+	return 1;
+}
+
+/*
  * (ruling part 1): the wait-cancellation oracle.  Pure
  * delegation plus the volume check — another volume's resource is not covered
  * by THIS mount's quarantine map, and answering ">0" for it would cancel a
@@ -26218,9 +36334,35 @@ int mxfs_v5_dlm_recovery_backfill_legacy(struct mxfs_v5_dlm *ctx,
  * once and replays what is already terminal into quar_cb before any
  * filesystem ops are exposed.  Runs in mount process context.
  */
+/*
+ * The registration scan below read the 64 heartbeat slots one command each,
+ * one after another, in the mount's own context before mount(2) returns.
+ * Under the host write storm on the 2-node TCP rig (lapq_rmv2 rmv2_s1,
+ * D-2TCP-REMOUNT-ROOT-INODE-EIO-AT-25S-DEADLINE) a remount sat 17.2 s with no
+ * line between its last mount-path scan and 'DLM lock caching enabled', the
+ * window this scan runs in.  1 = the scan reads the whole table in one command
+ * (mxfs_disklock_recovery_read_outcomes) and handles every slot from its copy
+ * exactly as from its own read; a failed table read falls back to the per-slot
+ * reads.  0 = one read a slot, as before (the same-build control).  Default 1
+ * since lapq_mnt3 (storm: the scan 83-87 ms against 14.2-14.8 s for the control
+ * on the same build, with the other mount-path read cuts).  P-REG-OUTCOME-SCAN
+ * names the scan's wall in both settings.
+ */
+int mxfs_reg_outcome_table_read = 1;
+#ifdef __KERNEL__
+module_param_named(reg_outcome_table_read, mxfs_reg_outcome_table_read, int, 0644);
+MODULE_PARM_DESC(reg_outcome_table_read,
+		 "the registration-time recovery outcome scan reads the heartbeat table in one command (1, default); 0 = one read a slot (the control)");
+#endif
+
 void mxfs_v5_dlm_recovery_scan_outcomes(struct mxfs_v5_dlm *ctx)
 {
 	struct mxfs_recov_outcome oc;
+	struct mxfs_recov_outcome *tocs = NULL;	/* reg_outcome_table_read */
+	int *trcs = NULL;
+	int table_on = READ_ONCE(mxfs_reg_outcome_table_read);
+	int table_rc = -EOPNOTSUPP;
+	uint64_t t0 = mxfs_pal_time_ms();
 	unsigned int nstale = 0;
 	int first_stale = -1;
 	int slot, rc, disp;
@@ -26228,8 +36370,27 @@ void mxfs_v5_dlm_recovery_scan_outcomes(struct mxfs_v5_dlm *ctx)
 	if (!ctx || !ctx->disklock || !ctx->quar_cb)
 		return;
 
+	if (table_on) {
+		tocs = mxfs_pal_alloc(sizeof(*tocs) * 64);
+		trcs = mxfs_pal_alloc(sizeof(*trcs) * 64);
+		table_rc = (tocs && trcs) ?
+			mxfs_disklock_recovery_read_outcomes(ctx->disklock, trcs, tocs) :
+			-ENOMEM;
+		if (table_rc) {
+			mxfs_pal_free(tocs);
+			mxfs_pal_free(trcs);
+			tocs = NULL;
+			trcs = NULL;
+		}
+	}
 	for (slot = 0; slot < MXFS_DISKLOCK_HB_SLOTS; slot++) {
-		rc = mxfs_disklock_recovery_read_outcome(ctx->disklock, slot, &oc);
+		if (tocs && slot < 64) {
+			rc = trcs[slot];
+			if (rc == 0)
+				oc = tocs[slot];
+		} else {
+			rc = mxfs_disklock_recovery_read_outcome(ctx->disklock, slot, &oc);
+		}
 		switch (rc) {
 		case 0:
 			/*
@@ -26282,6 +36443,11 @@ void mxfs_v5_dlm_recovery_scan_outcomes(struct mxfs_v5_dlm *ctx)
 			break;
 		}
 	}
+	mxfs_pal_free(tocs);
+	mxfs_pal_free(trcs);
+	mxfs_pal_log(MXFS_LOG_DEBUG,
+		     "mxfs: P-REG-OUTCOME-SCAN table=%d table_rc=%d ms=%llu -- the registration-time recovery outcome scan of the heartbeat slots (reg_outcome_table_read: 1 = one table read, 0 = one read a slot)",
+		     table_on, table_rc, (unsigned long long)(mxfs_pal_time_ms() - t0));
 	if (nstale)
 		mxfs_pal_log(MXFS_LOG_WARN,
 		    "mxfs: P241-RECOV-GHOST-GEN slots=%u first=%d fs_gen=0x%08x -- "
@@ -26322,6 +36488,21 @@ int mxfs_v5_dlm_inode_reserve_try(struct mxfs_v5_dlm *ctx, uint64_t ino,
 				   int demand,
 				   struct mxfs_grant_result *gres)
 {
+	return mxfs_v5_dlm_inode_reserve_try_ua(ctx, ino, demand, gres, NULL);
+}
+
+/*
+ * The reserve above, also saying whether a would-block was the master's
+ * refusal or no answer at all: *unanswered_master (TCP only; untouched on CAW
+ * and on every other outcome) is set to the master that left the request
+ * unanswered within its one attempt.  Same request, same flags, same record:
+ * mxfs_dlm_lock_noqueue is the reporting form of the no-queue mxfs_dlm_lock.
+ */
+int mxfs_v5_dlm_inode_reserve_try_ua(struct mxfs_v5_dlm *ctx, uint64_t ino,
+				      int demand,
+				      struct mxfs_grant_result *gres,
+				      uint32_t *unanswered_master)
+{
 	struct mxfs_resource_id res;
 	uint8_t granted;
 
@@ -26353,14 +36534,16 @@ int mxfs_v5_dlm_inode_reserve_try(struct mxfs_v5_dlm *ctx, uint64_t ino,
 		/* MXFS_LKF_RESERVE only for a caller that takes no grant result:
 		 * the mirror's answer names the generation it already had, and a
 		 * filled result promises a generation minted for this request. */
-		int ret = mxfs_dlm_lock(ctx->dlm, &res, MXFS_LOCK_EX,
-					MXFS_LKF_NOQUEUE |
+		mxfs_node_id_t unanswered = 0;
+		int ret = mxfs_dlm_lock_noqueue(ctx->dlm, &res, MXFS_LOCK_EX,
 					(gres ? 0 : MXFS_LKF_RESERVE) |
 					(demand ? MXFS_LKF_DEMAND : 0),
-					&granted);
+					&granted, &unanswered);
 
 		if (ret == 0)
 			v5_tcp_grant_result_fill(ctx, &res, granted, gres);
+		else if (unanswered && unanswered_master)
+			*unanswered_master = unanswered;
 		return ret;
 	}
 	if (ctx->dlm_caw)
@@ -26377,6 +36560,28 @@ int mxfs_v5_dlm_inode_reserve_try(struct mxfs_v5_dlm *ctx, uint64_t ino,
 					  (demand ? MXFS_LKF_DEMAND : 0),
 					  &granted, gres);
 	return 0;
+}
+
+/*
+ * The allocator's reserve-ahead (xfs_ialloc.c mxfs_resv_ahead_fn with
+ * resv_ahead_page_ready=1): the reserve above with MXFS_LKF_PAGEREADY, so a
+ * number whose ledger page is not ready on its master answers -EAGAIN instead
+ * of setting off the page's bootstrap.  CAW has no ledger pages: the plain
+ * reserve.  No grant result is filled (the ahead worker takes none).
+ */
+int mxfs_v5_dlm_inode_reserve_ahead_try(struct mxfs_v5_dlm *ctx, uint64_t ino)
+{
+	struct mxfs_resource_id res;
+	uint8_t granted;
+
+	if (!ctx)
+		return 0;
+	if (!ctx->dlm)
+		return mxfs_v5_dlm_inode_reserve_try(ctx, ino, 0, NULL);
+	make_inode_resource(&res, ctx->volume_id, ino);
+	return mxfs_dlm_lock_noqueue(ctx->dlm, &res, MXFS_LOCK_EX,
+				     MXFS_LKF_RESERVE | MXFS_LKF_PAGEREADY,
+				     &granted, NULL);
 }
 
 /* ─── BAST notification ─── */
@@ -26411,6 +36616,19 @@ void mxfs_v5_dlm_set_ag_bast_notify(struct mxfs_v5_dlm *ctx,
 	v5_bast_replay(ctx, MXFS_LTYPE_AG, NULL, fn, data);
 }
 
+/* cplock_cache: the bucket handler; NULL uninstalls it (unmount).  Nothing is
+ * parked for this type, so there is nothing to replay. */
+void mxfs_v5_dlm_set_plock_bast_notify(struct mxfs_v5_dlm *ctx,
+					 mxfs_v5_bast_notify_fn fn, void *data)
+{
+	if (!ctx || !ctx->bast_park_lock)
+		return;
+	mxfs_pal_mutex_lock(ctx->bast_park_lock);
+	ctx->plock_bast_notify_fn = fn;
+	ctx->plock_bast_notify_data = data;
+	mxfs_pal_mutex_unlock(ctx->bast_park_lock);
+}
+
 void mxfs_v5_dlm_set_fence_notify(struct mxfs_v5_dlm *ctx,
 				  mxfs_v5_fence_notify_fn fn,
 				  void *data)
@@ -26421,6 +36639,16 @@ void mxfs_v5_dlm_set_fence_notify(struct mxfs_v5_dlm *ctx,
 	ctx->fence_notify_data = data;
 }
 
+void mxfs_v5_dlm_set_readstop_notify(struct mxfs_v5_dlm *ctx,
+				     mxfs_v5_readstop_notify_fn fn,
+				     void *data)
+{
+	if (!ctx)
+		return;
+	ctx->readstop_notify_data = data;
+	ctx->readstop_notify_fn = fn;
+}
+
 void mxfs_v5_dlm_set_dead_node_notify(struct mxfs_v5_dlm *ctx,
 				      mxfs_v5_dead_node_notify_fn fn,
 				      void *data)
@@ -26429,6 +36657,16 @@ void mxfs_v5_dlm_set_dead_node_notify(struct mxfs_v5_dlm *ctx,
 		return;
 	ctx->dead_node_notify_fn = fn;
 	ctx->dead_node_notify_data = data;
+}
+
+void mxfs_v5_dlm_set_excl_proven_notify(struct mxfs_v5_dlm *ctx,
+					mxfs_v5_excl_proven_notify_fn fn,
+					void *data)
+{
+	if (!ctx)
+		return;
+	ctx->excl_proven_notify_fn = fn;
+	ctx->excl_proven_notify_data = data;
 }
 
 void mxfs_v5_dlm_set_clean_depart_notify(struct mxfs_v5_dlm *ctx,
@@ -26537,6 +36775,16 @@ int mxfs_v5_dlm_ag_lock(struct mxfs_v5_dlm *ctx, uint32_t agno,
 			uint64_t local_epoch,
 			struct mxfs_grant_result *gres)
 {
+	return mxfs_v5_dlm_ag_lock_flags(ctx, agno, local_epoch, gres, 0);
+}
+
+/* The blocking AG acquire with request flags for the TCP master
+ * (MXFS_LKF_HOLDSNONE); the CAW transport takes none of them. */
+int mxfs_v5_dlm_ag_lock_flags(struct mxfs_v5_dlm *ctx, uint32_t agno,
+			      uint64_t local_epoch,
+			      struct mxfs_grant_result *gres,
+			      uint32_t flags)
+{
 	struct mxfs_resource_id res;
 	uint8_t granted;
 	int ret;
@@ -26553,7 +36801,7 @@ int mxfs_v5_dlm_ag_lock(struct mxfs_v5_dlm *ctx, uint32_t agno,
 	make_ag_resource(&res, ctx->volume_id, agno);
 
 	if (ctx->dlm) {
-		ret = mxfs_dlm_lock(ctx->dlm, &res, MXFS_LOCK_EX, 0, &granted);
+		ret = mxfs_dlm_lock(ctx->dlm, &res, MXFS_LOCK_EX, flags, &granted);
 		if (ret == 0)
 			v5_tcp_grant_result_fill(ctx, &res, granted, gres);
 	} else if (ctx->dlm_caw)
@@ -26569,6 +36817,54 @@ int mxfs_v5_dlm_ag_lock(struct mxfs_v5_dlm *ctx, uint32_t agno,
 		mxfs_pal_log(MXFS_LOG_WARN,
 			     "mxfs: DLM AG lock failed: ag=%u rc=%d", agno, ret);
 	return ret;
+}
+
+/*
+ * D-32CAWMPATH-SMALL-FILE-CREATE-RENAME-STALLED-27-37S-UNDER-PEER-COLD-READS.
+ * The AG acquire as a QUEUED wait with an absolute deadline, for the bounded
+ * acquire under held locks (mxfs_ag_dlm_lock_bounded).  Its NOQUEUE|DEMAND
+ * probe sets the sticky revoke, so the holder releases, but it registers no
+ * waiter: the release's ticket names nobody and the holder's own next acquire
+ * takes the free slot back before the next probe reads it.  A registered
+ * waiter is named by that ticket and is granted on the release.  Expiry
+ * cancels the waiter (caw_drop_own_waiter) and returns -ETIMEDOUT.
+ *
+ * On TCP the same probe is a no-queue request the master refuses while the AG is
+ * held and does not remember, so every release goes to a node in the master's
+ * queue: a create that needed one more directory block spent the whole bound on
+ * each of six AGs in a row, 31 s, holding an AG that four nodes were queued
+ * for (16 nodes overwriting trees).  There the request is queued, and taken
+ * back by name at the deadline (mxfs_dlm_lock_until).
+ */
+int mxfs_v5_dlm_ag_lock_deadline(struct mxfs_v5_dlm *ctx, uint32_t agno,
+				 uint64_t local_epoch,
+				 struct mxfs_grant_result *gres,
+				 uint64_t deadline_ms)
+{
+	struct mxfs_resource_id res;
+	uint8_t granted;
+
+	mxfs_grant_result_init(gres);
+
+	if (!ctx)
+		return 0;
+	if (ctx->withdrawn)     /* shut-down FS — never contend */
+		return -ESHUTDOWN;
+	if (!ctx->dlm && !ctx->dlm_caw)
+		return -EOPNOTSUPP;
+
+	make_ag_resource(&res, ctx->volume_id, agno);
+	if (ctx->dlm) {
+		int ret = mxfs_dlm_lock_until(ctx->dlm, &res, MXFS_LOCK_EX, 0,
+					      &granted, deadline_ms);
+
+		if (ret == 0)
+			v5_tcp_grant_result_fill(ctx, &res, granted, gres);
+		return ret;
+	}
+	return mxfs_dlm_caw_lock_attested_deadline(ctx->dlm_caw, &res,
+						   MXFS_LOCK_EX, 0, local_epoch,
+						   &granted, gres, deadline_ms);
 }
 
 /*
@@ -26741,8 +37037,11 @@ static void live_many_run(struct live_many *m, uint32_t first)
 static void live_many_fn(void *arg)
 {
 	struct live_many_part *p = arg;
+	/* recovery_ioprio: a reader thread of a dead node's verify */
+	int iotok = mxfs_v5_recov_io_raise();
 
 	live_many_run(p->m, p->first);
+	mxfs_v5_recov_io_restore(iotok);
 }
 
 int mxfs_v5_dlm_victim_live_read_many(struct mxfs_v5_dlm *ctx,
@@ -27396,6 +37695,19 @@ int mxfs_v5_dlm_inode_master_self(struct mxfs_v5_dlm *ctx, uint64_t ino)
 	return mxfs_dlm_is_resource_master(ctx->dlm, &res) ? 1 : 0;
 }
 
+/* DIAGNOSTIC: the node id the TCP DLM routes the inode resource to now (0: no TCP
+ * dlm).  Each node's own id is in its mount line 'TCP DLM initialized (port=..
+ * node_id=.. slot=..)', so a lap can name the master's host from kept logs. */
+mxfs_node_id_t mxfs_v5_dlm_inode_master_node(struct mxfs_v5_dlm *ctx, uint64_t ino)
+{
+	struct mxfs_resource_id res;
+
+	if (!ctx || !ctx->dlm)
+		return 0;
+	make_inode_resource(&res, ctx->volume_id, ino);
+	return mxfs_dlm_resource_master(ctx->dlm, &res);
+}
+
 void mxfs_v5_dlm_inode_dump_slot(struct mxfs_v5_dlm *ctx, uint64_t ino)
 {
 	struct mxfs_resource_id res;
@@ -27514,7 +37826,44 @@ enum mxfs_unlock_state mxfs_v5_dlm_ag_unlock(struct mxfs_v5_dlm *ctx,
 	return st;
 }
 
-bool mxfs_v5_dlm_is_single_node(struct mxfs_v5_dlm *ctx)
+/*
+ * sole_survivor_multi (default 1): a mount that has had a peer keeps answering
+ * "not single-node" to mxfs_v5_dlm_is_single_node() after that peer has gone.
+ *
+ * Every step the filesystem skips "because the mount is single-node" was
+ * written for a mount whose caches, AIL and shells hold nothing but its own
+ * work.  A sole survivor is not that mount: what it cached, queued or kept
+ * while it had a peer is still there after the peer left, no BAST will arrive
+ * to make it look again, and the bookkeeping those steps read (holder lookups,
+ * base-valid stamps, written sequences, flush exemptions) is itself kept up
+ * only on the multi-node arms.  Switching single steps back on for a sole
+ * survivor therefore reads bookkeeping nobody maintained; keeping the whole
+ * mount on the multi-node arms does not, and it is a state every multi-node
+ * mount already passes through (the peer gone, the membership not yet shrunk).
+ *
+ * 0 is the same-build control: alone now answers single-node, as before.
+ * Steps that need the membership as it is NOW (whom to signal, whose AGs may
+ * be used, the metadata-server rule) ask mxfs_v5_dlm_alone_now().
+ * sole_survivor_multi_n counts the answers this changed while
+ * sole_survivor_count is set.
+ */
+static int mxfs_sole_survivor_multi = 1;
+static int mxfs_sole_survivor_count;
+static int mxfs_sole_survivor_multi_n;
+#ifdef __KERNEL__
+module_param_named(sole_survivor_multi, mxfs_sole_survivor_multi, int, 0644);
+MODULE_PARM_DESC(sole_survivor_multi,
+		 "1 (default): a mount that has had a peer stays on the multi-node arms after the peer leaves; 0: alone now answers single-node, as before (the control)");
+module_param_named(sole_survivor_count, mxfs_sole_survivor_count, int, 0644);
+MODULE_PARM_DESC(sole_survivor_count,
+		 "1: count sole-survivor answers in sole_survivor_multi_n and sole_survivor_ran_n (0, default: no counting)");
+module_param_named(sole_survivor_multi_n, mxfs_sole_survivor_multi_n, int, 0644);
+MODULE_PARM_DESC(sole_survivor_multi_n,
+		 "calls of the single-node test answered 'not single-node' for a sole survivor, while sole_survivor_count=1");
+#endif
+
+/* The membership as it is NOW: true when no other node is a member. */
+bool mxfs_v5_dlm_alone_now(struct mxfs_v5_dlm *ctx)
 {
 	bool result;
 
@@ -27547,21 +37896,132 @@ bool mxfs_v5_dlm_is_single_node(struct mxfs_v5_dlm *ctx)
 }
 
 /*
+ * MAY A STEP BE SKIPPED BECAUSE THIS MOUNT IS SINGLE-NODE?  True only for a
+ * mount that is alone now and, with sole_survivor_multi set, has never had a
+ * peer.
+ */
+bool mxfs_v5_dlm_is_single_node(struct mxfs_v5_dlm *ctx)
+{
+	if (!mxfs_v5_dlm_alone_now(ctx))
+		return false;
+	/* ever_multi is read after the membership test, which is what sets it */
+	if (ctx && ctx->ever_multi && READ_ONCE(mxfs_sole_survivor_multi)) {
+		/* an instrument: a lost increment between CPUs does not matter
+		 * to a count that is read as zero or not */
+		if (READ_ONCE(mxfs_sole_survivor_count))
+			mxfs_sole_survivor_multi_n++;
+		return false;
+	}
+	return true;
+}
+
+/*
  * A SOLE SURVIVOR is a node whose membership is single-node NOW but was
  * multi-node earlier in this mount.  A never-multi mount may trust every
  * cache it holds (no peer ever existed); a sole survivor may not: the in-core
  * inodes and dentries it cached while it had peers carry the invalidations
  * those peers issued (demote to NL, i_dlm_stale, MXFS_IF_DIR_RELOAD, a
  * bumped directory epoch), and with no peer left no BAST will ever arrive to
- * make the multi-node consumers service them.  The single-node fast paths
- * consult this predicate so that a pending invalidation is consumed exactly
- * as it would have been under multi-node membership.
+ * make the multi-node consumers service them.  Reads the membership as it is
+ * now, so its answer does not depend on sole_survivor_multi.
  */
 bool mxfs_v5_dlm_sole_survivor(struct mxfs_v5_dlm *ctx)
 {
 	if (!ctx || !ctx->ever_multi)
 		return false;
-	return mxfs_v5_dlm_is_single_node(ctx);
+	return mxfs_v5_dlm_alone_now(ctx);
+}
+
+/*
+ * mxfs_v5_dlm_alone_skips() (v5_mount.h has the contract and the site ids) is
+ * mxfs_v5_dlm_is_single_node() for a named step: the same answer, plus a count
+ * of what a sole survivor did at that step, so a lap can show for each step
+ * that the control reached it and skipped it and the fix reached it and ran
+ * it.  sole_survivor_sites: bit N clear = site N alone is skipped on a sole
+ * survivor while sole_survivor_multi is set (one step's control with the rest
+ * of the mount on the multi-node arms).  All are read at each call, so a lap
+ * can change them on a mounted node.
+ */
+static unsigned long long mxfs_sole_survivor_sites = ~0ULL;
+static int mxfs_sole_survivor_ran_n[MXFS_SS_NR];
+static int mxfs_sole_survivor_skipped_n[MXFS_SS_NR];
+#ifdef __KERNEL__
+module_param_named(sole_survivor_sites, mxfs_sole_survivor_sites, ullong, 0644);
+MODULE_PARM_DESC(sole_survivor_sites,
+		 "bit N set (default: all): peer-coherency site N (enum mxfs_alone_site, dlm/v5_mount.h) runs on a sole survivor as on a multi-node mount; clear = that site is skipped whenever the mount is alone now, as before");
+module_param_array_named(sole_survivor_ran_n, mxfs_sole_survivor_ran_n, int, NULL, 0644);
+MODULE_PARM_DESC(sole_survivor_ran_n,
+		 "per site (enum mxfs_alone_site): calls that ran the site's step on a sole survivor, while sole_survivor_count=1");
+module_param_array_named(sole_survivor_skipped_n, mxfs_sole_survivor_skipped_n, int, NULL, 0644);
+MODULE_PARM_DESC(sole_survivor_skipped_n,
+		 "per site (enum mxfs_alone_site): calls that skipped the site's step on a sole survivor (sole_survivor_multi=0 or the site's bit clear), while sole_survivor_count=1");
+#endif
+
+/*
+ * never_multi_sites: bit N set = site N runs on a mount that has NEVER had a
+ * peer as well (D-SOLE-SURVIVOR-ALONE-SKIPS-WITH-REJOIN-OR-HANG-REACH-UNSETTLED).
+ * The join excludes transactions, writes and faults (freeze_super, the AIL
+ * pushed empty, the joiner's first grant held in the settle gate) but not work
+ * outside sb_start_*: an EX acquire from xfs_release's eofblocks trim, or an
+ * inode-cluster write submitted asynchronously, can be in flight across the
+ * moment a peer is admitted.  Skipped alone, such an acquire is not counted in
+ * i_dlm_acq_inflight and leaves no ACQUIRING state (so the release pipeline
+ * does not hold a release behind it, and its exit's saturating decrement can
+ * zero a counted acquire's token), and such a write is not in the
+ * inode-cluster registry (so a keyed release proof skips a cluster with a
+ * write still in flight).  Counting them on every mount costs one counter
+ * step and settles both.  Site 26 (MXFS_SS_QUAR_GATE_ACQ_REFUSED): the
+ * backstop's single-node exemption rested on a bypass that installs no grant,
+ * which lone mounts no longer take, so a never-multi mount honours a denial as
+ * every other mount does.  Site 27 (MXFS_SS_LOOKUP_IGET_ESTALE): xfs_lookup's
+ * bounded relookup after an iget -ESTALE costs nothing until one happens.
+ * Default: sites 26, 27, 60 (MXFS_SS_ILOCK_ACQ_INFLIGHT) and 61
+ * (MXFS_SS_ICWR_SUBMIT).  0 is the control (every site skipped on a
+ * never-multi mount, as before).
+ */
+static unsigned long long mxfs_never_multi_sites =
+	(1ULL << MXFS_SS_ILOCK_ACQ_INFLIGHT) | (1ULL << MXFS_SS_ICWR_SUBMIT) |
+	(1ULL << MXFS_SS_QUAR_GATE_ACQ_REFUSED) | (1ULL << MXFS_SS_LOOKUP_IGET_ESTALE);
+static int mxfs_never_multi_ran_n[MXFS_SS_NR];
+#ifdef __KERNEL__
+module_param_array_named(never_multi_ran_n, mxfs_never_multi_ran_n, int, NULL, 0644);
+MODULE_PARM_DESC(never_multi_ran_n,
+		 "per site (enum mxfs_alone_site): calls that ran the site's step on a mount that never had a peer (never_multi_sites), while sole_survivor_count=1");
+module_param_named(never_multi_sites, mxfs_never_multi_sites, ullong, 0644);
+MODULE_PARM_DESC(never_multi_sites,
+		 "bit N set: peer-coherency site N (enum mxfs_alone_site, dlm/v5_mount.h) runs on a mount that never had a peer too (default: sites 26, 27, 60 and 61: the quarantine backstop's refusal after a DLM denial, the lookup's relookup after an iget -ESTALE, the in-flight acquire count and the inode-cluster write count); 0 = every site skipped on a never-multi mount, as before (the control)");
+#endif
+
+bool mxfs_v5_dlm_alone_skips(struct mxfs_v5_dlm *ctx, unsigned int site)
+{
+	bool run;
+
+	if (!mxfs_v5_dlm_alone_now(ctx))
+		return false;
+	/* ever_multi is read once, after the membership test: a peer joining
+	 * between the two makes this answer "skip" for a mount that is multi
+	 * again, which is what the caller's own single-node test said */
+	if (!ctx)
+		return true;
+	if (!ctx->ever_multi) {
+		run = site < MXFS_SS_NR &&
+		      (READ_ONCE(mxfs_never_multi_sites) & (1ULL << site));
+		/* an instrument, as the sole survivor's counts below */
+		if (run && READ_ONCE(mxfs_sole_survivor_count))
+			mxfs_never_multi_ran_n[site]++;
+		return !run;
+	}
+	run = READ_ONCE(mxfs_sole_survivor_multi) && site < MXFS_SS_NR &&
+	      (READ_ONCE(mxfs_sole_survivor_sites) & (1ULL << site));
+	/* an instrument: a lost increment between CPUs does not matter to a
+	 * count that is read as zero or not */
+	if (site < MXFS_SS_NR && READ_ONCE(mxfs_sole_survivor_count)) {
+		if (run)
+			mxfs_sole_survivor_ran_n[site]++;
+		else
+			mxfs_sole_survivor_skipped_n[site]++;
+	}
+	return !run;
 }
 
 /*
@@ -27666,7 +38126,9 @@ bool mxfs_v5_dlm_is_mds(struct mxfs_v5_dlm *ctx)
 {
 	if (!ctx)
 		return true;
-	if (mxfs_v5_dlm_is_single_node(ctx))
+	/* the membership as it is now: with nobody else mounted there is no
+	 * other node a metadata transaction could be forwarded to */
+	if (mxfs_v5_dlm_alone_now(ctx))
 		return true;
 	return ctx->is_mds;
 }
@@ -27680,22 +38142,137 @@ int mxfs_v5_dlm_get_mds_node_slot(struct mxfs_v5_dlm *ctx)
 
 /* ─── 0.88.0: slice lifecycle (D-SLICE-CLAIM-TIME-INIT-UNTRUSTED-ZERO-531) ─── */
 
+/*
+ * -ENODEV from these two means ONE thing to their callers: the volume carries
+ * no lifecycle region (formatted before 0.88.0), so the own-slice claim mounts
+ * the payload as mkfs left it (pal/linux/xfs_super.c P-SLIFE-LEGACY) and a
+ * foreign recovery replays without the READY gate (xfs/xfs_log.c).  That is
+ * the !ctx->slife_offset test below and nothing else.  But the block layer
+ * also answers -ENODEV for an I/O to an offline or dying device, and the
+ * record read and the claim's zero pass their I/O errors up unchanged, so a
+ * failed read of the record was taken for a legacy volume and the gate was
+ * skipped -- on a slice whose payload may be another incarnation's log
+ * (fresh-context review of the mkfs log-zero skip, 2026-11-20,
+ * /mxfs/evidence/mkfs_log_zero_skip_review.txt H1).  slife_enodev_strict=1
+ * answers such an -ENODEV as the I/O error it is (-EIO: the mount refuses, the
+ * foreign recovery retries); 0 keeps the old reading (the control).
+ * dbg_slife_enodev_n (TEST ONLY): the next N calls fail with -ENODEV in place
+ * of their read or claim, as an offline device would.
+ */
+int mxfs_slife_enodev_strict = 1;
+static int mxfs_dbg_slife_enodev_n;
+static int mxfs_slife_enodev_seen_n;
+#ifdef __KERNEL__
+module_param_named(slife_enodev_strict, mxfs_slife_enodev_strict, int, 0644);
+MODULE_PARM_DESC(slife_enodev_strict,
+		 "1 (default): an -ENODEV from a slice lifecycle record's read or claim is an I/O error (mount refused, foreign recovery retried); 0: taken for a volume without the lifecycle region, as before (control)");
+module_param_named(dbg_slife_enodev_n, mxfs_dbg_slife_enodev_n, int, 0644);
+MODULE_PARM_DESC(dbg_slife_enodev_n,
+		 "TEST ONLY: the next N slice lifecycle reads/claims fail with -ENODEV, as an I/O to an offline device does (0 = off)");
+module_param_named(slife_enodev_seen_n, mxfs_slife_enodev_seen_n, int, 0444);
+MODULE_PARM_DESC(slife_enodev_seen_n,
+		 "read-only: slice lifecycle reads/claims on a volume WITH the region that returned -ENODEV");
+#endif
+
+/* true: the TEST injector takes this call (the operation is not performed) */
+static bool mxfs_slife_enodev_inject(void)
+{
+	if (mxfs_dbg_slife_enodev_n <= 0)
+		return false;
+	mxfs_dbg_slife_enodev_n--;
+	return true;
+}
+
+static int mxfs_slife_io_errno(int rc, uint32_t slice, const char *op)
+{
+	if (rc != -ENODEV)
+		return rc;
+	mxfs_slife_enodev_seen_n++;
+	mxfs_pal_log(MXFS_LOG_ERR,
+		     "mxfs: P-SLIFE-IO-ENODEV slice=%u op=%s strict=%d -- the volume carries the lifecycle region and its %s returned -ENODEV (an offline or dying device); %s",
+		     slice, op, mxfs_slife_enodev_strict, op,
+		     mxfs_slife_enodev_strict ?
+		     "answered as an I/O error, never as a legacy volume" :
+		     "taken for a legacy volume (slife_enodev_strict=0, the control)");
+	return mxfs_slife_enodev_strict ? -EIO : -ENODEV;
+}
+
+/*
+ * An offline resize's short-lived PR key an interruption left registered
+ * (dlm/scsipr.h MXFS_TOOL_KEY_PREFIX; tools/resize_mxfs.c MXRZ KEYS): no node's and
+ * no ledger entry's, so the whole-cluster bootstrap would refuse it as
+ * unattributable, and an unregistered tool's writes meet its reservation.  Called
+ * by a mount once its post-claim superblock recheck has passed (no mark: no offline
+ * run holds the volume) with this node registered and the reservation held, and
+ * by the whole-cluster bootstrap before it classifies keys (its superblock read
+ * found no mark): each such key is preempted and its tasks aborted, the
+ * reservation standing throughout.  A failed preempt is logged and changes
+ * nothing else (the key stays; the next mount tries again).
+ * retire_tool_keys=0 is the control: such keys are left.
+ */
+int mxfs_retire_tool_keys = 1;
+#ifdef __KERNEL__
+module_param_named(retire_tool_keys, mxfs_retire_tool_keys, int, 0644);
+MODULE_PARM_DESC(retire_tool_keys,
+		 "1 (default): a mount past its superblock recheck, and the whole-cluster bootstrap, preempt resize_mxfs's PR keys (MXRZ...) left registered; 0: left (control)");
+#endif
+
+int mxfs_v5_dlm_retire_tool_keys(struct mxfs_v5_dlm *ctx, const char *who)
+{
+	uint64_t *keys;
+	uint32_t gen = 0;
+	int n = 0, total = 0, i, rc;
+
+	if (!ctx || !ctx->scsipr || !READ_ONCE(mxfs_retire_tool_keys))
+		return 0;
+	keys = mxfs_pal_alloc(sizeof(*keys) * 256);
+	if (!keys)
+		return -ENOMEM;
+	rc = mxfs_scsipr_read_keys(ctx->scsipr, keys, 256, &n, &gen, &total);
+	if (rc) {
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-TOOLKEY-READ rc=%d at=%s -- READ KEYS failed; an offline "
+			     "tool's key left registered is not retired now", rc, who);
+		mxfs_pal_free(keys);
+		return rc;
+	}
+	for (i = 0; i < n; i++) {
+		if (!mxfs_tool_key(keys[i]) || keys[i] == ctx->pr_key)
+			continue;
+		rc = mxfs_scsipr_preempt(ctx->scsipr, keys[i], true);
+		mxfs_pal_log(rc ? MXFS_LOG_WARN : MXFS_LOG_INFO,
+			     "mxfs: P-TOOLKEY-RETIRED key=0x%llx rc=%d at=%s -- an offline "
+			     "tool's PR key an interruption left (MXRZ: resize_mxfs's "
+			     "short-lived one; MXOR: an offline run's) %s",
+			     (unsigned long long)keys[i], rc, who,
+			     rc ? "could not be preempted; it stays" :
+				  "preempted under this node's reservation");
+	}
+	mxfs_pal_free(keys);
+	return 0;
+}
+
 int mxfs_v5_dlm_slice_lifecycle_claim(struct mxfs_v5_dlm *ctx, uint32_t slice,
 				      uint64_t payload_off,
 				      uint64_t payload_len,
 				      uint32_t *before, uint32_t *after,
 				      uint32_t *zero_ms)
 {
+	int rc;
+
 	if (!ctx || !ctx->dev)
 		return -EINVAL;
 	if (!ctx->slife_offset)
 		return -ENODEV;
-	return mxfs_slife_claim_init(ctx->dev, ctx->slife_offset, ctx->slife_size,
-				     slice, ctx->volume_uuid,
-				     ctx->disklock ? ctx->disklock->local_node : 0,
-				     ctx->disklock ? ctx->disklock->epoch : 0,
-				     payload_off, payload_len, before, after,
-				     zero_ms);
+	if (mxfs_slife_enodev_inject())
+		return mxfs_slife_io_errno(-ENODEV, slice, "claim");
+	rc = mxfs_slife_claim_init(ctx->dev, ctx->slife_offset, ctx->slife_size,
+				   slice, ctx->volume_uuid,
+				   ctx->disklock ? ctx->disklock->local_node : 0,
+				   ctx->disklock ? ctx->disklock->epoch : 0,
+				   payload_off, payload_len, before, after,
+				   zero_ms);
+	return mxfs_slife_io_errno(rc, slice, "claim");
 }
 
 int mxfs_v5_dlm_slice_lifecycle_state(struct mxfs_v5_dlm *ctx, uint32_t slice,
@@ -27708,10 +38285,12 @@ int mxfs_v5_dlm_slice_lifecycle_state(struct mxfs_v5_dlm *ctx, uint32_t slice,
 		return -EINVAL;
 	if (!ctx->slife_offset)
 		return -ENODEV;
+	if (mxfs_slife_enodev_inject())
+		return mxfs_slife_io_errno(-ENODEV, slice, "read");
 	rc = mxfs_slife_read(ctx->dev, ctx->slife_offset, ctx->slife_size, slice,
 			     ctx->volume_uuid, &rec);
 	if (rc)
-		return rc;
+		return mxfs_slife_io_errno(rc, slice, "read");
 	*state = rec.state;
 	return 0;
 }

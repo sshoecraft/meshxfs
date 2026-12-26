@@ -22,7 +22,7 @@
 set -u
 cd /src/mxfs || exit 2
 LABEL=${1:-s422}
-E=tests/evidence
+E=/mxfs/evidence
 mkdir -p "$E"
 MXFS_DEV=${MXFS_DEV:?this chain ran net/mesh/mpath, TCP over the multipath LUN: name that LUN with MXFS_DEV (never assumed from a rig path)}
 TCPENV="MXFS_DEV=$MXFS_DEV MXFS_CRIT=/src/mxfs/criteria.net-mesh-mpath.json"

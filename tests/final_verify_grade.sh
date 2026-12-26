@@ -5,9 +5,9 @@
 #
 #   tests/final_verify_grade.sh <queue-label>... [> table]
 #
-# Run from the tree the queues ran in (their tests/evidence holds the lap
+# Run from the tree the queues ran in (their /mxfs/evidence holds the lap
 # consoles and evidence directories).  For every finished lap of each queue
-# (tests/evidence/lapq_<label>.log and its lapq_<label>_<n>.console):
+# (/mxfs/evidence/lapq_<label>.log and its lapq_<label>_<n>.console):
 #   NODE rows   each node's whole kernel log (<node>_dmesg_stream.gz) after
 #               the lap's NOINO-GEN0-<label>- mark, counting every line class
 #               the rules name:
@@ -45,7 +45,7 @@
 #               the rules list.
 # The last lines sum the reach over every finished lap and state the
 # campaign verdict: PASS only when every finished lap PASSES.  Example lines
-# of every nonzero class go to tests/evidence/fvg_<label>.details.
+# of every nonzero class go to /mxfs/evidence/fvg_<label>.details.
 #
 # A lap still running (no RESULT line yet) is listed as RUNNING and not read.
 # A stream that does not decompress whole is READ-FAILED, never a row of zeros.
@@ -58,11 +58,11 @@ laps=0
 failed=0
 running=0
 for q in "$@"; do
-    log=tests/evidence/lapq_$q.log
+    log=/mxfs/evidence/lapq_$q.log
     [ -r "$log" ] || { echo "no queue log $log" >&2; continue; }
-    det=tests/evidence/fvg_$q.details
+    det=/mxfs/evidence/fvg_$q.details
     : > "$det"
-    for con in $(ls tests/evidence/lapq_"$q"_*.console 2>/dev/null | sort -t_ -k3 -n); do
+    for con in $(ls /mxfs/evidence/lapq_"$q"_*.console 2>/dev/null | sort -t_ -k3 -n); do
         n=${con##*_}; n=${n%.console}
         hdr=$(head -1 "$con")
         out=$(printf '%s\n' "$hdr" | grep -o 'out=[^ ]*' | head -1 | cut -d= -f2)

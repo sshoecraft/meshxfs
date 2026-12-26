@@ -40,9 +40,9 @@
 set -u
 cd /src/mxfs || exit 1
 LABEL=${1:-s480m}
-GATE=${GATE:-tests/evidence/sess480_chain126_cc_private_s480l.log}
-LOG=tests/evidence/sess480_chain127_fastpoll_$LABEL.log
-O=tests/evidence/sess480_fastpoll_$LABEL
+GATE=${GATE:-/mxfs/evidence/sess480_chain126_cc_private_s480l.log}
+LOG=/mxfs/evidence/sess480_chain127_fastpoll_$LABEL.log
+O=/mxfs/evidence/sess480_fastpoll_$LABEL
 PROD_KO=${PROD_KO:?PROD_KO required}
 PROD_SV=${PROD_SV:?PROD_SV required}
 SSH=tools/mxfs_sshpass.sh
@@ -77,11 +77,11 @@ while ! grep -q "^DONE" "$GATE" 2>/dev/null; do sleep 30; done
       continue
     fi
     # harness-lint: ok - pinned before the row and compared with $post below
-    pre=$(ls -dt tests/evidence/run_crash_consistency_* 2>/dev/null | head -1)
+    pre=$(ls -dt /mxfs/evidence/run_crash_consistency_* 2>/dev/null | head -1)
     timeout 160 ./run.sh 32/disk/caw/mpath crash_consistency > "$O/cc_fp${fp}_$lap.out" 2>&1
     echo "STAGE cc_fp${fp}_$lap rc=$?"
     # harness-lint: ok - compared against $pre, which is the freshness check
-    post=$(ls -dt tests/evidence/run_crash_consistency_* 2>/dev/null | head -1)
+    post=$(ls -dt /mxfs/evidence/run_crash_consistency_* 2>/dev/null | head -1)
     if [ "$post" = "$pre" ] || [ -z "$post" ]; then
       echo "LEG fastpoll=$fp lap $lap NOT SCORED: no new evidence directory (still '$pre')."
       continue

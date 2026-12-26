@@ -54,7 +54,7 @@ SSH=tools/mxfs_sshpass.sh
 MNT=${MXFS_MNT:-/mnt/shared}
 PARAMS=/sys/module/mxfs/parameters
 CHK=/src/mxfs/tools/chk_mxfs
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0965stall_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0965stall_$LABEL
 mkdir -p "$OUT"
 # rs/rsx/measure/capture_require/mxfs_dev_resolve (tests/lib/rig.sh): every
 # capture a verdict is counted from crosses the boundary in the parent shell

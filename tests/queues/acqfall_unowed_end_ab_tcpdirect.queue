@@ -53,22 +53,22 @@
 # audit 315 (run.sh alloc_witness 120 + chk_clean 180 + preflight and marker
 # check; measured 100-118 s on g2c).
 300 MXFS_FORCE_PREP=1 ./run.sh 2/net/mesh/direct --group g2c prep_cluster
-60 tests/fleet_set_params.sh "acqfall_unowed_skip=0" test29,test30 tests/evidence/acqne_c1_before.txt
+60 tests/fleet_set_params.sh "acqfall_unowed_skip=0" test29,test30 /mxfs/evidence/acqne_c1_before.txt
 370 ARMED_S=180 tests/tcp_lockreq_blackhole.sh acqnec1 test30 test29
-60 tests/fleet_set_params.sh "acqfall_unowed_skip acqfall_unowed_skip_n" test29,test30 tests/evidence/acqne_c1_after.txt
+60 tests/fleet_set_params.sh "acqfall_unowed_skip acqfall_unowed_skip_n" test29,test30 /mxfs/evidence/acqne_c1_after.txt
 315 ./run.sh 2/net/mesh/direct --group g2c chk_clean
 300 MXFS_FORCE_PREP=1 ./run.sh 2/net/mesh/direct --group g2c prep_cluster
-60 tests/fleet_set_params.sh "acqfall_unowed_skip=1" test29,test30 tests/evidence/acqne_f1_before.txt
+60 tests/fleet_set_params.sh "acqfall_unowed_skip=1" test29,test30 /mxfs/evidence/acqne_f1_before.txt
 370 ARMED_S=180 tests/tcp_lockreq_blackhole.sh acqnef1 test30 test29
-60 tests/fleet_set_params.sh "acqfall_unowed_skip acqfall_unowed_skip_n" test29,test30 tests/evidence/acqne_f1_after.txt
+60 tests/fleet_set_params.sh "acqfall_unowed_skip acqfall_unowed_skip_n" test29,test30 /mxfs/evidence/acqne_f1_after.txt
 315 ./run.sh 2/net/mesh/direct --group g2c chk_clean
 300 MXFS_FORCE_PREP=1 ./run.sh 2/net/mesh/direct --group g2c prep_cluster
-60 tests/fleet_set_params.sh "acqfall_unowed_skip=1" test29,test30 tests/evidence/acqne_f2_before.txt
+60 tests/fleet_set_params.sh "acqfall_unowed_skip=1" test29,test30 /mxfs/evidence/acqne_f2_before.txt
 370 ARMED_S=180 tests/tcp_lockreq_blackhole.sh acqnef2 test30 test29
-60 tests/fleet_set_params.sh "acqfall_unowed_skip acqfall_unowed_skip_n" test29,test30 tests/evidence/acqne_f2_after.txt
+60 tests/fleet_set_params.sh "acqfall_unowed_skip acqfall_unowed_skip_n" test29,test30 /mxfs/evidence/acqne_f2_after.txt
 315 ./run.sh 2/net/mesh/direct --group g2c chk_clean
 300 MXFS_FORCE_PREP=1 ./run.sh 2/net/mesh/direct --group g2c prep_cluster
-60 tests/fleet_set_params.sh "acqfall_unowed_skip=0" test29,test30 tests/evidence/acqne_c2_before.txt
+60 tests/fleet_set_params.sh "acqfall_unowed_skip=0" test29,test30 /mxfs/evidence/acqne_c2_before.txt
 370 ARMED_S=180 tests/tcp_lockreq_blackhole.sh acqnec2 test30 test29
-60 tests/fleet_set_params.sh "acqfall_unowed_skip acqfall_unowed_skip_n" test29,test30 tests/evidence/acqne_c2_after.txt
+60 tests/fleet_set_params.sh "acqfall_unowed_skip acqfall_unowed_skip_n" test29,test30 /mxfs/evidence/acqne_c2_after.txt
 315 ./run.sh 2/net/mesh/direct --group g2c chk_clean

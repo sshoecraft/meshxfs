@@ -137,6 +137,9 @@ int main(void)
     settle(A);
 
     /* ── 2. the record goes idle ── */
+    /* the release tick gives an idle kept grant back by itself (dlm_acq_idle_tick); held, it
+     * leaves this one to the acquire's own scan, which is what steps 3 and 4 look at */
+    tick_hold(A, 1);
     printf("  INFO waiting out MXFS_DLM_ACQ_IDLE_MS=%d from the record's last stamp\n",
            MXFS_DLM_ACQ_IDLE_MS);
     {
@@ -188,6 +191,7 @@ int main(void)
     CHECK(!acq_find(A, &Rb, MXFS_LOCK_EX, NULL, NULL), "4 Rb's record is retired");
     CHECK(mxfs_dlm_held_mode(A->dlm, &Rb) == MXFS_LOCK_NL,
           "4 A holds nothing on Rb (held=%u)", mxfs_dlm_held_mode(A->dlm, &Rb));
+    tick_hold(A, 0);
     mxfs_dlm_unlock(A->dlm, &Rb2);
     settle(A);
     rc = lock_sync(B, &Rb, MXFS_LOCK_EX, &granted);

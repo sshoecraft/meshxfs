@@ -75,7 +75,7 @@ NCAND=${NCAND:-128}
 MNT=/mnt/shared
 PARM=/sys/module/mxfs/parameters
 HELPER="python3 $NREPO/tests/adopted_grant_node.py"
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_adoptgrant_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_adoptgrant_$LABEL
 mkdir -p "$OUT"
 fails=0
 . tests/lib/rig.sh

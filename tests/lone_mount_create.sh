@@ -60,7 +60,7 @@ SSH=tools/mxfs_sshpass.sh
 # mxfs_dev_resolve (tests/lib/rig.sh) ABORTs on anything else, never defaults
 . "$(dirname "$0")/lib/rig.sh"
 mxfs_dev_resolve "$N"; LUN=$MXFS_DEV_RESOLVED
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_lone_mount_create_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_lone_mount_create_$LABEL
 mkdir -p "$OUT"
 MARK="LONE-$LABEL-$$"
 echo "=== lone_mount_create label=$LABEL node=$N out=$OUT $(date -u +%FT%TZ) ==="

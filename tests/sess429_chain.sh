@@ -22,8 +22,8 @@
 set -u
 cd /src/mxfs || exit 2
 LABEL=${1:-s433}
-WAITLOG=${2:-tests/evidence/sess428_s432.log}
-E=tests/evidence
+WAITLOG=${2:-/mxfs/evidence/sess428_s432.log}
+E=/mxfs/evidence
 D="$E/sess429_${LABEL}_dmesg"
 mkdir -p "$E" "$D"
 PAT='P55C-|P237-EVICT|P-RECYCLE-|P-EVICT-OBLIG|P-FREEOB|P-CR62|P-CR3-CANCEL|P-CR63-DEFER-DISKLIVE|P-SESSION-POISON|Internal error|P119-NONEX-FLUSH-SKIP|P128-INACT-DEFER|P32D-DEADINCARN|P-RECYCLE-DEADSTAMP|P-RECYCLE-GATE|P87-|P88-|P34H-POISON|force-shutdown|xfs_trans_cancel|status=12|lock request failed after'

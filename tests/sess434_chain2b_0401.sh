@@ -8,10 +8,10 @@
 # NEVER `make modules` before this prints DONE.
 cd /src/mxfs || exit 1
 LABEL=${1:-s434c}
-LOG=tests/evidence/sess434_chain2b_0401_$LABEL.log
+LOG=/mxfs/evidence/sess434_chain2b_0401_$LABEL.log
 {
   echo "=== sess434 chain2b start $(date -u +%FT%TZ) sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') ==="
-  for t in $(seq 1 150); do grep -q '^DONE' tests/evidence/sess434_chain2_0401_s434b.log 2>/dev/null && break; sleep 10; done
+  for t in $(seq 1 150); do grep -q '^DONE' /mxfs/evidence/sess434_chain2_0401_s434b.log 2>/dev/null && break; sleep 10; done
   echo "gate passed at $(date -u +%FT%TZ) (iter $t)"
   timeout 120 tests/lone_rsync_bench.sh ${LABEL}_b1 test1 32; echo "STAGE bench1 rc=$?"
   timeout 120 tests/lone_rsync_bench.sh ${LABEL}_b2 test1 32; echo "STAGE bench2 rc=$?"

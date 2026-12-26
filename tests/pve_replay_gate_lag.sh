@@ -45,7 +45,7 @@
 #   CHURN      churn loops per host (default 4; the first run, with one, put a
 #              single foreign inode image in front of the gate)
 #
-# Evidence: tests/evidence/pve_replay_gate_lag/<UTC stamp>-<addr>-<arm>/
+# Evidence: /mxfs/evidence/pve_replay_gate_lag/<UTC stamp>-<addr>-<arm>/
 set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 SSHP="$REPO/tools/mxfs_sshpass.sh"
@@ -68,7 +68,7 @@ RECOVER_BUDGET=60
 BOOT_BUDGET=300
 REJOIN_BUDGET=180
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-EVID="$REPO/tests/evidence/pve_replay_gate_lag/$STAMP-${PAIR[0]}-$ARM"
+EVID="/mxfs/evidence/pve_replay_gate_lag/$STAMP-${PAIR[0]}-$ARM"
 mkdir -p "$EVID" || exit 1
 PARAMS=/sys/module/mxfs/parameters
 # The module's lines for an operation refused or failed because a dead node's

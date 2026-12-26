@@ -15,11 +15,11 @@
 # in the harness headers); tools 120; prep 300 (measured 72-154 s at 32).
 cd /src/mxfs || exit 1
 LABEL=${1:-s451a}
-LOG=tests/evidence/sess451_chain70_retire_pending_$LABEL.log
+LOG=/mxfs/evidence/sess451_chain70_retire_pending_$LABEL.log
 {
   echo "=== sess451 chain70 start $(date -u +%FT%TZ) sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') VERSION=$(cat VERSION) p305settled=$(strings -a mxfs.ko | grep -c 'P305-RETIRE-SETTLED') admithold=$(strings -a mxfs.ko | grep -c 'P-ADMIT-RETIRE-PENDING-HELD') ==="
   if [ "$(strings -a mxfs.ko | grep -c 'P305-RETIRE-SETTLED')" = 0 ]; then echo "ABORT: mxfs.ko is not a 0.59.1 build"; echo "DONE $(date -u +%FT%TZ)"; exit 1; fi
-  timeout 120 make tools > tests/evidence/sess451_chain70_tools_$LABEL.log 2>&1; echo "STAGE tools rc=$?"
+  timeout 120 make tools > /mxfs/evidence/sess451_chain70_tools_$LABEL.log 2>&1; echo "STAGE tools rc=$?"
   T0=$(date +%s); timeout 300 ./run.sh 32/disk/caw/mpath prep_cluster; echo "STAGE prep rc=$? wall=$(( $(date +%s) - T0 ))s"
   T0=$(date +%s); timeout 300 tests/pr_unregister_fail_restamp.sh 32 test2 test1 restamp; echo "STAGE pr_restamp mode=restamp victim=test2 rc=$? wall=$(( $(date +%s) - T0 ))s"
   T0=$(date +%s); timeout 330 tests/pr_unregister_fail_restamp.sh 32 test11 test1 crash; echo "STAGE pr_restamp mode=crash victim=test11 rc=$? wall=$(( $(date +%s) - T0 ))s"

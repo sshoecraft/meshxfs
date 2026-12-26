@@ -139,7 +139,7 @@ POKE_MB=${POKE_MB:-16}
 # tolerance to widen: raising it only discards evidence, and lowering it below
 # 30 would count legitimately-admitted writes as violations.
 LEASE_SAFE_S=${LEASE_SAFE_S:-35}
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_plwait_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_plwait_$LABEL
 mkdir -p "$OUT"
 fails=0
 . "$(dirname "$0")/lib/rig.sh"

@@ -62,7 +62,7 @@ A=${MXFS_NODE_LIST%%,*}
 B=${MXFS_NODE_LIST##*,}
 SSH=tools/mxfs_sshpass.sh
 MNT=${MNT:-/mnt/shared}
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0924alt_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0924alt_$LABEL
 mkdir -p "$OUT"
 
 filt() { grep -av '^Unauthorized\|^Warning:\|^If you\|^$'; }

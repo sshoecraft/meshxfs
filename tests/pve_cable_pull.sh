@@ -26,7 +26,7 @@
 # Usage: tests/pve_cable_pull.sh start|watch|stop|verify
 # Env:   PVE_PAIR  "<addr> <addr>" (default "192.168.1.80 192.168.1.81")
 #        MNT (/mnt/shared)  WRITE_MB (4)
-# Evidence: tests/evidence/pve_cable_pull/current -> the run's directory
+# Evidence: /mxfs/evidence/pve_cable_pull/current -> the run's directory
 set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 SSH="$REPO/tools/mxfs_sshpass.sh"
@@ -41,7 +41,7 @@ MAX_FILES=$(( WRITE_GB * 1024 / WRITE_MB ))
 # verify reads every acknowledged byte on each host: measured ~220 MB/s from
 # the pair's Samsungs, twice that time, plus the drop-caches and ssh overhead
 READ_MBS=220
-BASE="$REPO/tests/evidence/pve_cable_pull"
+BASE="/mxfs/evidence/pve_cable_pull"
 CUR="$BASE/current"
 on() { timeout "${2:-30}" "$SSH" "$1" "$3" </dev/null 2>/dev/null | grep -av '^Warning'; }
 

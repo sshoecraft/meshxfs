@@ -2,8 +2,8 @@
 # sess437 RULE: CONSULT ANOTHER MODEL WHEN STUCK ruling (GPT) — two liveness holes from chain 7 (sess436 s420 queue)
 
 ## Evidence that prompted it
-- radv takeover arm (tests/evidence/20260829T024351Z_radv_takeover, chain7 log): harness rewrote the descriptor to owner=(R.node_id, R.epoch+1) mid-ladder. R's retry re-entered mxfs_v5_dlm_recovery_acquire: replay_authorized("reacquire") -> -EBUSY (recov_auth_holds fails), auth mask cleared, fresh claim -EBUSY -> v5_mount.c:5160 branch: owner_node alive (it is R) and !v5_node_is_dead -> P238-RECOV-OWNED wait every 30 s forever; all survivors wait too (owner node alive). v5_complete_classify (TAKEOVER) never reached. fails=4.
-- nosurv arm (tests/evidence/20260829T024833Z_nosurv): 32 VMs destroyed; test1 remount refused: P305-PR-PREDECESSOR-KEY-PRESENT -> 'SCSI PR register failed (-17) refusing to join unfenced'. Own previous incarnation's PR key survived (PTPL); no peer exists to PREEMPT it; only remedy is manual single_node_exclusive=1 on one node. fails=1.
+- radv takeover arm (/mxfs/evidence/20260829T024351Z_radv_takeover, chain7 log): harness rewrote the descriptor to owner=(R.node_id, R.epoch+1) mid-ladder. R's retry re-entered mxfs_v5_dlm_recovery_acquire: replay_authorized("reacquire") -> -EBUSY (recov_auth_holds fails), auth mask cleared, fresh claim -EBUSY -> v5_mount.c:5160 branch: owner_node alive (it is R) and !v5_node_is_dead -> P238-RECOV-OWNED wait every 30 s forever; all survivors wait too (owner node alive). v5_complete_classify (TAKEOVER) never reached. fails=4.
+- nosurv arm (/mxfs/evidence/20260829T024833Z_nosurv): 32 VMs destroyed; test1 remount refused: P305-PR-PREDECESSOR-KEY-PRESENT -> 'SCSI PR register failed (-17) refusing to join unfenced'. Own previous incarnation's PR key survived (PTPL); no peer exists to PREEMPT it; only remedy is manual single_node_exclusive=1 on one node. fails=1.
 - Identity facts: node_id random per mount ctx (v5_mount.c:5993); epoch redrawn on EVERY slot claim (disklock.c:7952) -> same node_id + new epoch is a real state (slot loss + reclaim). PR key = 32-bit node_id.
 
 ## Ruling — Hole 1 (owner liveness)

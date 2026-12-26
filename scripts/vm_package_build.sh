@@ -4,15 +4,16 @@
 #
 # Usage: scripts/vm_package_build.sh deb|rpm <out-dir>
 #
-#   deb  mxfs_<v>_amd64.deb and pve-storage-mxfs_<v>_all.deb, built on the
-#        first node of the debian12 set: Debian 12 is the oldest Debian-family
+#   deb  mxfs_<v>_amd64.deb and pve-storage-mxfs_<v>_all.deb, built on a
+#        node of the debian12 set: Debian 12 is the oldest Debian-family
 #        system the packages target, so the userspace tools it links need no
 #        newer glibc (2.36) than Debian 12, Ubuntu 24.04 or Proxmox VE 9 have.
-#   rpm  mxfs-<v>-1.el9.x86_64.rpm, built on the first node of the rhel9 set
+#   rpm  mxfs-<v>-1.el9.x86_64.rpm, built on a node of the rhel9 set
 #        (AlmaLinux 9.8, the RHEL release the packages are verified on).
 #
-# The nodes are VMs built on this host with mkosimage (lab/README.md), held
-# through the VM pool for the build and left to it afterwards.  Packages are
+# The nodes are VMs built on this host with mkosimage (lab/README.md), taken
+# from the VM pool for the build (the queue's node when a lap queue with
+# '#@pool 1 <platform>' runs this) and left to it afterwards.  Packages are
 # never built in a container or on a downloaded image.
 #
 # The tree is copied to the node without its evidence, history, build
@@ -46,13 +47,27 @@ esac
 mkdir -p "$OUT" || exit 2
 
 . "$SRCDIR/tools/mxfs_lab.sh"
-. "$SRCDIR/tests/lib/runlock.sh"
+. "$SRCDIR/tests/lib/vmpool.sh"
+# The node comes from the VM pool, as a node of the platform's set (a pool role of its own name,
+# tests/lib/vmpool.sh).  When the lap queue this runs under already holds a node of that set
+# (MXFS_POOL_NODES, held and started by the queue for its whole life, e.g. '#@pool 1 <platform>'),
+# that node.  Otherwise (by hand, or under a queue whose nodes are another set's, such as a
+# Proxmox pair whose update builds the packages) this takes one free node of the set for its own
+# lifetime, starts it, and leaves it to the pool afterwards; with none free it stops and names the
+# holders.
 NODES=$(lab_nodes "$PLAT") || { echo "PKG_BUILD_FAIL $KIND: no $PLAT set in the lab file"; exit 1; }
-NODE=${NODES%% *}
-vmhold_take "vm_package_build $KIND" "$NODE" || { echo "PKG_BUILD_FAIL $KIND: cannot hold $NODE"; exit 1; }
-"$SRCDIR/tools/vm_pool.sh" up "$NODE" || { echo "PKG_BUILD_FAIL $KIND: $NODE did not come up"; exit 1; }
-# from a subshell that exits at once: never a child a caller's bare wait would block on
-( setsid "$SRCDIR/tools/vm_pool.sh" release --after $$ "$NODE" </dev/null >/dev/null 2>&1 & )
+NODE=""
+QNODES=${MXFS_POOL_NODES:-}
+for n in ${QNODES//,/ }; do
+    case " $NODES " in *" $n "*) NODE=$n; break ;; esac
+done
+if [ -z "$NODE" ]; then
+    vmpool_take "vm_package_build $KIND" 1 --role "$PLAT" || { echo "PKG_BUILD_FAIL $KIND: no free node of the $PLAT set in the VM pool"; exit 1; }
+    NODE=${VMPOOL_NODES[0]}
+    "$SRCDIR/tools/vm_pool.sh" up "$NODE" || { echo "PKG_BUILD_FAIL $KIND: $NODE did not come up"; exit 1; }
+    # from a subshell that exits at once: never a child a caller's bare wait would block on
+    ( setsid "$SRCDIR/tools/vm_pool.sh" release --after $$ "$NODE" </dev/null >/dev/null 2>&1 & )
+fi
 H=$(lab_addr "$NODE") || { echo "PKG_BUILD_FAIL $KIND: no address for $NODE"; exit 1; }
 echo "=== $KIND packages on $NODE ($PLAT, $H) ==="
 

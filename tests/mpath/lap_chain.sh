@@ -20,18 +20,25 @@
 #       --freeze-writer <depth>  path_fenced_return's victim keeps <depth>
 #                         1 MiB O_DIRECT writes in flight across the freeze
 #                         and the fence (PF_FREEZE_WRITER)
+#       --freeze-writer-fsync  the writer is buffered 64 KiB writes with an
+#                         fsync each, not O_DIRECT (PF_FREEZE_WRITER_FSYNC=1)
+#       --thaw-after-recovery <s>  the victim is thawed only once a survivor
+#                         logged its recovery complete, waiting at most <s> s
+#                         (PF_THAW_AFTER_RECOVERY)
 #       --rows <csv>     rows of a lap (default: every path row, then
 #                         alloc_witness and chk_clean)
 #       --sampler <node>  run tests/mpath/load_sampler.sh on <node> beside
 #                         each lap (starts 60 s in, 2100 s long)
 #     Lap i is tests/board_4node_chain.sh <tag><a,b,c…> <config>:<rows>@<group>,
-#     its log tests/evidence/chain_<tag><letter>.log.  Every row keeps its
+#     its log /mxfs/evidence/chain_<tag><letter>.log.  Every row keeps its
 #     kernel logs (PF_KEEP_KMSG=1).
 #
 #   tests/mpath/lap_chain.sh row <config> <group> <run_id> <script> --budget <s> [--knobs …]
 #     runs a host row script (e.g. tests/mpath/fenced_takeover_stop.sh)
 #     directly on the group's prepared cluster, its node list read from
-#     .cluster_marker.<group>.json; log tests/evidence/<script>_<run_id>.log.
+#     .cluster_marker.<group>.json; log /mxfs/evidence/<script>_<run_id>.log.
+#     <group> 'pool' from a lap queue with '#@pool <n>': the node list is the
+#     queue's pool nodes (MXFS_POOL_NODES), prepared by its run.sh --pool lines.
 #
 # Prints one line per step: prep_rc=, <tag><letter>_rc=, row_rc= and the
 # row's RESULT line.
@@ -56,6 +63,8 @@ laps)
         --node-knobs) export PF_NODE_KNOBS="$2"; shift 2 ;;
         --freeze-knobs) export PF_FREEZE_KNOBS="$2"; shift 2 ;;
         --freeze-writer) export PF_FREEZE_WRITER="$2"; shift 2 ;;
+        --freeze-writer-fsync) export PF_FREEZE_WRITER_FSYNC=1; shift ;;
+        --thaw-after-recovery) export PF_THAW_AFTER_RECOVERY="$2"; shift 2 ;;
         --rows) rows=$2; shift 2 ;;
         --sampler) sampler=$2; shift 2 ;;
         *) echo "unknown option $1"; exit 2 ;;
@@ -75,7 +84,7 @@ laps)
     [ -n "$knobs" ] && export PF_KNOBS="$knobs"
     if [ "$prep" = 1 ]; then
         MXFS_FORCE_PREP=1 ./run.sh "$config" --group "$group" prep_cluster \
-            > "tests/evidence/prep_${tag}_${group}.log" 2>&1
+            > "/mxfs/evidence/prep_${tag}_${group}.log" 2>&1
         rc=$?; echo "prep_rc=$rc"
         [ "$rc" = 0 ] || exit "$rc"
     fi
@@ -85,11 +94,11 @@ laps)
         spid=""
         if [ -n "$sampler" ]; then
             ( sleep 60; tests/mpath/load_sampler.sh "$sampler" 2100 \
-                "tests/evidence/load_sampler_${tag}${l}_${sampler}.txt" ) &
+                "/mxfs/evidence/load_sampler_${tag}${l}_${sampler}.txt" ) &
             spid=$!
         fi
         tests/board_4node_chain.sh "$tag$l" "$config:$rows@$group" \
-            > "tests/evidence/chain_$tag$l.log" 2>&1
+            > "/mxfs/evidence/chain_$tag$l.log" 2>&1
         echo "$tag${l}_rc=$?"
         [ -n "$spid" ] && wait "$spid"
     done
@@ -105,10 +114,16 @@ row)
         esac
     done
     [ -n "$budget" ] || { echo "row_rc=2 --budget <s> is required: the row's derived wall bound"; exit 2; }
-    nodes=$(marker_nodes "$group") || { echo "row_rc=2 no marker for $group"; exit 2; }
+    # <group> 'pool': the nodes a lap queue took from the VM pool for its life ('#@pool <n>',
+    # tests/lap_queue.sh), on which its own run.sh --pool lines formed the cluster
+    if [ "$group" = pool ]; then
+        nodes=${MXFS_POOL_NODES:?row_rc=2 group pool: no pool nodes (run it from a lap queue with '#@pool <n>')}
+    else
+        nodes=$(marker_nodes "$group") || { echo "row_rc=2 no marker for $group"; exit 2; }
+    fi
     n=$(tr ',' '\n' <<<"$nodes" | grep -c .)
     [ -n "$knobs" ] && export PF_KNOBS="$knobs"
-    log="tests/evidence/$(basename "$script" .sh)_$run.log"
+    log="/mxfs/evidence/$(basename "$script" .sh)_$run.log"
     MXFS_NODES=$n MXFS_NODE_LIST=$nodes MXFS_CONFIG=$config MXFS_RUN_ID=$run \
         timeout "$budget" "$script" > "$log" 2>&1
     rc=$?; echo "row_rc=$rc"

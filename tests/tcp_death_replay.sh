@@ -310,7 +310,7 @@ SSH=tools/mxfs_sshpass.sh
 VIRSH=tools/node_power.sh
 MNT=${MXFS_MNT:-/mnt/shared}
 P=/sys/module/mxfs/parameters
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_tcpdr_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_tcpdr_$LABEL
 mkdir -p "$OUT"
 # rs/rsx/capture_require/capture_require_bg (tests/lib/rig.sh): every capture
 # a verdict is taken from is proven to hold its tool's shape first; a failed
@@ -355,8 +355,21 @@ echo "=== tcp_death_replay label=$LABEL W=$W V=$V kill_after=${KILL_AFTER}s size
 PLAIN=1
 { [ "$BLOCK_INJECT" != 0 ] || [ "$VERIFY_INJECT" != 0 ] || [ "$AGMASK_INJECT" != 0 ] || \
   [ "$FALSE_APPLY" != 0 ] || [ "$VICTIM_INJECT" != 0 ] || [ "${TDR_REJOIN:-0}" = 1 ]; } && PLAIN=0
-TREESV=$(modinfo mxfs.ko 2>/dev/null | sed -n 's/^srcversion: *//p')
-TREEKR=$(modinfo -F vermagic mxfs.ko 2>/dev/null | awk '{print $1}')
+# The build the members must run: the queue's pinned module (MXFS_KO, which run.sh's prep
+# deployed), else the tree's.  Read from the tree's file alone, another worker's rebuild between
+# the prep and this check ABORTed crash_audit at 2/net/mesh/direct and 2/disk/caw/direct on
+# 2026-11-08 ('srcversion != tree') with the members running exactly what prep gave them.
+TREESV=$(modinfo "${MXFS_KO:-mxfs.ko}" 2>/dev/null | sed -n 's/^srcversion: *//p')
+TREEKR=$(modinfo -F vermagic "${MXFS_KO:-mxfs.ko}" 2>/dev/null | awk '{print $1}')
+# Under run.sh the reference is the build that run deployed (MXFS_DEPLOYED_SRCVER, fixed at its
+# start), not the file as it is now: an UNPINNED lane's tree was rebuilt mid-queue and the oracle
+# refused 8/net/mesh/mpath crash_audit with every member on the prepped build ('srcversion != tree
+# C86B489F... (sv=2B2331B2...)', lapq_vrm8, 2026-11-09).
+if [ -n "${MXFS_DEPLOYED_SRCVER:-}" ] && [ "$MXFS_DEPLOYED_SRCVER" != "xfs-no-module" ]; then
+    [ "$MXFS_DEPLOYED_SRCVER" = "$TREESV" ] || \
+        echo "  INFO build ref = the run's deployed $MXFS_DEPLOYED_SRCVER (the file ${MXFS_KO:-mxfs.ko} now carries ${TREESV:-none})"
+    TREESV=$MXFS_DEPLOYED_SRCVER
+fi
 # A member on another kernel (a node that built the module from its
 # package against its own kernel) cannot carry the tree's srcversion: the
 # kernel-API probe header is part of the source it hashes.  Such a fleet is
@@ -1598,7 +1611,6 @@ PYEOF
     echo "  INFO SB summary lock at umount: $(grep -ao 'P-SB-SUMMARY-LOCK slot=[0-9]* rc=-\?[0-9]*' "$OUT/dmesg_${W}_umount.txt" | tail -1) terminal=$(grep -ac 'P-RBLK-TERMINAL' "$OUT/dmesg_${W}.txt" "$OUT/dmesg_${W}_umount.txt" | awk -F: '{s+=$2} END{print s}')"
     ck "zero lock-request retries to the dead master during the umount" "$(awk '/Unmounting Filesystem/{f=1} f' "$OUT/dmesg_${W}_umount.txt" | grep -ac 'lock request to node')" "0"
 elif [ "$acked" -ge 1 ]; then
-    AB=$(base64 -w0 < "$OUT/acked.txt")
     VPY='import os,sys,hashlib
 d=sys.argv[1]; pre=sys.argv[3]; ok=bad=missing=0
 for line in open(sys.argv[2]):
@@ -1619,8 +1631,14 @@ print("VERIFY ok=%d bad=%d missing=%d"%(ok,bad,missing), flush=True)
     VPYB=$(printf '%s' "$VPY" | base64 -w0)
     tv=$(date +%s)
     # a hang (124) is the EIO-budget stall the next assertion measures; any
-    # other way of not producing the VERIFY line is a failed instrument
-    rsx 90 "$W" "echo $AB | base64 -d > /root/tdr_acked.txt; echo $VPYB | base64 -d > /root/tdr_verify.py; ls -1 '$D' 2>/dev/null | wc -l; python3 /root/tdr_verify.py '$D' /root/tdr_acked.txt '$PRE'" > "$OUT/verify.txt"
+    # other way of not producing the VERIFY line is a failed instrument.
+    # The acknowledged list is copied to W as a file: inlined in the command
+    # (base64) it outgrew the argument limit once creates got faster --
+    # 'tests/lib/rig.sh: line 149: /usr/bin/timeout: Argument list too long',
+    # crash_audit ABORT at 2/net/mesh/direct run 20261030T053814Z-g2.
+    timeout 60 "$SSH" "$W" SCP "$OUT/acked.txt" /root/tdr_acked.txt < /dev/null > /dev/null 2>&1 \
+        || echo "  INFO the acknowledged list could not be copied to $W (the verify below then reads none)"
+    rsx 90 "$W" "echo $VPYB | base64 -d > /root/tdr_verify.py; ls -1 '$D' 2>/dev/null | wc -l; python3 /root/tdr_verify.py '$D' /root/tdr_acked.txt '$PRE'" > "$OUT/verify.txt"
     vrc=$?
     [ "$vrc" = 124 ] || capture_require "$OUT/verify.txt" '^VERIFY ok=[0-9]+ ' "the verify on $W"
     echo "  INFO verify rc=$vrc wall=$(( $(date +%s) - tv ))s listed=$(sed -n 1p "$OUT/verify.txt") $(grep -a '^VERIFY' "$OUT/verify.txt")"
@@ -1811,13 +1829,27 @@ if [ "${TDR_REJOIN:-0}" = 1 ] && [ "$up" = 1 ]; then
     echo "  INFO rejoin arm: $V remounts $MXFS_DEV in the same generation at $(date -u +%T)"
     RJ0=$(date +%s)
     timeout 12 $SSH "$W" "echo 'TDR-REJOIN-$LABEL' > /dev/kmsg" >/dev/null 2>&1
-    probe "$V" 90 "$OUT/rejoin_$V.txt" '^MOUNT_RC=[0-9]+ WALL=' "the rejoin mount on $V" "M=\$(date +%s); modprobe libcrc32c 2>/dev/null; insmod /root/mxfs.ko.prep dyndbg=+p force_transport=1 target_cache_protected=1; echo INSMOD_RC=\$?; T0=\$(date +%s); timeout 30 mount -t mxfs $MXFS_DEV $MNT; echo MOUNT_RC=\$? WALL=\$(( \$(date +%s) - T0 )); mountpoint -q $MNT && { echo REJOIN_$LABEL > $MNT/rejoin_$LABEL.txt; sync -f $MNT/rejoin_$LABEL.txt; md5sum $MNT/rejoin_$LABEL.txt | cut -c1-32; }; journalctl -k --since @\$M --no-pager 2>/dev/null | grep -a 'DLM init: node_id=\|claimed heartbeat slot\|lock request failed\|unrecoverable\|Shutting down' | cut -c1-200; true"
+    # A module already loaded at boot (an installed package's autoload) is not
+    # the lap's build: insmod of the prep copy then fails 'File exists' and the
+    # mount meets the other build (rk35a lap 4: 'Protocol not supported').  The
+    # prep unloads any mxfs before it loads; the rejoin does the same, and
+    # records what it found.
+    probe "$V" 90 "$OUT/rejoin_$V.txt" '^MOUNT_RC=[0-9]+ WALL=' "the rejoin mount on $V" "M=\$(date +%s); modprobe libcrc32c 2>/dev/null; if grep -q '^mxfs ' /proc/modules; then echo PRELOADED_SV=\$(cat /sys/module/mxfs/srcversion 2>/dev/null); mountpoint -q $MNT || rmmod mxfs; echo RMMOD_RC=\$?; fi; insmod /root/mxfs.ko.prep dyndbg=+p force_transport=1 target_cache_protected=1; echo INSMOD_RC=\$?; echo PREP_SV=\$(modinfo -F srcversion /root/mxfs.ko.prep 2>/dev/null) LOADED_SV=\$(cat /sys/module/mxfs/srcversion 2>/dev/null); T0=\$(date +%s); timeout 30 mount -t mxfs $MXFS_DEV $MNT; echo MOUNT_RC=\$? WALL=\$(( \$(date +%s) - T0 )); mountpoint -q $MNT && { echo REJOIN_$LABEL > $MNT/rejoin_$LABEL.txt; sync -f $MNT/rejoin_$LABEL.txt; md5sum $MNT/rejoin_$LABEL.txt | cut -c1-32; }; journalctl -k --since @\$M --no-pager 2>/dev/null | grep -a 'DLM init: node_id=\|claimed heartbeat slot\|lock request failed\|unrecoverable\|Shutting down' | cut -c1-200; true"
     rjo=$(cat "$OUT/rejoin_$V.txt")
     rjrc=$(echo "$rjo" | grep -ao '^MOUNT_RC=[0-9]*' | cut -d= -f2)
     rjw=$(echo "$rjo" | grep -ao 'WALL=[0-9]*' | head -1 | cut -d= -f2)
     rjmd5=$(echo "$rjo" | grep -aoE '^[0-9a-f]{32}$' | head -1)
     rjslot=$(echo "$rjo" | grep -ao 'claimed heartbeat slot [0-9]*' | tail -1 | awk '{print $NF}')
-    echo "  INFO rejoin mount: rc=${rjrc:-?} wall=${rjw:-?}s slot=${rjslot:-?} md5=${rjmd5:-none} $(echo "$rjo" | grep -a 'lock request failed\|unrecoverable\|Shutting' | head -1 | cut -c1-120)"
+    rjpre=$(echo "$rjo" | grep -ao '^PRELOADED_SV=[^ ]*' | head -1 | cut -d= -f2)
+    # the node's own modinfo prints nothing for a file not named *.ko, so the
+    # prep copy's srcversion is only informational; the lap's build is TREESV,
+    # the srcversion every node was checked against at the start.  ' LOADED_SV='
+    # carries its leading space: 'PRELOADED_SV=' contains 'LOADED_SV=' (rk35b
+    # laps 2 and 4 read the preloaded build that way)
+    rjprep=$(echo "$rjo" | grep -ao 'PREP_SV=[^ ]*' | head -1 | cut -d= -f2)
+    rjloaded=$(echo "$rjo" | grep -ao ' LOADED_SV=[^ ]*' | head -1 | cut -d= -f2)
+    echo "  INFO rejoin mount: rc=${rjrc:-?} wall=${rjw:-?}s slot=${rjslot:-?} md5=${rjmd5:-none} preloaded=${rjpre:-none} loaded=${rjloaded:-none} prep_copy=${rjprep:-unread} $(echo "$rjo" | grep -a 'lock request failed\|unrecoverable\|Shutting' | head -1 | cut -c1-120)"
+    ck "rejoin: $V runs the lap's module (srcversion ${FOREIGNSV:-$TREESV})" "${rjloaded:-none}" "${FOREIGNSV:-$TREESV}"
     ck "rejoin: $V mounted the same generation (rc=0)" "${rjrc:-1}" "0"
     ck "rejoin: mount within 30 s (got ${rjw:-?}s)" "$([ "${rjw:-99}" -le 30 ] && echo 1 || echo 0)" "1"
     sleep 3

@@ -35,7 +35,7 @@ MNT=${MXFS_MNT:-/mnt/shared}
 BOUND=${ROUND_BOUND_S:-10}
 DIR=$MNT${SUB:+/$SUB}
 TAG=sym$(date -u +%H%M%S)
-OUT=tests/evidence/sym_create_upgrade_$(date -u +%Y%m%dT%H%M%SZ)
+OUT=/mxfs/evidence/sym_create_upgrade_$(date -u +%Y%m%dT%H%M%SZ)
 mkdir -p "$OUT"
 T0=$(date -u '+%Y-%m-%d %H:%M:%S')
 set -- $NODES

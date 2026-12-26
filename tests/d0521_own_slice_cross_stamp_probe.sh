@@ -84,7 +84,7 @@ NB=${NB:-3000}
 NA=${NA:-200}
 JOIN_BOUND=${JOIN_BOUND:-90}
 DIR=$MNT/d0521_$LABEL
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0521_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0521_$LABEL
 mkdir -p "$OUT"
 fails=0
 # ck: tests/lib/rig.sh (sourced above) provides it, and its version ABORTs on an EMPTY value instead of printing a FAIL about MXFS

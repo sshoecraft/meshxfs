@@ -40,7 +40,9 @@
 #
 # Usage: tests/tcp_peer_freeze_death.sh [victim] [survivor] [watch_seconds]
 #   Victim and survivor are VM names.  PREP=rig (default) forms the cluster
-#   with ./run.sh "$CONFIG" prep_cluster on test1/test2.  PREP=<platform>, a
+#   with ./run.sh "$CONFIG" --pool prep_cluster on the pair a lap queue's
+#   '#@pool 2' hands over in MXFS_NODE_LIST (survivor first, victim second,
+#   unless named; a name outside the pair is refused).  PREP=<platform>, a
 #   data/platforms.json key, uses that platform's verification pair from the
 #   lab file (tools/mxfs_lab.sh; survivor = its first node, victim = its
 #   second, unless named) as a user installs it: the packaged module, in-guest
@@ -93,8 +95,13 @@ case "$TRANSPORT" in
 esac
 if [ "$PREP" = rig ]; then
     PACKAGED=0; MNT=/mnt/shared
-    V="${1:-test2}"; S="${2:-test1}"; LUN=${MXFS_LUN:-}
-    SET="$S $V"
+    # the rig pair comes from the pool: a lap queue's '#@pool 2' names it in
+    # MXFS_NODE_LIST (survivor first), and run.sh --pool forms the cluster on
+    # it.  There is no default pair: test1/test2 may be held by another run.
+    NL=${MXFS_NODE_LIST:-}
+    case $NL in *,*) ;; *) echo "PREP=rig takes its pair from MXFS_NODE_LIST (a lap queue's #@pool 2); got [$NL]" >&2; exit 2 ;; esac
+    SET="${NL%%,*} ${NL##*,}"
+    V="${1:-${NL##*,}}"; S="${2:-${NL%%,*}}"; LUN=${MXFS_LUN:-}
 else
     # the platform's whole verification set forms the cluster (a `pair` line
     # is a set of two): the survivor S is its first node unless named, the
@@ -121,7 +128,7 @@ SSH="$HERE/tools/mxfs_sshpass.sh"
 VIRSH="virsh -c qemu:///system"
 # the pair's name is part of the directory: tests/full_verify.sh runs every
 # platform's pair at once, and three started in one second shared a directory
-EV="$HERE/tests/evidence/tcp_peer_freeze_death/$(date +%Y%m%dT%H%M%S)_${PREP}_$CFG_SHAPE"
+EV="/mxfs/evidence/tcp_peer_freeze_death/$(date +%Y%m%dT%H%M%S)_${PREP}_$CFG_SHAPE"
 mkdir -p "$EV"
 exec > >(tee -a "$EV/run.log") 2>&1
 say() { echo "[$(date +%T)] $*"; }
@@ -175,7 +182,7 @@ popt() {
 
 # --- 1. a fresh 2-node cluster on the shared LUN
 if [ "$PREP" = rig ]; then
-    (cd "$HERE" && ./run.sh "$CONFIG" prep_cluster) > "$EV/prep_cluster.log" 2>&1 || { tail -20 "$EV/prep_cluster.log"; fail "prep_cluster"; }
+    (cd "$HERE" && ./run.sh "$CONFIG" --pool prep_cluster) > "$EV/prep_cluster.log" 2>&1 || { tail -20 "$EV/prep_cluster.log"; fail "prep_cluster"; }
 else
     # free the LUN: no other node may hold it while it is reformatted; one
     # that does not answer is not running, so it holds nothing
@@ -323,16 +330,33 @@ sleep 20
 # ubuntu2404 and rhel9 for 0.90.132).  A task still holding the fenced mount
 # 30 s after its writer was killed is listed and fails the lap: a task stuck
 # on a fenced mount is a finding, not the next step's problem.
-on $V 45 "p=\$(cat /root/freeze_busy.pid 2>/dev/null); [ -n \"\$p\" ] && kill -- -\$p 2>/dev/null; rm -f /root/freeze_busy.pid
-    for i in \$(seq 1 30); do
+#
+# The 30 s count only while the node has no command outstanding on the LUN.  A
+# write in flight at the freeze is aborted at the target by the fence's PREEMPT
+# AND ABORT, and the target answers an aborted command with nothing, so the
+# page stays under writeback until the node's own initiator gives the command
+# up: libiscsi restarts the 30 s command timer while the connection has made
+# progress since, then sends ABORT TASK.  debian13 for 0.90.138: filesystem shut
+# down 10 ms after the resume, ABORT TASK 90 s after it, the write back with
+# -EIO, unmount clean.  So while /sys/block/<dev>/inflight is not zero the loop
+# waits for it, up to three command timers and the initiator's 15 s abort
+# timeout; a command still out after that, or a task still holding the mount
+# 30 s after the last command came back, fails the lap as before.
+on $V 180 "p=\$(cat /root/freeze_busy.pid 2>/dev/null); [ -n \"\$p\" ] && kill -- -\$p 2>/dev/null; rm -f /root/freeze_busy.pid
+    b=\$(basename \$(readlink -f $( [ $PACKAGED = 1 ] && echo "$LUN" || echo "\$(awk '\$2 == \"$MNT\" {print \$1; exit}' /proc/mounts)" ))); iobound=\$(( 3 * \$(cat /sys/block/\$b/device/timeout 2>/dev/null || echo 30) + 15 ))
+    held=0; iowait=0
+    while :; do
         hl=\$(for q in /proc/[0-9]*; do x=\$( { readlink \$q/cwd; ls -l \$q/fd 2>/dev/null | sed 's/.*-> //'; } 2>/dev/null | grep -m1 '^$MNT'); [ -n \"\$x\" ] && echo \"HOLDER pid=\${q#/proc/} comm=\$(cat \$q/comm) state=\$(cut -d' ' -f3 \$q/stat) wchan=\$(cat \$q/wchan) holds=\$x stack=\$(tr '\n' ' ' < \$q/stack 2>/dev/null | cut -c1-400)\"; done)
-        [ -z \"\$hl\" ] && { echo holders_clear_after_s=\$i; break; }
+        [ -z \"\$hl\" ] && { echo holders_clear_after_s=\$((held + iowait + 1)) waited_for_lost_commands_s=\$iowait; break; }
+        n=\$(awk '{print \$1 + \$2}' /sys/block/\$b/inflight 2>/dev/null)
+        if [ \"\${n:-0}\" -gt 0 ]; then iowait=\$((iowait + 1)); else held=\$((held + 1)); fi
+        [ \$held -ge 30 ] || [ \$iowait -ge \$iobound ] && { echo HELD dev=\$b inflight=\${n:-?} with_commands_out_s=\$iowait of=\$iobound without_s=\$held of=30; break; }
         sleep 1
     done
     [ -n \"\$hl\" ] && echo \"\$hl\"; true" | tee "$EV/victim_holders.txt"
 holders_ok=1
 grep -q '^holders_clear_after_s=' "$EV/victim_holders.txt" || holders_ok=0
-[ "$holders_ok" = 1 ] || say "the victim's mount is still held 30 s after its writer was killed (victim_holders.txt)"
+[ "$holders_ok" = 1 ] || say "the victim's mount is still held after its writer was killed (the HELD line above; victim_holders.txt)"
 # Each background instrument is a subshell running timeout | grep; killing the
 # subshell alone left timeout -> sshpass -> ssh running to their own timeout,
 # ~95 s into whatever test ran next (a PR-IN on the LUN every 2 s among them).

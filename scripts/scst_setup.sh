@@ -103,7 +103,17 @@ load_modules() {
 start_daemon() {
     pgrep -x iscsi-scstd >/dev/null 2>&1 && return 0
     [ -x "$ISCSI_SCSTD" ] || fail "iscsi-scstd not found at $ISCSI_SCSTD"
-    $SUDO "$ISCSI_SCSTD" || fail "iscsi-scstd failed to start"
+    # with none of the caller's descriptors: the daemon outlives this script, and
+    # run as root (SUDO empty, so no sudo to close them) it kept tools/lun_pool.sh's
+    # pool and SCST locks open for its whole life, so every later allocation timed
+    # out on a lock no live script held
+    (
+        for fd in /proc/self/fd/*; do
+            fd=${fd##*/}
+            [ "$fd" -gt 2 ] && eval "exec $fd>&-"
+        done 2>/dev/null
+        exec $SUDO "$ISCSI_SCSTD" </dev/null >/dev/null 2>&1
+    ) || fail "iscsi-scstd failed to start"
     sleep 1
     pgrep -x iscsi-scstd >/dev/null 2>&1 || fail "iscsi-scstd did not stay up"
 }

@@ -37,7 +37,7 @@ LABEL=${1:?label}; A=${2:-test1}; B=${3:-test2}
 cd "$(dirname "$0")/.." || exit 2
 SSH=tools/mxfs_sshpass.sh
 MNT=${MXFS_MNT:-/mnt/shared}
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0964chk_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0964chk_$LABEL
 mkdir -p "$OUT"
 fails=0
 # rsx/measure/capture_require/value_now_into (tests/lib/rig.sh): every
@@ -124,7 +124,7 @@ mount_both p1
 echo "--- phase 2: control arm at +$(el)s ---"
 MODE=control MXFS_NODE_LIST="$A,$B" tests/d0963_sf_lagging_flush.sh "$LABEL-ctl" 1 64 > "$OUT/d0963_control.log" 2>&1
 crc=$?
-CO=$(grep -ao ' out=tests/evidence/[^ ]*' "$OUT/d0963_control.log" | head -1 | sed 's/^ out=//')
+CO=$(grep -ao ' out=/mxfs/evidence/[^ ]*' "$OUT/d0963_control.log" | head -1 | sed 's/^ out=//')
 echo "  control arm rc=$crc out=$CO"
 grep -a '^  FAIL\|^ABORT\|^=== d0963' "$OUT/d0963_control.log" | head -8 | sed 's/^/     /'
 [ "$crc" = 0 ] || { echo "ABORT: the control arm did not publish its dangling entry (rc=$crc): no fixture to check"; echo "RESULT: ABORT label=$LABEL stage=fixture evidence=$OUT"; exit 2; }

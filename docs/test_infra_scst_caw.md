@@ -44,9 +44,13 @@ The pool exports every LUN on both portals the lab file names (`storage
 portal=` and `portal2=`) and never through clyde. A `direct` allocation logs
 each node in on the first portal; an `mpath` allocation
 (`tools/lun_pool.sh alloc --paths 2`) logs each node in on both and hands out
-the map multipathd assembles, `/dev/mapper/mpatha`. The `:shared` chain above
-is what `pass` still needs: a `paths image=` in the lab file, which the dev
-host's names none of, so there `pass` has no LUN.
+the map multipathd assembles, `/dev/mapper/mpatha`. A `pass` allocation
+(`tools/lun_pool.sh alloc --paths pass`) is the `:shared` chain's passthrough on a
+pool LUN. It makes one target per node, `iqn...:pool-NN-<node>`, with LUN 0 only
+in an initiator group naming the host's own initiator. The host logs in over
+loopback and the by-path disk goes into the node's VM as a shareable
+`device='lun'` at guest `sda`, both live and in the definition. The fixed
+`paths image=` chain above remains for a host that has one.
 
 ## Scripts (all in `scripts/`, the source-tree rule)
 

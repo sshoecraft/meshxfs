@@ -4,6 +4,7 @@
  * All Rights Reserved.
  */
 #include "xfs_platform.h"
+#include <linux/stacktrace.h>
 #include "xfs_fs.h"
 #include "xfs_shared.h"
 #include "xfs_format.h"
@@ -41,6 +42,7 @@
 #include "xfs_inode_util.h"
 #include "xfs_rtgroup.h"
 #include "xfs_zone_alloc.h"
+#include "../../dlm/v5_mount.h"
 
 struct kmem_cache		*xfs_bmap_intent_cache;
 
@@ -615,13 +617,15 @@ xfs_bmap_btree_to_extents(
 		return error;
 
 	xfs_rmap_ino_bmbt_owner(&oinfo, ip->i_ino, whichfork);
-	error = xfs_free_extent_later(cur->bc_tp, cbno, 1, &oinfo,
-			XFS_AG_RESV_NONE, 0);
+	error = xfs_free_extent_later_from(cur->bc_tp, cbno, 1, &oinfo,
+			XFS_AG_RESV_NONE, 0, ip, whichfork);
 	if (error)
 		return error;
 
 	ip->i_nblocks--;
 	xfs_trans_mod_dquot_byino(tp, ip, XFS_TRANS_DQ_BCOUNT, -1L);
+	/* mxfs: the child was read, never logged; its CANCEL proof needs a type */
+	mxfs_binval_type_freed_block(tp, cbp, XFS_BLFT_BTREE_BUF);
 	xfs_trans_binval(tp, cbp);
 	if (cur->bc_levels[0].bp == cbp)
 		cur->bc_levels[0].bp = NULL;
@@ -1192,7 +1196,7 @@ xfs_iread_bmbt_block(
 	 * lives; single-node and non-dir paths are excluded.
 	 */
 	if (bp && whichfork == XFS_DATA_FORK && S_ISDIR(VFS_I(ip)->i_mode) &&
-	    mp->m_mxfs_dlm && !mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm)) {
+	    mp->m_mxfs_dlm && !mxfs_v5_dlm_alone_skips(mp->m_mxfs_dlm, MXFS_SS_DIR_BMBT_REFRESH)) {
 		uint32_t	p34_len = BBTOB(bp->b_length);
 		void		*p34_buf = kmalloc(p34_len, GFP_NOFS);
 
@@ -5330,6 +5334,48 @@ xfs_bmap_free_rtblocks(
 }
 
 /*
+ * MXFS: snapshot the inode whose extent map is queueing a free, for the
+ * stale-map guard's P3-SKIP-DBLFREE line (xfs_free_ag_extent).  The free
+ * itself runs from a deferred-op finish, possibly after the inode is gone, so
+ * everything the line names is copied here: the incarnation (ino, in-core
+ * generation), its DLM state, the no-inode-release and dead-incarnation marks,
+ * where its last two reloads took their image, and the queue-site stack that
+ * says which path freed (truncate, inactivation, punch, CoW, bmbt shrink).
+ * Multi-node mounts only: the guard is multi-node only.  Log-only.
+ */
+void
+mxfs_free_origin_fill(
+	struct mxfs_free_origin	*fo,
+	struct xfs_inode	*ip,
+	int			whichfork)
+{
+	struct xfs_mount	*mp = ip->i_mount;
+
+	if (!mp->m_mxfs_dlm || mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm))
+		return;
+	fo->fo_ino = ip->i_ino;
+	fo->fo_ns = ktime_get_ns();
+	fo->fo_rl_ns = ip->i_mxfs_rl_ns;
+	fo->fo_gen = VFS_I(ip)->i_generation;
+	fo->fo_dlm_mode = ip->i_dlm_mode;
+	fo->fo_rl_gen = ip->i_mxfs_rl_gen;
+	fo->fo_rl_prev_gen = ip->i_mxfs_rl_prev_gen;
+	fo->fo_pid = current->pid;
+	fo->fo_rl_src = ip->i_mxfs_rl_src;
+	fo->fo_rl_prev_src = ip->i_mxfs_rl_prev_src;
+	fo->fo_dlm_stale = ip->i_dlm_stale ? 1 : 0;
+	fo->fo_dlm_stale_src = ip->i_dlm_stale_src;
+	fo->fo_noino_released =
+		xfs_iflags_test(ip, MXFS_IF_NOINO_RELEASED) ? 1 : 0;
+	fo->fo_incarn_stale =
+		xfs_iflags_test(ip, MXFS_IF_INCARN_STALE) ? 1 : 0;
+	fo->fo_fork = (uint8_t)whichfork;
+	/* skip stack_trace_save's caller (this) and xfs_defer_extent_free */
+	fo->fo_nframes = stack_trace_save(fo->fo_frames,
+			MXFS_FREE_ORIGIN_FRAMES, 2);
+}
+
+/*
  * Called by xfs_bmapi to update file extent records and the btree
  * after removing space.
  */
@@ -5698,9 +5744,11 @@ xfs_bmap_del_extent_real(
 						(unsigned)del->br_blockcount,
 						whichfork, current->comm);
 			}
-			error = xfs_free_extent_later(tp, del->br_startblock,
+			error = xfs_free_extent_later_from(tp,
+					del->br_startblock,
 					del->br_blockcount, NULL,
-					XFS_AG_RESV_NONE, efi_flags);
+					XFS_AG_RESV_NONE, efi_flags,
+					ip, whichfork);
 		}
 		if (error)
 			return error;

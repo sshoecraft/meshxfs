@@ -613,8 +613,9 @@ xfs_dir_createname(
 
 	rval = xfs_dir_createname_args(args);
 	kfree(args);
-	/* tell passively-caching peers this shared dir changed. */
-	if (!rval)
+	/* tell passively-caching peers this shared dir changed; a space check
+	 * (inum 0, xfs_dir_canenter) changed nothing */
+	if (!rval && inum)
 		mxfs_dlm_note_dir_modified(dp->i_mount, dp->i_ino);
 	return rval;
 }
@@ -763,14 +764,21 @@ xfs_dir_lookup(
 	 * grant.  Reading a directory block here would cache an image that no
 	 * tenure vouches for; return before the read, and let the registering
 	 * caller turn the verdict into the lookup's error.
+	 *
+	 * For that caller this is also where a directory whose reload under the
+	 * acquire found another incarnation is refused with -ESTALE, and where
+	 * the cached blocks are dropped and the grant epoch sampled, under the
+	 * one lock the entry is read under (dir_lookup_one_lock,
+	 * mxfs_dir_lookup_granted).
 	 */
 	if (dp->i_mount->m_mxfs_dlm) {
-		extern bool mxfs_acqfall_refused(u64 ino);
+		extern int mxfs_dir_lookup_granted(struct xfs_inode *);
+		int gerr = mxfs_dir_lookup_granted(dp);
 
-		if (unlikely(mxfs_acqfall_refused(dp->i_ino))) {
+		if (unlikely(gerr)) {
 			xfs_iunlock(dp, lock_mode);
 			kfree(args);
-			return -EIO;
+			return gerr;
 		}
 	}
 #endif
@@ -959,7 +967,26 @@ xfs_dir_lookup(
 	}
 	}
 
+#ifdef __KERNEL__
+	{
+	/* measurement only: see mxfs_note_stale_dir_op */
+	extern void mxfs_note_stale_dir_op(struct xfs_inode *, const char *,
+					   const unsigned char *, int, int,
+					   xfs_ino_t, uint8_t, uint8_t, uint8_t);
+	bool		stale_op = dp->i_mount->m_mxfs_dlm &&
+			    !mxfs_v5_dlm_is_single_node(dp->i_mount->m_mxfs_dlm) &&
+			    READ_ONCE(dp->i_dlm_stale);
+	uint8_t		so_mode = dp->i_dlm_mode, so_state = dp->i_dlm_state;
+	uint8_t		so_src = dp->i_dlm_stale_src;
+#endif
 	rval = xfs_dir_lookup_args(args);
+#ifdef __KERNEL__
+	if (unlikely(stale_op))
+		mxfs_note_stale_dir_op(dp, "lookup", name->name, name->len, rval,
+				       rval ? 0 : args->inumber, so_mode,
+				       so_state, so_src);
+	}
+#endif
 	if (!rval) {
 		*inum = args->inumber;
 		if (ci_name) {
@@ -977,6 +1004,14 @@ xfs_dir_lookup(
 		if (ftypep)
 			*ftypep = args->filetype;
 	}
+#ifdef __KERNEL__
+	{
+	/* TEST ONLY: see mxfs_dbg_dir_lookup_hold */
+	extern void mxfs_dbg_dir_lookup_hold(struct xfs_inode *);
+
+	mxfs_dbg_dir_lookup_hold(dp);
+	}
+#endif
 	xfs_iunlock(dp, lock_mode);
 	kfree(args);
 	return rval;
@@ -1613,12 +1648,51 @@ xfs_dir_add_child(
 			xfs_perag_put(pag);
 			return error;
 		}
+		/*
+		 * The removal below dirties the transaction and the insert
+		 * allocates after it, where an AG this transaction does not
+		 * hold is taken only through a bounded acquire: an insert that
+		 * finds no room is then a dirty cancel that shuts the
+		 * filesystem down (D-SYMLINK-AND-TMPFILE-LINK-ALLOCATE-AFTER-
+		 * DIRTYING-SO-ENOSPC-SHUTS-THE-NODE-DOWN).  Secure the insert's
+		 * room first, while the transaction is clean and a refusal is
+		 * a clean cancel (create_dir_room).  The AGI comes first: it
+		 * is the removal's, and an AGF the walk takes before it would
+		 * reverse the AGI-then-AGF order a create takes the two in.
+		 */
+		if (resblks && mp->m_mxfs_dlm) {
+			struct xfs_buf	*agibp = NULL;
+
+			error = xfs_read_agi(pag, tp, 0, &agibp);
+			if (!error)
+				error = mxfs_secure_dir_room(tp, dp, name,
+						XFS_INO_TO_AGNO(mp, dp->i_ino),
+						false, 0, "link-tmpfile");
+			if (error) {
+				if (agibp)
+					xfs_trans_brelse(tp, agibp);
+				mxfs_ag_dlm_unlock(mp, pag);
+				xfs_perag_put(pag);
+				return error;
+			}
+		}
 		error = xfs_iunlink_remove(tp, pag, ip);
 		if (error)
 			mxfs_ag_dlm_unlock(mp, pag);
 		else
 			mxfs_ag_dlm_unlock_deferred(tp, pag);
 		xfs_perag_put(pag);
+		if (error)
+			return error;
+	} else if (resblks && mp->m_mxfs_dlm) {
+		/*
+		 * Nothing is dirty yet, but an insert that converts a shortform
+		 * directory logs the directory inode before it allocates the
+		 * block (xfs_dir2_sf_to_block), so its allocation runs in a dirty
+		 * transaction all the same: secure its room now, as above.
+		 */
+		error = mxfs_secure_dir_room(tp, dp, name,
+				XFS_INO_TO_AGNO(mp, dp->i_ino), false, 0, "link");
 		if (error)
 			return error;
 	}
@@ -2054,6 +2128,28 @@ xfs_dir_rename_children(
 			error = xfs_dir_canenter(tp, target_dp, target_name);
 			if (error) {
 				mxfs_dir_rename_fail(mp, "canenter", error, target_dp);
+				return error;
+			}
+		} else if (mp->m_mxfs_dlm) {
+			/*
+			 * The new name's insert allocates after a whiteout's
+			 * removal below has dirtied the transaction, or after
+			 * its own conversion of a shortform directory has
+			 * (xfs_dir2_sf_to_block logs the directory inode
+			 * first), and there an AG this transaction does not
+			 * hold is taken only through a bounded acquire: finding
+			 * no room is a dirty cancel that shuts the filesystem
+			 * down (D-SYMLINK-AND-TMPFILE-LINK-ALLOCATE-AFTER-
+			 * DIRTYING-SO-ENOSPC-SHUTS-THE-NODE-DOWN).  Secure the
+			 * room now, while a refusal is a clean cancel
+			 * (create_dir_room); the AGIs xfs_rename needs are
+			 * already read, so the walk's AGFs come after them.
+			 */
+			error = mxfs_secure_dir_room(tp, target_dp, target_name,
+					XFS_INO_TO_AGNO(mp, target_dp->i_ino),
+					false, 0, "rename");
+			if (error) {
+				mxfs_dir_rename_fail(mp, "dir-room", error, target_dp);
 				return error;
 			}
 		}

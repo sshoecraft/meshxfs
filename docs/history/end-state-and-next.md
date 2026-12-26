@@ -3,10 +3,10 @@
 
 ## Fleet / rig
 - mxfs.ko = 0.35.0 sv 9FF0C36EE74C7F5A21A926E (built 09:12Z by tests/sess424_chain.sh; usermode gate incl.
-  formation_test PASS).  Chain log tests/evidence/sess424_s424.log; it continues (token verify FAILED rc=124
+  formation_test PASS).  Chain log /mxfs/evidence/sess424_s424.log; it continues (token verify FAILED rc=124
   x4, then prep d0287 / d0287 / sweeps / 32-caw board — read its STAGE lines first).
 - 32/tcp prep on 0.35.0 FAILED 26/32 mounts ("can't read superblock" = root-inode EX timeout again).
-  Raw per-node dmesg: tests/evidence/sess424_s424_dmesg/prep_token_test*.txt.  Digest:
+  Raw per-node dmesg: /mxfs/evidence/sess424_s424_dmesg/prep_token_test*.txt.  Digest:
   * test1 (slot 0, bootstrap) activated page 1786 (ino=128's page) then PREPAREd it to test2 (view-change).
   * test2 activated page 1786 (frozen-msg), imported 3 PR holders (slots 2,3,4) from the record, then
     P-TAUTH-DOUBLE-GRANT: req node=1057180514 (slot 7) EX vs record holders=0x10 (slot 4 = 1227391573 PR)

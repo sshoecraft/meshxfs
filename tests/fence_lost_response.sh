@@ -107,7 +107,7 @@ JOIN_BOUND=${JOIN_BOUND:-300}
 CHK=/src/mxfs/tools/chk_mxfs
 DUMP=/src/mxfs/tools/disklock_hb_dump.py
 PARM=/sys/module/mxfs/parameters
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_flr_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_flr_$LABEL
 mkdir -p "$OUT"
 fails=0
 . "$(dirname "$0")/lib/rig.sh"
@@ -255,7 +255,7 @@ for i in range(1200):
 PY
 )
 measure "$B" 30 "$OUT/B_silence.txt" '^PAUSE_SEEN=[0-9]+$' "the writer and the heartbeat park on $B" \
-    "d=$MNT/flr_$LABEL; echo $WRITER_B64 | base64 -d > /run/flr_writer.py; nohup python3 /run/flr_writer.py \$d /src/mxfs/$OUT/B_writer.txt > /dev/null 2>&1 & sleep 2; echo $MARK > /dev/kmsg; echo $PAUSE_MS > $PARM/dl_inject_hb_pause_ms; sleep 4; echo PAUSE_SEEN=\$(dmesg | sed -n '/$MARK/,\$p' | grep -ac 'P-HB-INJECT-PAUSE.*pausing')"
+    "d=$MNT/flr_$LABEL; echo $WRITER_B64 | base64 -d > /run/flr_writer.py; nohup python3 /run/flr_writer.py \$d $OUT/B_writer.txt > /dev/null 2>&1 & sleep 2; echo $MARK > /dev/kmsg; echo $PAUSE_MS > $PARM/dl_inject_hb_pause_ms; sleep 4; echo PAUSE_SEEN=\$(dmesg | sed -n '/$MARK/,\$p' | grep -ac 'P-HB-INJECT-PAUSE.*pausing')"
 PARKED=1
 ck "B's heartbeat parked with its session, registration and writer alive" "$(field "$OUT/B_silence.txt" PAUSE_SEEN)" 1
 [ $fails = 0 ] || { echo "RESULT: ABORT label=$LABEL stage=silence evidence=$OUT"; exit 2; }

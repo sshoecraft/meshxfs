@@ -32,6 +32,7 @@
 #include "xfs_file.h"
 #include "xfs_bmap.h"
 #include "xfs_zone_alloc.h"
+#include "xfs_rtbitmap.h"	/* xfs_extlen_to_rtxmod (fileattr) */
 
 /* igrab call-site attribution — see mxfs_igrab_tracked. */
 #define igrab(vi) mxfs_igrab_tracked((vi), __LINE__, 3)
@@ -174,6 +175,27 @@ xfs_create_need_xattr(
 	return false;
 }
 
+/*
+ * dbg_mkdir_setup_delay_ms (TEST ONLY; 0, off, by default): a new directory's
+ * create on a cluster mount sleeps this long after xfs_create returns and
+ * before xfs_finish_inode_setup clears XFS_INEW.  xfs_create has released the
+ * parent's and the child's inode locks by then, so a publish drain that a
+ * peer's BAST on the parent starts inside the sleep pops a child that is still
+ * XFS_INEW: H-DIR3 of D-SURVIVOR-REFUSES-A-VICTIM-TXN-WITH-CLASSLESS-DIR-
+ * IMAGES-AND-QUARANTINES-AGS, where the drain's INCORE lookup refuses such a
+ * child and its claim installs nothing.  It changes when the setup finishes,
+ * never what it does.  dbg_mkdir_setup_delay_n counts the delays.
+ */
+static int mxfs_dbg_mkdir_setup_delay_ms;
+module_param_named(dbg_mkdir_setup_delay_ms, mxfs_dbg_mkdir_setup_delay_ms,
+		   int, 0644);
+MODULE_PARM_DESC(dbg_mkdir_setup_delay_ms,
+	"TEST ONLY: a new directory's create sleeps this many ms between xfs_create and xfs_finish_inode_setup, no inode lock held (0 = off)");
+static atomic_t mxfs_dbg_mkdir_setup_delay_n = ATOMIC_INIT(0);
+module_param_named(dbg_mkdir_setup_delay_n, mxfs_dbg_mkdir_setup_delay_n.counter,
+		   int, 0444);
+MODULE_PARM_DESC(dbg_mkdir_setup_delay_n,
+	"directory creates dbg_mkdir_setup_delay_ms held before xfs_finish_inode_setup since load");
 
 STATIC int
 xfs_generic_create(
@@ -290,6 +312,14 @@ xfs_generic_create(
 		goto out_free_acl;
 
 	inode = VFS_I(ip);
+
+	/* dbg_mkdir_setup_delay_ms: see its declaration.  No inode lock is
+	 * held here: xfs_create released the parent's and the child's. */
+	if (unlikely(READ_ONCE(mxfs_dbg_mkdir_setup_delay_ms) > 0) &&
+	    !tmpfile && S_ISDIR(args.mode) && ip->i_mount->m_mxfs_dlm) {
+		atomic_inc(&mxfs_dbg_mkdir_setup_delay_n);
+		msleep(READ_ONCE(mxfs_dbg_mkdir_setup_delay_ms));
+	}
 
 	error = xfs_inode_init_security(inode, dir, &dentry->d_name);
 	if (unlikely(error))
@@ -431,12 +461,22 @@ xfs_vn_lookup(
 		return ERR_PTR(error);
 
 	xfs_dentry_to_name(&name, dentry);
-	if (mxfs_is_dirshard_parent(XFS_I(dir)))	/* */
-		error = mxfs_dirshard_lookup(XFS_I(dir), &name, &cip,
+	{
+		extern int mxfs_create_intent_rename;
+		/* create_intent_rename: a rename target's lookup too */
+		bool intent = (flags & (LOOKUP_CREATE | LOOKUP_EXCL)) != 0 ||
+			      (READ_ONCE(mxfs_create_intent_rename) &&
+			       (flags & LOOKUP_RENAME_TARGET));
+
+		/* a sharded parent keeps the create-only flag: its lookup's
+		 * boolean is not read here as lock intent alone */
+		if (mxfs_is_dirshard_parent(XFS_I(dir)))	/* */
+			error = mxfs_dirshard_lookup(XFS_I(dir), &name, &cip,
 				(flags & (LOOKUP_CREATE | LOOKUP_EXCL)) != 0);
-	else
-		error = xfs_lookup(XFS_I(dir), &name, &cip, NULL,
-			   (flags & (LOOKUP_CREATE | LOOKUP_EXCL)) != 0);
+		else
+			error = xfs_lookup(XFS_I(dir), &name, &cip, NULL,
+					   intent);
+	}
 	if (likely(!error))
 		inode = VFS_I(cip);
 	else if (likely(error == -ENOENT))
@@ -556,8 +596,18 @@ xfs_vn_link(
 		return -EOPNOTSUPP;
 
 	error = xfs_link(XFS_I(dir), XFS_I(inode), &name);
-	if (unlikely(error))
+	if (unlikely(error)) {
+		/*
+		 * EEXIST from a multi-node link is the name a peer created after
+		 * the VFS lookup (ns_insert_recheck): the dentry is a stale
+		 * negative one, dropped so the next lookup sees the peer's entry,
+		 * as for a create that lost the same race.
+		 */
+		if (error == -EEXIST && XFS_I(dir)->i_mount->m_mxfs_dlm &&
+		    !d_really_is_positive(dentry))
+			d_drop(dentry);
 		return error;
+	}
 
 	ihold(inode);
 	d_instantiate(dentry, inode);
@@ -630,8 +680,15 @@ xfs_vn_symlink(
 		goto out;
 
 	error = xfs_symlink(idmap, XFS_I(dir), &name, symname, mode, &cip);
-	if (unlikely(error))
+	if (unlikely(error)) {
+		/* EEXIST: a peer created the name after the VFS lookup
+		 * (ns_insert_recheck); drop the stale negative dentry, as
+		 * xfs_vn_link does */
+		if (error == -EEXIST && XFS_I(dir)->i_mount->m_mxfs_dlm &&
+		    !d_really_is_positive(dentry))
+			d_drop(dentry);
 		goto out;
+	}
 
 	inode = VFS_I(cip);
 
@@ -905,7 +962,7 @@ xfs_vn_getattr(
 	/* attributes cached under a grant are not served while this node's
 	 * authority is suspended (mxfs_mount_auth_gate) */
 	mxfs_mount_auth_gate(mp, "getattr");
-	if (xfs_is_shutdown(mp))
+	if (xfs_is_shutdown(mp) || mxfs_mount_auth_closed(mp))
 		return -EIO;
 
 	/* stale size/attrs from a poisoned dead incarnation are a
@@ -1110,12 +1167,12 @@ xfs_setattr_nonsize(
 				const char *);
 
 		error = mxfs_trans_alloc_ichange_fallible(ip, udqp, gdqp, NULL,
-				has_capability_noaudit(current, CAP_FOWNER), &tp,
+				mxfs_current_capable_noaudit(CAP_FOWNER), &tp,
 				(mask & ATTR_MODE) ? "chmod" :
 				(mask & (ATTR_UID | ATTR_GID)) ? "chown" : "utimes");
 	} else {
 		error = xfs_trans_alloc_ichange(ip, udqp, gdqp, NULL,
-				has_capability_noaudit(current, CAP_FOWNER), &tp);
+				mxfs_current_capable_noaudit(CAP_FOWNER), &tp);
 	}
 	if (error)
 		goto out_dqrele;
@@ -1796,10 +1853,696 @@ xfs_vn_tmpfile(
 	return finish_open_simple(file, err);
 }
 
+/*
+ * Linux extended inode flags: FS_IOC_GETFLAGS/SETFLAGS (chattr, lsattr) and
+ * FS_IOC_FSGETXATTR/FSSETXATTR (extent size hints, project ids).
+ *
+ * pal/linux/xfs_ioctl.c is not built (its other ioctls have no cluster
+ * semantics), and the stubs these replace answered -EOPNOTSUPP, so chattr +i
+ * failed and Proxmox could not protect a template's base disk
+ * (D-CHATTR-IMMUTABLE-FAILS-ON-MESHXFS-SO-PROXMOX-CANNOT-PROTECT-A-TEMPLATE-DISK).
+ * This is upstream's fileattr code with the cluster gates of getattr and
+ * setattr: the read is made under the inode's grant, so a peer's change is
+ * seen, and the change is one inode transaction whose ILOCK_EXCL is the
+ * cluster acquire, exactly as chmod's is.  A peer that held the inode is
+ * revoked and reloads it, and the reload carries the flags into the VFS
+ * inode (xfs_diflags_to_iflags in mxfs_dlm_reload_inode).
+ */
+static void
+xfs_fill_fsxattr(
+	struct xfs_inode	*ip,
+	struct file_kattr	*fa)
+{
+	struct xfs_mount	*mp = ip->i_mount;
+	struct xfs_ifork	*ifp = &ip->i_df;
+
+	fileattr_fill_xflags(fa, xfs_ip2xflags(ip));
+
+	if (ip->i_diflags & XFS_DIFLAG_EXTSIZE) {
+		fa->fsx_extsize = XFS_FSB_TO_B(mp, ip->i_extsize);
+	} else if (ip->i_diflags & XFS_DIFLAG_EXTSZINHERIT) {
+		/*
+		 * Don't let a misaligned extent size hint on a directory
+		 * escape to userspace if it won't pass the setattr checks
+		 * later.
+		 */
+		if ((ip->i_diflags & XFS_DIFLAG_RTINHERIT) &&
+		    xfs_extlen_to_rtxmod(mp, ip->i_extsize) > 0) {
+			fa->fsx_xflags &= ~(FS_XFLAG_EXTSIZE |
+					    FS_XFLAG_EXTSZINHERIT);
+			fa->fsx_extsize = 0;
+		} else {
+			fa->fsx_extsize = XFS_FSB_TO_B(mp, ip->i_extsize);
+		}
+	}
+
+	if (ip->i_diflags2 & XFS_DIFLAG2_COWEXTSIZE) {
+		if ((ip->i_diflags & XFS_DIFLAG_RTINHERIT) &&
+		    ip->i_cowextsize % mp->m_sb.sb_rextsize > 0) {
+			fa->fsx_xflags &= ~FS_XFLAG_COWEXTSIZE;
+			fa->fsx_cowextsize = 0;
+		} else {
+			fa->fsx_cowextsize = XFS_FSB_TO_B(mp, ip->i_cowextsize);
+		}
+	}
+
+	fa->fsx_projid = ip->i_projid;
+	if (!xfs_need_iread_extents(ifp))
+		fa->fsx_nextents = xfs_iext_count(ifp);
+	else
+		fa->fsx_nextents = xfs_ifork_nextents(ifp);
+}
+
+int
+xfs_fileattr_get(
+	struct dentry		*dentry,
+	struct file_kattr	*fa)
+{
+	struct xfs_inode	*ip = XFS_I(d_inode(dentry));
+	struct xfs_mount	*mp = ip->i_mount;
+	extern int mxfs_getattr_dlm_lock(struct xfs_inode *ip);
+	extern void mxfs_getattr_dlm_unlock(struct xfs_inode *ip);
+	int			glk;
+
+	if (xfs_is_shutdown(mp))
+		return -EIO;
+	mxfs_mount_auth_gate(mp, "fileattr_get");
+	if (xfs_is_shutdown(mp) || mxfs_mount_auth_closed(mp))
+		return -EIO;
+	if (mxfs_inode_incarn_estale(ip))
+		return -ESTALE;
+
+	/* as getattr: the flags a peer committed are read under the grant */
+	glk = mxfs_getattr_dlm_lock(ip);
+	if (glk < 0)
+		return glk;
+
+	xfs_ilock(ip, XFS_ILOCK_SHARED);
+	xfs_fill_fsxattr(ip, fa);
+	xfs_iunlock(ip, XFS_ILOCK_SHARED);
+
+	if (glk == 1)
+		mxfs_getattr_dlm_unlock(ip);
+	return 0;
+}
+
+static int
+xfs_ioctl_setattr_xflags(
+	struct xfs_trans	*tp,
+	struct xfs_inode	*ip,
+	struct file_kattr	*fa)
+{
+	struct xfs_mount	*mp = ip->i_mount;
+	bool			rtflag = (fa->fsx_xflags & FS_XFLAG_REALTIME);
+	uint64_t		i_flags2;
+
+	if (rtflag != XFS_IS_REALTIME_INODE(ip)) {
+		/* Can't change realtime flag if any extents are allocated. */
+		if (xfs_inode_has_filedata(ip))
+			return -EINVAL;
+
+		/*
+		 * If S_DAX is enabled on this file, we can only switch the
+		 * device if both support fsdax.  We can't update S_DAX because
+		 * there might be other threads walking down the access paths.
+		 */
+		if (IS_DAX(VFS_I(ip)) &&
+		    (mp->m_ddev_targp->bt_daxdev == NULL ||
+		     (mp->m_rtdev_targp &&
+		      mp->m_rtdev_targp->bt_daxdev == NULL)))
+			return -EINVAL;
+	}
+
+	if (rtflag) {
+		/* If realtime flag is set then must have realtime device */
+		if (mp->m_sb.sb_rblocks == 0 || mp->m_sb.sb_rextsize == 0 ||
+		    xfs_extlen_to_rtxmod(mp, ip->i_extsize))
+			return -EINVAL;
+	}
+
+	/* diflags2 only valid for v3 inodes. */
+	i_flags2 = xfs_flags2diflags2(ip, fa->fsx_xflags);
+	if (i_flags2 && !xfs_has_v3inodes(mp))
+		return -EINVAL;
+
+	ip->i_diflags = xfs_flags2diflags(ip, fa->fsx_xflags);
+	ip->i_diflags2 = i_flags2;
+
+	xfs_diflags_to_iflags(ip, false);
+
+	/*
+	 * Make the stable writes flag match that of the device the inode
+	 * resides on when flipping the RT flag.
+	 */
+	if (rtflag != XFS_IS_REALTIME_INODE(ip) && S_ISREG(VFS_I(ip)->i_mode))
+		xfs_update_stable_writes(ip);
+
+	xfs_trans_ichgtime(tp, ip, XFS_ICHGTIME_CHG);
+	xfs_trans_log_inode(tp, ip, XFS_ILOG_CORE);
+	XFS_STATS_INC(mp, xs_ig_attrchg);
+	return 0;
+}
+
+static void
+xfs_ioctl_setattr_prepare_dax(
+	struct xfs_inode	*ip,
+	struct file_kattr	*fa)
+{
+	struct xfs_mount	*mp = ip->i_mount;
+	struct inode            *inode = VFS_I(ip);
+
+	if (S_ISDIR(inode->i_mode))
+		return;
+
+	if (xfs_has_dax_always(mp) || xfs_has_dax_never(mp))
+		return;
+
+	if (((fa->fsx_xflags & FS_XFLAG_DAX) &&
+	    !(ip->i_diflags2 & XFS_DIFLAG2_DAX)) ||
+	    (!(fa->fsx_xflags & FS_XFLAG_DAX) &&
+	     (ip->i_diflags2 & XFS_DIFLAG2_DAX)))
+		d_mark_dontcache(inode);
+}
+
+/*
+ * Set up the transaction for the change, the inode locked exclusively.  The
+ * ILOCK_EXCL is the change's first cluster acquire, so on a cluster mount the
+ * inode is registered around it as chmod's is: an acquire the master never
+ * acknowledged fails this change with -EIO instead of waiting without bound.
+ */
+static struct xfs_trans *
+xfs_ioctl_setattr_get_trans(
+	struct xfs_inode	*ip,
+	struct xfs_dquot	*pdqp)
+{
+	struct xfs_mount	*mp = ip->i_mount;
+	struct xfs_trans	*tp;
+	int			error = -EROFS;
+
+	if (xfs_is_readonly(mp))
+		goto out_error;
+	error = -EIO;
+	if (xfs_is_shutdown(mp))
+		goto out_error;
+
+	if (mp->m_mxfs_dlm) {
+		extern int mxfs_trans_alloc_ichange_fallible(struct xfs_inode *,
+				struct xfs_dquot *, struct xfs_dquot *,
+				struct xfs_dquot *, bool, struct xfs_trans **,
+				const char *);
+
+		error = mxfs_trans_alloc_ichange_fallible(ip, NULL, NULL, pdqp,
+				mxfs_current_capable_noaudit(CAP_FOWNER), &tp,
+				"fileattr");
+	} else {
+		error = xfs_trans_alloc_ichange(ip, NULL, NULL, pdqp,
+				mxfs_current_capable_noaudit(CAP_FOWNER), &tp);
+	}
+	if (error)
+		goto out_error;
+
+	if (xfs_has_wsync(mp))
+		xfs_trans_set_sync(tp);
+
+	return tp;
+
+out_error:
+	return ERR_PTR(error);
+}
+
+/*
+ * Validate a proposed extent size hint.  For regular files, the hint can only
+ * be changed if no extents are allocated.
+ */
+static int
+xfs_ioctl_setattr_check_extsize(
+	struct xfs_inode	*ip,
+	struct file_kattr	*fa)
+{
+	struct xfs_mount	*mp = ip->i_mount;
+	xfs_failaddr_t		failaddr;
+	uint16_t		new_diflags;
+
+	if (!fa->fsx_valid)
+		return 0;
+
+	if (S_ISREG(VFS_I(ip)->i_mode) && xfs_inode_has_filedata(ip) &&
+	    XFS_FSB_TO_B(mp, ip->i_extsize) != fa->fsx_extsize)
+		return -EINVAL;
+
+	if (fa->fsx_extsize & mp->m_blockmask)
+		return -EINVAL;
+
+	new_diflags = xfs_flags2diflags(ip, fa->fsx_xflags);
+
+	/*
+	 * Inode verifiers do not check that the extent size hint is an integer
+	 * multiple of the rt extent size on a directory with both rtinherit
+	 * and extszinherit flags set.  Don't let sysadmins misconfigure
+	 * directories.
+	 */
+	if ((new_diflags & XFS_DIFLAG_RTINHERIT) &&
+	    (new_diflags & XFS_DIFLAG_EXTSZINHERIT)) {
+		unsigned int	rtextsize_bytes;
+
+		rtextsize_bytes = XFS_FSB_TO_B(mp, mp->m_sb.sb_rextsize);
+		if (fa->fsx_extsize % rtextsize_bytes)
+			return -EINVAL;
+	}
+
+	failaddr = xfs_inode_validate_extsize(ip->i_mount,
+			XFS_B_TO_FSB(mp, fa->fsx_extsize),
+			VFS_I(ip)->i_mode, new_diflags);
+	return failaddr != NULL ? -EINVAL : 0;
+}
+
+static int
+xfs_ioctl_setattr_check_cowextsize(
+	struct xfs_inode	*ip,
+	struct file_kattr	*fa)
+{
+	struct xfs_mount	*mp = ip->i_mount;
+	xfs_failaddr_t		failaddr;
+	uint64_t		new_diflags2;
+	uint16_t		new_diflags;
+
+	if (!fa->fsx_valid)
+		return 0;
+
+	if (fa->fsx_cowextsize & mp->m_blockmask)
+		return -EINVAL;
+
+	new_diflags = xfs_flags2diflags(ip, fa->fsx_xflags);
+	new_diflags2 = xfs_flags2diflags2(ip, fa->fsx_xflags);
+
+	failaddr = xfs_inode_validate_cowextsize(ip->i_mount,
+			XFS_B_TO_FSB(mp, fa->fsx_cowextsize),
+			VFS_I(ip)->i_mode, new_diflags, new_diflags2);
+	return failaddr != NULL ? -EINVAL : 0;
+}
+
+static int
+xfs_ioctl_setattr_check_projid(
+	struct xfs_inode	*ip,
+	struct file_kattr	*fa)
+{
+	if (!fa->fsx_valid)
+		return 0;
+
+	/* Disallow 32bit project ids if 32bit IDs are not enabled. */
+	if (fa->fsx_projid > (uint16_t)-1 &&
+	    !xfs_has_projid32(ip->i_mount))
+		return -EINVAL;
+	return 0;
+}
+
+int
+xfs_fileattr_set(
+	struct mnt_idmap	*idmap,
+	struct dentry		*dentry,
+	struct file_kattr	*fa)
+{
+	struct xfs_inode	*ip = XFS_I(d_inode(dentry));
+	struct xfs_mount	*mp = ip->i_mount;
+	struct xfs_trans	*tp;
+	struct xfs_dquot	*pdqp = NULL;
+	struct xfs_dquot	*olddquot = NULL;
+	int			error;
+
+	error = mxfs_quar_gate_op(ip, "fileattr");
+	if (unlikely(error))
+		return error;
+
+	if (!fa->fsx_valid) {
+		if (fa->flags & ~(FS_IMMUTABLE_FL | FS_APPEND_FL |
+				  FS_NOATIME_FL | FS_NODUMP_FL |
+				  FS_SYNC_FL | FS_DAX_FL | FS_PROJINHERIT_FL))
+			return -EOPNOTSUPP;
+	}
+
+	error = xfs_ioctl_setattr_check_projid(ip, fa);
+	if (error)
+		return error;
+
+	/*
+	 * If disk quotas is on, we make sure that the dquots do exist on disk,
+	 * before we start any other transactions. Trying to do this later
+	 * is messy. We don't care to take a readlock to look at the ids
+	 * in inode here, because we can't hold it across the trans_reserve.
+	 * If the IDs do change before we take the ilock, we're covered
+	 * because the i_*dquot fields will get updated anyway.
+	 */
+	if (fa->fsx_valid && XFS_IS_QUOTA_ON(mp)) {
+		error = xfs_qm_vop_dqalloc(ip, VFS_I(ip)->i_uid,
+				VFS_I(ip)->i_gid, fa->fsx_projid,
+				XFS_QMOPT_PQUOTA, NULL, NULL, &pdqp);
+		if (error)
+			return error;
+	}
+
+	xfs_ioctl_setattr_prepare_dax(ip, fa);
+
+	tp = xfs_ioctl_setattr_get_trans(ip, pdqp);
+	if (IS_ERR(tp)) {
+		error = PTR_ERR(tp);
+		goto error_free_dquots;
+	}
+
+	error = xfs_ioctl_setattr_check_extsize(ip, fa);
+	if (error)
+		goto error_trans_cancel;
+
+	error = xfs_ioctl_setattr_check_cowextsize(ip, fa);
+	if (error)
+		goto error_trans_cancel;
+
+	error = xfs_ioctl_setattr_xflags(tp, ip, fa);
+	if (error)
+		goto error_trans_cancel;
+
+	if (!fa->fsx_valid)
+		goto skip_xattr;
+	/*
+	 * Change file ownership.  Must be the owner or privileged.  CAP_FSETID
+	 * overrides the following restrictions:
+	 *
+	 * The set-user-ID and set-group-ID bits of a file will be cleared upon
+	 * successful return from chown()
+	 */
+
+	if ((VFS_I(ip)->i_mode & (S_ISUID|S_ISGID)) &&
+	    !capable_wrt_inode_uidgid(idmap, VFS_I(ip), CAP_FSETID))
+		VFS_I(ip)->i_mode &= ~(S_ISUID|S_ISGID);
+
+	/* Change the ownerships and register project quota modifications */
+	if (ip->i_projid != fa->fsx_projid) {
+		if (XFS_IS_PQUOTA_ON(mp)) {
+			olddquot = xfs_qm_vop_chown(tp, ip,
+						&ip->i_pdquot, pdqp);
+		}
+		ip->i_projid = fa->fsx_projid;
+	}
+
+	/*
+	 * Only set the extent size hint if we've already determined that the
+	 * extent size hint should be set on the inode. If no extent size flags
+	 * are set on the inode then unconditionally clear the extent size hint.
+	 */
+	if (ip->i_diflags & (XFS_DIFLAG_EXTSIZE | XFS_DIFLAG_EXTSZINHERIT))
+		ip->i_extsize = XFS_B_TO_FSB(mp, fa->fsx_extsize);
+	else
+		ip->i_extsize = 0;
+
+	if (xfs_has_v3inodes(mp)) {
+		if (ip->i_diflags2 & XFS_DIFLAG2_COWEXTSIZE)
+			ip->i_cowextsize = XFS_B_TO_FSB(mp, fa->fsx_cowextsize);
+		else
+			ip->i_cowextsize = 0;
+	}
+
+skip_xattr:
+	error = xfs_trans_commit(tp);
+
+	/*
+	 * Release any dquot(s) the inode had kept before chown.
+	 */
+	xfs_qm_dqrele(olddquot);
+	xfs_qm_dqrele(pdqp);
+
+	return error;
+
+error_trans_cancel:
+	xfs_trans_cancel(tp);
+error_free_dquots:
+	xfs_qm_dqrele(pdqp);
+	return error;
+}
+
+/*
+ * D-2NODE-SHARED-DIR-RENAME-UNLINK-CONTENTION-RETURNS-EIO-CAW-ESTALE-TCP:
+ * which -ESTALE reaches the application.  The VFS retries an operation that
+ * returned -ESTALE once, walking its names again with LOOKUP_REVAL
+ * (retry_estale; do_filp_open's third path_openat), so only an -ESTALE the
+ * retry itself gets reaches the caller.  The walk's flags are not passed to
+ * ->create, ->unlink, ->rename or ->open, so each task is stamped where they
+ * are seen: mxfs_estale_reval_mark(), from mxfs_drevalidate_traced and from
+ * ->lookup, sets the task's slot on a walk that carries LOOKUP_REVAL and
+ * clears it on the task's next walk without it.  An -ESTALE returned while the
+ * task's slot is set is the retry's (attempt=2); any other is a first attempt
+ * the VFS retries (attempt=1).  A read() has no retry and is always attempt 1.
+ * Two tasks whose pids share a slot can misfile each other's retry as a first
+ * attempt, never the reverse.
+ *
+ * estale_out (read; a write zeroes it): per operation, first/retry counts.
+ * P-ESTALE-OUT: one line per -ESTALE, the first 4000 since load, with the
+ * task, the names and the inodes' stale marks.  Neither changes what any
+ * operation returns.
+ */
+#define MXFS_EO_SLOTS	1024
+static atomic64_t mxfs_eo_slot[MXFS_EO_SLOTS];
+
+enum { MXFS_EO_LOOKUP, MXFS_EO_CREATE, MXFS_EO_UNLINK, MXFS_EO_RMDIR,
+       MXFS_EO_RENAME, MXFS_EO_GETATTR, MXFS_EO_OPEN, MXFS_EO_READ, MXFS_EO_N };
+static const char *const mxfs_eo_name[MXFS_EO_N] = {
+	"lookup", "create", "unlink", "rmdir", "rename", "getattr", "open", "read"
+};
+static atomic64_t mxfs_eo_count[MXFS_EO_N][2];
+static atomic64_t mxfs_eo_marks;
+
+/* called from pal/linux/xfs_super.c and pal/linux/xfs_file.c, which declare
+ * them where they call them */
+void mxfs_estale_reval_mark(unsigned int flags);
+void mxfs_estale_out_file(struct file *file, bool read);
+
+void
+mxfs_estale_reval_mark(
+	unsigned int		flags)
+{
+	atomic64_t		*s = &mxfs_eo_slot[(u32)current->pid % MXFS_EO_SLOTS];
+	u64			me = (u64)(u32)current->pid << 32;
+
+	if (flags & LOOKUP_REVAL) {
+		atomic64_set(s, me | (u32)jiffies);
+		atomic64_inc(&mxfs_eo_marks);
+	} else if ((atomic64_read(s) & ~0xffffffffULL) == me) {
+		atomic64_set(s, 0);
+	}
+}
+
+static void
+mxfs_eo_note(
+	int			op,
+	struct inode		*dir,
+	struct dentry		*de,
+	struct inode		*inode,
+	struct dentry		*de2,
+	struct inode		*inode2)
+{
+	static atomic_t		n = ATOMIC_INIT(0);
+	u64			v = atomic64_read(&mxfs_eo_slot[(u32)current->pid %
+							     MXFS_EO_SLOTS]);
+	int			attempt = op != MXFS_EO_READ &&
+					  (v >> 32) == (u32)current->pid ? 2 : 1;
+	struct xfs_inode	*ip = inode ? XFS_I(inode) : NULL;
+	struct xfs_inode	*ip2 = inode2 ? XFS_I(inode2) : NULL;
+	struct xfs_inode	*dp = dir ? XFS_I(dir) : NULL;
+
+	atomic64_inc(&mxfs_eo_count[op][attempt - 1]);
+	if (atomic_inc_return(&n) > 4000)
+		return;
+	pr_warn("mxfs: P-ESTALE-OUT op=%s attempt=%d reval_age_ms=%d pid=%d comm=%s dp=%llu dp_incarn_stale=%d name=%pd ino=%llu incarn_stale=%d dlm_stale=%d name2=%pd ino2=%llu incarn_stale2=%d dlm_stale2=%d -- an -ESTALE returned to the VFS\n",
+		mxfs_eo_name[op], attempt,
+		attempt == 2 ? (int)jiffies_to_msecs((u32)jiffies - (u32)v) : -1,
+		current->pid, current->comm,
+		dp ? (unsigned long long)dp->i_ino : 0ULL,
+		dp && xfs_iflags_test(dp, MXFS_IF_INCARN_STALE) ? 1 : 0,
+		de,
+		ip ? (unsigned long long)ip->i_ino : 0ULL,
+		ip && xfs_iflags_test(ip, MXFS_IF_INCARN_STALE) ? 1 : 0,
+		ip && READ_ONCE(ip->i_dlm_stale) ? 1 : 0,
+		de2 ? de2 : de,
+		ip2 ? (unsigned long long)ip2->i_ino : 0ULL,
+		ip2 && xfs_iflags_test(ip2, MXFS_IF_INCARN_STALE) ? 1 : 0,
+		ip2 && READ_ONCE(ip2->i_dlm_stale) ? 1 : 0);
+}
+
+/* the file side: an open or a read that returns -ESTALE (mxfs_open_estale_note) */
+void
+mxfs_estale_out_file(
+	struct file		*file,
+	bool			read)
+{
+	mxfs_eo_note(read ? MXFS_EO_READ : MXFS_EO_OPEN, NULL,
+		     file->f_path.dentry, file_inode(file), NULL, NULL);
+}
+
+static int
+mxfs_eo_get(
+	char			*buf,
+	const struct kernel_param *kp)
+{
+	int			i, len = 0;
+
+	for (i = 0; i < MXFS_EO_N; i++)
+		len += scnprintf(buf + len, PAGE_SIZE - len, "%s%s=%lld/%lld",
+				 i ? " " : "", mxfs_eo_name[i],
+				 (long long)atomic64_read(&mxfs_eo_count[i][0]),
+				 (long long)atomic64_read(&mxfs_eo_count[i][1]));
+	len += scnprintf(buf + len, PAGE_SIZE - len, " reval_marks=%lld\n",
+			 (long long)atomic64_read(&mxfs_eo_marks));
+	return len;
+}
+
+static int
+mxfs_eo_set(
+	const char		*val,
+	const struct kernel_param *kp)
+{
+	int			i;
+
+	for (i = 0; i < MXFS_EO_N; i++) {
+		atomic64_set(&mxfs_eo_count[i][0], 0);
+		atomic64_set(&mxfs_eo_count[i][1], 0);
+	}
+	atomic64_set(&mxfs_eo_marks, 0);
+	return 0;
+}
+
+static const struct kernel_param_ops mxfs_eo_ops = {
+	.set	= mxfs_eo_set,
+	.get	= mxfs_eo_get,
+};
+module_param_cb(estale_out, &mxfs_eo_ops, NULL, 0644);
+MODULE_PARM_DESC(estale_out,
+	"per operation, the -ESTALEs returned to the VFS as first/retry counts (the retry's reach the application); reval_marks counts LOOKUP_REVAL walk steps seen (write zeroes)");
+
+static struct dentry *
+mxfs_vn_lookup_eo(
+	struct inode		*dir,
+	struct dentry		*dentry,
+	unsigned int		flags)
+{
+	struct dentry		*d;
+
+	mxfs_estale_reval_mark(flags);
+	d = xfs_vn_lookup(dir, dentry, flags);
+	if (unlikely(IS_ERR(d) && PTR_ERR(d) == -ESTALE))
+		mxfs_eo_note(MXFS_EO_LOOKUP, dir, dentry, NULL, NULL, NULL);
+	return d;
+}
+
+static struct dentry *
+mxfs_vn_ci_lookup_eo(
+	struct inode		*dir,
+	struct dentry		*dentry,
+	unsigned int		flags)
+{
+	struct dentry		*d;
+
+	mxfs_estale_reval_mark(flags);
+	d = xfs_vn_ci_lookup(dir, dentry, flags);
+	if (unlikely(IS_ERR(d) && PTR_ERR(d) == -ESTALE))
+		mxfs_eo_note(MXFS_EO_LOOKUP, dir, dentry, NULL, NULL, NULL);
+	return d;
+}
+
+static int
+mxfs_vn_create_eo(
+	struct mnt_idmap	*idmap,
+	struct inode		*dir,
+	struct dentry		*dentry,
+	umode_t			mode
+#ifndef MXFS_HAVE_CREATE_NO_EXCL
+	, bool			excl
+#endif
+	)
+{
+#ifdef MXFS_HAVE_CREATE_NO_EXCL
+	/*
+	 * The kernel no longer says whether the create is exclusive.  For a
+	 * system call the lost race's -ESTALE is right either way: the call is
+	 * walked again with LOOKUP_REVAL, finds the winner's name, and opens it
+	 * or, asked for O_EXCL, fails with -EEXIST.  A kernel thread (an NFS or
+	 * SMB server) creates through vfs_create, always exclusively and with no
+	 * such second walk, so it is told -EEXIST at once, as before.
+	 */
+	bool			excl = current->flags & PF_KTHREAD;
+#endif
+	int			error = xfs_vn_create(idmap, dir, dentry, mode, excl);
+
+	if (unlikely(error == -ESTALE))
+		mxfs_eo_note(MXFS_EO_CREATE, dir, dentry, NULL, NULL, NULL);
+	return error;
+}
+
+/* the VFS holds the dentry, and so its inode, until ->unlink and ->rename return */
+static int
+mxfs_vn_unlink_eo(
+	struct inode		*dir,
+	struct dentry		*dentry)
+{
+	struct inode		*inode = d_inode(dentry);
+	int			error = xfs_vn_unlink(dir, dentry);
+
+	if (unlikely(error == -ESTALE))
+		mxfs_eo_note(MXFS_EO_UNLINK, dir, dentry, inode, NULL, NULL);
+	return error;
+}
+
+static int
+mxfs_vn_rmdir_eo(
+	struct inode		*dir,
+	struct dentry		*dentry)
+{
+	struct inode		*inode = d_inode(dentry);
+	int			error = xfs_vn_unlink(dir, dentry);
+
+	if (unlikely(error == -ESTALE))
+		mxfs_eo_note(MXFS_EO_RMDIR, dir, dentry, inode, NULL, NULL);
+	return error;
+}
+
+static int
+mxfs_vn_rename_eo(
+	struct mnt_idmap	*idmap,
+	struct inode		*odir,
+	struct dentry		*odentry,
+	struct inode		*ndir,
+	struct dentry		*ndentry,
+	unsigned int		flags)
+{
+	struct inode		*oinode = d_inode(odentry);
+	struct inode		*ninode = d_inode(ndentry);
+	int			error = xfs_vn_rename(idmap, odir, odentry, ndir,
+						      ndentry, flags);
+
+	if (unlikely(error == -ESTALE))
+		mxfs_eo_note(MXFS_EO_RENAME, odir, odentry, oinode, ndentry,
+			     ninode);
+	return error;
+}
+
+static int
+mxfs_vn_getattr_eo(
+	struct mnt_idmap	*idmap,
+	const struct path	*path,
+	struct kstat		*stat,
+	u32			request_mask,
+	unsigned int		query_flags)
+{
+	int			error = xfs_vn_getattr(idmap, path, stat,
+						       request_mask, query_flags);
+
+	if (unlikely(error == -ESTALE))
+		mxfs_eo_note(MXFS_EO_GETATTR, NULL, path->dentry,
+			     d_inode(path->dentry), NULL, NULL);
+	return error;
+}
+
 static const struct inode_operations xfs_inode_operations = {
 	.MXFS_IOP_GET_INODE_ACL	= xfs_get_acl,
 	.set_acl		= xfs_set_acl,
-	.getattr		= xfs_vn_getattr,
+	.getattr		= mxfs_vn_getattr_eo,
 	.setattr		= xfs_vn_setattr,
 	.listxattr		= xfs_vn_listxattr,
 	.fiemap			= xfs_vn_fiemap,
@@ -1817,10 +2560,10 @@ static const struct inode_operations xfs_inode_operations = {
 };
 
 static const struct inode_operations xfs_dir_inode_operations = {
-	.create			= xfs_vn_create,
-	.lookup			= xfs_vn_lookup,
+	.create			= mxfs_vn_create_eo,
+	.lookup			= mxfs_vn_lookup_eo,
 	.link			= xfs_vn_link,
-	.unlink			= xfs_vn_unlink,
+	.unlink			= mxfs_vn_unlink_eo,
 	.symlink		= xfs_vn_symlink,
 	.mkdir			= xfs_vn_mkdir,
 	/*
@@ -1829,12 +2572,12 @@ static const struct inode_operations xfs_dir_inode_operations = {
 	 * There are some subtile differences deeper in the code,
 	 * but we use S_ISDIR to check for those.
 	 */
-	.rmdir			= xfs_vn_unlink,
+	.rmdir			= mxfs_vn_rmdir_eo,
 	.mknod			= xfs_vn_mknod,
-	.rename			= xfs_vn_rename,
+	.rename			= mxfs_vn_rename_eo,
 	.MXFS_IOP_GET_INODE_ACL	= xfs_get_acl,
 	.set_acl		= xfs_set_acl,
-	.getattr		= xfs_vn_getattr,
+	.getattr		= mxfs_vn_getattr_eo,
 	.setattr		= xfs_vn_setattr,
 	.listxattr		= xfs_vn_listxattr,
 	.update_time		= XFS_VN_UPDATE_TIME,
@@ -1847,10 +2590,10 @@ static const struct inode_operations xfs_dir_inode_operations = {
 };
 
 static const struct inode_operations xfs_dir_ci_inode_operations = {
-	.create			= xfs_vn_create,
-	.lookup			= xfs_vn_ci_lookup,
+	.create			= mxfs_vn_create_eo,
+	.lookup			= mxfs_vn_ci_lookup_eo,
 	.link			= xfs_vn_link,
-	.unlink			= xfs_vn_unlink,
+	.unlink			= mxfs_vn_unlink_eo,
 	.symlink		= xfs_vn_symlink,
 	.mkdir			= xfs_vn_mkdir,
 	/*
@@ -1859,12 +2602,12 @@ static const struct inode_operations xfs_dir_ci_inode_operations = {
 	 * There are some subtile differences deeper in the code,
 	 * but we use S_ISDIR to check for those.
 	 */
-	.rmdir			= xfs_vn_unlink,
+	.rmdir			= mxfs_vn_rmdir_eo,
 	.mknod			= xfs_vn_mknod,
-	.rename			= xfs_vn_rename,
+	.rename			= mxfs_vn_rename_eo,
 	.MXFS_IOP_GET_INODE_ACL	= xfs_get_acl,
 	.set_acl		= xfs_set_acl,
-	.getattr		= xfs_vn_getattr,
+	.getattr		= mxfs_vn_getattr_eo,
 	.setattr		= xfs_vn_setattr,
 	.listxattr		= xfs_vn_listxattr,
 	.update_time		= XFS_VN_UPDATE_TIME,
@@ -1878,7 +2621,7 @@ static const struct inode_operations xfs_dir_ci_inode_operations = {
 
 static const struct inode_operations xfs_symlink_inode_operations = {
 	.get_link		= xfs_vn_get_link,
-	.getattr		= xfs_vn_getattr,
+	.getattr		= mxfs_vn_getattr_eo,
 	.setattr		= xfs_vn_setattr,
 	.listxattr		= xfs_vn_listxattr,
 	.update_time		= XFS_VN_UPDATE_TIME,

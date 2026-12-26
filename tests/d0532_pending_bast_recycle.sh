@@ -50,7 +50,7 @@ DEFER_MS=${DEFER_MS:-700}; ARM=${ARM:-fix}
 SSH=tools/mxfs_sshpass.sh
 MNT=${MXFS_MNT:-/mnt/shared}
 PARAMS=/sys/module/mxfs/parameters
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0532pbr_${LABEL}_$ARM
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0532pbr_${LABEL}_$ARM
 mkdir -p "$OUT"
 # rs/rsx/measure/capture_require (tests/lib/rig.sh): every capture a verdict
 # is counted from crosses the boundary in the parent shell first; a failed

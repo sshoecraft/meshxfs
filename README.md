@@ -34,110 +34,103 @@ packages.
 > Everything that turns XFS into a filesystem many machines can mount at once
 > is AI-authored.
 
-> ## 0.90.132: Proxmox VE 9.2 Support and Cluster Reliability
+> ## 0.90.138: 4K-Native LUNs, Cluster-Wide File Locks, Stronger Recovery After Node Failure, and a New Integrity Test Suite
 >
-> What changed for someone upgrading from 0.90.130:
+> What changed for someone upgrading from 0.90.132:
 >
-> - **Every node works on the current copy of a file or directory after
->   another node frees and reuses its inode number.**  A stale in-memory copy
->   is no longer written over a peer's change, applied to an unrelated file
->   that took the number, or freed while a live name still points at it; a
->   path lookup through a directory another node removed and recreated finds
->   the new directory.
-> - **A file created in a directory that many nodes write keeps its name.**
->   While one task of a node is acquiring a directory's lock, the node's other
->   tasks wait for it, so a create never runs on a lock the node has already
->   handed to another node, whose write of the same directory block could drop
->   the new name.
-> - **The cleanup a node runs after it mounts only acts on what the disk
->   holds.**  It no longer puts an inode that another node has just freed onto
->   its list of deleted-but-open files.
-> - **Fewer ways for a node to stop.**  Heavy create and delete traffic across
->   nodes no longer shuts a node's filesystem down on the paths found; a
->   fenced node shuts down without hanging on its log; unmount no longer races
->   a deferred directory cleanup.  A mount that fails, or that waits a long
->   time on its peers, no longer crashes or hangs the node.
-> - **Recovery after a node is fenced, on the network lock manager.**  A node
->   that is fenced and comes back no longer finds a file locked against it:
->   lock traffic from its fenced identity is ignored, and the surviving node's
->   release of its own lock always retires the record the ledger holds for it.
->   A node never proceeds on a lock it was not granted, and a peer that left
->   cleanly is no longer declared dead 40 s later.
-> - **Proxmox VE 9.2.**  Verified on Proxmox VE 9.2 with its updates
->   (pve-manager 9.2.21, kernel 7.0).  MXFS stays in Datacenter → Storage → Add
->   through pve-manager upgrades, and the storage plugin no longer prints an
->   "older storage API" notice.
-> - **On DRBD, a mount that cannot happen says why.**  When Pacemaker or DRBD's
->   `become-primary-on` also promotes the resource, `mxfs-drbd@` refuses to
->   start and its journal names what else manages it, instead of retrying the
->   mount without end.  A node whose peer was made Primary by hand says so after
->   its first refused mount, with the command that lets it go ahead.
+> - **4K-native LUNs.** MeshXFS formats and runs on shared LUNs with
+>   4096-byte logical blocks, as most new arrays present them. `mkfs.mxfs`
+>   takes the block size from the device, every node mounts the volume with no
+>   option, and nodes that change inodes sharing one block merge their writes
+>   with COMPARE AND WRITE instead of writing over each other. DRBD over disks
+>   of 4096-byte blocks works the same way.
+> - **The network lock manager on multipath at every released size.**
+>   `net/mesh` over dm-multipath is released at 2, 4, 8 and 16 nodes.
+> - **File locks are cluster-wide.** POSIX locks (`fcntl`, `lockf`, OFD) and
+>   `flock()` locks exclude processes on every node, so updates guarded by a
+>   lock, and QEMU's disk-image locks, hold across hosts.
+> - **Upgrade one node at a time with the cluster serving.**
+>   `mxfs_admin offline <device>` takes a volume out of service on one node
+>   and says when the module can be reloaded; `mxfs_admin online <device>`
+>   brings it back. The Proxmox VE storage plugin and the DRBD boot service
+>   leave an offline volume alone.
+> - **Multipath writes are fenced at a path failure.** When a path stops
+>   answering in the middle of a write, MeshXFS fences the old path before the
+>   retried write completes, so the original can never land later over newer
+>   data. A path that comes back is registered again and returns to service.
+> - **Data stays consistent across nodes in more cases.** A new file's first
+>   write always reaches the disk; a node works on the current copy of a file
+>   whose inode number another node reused, and a read never returns another
+>   file's bytes; extended attributes and symlink targets reach the disk before
+>   another node is given the file; a name two nodes create at once is added
+>   once.
+> - **An integrity test suite, required for every release.** It asks one
+>   question: does every node read back exactly what was written? It runs at
+>   2, 4, 8 and 16 nodes with both lock managers, while all nodes change the
+>   same files, a node loses power, is cut off from the lock network, or has
+>   its storage stop answering. On this release no write that a program was
+>   told is on disk was lost, torn or out of date. The suite is in
+>   [`integrity/`](integrity/README.md).
+> - **Faster, surer recovery when a node dies.** Survivors carry on about
+>   20 s after a peer dies silently (within about 35 s in a 16-node cluster),
+>   two deaths in a row are both recovered, the first node back after a whole-cluster outage mounts in about 37 s
+>   instead of 140 s, and a node fenced while it was still running mounts its
+>   filesystem again by itself.
+> - **Mount and unmount under load.** Clean departures stay clean when peers
+>   or storage are slow; a mount that cannot complete is refused within 30 s;
+>   both nodes ride out a storage stall the whole cluster shares instead of
+>   shutting their filesystems down.
+> - **Tools.** `mkfs.mxfs` checks that nothing else holds the device;
+>   `chk_mxfs`, `mxfs_admin` and `resize_mxfs` claim the volume for their run;
+>   `chk_mxfs` finds a name held twice and a free-space block with two owners;
+>   `chattr` and `lsattr` work on MeshXFS.
 >
-> **Released configurations and what 0.90.132 was validated on:**
+> **Released configurations and what 0.90.138 was validated on:**
 >
-> | configuration | nodes | storage | validated on 0.90.132 |
+> | configuration | nodes | storage | validated on 0.90.138 |
 > |---|---|---|---|
-> | `2/disk/caw/direct` | 2 | one shared iSCSI LUN, on-disk locks | the 31-row suite on the test rig; installed packages |
-> | `4/disk/caw/direct` | 4 | one shared iSCSI LUN, on-disk locks | the 31-row suite on the test rig |
-> | `8/disk/caw/direct` | 8 | one shared iSCSI LUN, on-disk locks | the 31-row suite on the test rig |
-> | `16/disk/caw/direct` | 16 | one shared iSCSI LUN, on-disk locks | the 31-row suite on the test rig |
-> | `2/disk/caw/mpath` | 2 | one shared iSCSI LUN over two paths, on-disk locks | the 31-row suite plus nine path-fault rows on the test rig |
-> | `4/disk/caw/mpath` | 4 | one shared iSCSI LUN over two paths, on-disk locks | the 31-row suite plus nine path-fault rows on the test rig |
-> | `8/disk/caw/mpath` | 8 | one shared iSCSI LUN over two paths, on-disk locks | the 31-row suite plus nine path-fault rows on the test rig |
-> | `16/disk/caw/mpath` | 16 | one shared iSCSI LUN over two paths, on-disk locks | the 31-row suite plus nine path-fault rows on the test rig; three Proxmox VE 9 hosts on two paths (path faults, live migration, datastore operations, HA power loss), kernels 6.17 and 7.0 |
-> | `2/net/mesh/direct` | 2 | one shared iSCSI LUN, network lock manager | the 31-row suite on the test rig; installed packages |
-> | `4/net/mesh/direct` | 4 | one shared iSCSI LUN, network lock manager | the 31-row suite on the test rig |
-> | `8/net/mesh/direct` | 8 | one shared iSCSI LUN, network lock manager | the 31-row suite on the test rig |
-> | `16/net/mesh/direct` | 16 | one shared iSCSI LUN, network lock manager | the 31-row suite on the test rig |
-> | `2/net/mesh/mpath` | 2 | one shared iSCSI LUN over two paths, network lock manager | the 31-row suite plus eight path-fault rows on the test rig |
-> | `4/net/mesh/mpath` | 4 | one shared iSCSI LUN over two paths, network lock manager | the 31-row suite plus eight path-fault rows on the test rig |
+> | `2/disk/caw/direct` | 2 | one shared iSCSI LUN, on-disk locks | the 36-row suite and the integrity suite on the test rig; installed packages |
+> | `4/disk/caw/direct` | 4 | one shared iSCSI LUN, on-disk locks | the 36-row suite and the integrity suite on the test rig |
+> | `8/disk/caw/direct` | 8 | one shared iSCSI LUN, on-disk locks | the 36-row suite and the integrity suite on the test rig |
+> | `16/disk/caw/direct` | 16 | one shared iSCSI LUN, on-disk locks | the 36-row suite and the integrity suite on the test rig |
+> | `2/disk/caw/direct4k` | 2 | one shared 4K-native iSCSI LUN, on-disk locks | the 36-row suite plus three 4K-native rows on the test rig |
+> | `2/disk/caw/mpath` | 2 | one shared iSCSI LUN over two paths, on-disk locks | the 36-row suite plus nine path-fault rows on the test rig |
+> | `4/disk/caw/mpath` | 4 | one shared iSCSI LUN over two paths, on-disk locks | the 36-row suite plus nine path-fault rows on the test rig |
+> | `8/disk/caw/mpath` | 8 | one shared iSCSI LUN over two paths, on-disk locks | the 36-row suite plus nine path-fault rows on the test rig |
+> | `16/disk/caw/mpath` | 16 | one shared iSCSI LUN over two paths, on-disk locks | the 36-row suite plus nine path-fault rows on the test rig; three Proxmox VE 9 hosts on two paths (path faults, live migration, datastore operations, HA power loss), kernels 6.17 and 7.0 |
+> | `2/net/mesh/direct` | 2 | one shared iSCSI LUN, network lock manager | the 36-row suite and the integrity suite on the test rig; installed packages |
+> | `4/net/mesh/direct` | 4 | one shared iSCSI LUN, network lock manager | the 36-row suite and the integrity suite on the test rig |
+> | `8/net/mesh/direct` | 8 | one shared iSCSI LUN, network lock manager | the 36-row suite and the integrity suite on the test rig |
+> | `16/net/mesh/direct` | 16 | one shared iSCSI LUN, network lock manager | the 36-row suite and the integrity suite on the test rig |
+> | `2/net/mesh/direct4k` | 2 | one shared 4K-native iSCSI LUN, network lock manager | the 36-row suite plus three 4K-native rows on the test rig |
+> | `2/net/mesh/mpath` | 2 | one shared iSCSI LUN over two paths, network lock manager | the 36-row suite plus eight path-fault rows on the test rig |
+> | `4/net/mesh/mpath` | 4 | one shared iSCSI LUN over two paths, network lock manager | the 36-row suite plus eight path-fault rows on the test rig |
+> | `8/net/mesh/mpath` | 8 | one shared iSCSI LUN over two paths, network lock manager | the 36-row suite plus eight path-fault rows on the test rig |
+> | `16/net/mesh/mpath` | 16 | one shared iSCSI LUN over two paths, network lock manager | the 36-row suite plus eight path-fault rows on the test rig |
 > | `2/net/mesh/drbd` | 2 | a DRBD dual-primary replica of two local disks, network lock manager | the DRBD failure tests on its own two-node rig |
->
-> **Not in 0.90.132: `8/net/mesh/mpath` and `16/net/mesh/mpath`.**  On the
-> 0.90.132 build, with the network lock manager on multipath at 8 nodes, a node
-> leaving the cluster stopped every other node's file operations for 66 to 77
-> seconds, all of them waiting on one shared directory's lock, before they
-> carried on.  No operation failed and no data was lost, but a pause that long
-> is a defect, and it is not fixed yet.  16 nodes on multipath is left out with
-> it until the fix is verified there.  Until then, run the on-disk locks
-> (`force_transport=0` on every node, on storage that passes `caw_verify`) at 8
-> and 16 nodes on multipath.
 >
 > The test rig is Ubuntu 24.04 (kernel 6.8.0-101-generic).  "Installed
 > packages" means the release packages on two nodes of each supported platform:
 > Proxmox VE 9.1 (kernels 6.17 and 7.0), Proxmox VE 9.2 (kernel 7.0), RHEL 9.8,
-> Ubuntu 24.04, Ubuntu 26.04, Debian 12 and Debian 13.  Every host in a cluster needs the same MeshXFS
-> version; hosts on different kernels are fine.
+> Ubuntu 24.04, Ubuntu 26.04, Debian 12 and Debian 13.  Every host in a cluster
+> needs the same MeshXFS version; hosts on different kernels are fine.
 >
-> **0.90.131 was withdrawn.**  Checks on the 0.90.131 build that finished after
-> it was published found that the cleanup above could leave an unlinked-inode
-> list entry pointing at an inode another node had just freed, which
-> `chk_mxfs` reports as `unlinked bucket N: member … has a FREE core`.  The
-> cause was a 0.90.131 change; 0.90.130 does not have it.  0.90.131 should not
-> have been published before those checks finished, and no release is
-> published now until every check on its exact build has.  0.90.132 is
-> 0.90.131 with the fix, verified as a release in its own right.
+> ### Upgrading from 0.90.132
 >
-> ### Upgrading from 0.90.130
+> - Install this release on every node; every node of a cluster runs the same
+>   release.
+> - With every node unmounted, run `chk_mxfs --upgrade-protogate <device>`
+>   (`chk_mxfs -U`) once on each existing volume. Until then a mount of it says
+>   `C7 gate: filesystem cluster_proto_gen=22 but this kernel speaks 23`. A
+>   volume formatted by this release needs nothing.
+> - A volume grown by an earlier `resize_mxfs` lost its label; set it again
+>   with `mxfs_admin -L`.
+> - A DRBD pair needs a third vote or a node fence in
+>   `/etc/mxfs/drbd-fence.conf` before it mounts, so that either node carries
+>   on when the other dies: corosync's vote with a QDevice, or a node fence
+>   ([`docs/drbd-setup.md`](docs/drbd-setup.md), section 7).
 >
-> Upgrade every node to 0.90.132. It fixes these issues found in 0.90.130,
-> each verified on the 0.90.132 build in the configuration where it was found:
->
-> - **Network lock manager (`net/mesh`):** a node could shut its filesystem
->   down after a peer was fenced and rejoined, or when its peer stopped
->   responding while it created a file.
-> - **On-disk locks (`disk/caw`):** a node that held a small directory only
->   for reading could write an out-of-date copy of it back.
-> - **Any configuration:** a mount that failed, or that waited more than 20 s
->   on its peers, could crash or hang the node.
-> - **Proxmox VE:** MXFS left Datacenter → Storage → Add after a pve-manager
->   upgrade. On 0.90.130, `apt install --reinstall pve-storage-mxfs` brings it
->   back; 0.90.132 keeps it there by itself.
->
-> At 8 and 16 nodes on multipath, run the on-disk locks (see "Not in 0.90.132"
-> above): 0.90.132 claims the network lock manager on a single path at 2, 4, 8
-> and 16 nodes and on multipath at 2 and 4. The details are in
-> [`CHANGELOG.md`](CHANGELOG.md).
+> The details are in [`CHANGELOG.md`](CHANGELOG.md).
 > Please report anything unexpected at
 > <https://github.com/sshoecraft/meshxfs/issues> with every node's `dmesg`
 > and the `chk_mxfs` output.
@@ -145,7 +138,7 @@ packages.
 > Earlier releases are described in [`CHANGELOG.md`](CHANGELOG.md) and on the
 > [Releases page](https://github.com/sshoecraft/meshxfs/releases).
 
-> ## Released: fifteen configurations, on the `direct`, `mpath` and `drbd` attachments
+> ## Released: nineteen configurations, on the `direct`, `direct4k`, `mpath` and `drbd` attachments
 >
 > A configuration is four fields, `<nodes>/<class>/<method>/<attach>`, for
 > example `8/net/mesh/direct`. Each field is explained in the tables below and in
@@ -169,32 +162,23 @@ packages.
 > | `16/net/mesh/direct` | 0.90.51, again in 0.90.132 | Proxmox VE 9, RHEL 9.8, Ubuntu 24.04, Ubuntu 26.04, Debian 12, Debian 13 |
 > | `2/net/mesh/mpath` | 0.90.51, again in 0.90.130 | Ubuntu 24.04 |
 > | `4/net/mesh/mpath` | 0.90.51, again in 0.90.132 | Ubuntu 24.04 |
+> | `8/net/mesh/mpath` | 0.90.51, again in 0.90.138 | Ubuntu 24.04 |
+> | `16/net/mesh/mpath` | 0.90.51, again in 0.90.138 | Ubuntu 24.04 |
+> | `2/disk/caw/direct4k` | 0.90.138 | Ubuntu 24.04 |
+> | `2/net/mesh/direct4k` | 0.90.138 | Ubuntu 24.04 |
 > | `2/net/mesh/drbd` | 0.90.41, again in 0.90.107 | Ubuntu 24.04 |
 >
-> All fifteen were verified on the current release, 0.90.132: each `direct`
-> configuration's suite on the test rig at its node count, and the installed
-> packages on two nodes of each released platform; each `mpath`
-> configuration's suite and path-fault rows on the test rig at its node
-> count; `2/net/mesh/drbd` on its own two-node rig, with its failure tests
-> (a node lost, fenced, split from its peer, both lost at once, and a
-> bootstrap taken over). A release claims exactly the configurations it lists.
->
-> ### Released in an earlier version
->
-> | configuration | last verified in |
-> |---|---|
-> | `8/net/mesh/mpath` | 0.90.130 |
-> | `16/net/mesh/mpath` | 0.90.130 |
->
-> 0.90.132 claims every configuration in the Released table above, and not
-> these two: on its build, a node leaving an 8-node multipath cluster on the
-> network lock manager stopped the other nodes for 66 to 77 seconds (see "Not
-> in 0.90.132" at the top of this page). Each configuration here was verified on the version it
-> names, and the first release that verifies it again under the release bar
-> (`tools/defects.py <configuration> --release`) claims it again. The
-> `net/mesh/mpath` configurations were verified on the test rig, which runs
-> Ubuntu 24.04 (kernel 6.8.0-101-generic, multipath-tools 0.9.4), with the
-> path-fault rows of `docs/mpath-verification.md` in each board.
+> All nineteen were verified on the current release, 0.90.138: each `direct`
+> configuration's suite and the integrity suite on the test rig at its node
+> count, and the installed packages on two nodes of each released platform;
+> each `direct4k` configuration's suite on a 4K-native LUN (4096-byte logical
+> blocks) on the test rig; each `mpath` configuration's suite and path-fault rows on the test
+> rig at its node count; `2/net/mesh/drbd` on its own two-node rig, with its
+> failure tests (a node lost, fenced, split from its peer, both lost at once,
+> and a bootstrap taken over). A release claims exactly the configurations it
+> lists. The test rig runs Ubuntu 24.04 (kernel 6.8.0-101-generic,
+> multipath-tools 0.9.4), with the path-fault rows of
+> `docs/mpath-verification.md` in each `mpath` board.
 >
 > ### Implemented, not yet released
 >
@@ -241,7 +225,8 @@ packages.
 > | attach | implemented | released | the node's path to the LUN |
 > |---|---|---|---|
 > | `direct` | yes | yes | its own initiator, one path: bare metal, or an in-guest iSCSI login |
-> | `mpath` | yes | at 2, 4, 8 and 16 nodes: `disk/caw` released in 0.90.51, not claimed from 0.90.107, released again in 0.90.124; `net/mesh` released in 0.90.51, not claimed from 0.90.107, released again in 0.90.130, verified at 2 and 4 nodes in 0.90.132 and at 8 and 16 last in 0.90.130 | its own initiator over two or more paths, assembled by dm-multipath |
+> | `direct4k` | yes | at 2 nodes, from 0.90.138 | as `direct`, on a 4K-native LUN (4096-byte logical blocks); `mkfs.mxfs` reads the device's block size ([`docs/4kn-support.md`](docs/4kn-support.md)) |
+> | `mpath` | yes | at 2, 4, 8 and 16 nodes: `disk/caw` released in 0.90.51, not claimed from 0.90.107, released again in 0.90.124; `net/mesh` released in 0.90.51, not claimed from 0.90.107, released again in 0.90.130, at 8 and 16 nodes not claimed in 0.90.132 and claimed again from 0.90.138 | its own initiator over two or more paths, assembled by dm-multipath |
 > | `pass` | yes | no | the hypervisor's initiator: the LUN is passed into the VM (QEMU SCSI passthrough). A VMware RDM mounts as `shared` instead: ESXi drops a VM's reservation key when the VM is powered off |
 > | `drbd` | yes | at 2 nodes (released in 0.90.41, withdrawn on 2026-10-06, released again in 0.90.107) | a DRBD dual-primary replica of two local disks: no shared storage at all |
 > | `shared` | yes | no | a disk two VMs share through the hypervisor with no reservation fence MeshXFS can use (a vSphere multi-writer VMDK or physical-mode RDM): two nodes, `net/mesh`, a dead node fenced by vCenter powering its VM off or by an operator's confirmation ([`docs/shared-disk-attachment.md`](docs/shared-disk-attachment.md)) |
@@ -274,8 +259,9 @@ packages.
 > `mpath` each node reached it through a dm-multipath map over two paths to
 > the same target (Ubuntu 24.04, multipath-tools 0.9.4, the settings of
 > `tools/mpath_settings.sh`), with paths taken away under load as
-> `docs/mpath-verification.md` describes; 0.90.132 claims it for `disk/caw`
-> at 2, 4, 8 and 16 nodes and for `net/mesh` at 2 nodes. `pass` is not
+> `docs/mpath-verification.md` describes; it is claimed for `disk/caw` and
+> for `net/mesh` at 2, 4, 8 and 16 nodes. With `direct4k` each node reached
+> a 4K-native LUN (4096-byte logical blocks) on one path, at 2 nodes. `pass` is not
 > verified with either method: it carries the fencing reservations and, for
 > `disk/caw`, the COMPARE AND WRITE lock commands through a layer no release
 > has tested. Fibre Channel and SAS are not verified. A device without SCSI
@@ -283,7 +269,7 @@ packages.
 >
 > **Without shared storage: `drbd`.** Two nodes, each with a local disk,
 > replicated by DRBD dual-primary and fenced without SCSI reservations
-> (`2/net/mesh/drbd`, `docs/attachment-methods.md`), verified on 0.90.132
+> (`2/net/mesh/drbd`, `docs/attachment-methods.md`), verified on 0.90.138
 > with DRBD 8.4.11 on Ubuntu 24.04.  It is installed
 > from the release package on both hosts
 > ([`docs/drbd-setup.md`](docs/drbd-setup.md)).
@@ -297,8 +283,9 @@ packages.
 > **Performance:** every released configuration passes the suite's pace rows
 > against native XFS on the same storage (`fio_perf`, `fio_perf_vs_xfs`), and
 > every row of the suite runs under a time budget derived from native XFS.
-> Each configuration's measured throughput is in
-> [`bench/README.md`](bench/README.md).
+> Each configuration's measured throughput, and every other benchmark's results,
+> are in [`bench/RESULTS.md`](bench/RESULTS.md), rebuilt by every release; what
+> each benchmark measures and how is in [`bench/README.md`](bench/README.md).
 >
 > **Released for exactly these kernels**, each installed from the release
 > packages on two x86-64 nodes of that platform sharing an iSCSI LUN and
@@ -307,7 +294,7 @@ packages.
 >
 > | platform | kernel verified |
 > |---|---|
-> | Proxmox VE 9.1 | 6.17.2-1-pve, 7.0.14-19-pve |
+> | Proxmox VE 9.1 | 6.17.2-1-pve, 7.0.14-24-pve |
 > | Proxmox VE 9.2 | 7.0.14-25-pve (pve-manager 9.2.21) |
 > | Ubuntu 24.04 LTS | 6.8.0-101-generic (the GA kernel) |
 > | RHEL / AlmaLinux / Rocky 9.8 | 5.14.0-687.49.1.el9_8 |
@@ -333,16 +320,14 @@ packages.
 > `/etc/modprobe.d/mxfs.conf` sets `options mxfs force_transport=1`
 > (`net/mesh`) and `options mxfs target_cache_protected=1` (the storage
 > declaration above); without the second a clustered mount is refused. A new cluster forms on `net/mesh` by default; `disk/caw` has to be
-> asked for with `force_transport=0` (see "Choosing the transport"). 0.90.132
-> claims `net/mesh` at two nodes; at 4, 8 and 16 nodes the configurations it
-> claims run `disk/caw`: set `force_transport=0` on every node, on storage that
-> passes `caw_verify`. To see what still blocks each configuration:
+> asked for with `force_transport=0` (see "Choosing the transport"); both are
+> released at 2, 4, 8 and 16 nodes. To see what blocks a configuration:
 >
 > ```
 > tools/defects.py 16/disk/caw/direct --release  # released; also 2/, 4/ and 8/
 > tools/defects.py 16/disk/caw/mpath --release   # released; also 2/, 4/ and 8/
-> tools/defects.py 2/net/mesh/direct --release   # released; also 2/net/mesh/mpath
-> tools/defects.py 8/net/mesh/direct --release   # last verified in 0.90.130, like 4/ and 16/ and net/mesh/mpath at 4, 8 and 16
+> tools/defects.py 16/net/mesh/direct --release  # released; also 2/, 4/ and 8/
+> tools/defects.py 16/net/mesh/mpath --release   # released; also 2/, 4/ and 8/
 > tools/defects.py 32/disk/caw/mpath             # 32 nodes: not released yet
 > ```
 
@@ -385,8 +370,8 @@ overlay.
   metadata, the inode cache, the buffer cache — and coordinates them across the
   cluster. It is not a patch series against upstream today.
 - **Distributed lock manager (`dlm/`).** Two lock managers are implemented:
-  - **`net/mesh`** (last verified in 0.90.130, at 2, 4, 8 and 16 nodes on
-    `direct` and `mpath` and at 2 nodes on `drbd`) — a network DLM spoken over
+  - **`net/mesh`** (released at 2, 4, 8 and 16 nodes on `direct` and
+    `mpath` and at 2 nodes on `direct4k` and `drbd`) — a network DLM spoken over
     TCP between nodes.
   - **`disk/caw`** (released at 2, 4, 8 and 16 nodes on `direct` and
     `mpath`) — lock state lives *in-band on the shared
@@ -495,16 +480,15 @@ of configurations a release must have green is its release matrix
 carried over from an earlier version: when a larger cluster size is
 released, the smaller ones are run again on the same build, and a
 configuration that is not run again is not claimed (it is listed under
-"Released in an earlier version", with the version that verified it). Each
-release is qualified on one frozen release candidate: every source, test, tool
-and policy file is hashed when the candidate is made, a change to any of them
-voids it, and one orchestrator (`tools/release_run.py`) runs every step below
-on it, in order. [`docs/release-process.md`](docs/release-process.md)
-describes the whole process.
+"Released in an earlier version", with the version that verified it). The
+filesystem defects that block a release are fixed first; the verification then
+runs once on the finished tree, and the build that passed it is the one
+published. [`docs/release-process.md`](docs/release-process.md) describes the
+whole process.
 
 ### What a build must pass
 
-1. **A build from a clean copy of the tree.** No compiler warnings, the
+1. **A clean build of the tree.** No compiler warnings, the
    userspace tools, the user-mode tests of the lock manager's authority
    ledger (`tests/tauth`), and two source audits (every cross-file
    declaration matches its definition; no two inode flags share a bit).
@@ -534,20 +518,41 @@ describes the whole process.
      when it ended, and a board that ends otherwise fails.
 
    The manifest lists every row with its budget.  Every row must read PASS on
-   the board for the release candidate (`tools/criteria.py <configuration>
-   --candidate <id>`), from runs on that candidate only. A row that was
+   the board for the build being released (`tools/criteria.py <configuration>
+   --build <srcversion>`), from runs on that build only. A row that was
    skipped is not a pass. Every run is kept in the board's run ledger, and a
    failure on any build counts until a defect record names it: passing runs
-   never make it go away. A defect is cleared on a configuration only by a
-   batch of runs fixed in advance from its measured failure rate, sized for
-   99% confidence.
+   never make it go away. A filesystem defect that corrupts or loses data, or
+   crashes, hangs or shuts down a node, blocks the release until it is fixed.
 
    Every row also has a time budget, derived from twice what the same work
    takes on native XFS plus the measured cost of forming the cluster
    (`tests/criteria/TIMEOUT_BUDGETS.md`). Running over it is a failure, even
    when every byte is right, and so is any file operation that stalls for
    more than 30 seconds.
-3. **The packages, installed as a user installs them, on every released
+3. **The integrity suite, at every released cluster size.** The suite in
+   [`integrity/`](integrity/README.md) asks one question: does every node
+   read back exactly what was written? It installs the release packages and
+   runs at 2, 4, 8 and 16 nodes, with `net/mesh` and with `disk/caw`:
+   - all nodes work on the same files at once: they write blocks of one file,
+     append to six, count in one under a file lock, create and delete in one
+     directory, and rename, replace and truncate files another node has open;
+   - for half an hour, every node renames, deletes and reads the same 64
+     names and increments one counter under a file lock;
+   - whole source trees are copied to every node at once and compared by
+     checksum on another node;
+   - a node loses power in the middle of writing, five times over; a node is
+     cut off from the lock network while its storage still answers; a node's
+     storage stops answering for 90 seconds.
+
+   A write is recorded outside the filesystem once `fsync()` has returned, and
+   the nodes then drop their caches and check the files against those records.
+   One lost, torn or stale block fails the test. So does an operation that
+   stalls for more than 30 seconds, a fault in any node's kernel log, or
+   anything the filesystem checker finds afterwards. Every run on the build
+   counts, and as on the boards, a failure stands until a defect record names
+   it; a later pass does not clear it.
+4. **The packages, installed as a user installs them, on every released
    platform.** On a set of nodes of that platform with a LUN of its own, as
    many nodes as the release claims: the package installs and DKMS builds
    the module against that platform's kernel; every node mounts with no
@@ -557,16 +562,16 @@ describes the whole process.
    addresses with multicast dropped; every node is rebooted and the data is
    intact. Each configuration of the matrix; Proxmox on both of its kernels; RHEL with
    SELinux enforcing and its sVirt test (`tests/selinux_svirt_mxfs.sh`).
-4. **A hung node, on every released platform, on each configuration of the matrix.** One
+5. **A hung node, on every released platform, on each configuration of the matrix.** One
    node's CPUs are stopped in the middle of a write, so it answers nothing
    and closes nothing. The others have 120 s to declare it dead and 180 s
    to have fenced it, replayed its journal and written again
    (`tests/tcp_peer_freeze_death.sh`).
-5. **Every released platform's kernel compiles the module before any
+6. **Every released platform's kernel compiles the module before any
    package is built** (`tools/platforms.py build-checks`), and the packages
    are built once, before any of the steps above runs on them: what was
    verified is what is published.
-6. **The text agrees with the data.** `tools/release_text_check.py` derives
+7. **The text agrees with the data.** `tools/release_text_check.py` derives
    what is released from the release data (the release matrix, the
    configurations verified by a rig of their own, the platform ledger, the
    version, the defect queue) and reads this file, the manual pages, the
@@ -577,18 +582,16 @@ describes the whole process.
    unsupported or in development.
    `scripts/release.sh` runs it before it builds a package and again before
    it publishes, and stops on a failure.
-7. **The configurations with a rig of their own.** `2/net/mesh/drbd` is
+8. **The configurations with a rig of their own.** `2/net/mesh/drbd` is
    verified by `tests/drbd_release_verify.sh` (the suite on `/dev/drbd0`, then
    the remount, node-death, fence, split, device-resolution, pair-outage and
-   takeover tests) on its own rig, as a step of the candidate's
-   qualification: the step passes only when that script's verdict is PASS
-   and every row of the DRBD rig's board reads PASS for the candidate.
-8. **Publication.** `scripts/release.sh --publish` publishes only a candidate
-   that passed every step, with nothing frozen changed since and its
-   packages byte for byte the ones the steps ran on. Before that, every
-   failure recorded on any build must be named by a defect record, and a
-   defect that reaches a configuration a default install runs holds the
-   whole release.
+   takeover tests) on its own rig, as part of the release verification: it
+   passes only when that script's verdict is PASS and every row of the DRBD
+   rig's board reads PASS on the build being released.
+9. **Publication.** `scripts/release.sh --publish` publishes only a build
+   whose release table reads Ready (`tools/release_status.py --gate`), with
+   its packages checked against their SHA256SUMS. A filesystem defect that
+   reaches a configuration a default install runs holds the whole release.
 
 ### The defect bar
 
@@ -621,8 +624,9 @@ every configuration.
   The one exception is `2/net/mesh/drbd`, which 0.90.107 verified on two
   physical Proxmox VE 9 hosts with their own local disks as well.
 - **Only the kernels and cluster sizes named at the top of this file.**
-- **No run longer than the suite.** The `soak` row is 30 seconds unless it
-  is asked for longer, and no multi-hour soak is part of the sequence.
+- **No single test longer than half an hour.** The longest is the integrity
+  suite's soak, 30 minutes with every node working on the same files. No
+  multi-hour soak is part of the sequence.
 - **Loss of power at the storage.** The write cache is required to survive
   it (see "Storage" above).
 - **Anything the suite has no row for.** A passing suite says those rows
@@ -747,6 +751,28 @@ filesystem it is for.  Each filesystem may run its own transport with the
 `transport=tcp|caw` mount option, so a DRBD resource and a SAN LUN can be
 mounted side by side; see "Choosing the transport".
 
+### Upgrading
+
+Upgrade one node at a time; the other nodes keep every volume mounted and
+serving throughout. Installing the new release's package builds its module but
+does not load it. On each node in turn, after moving its guests to another node:
+
+```
+apt install ./mxfs_<version>_amd64.deb   # or dnf install ./mxfs-<version>-1.el9.x86_64.rpm
+mxfs_admin offline /dev/sdX              # each MeshXFS volume mounted on this node
+rmmod mxfs && modprobe mxfs
+cat /sys/module/mxfs/version             # the new release
+mxfs_admin online /dev/sdX
+```
+
+`mxfs_admin offline` takes the volume out of service on this node alone: a
+clean unmount, which the other nodes see as a departure, and on DRBD this node
+stepped down and its side of the resource taken down. Nothing mounts the volume
+on this node again until `mxfs_admin online`, including the Proxmox VE storage.
+It ends by saying whether the module can be reloaded now. `mxfs_admin online`
+brings the volume back as it was. See `mxfs_admin(8)`, and for a DRBD pair
+[`docs/drbd-setup.md`](docs/drbd-setup.md).
+
 ### Proxmox VE: VM disk settings
 
 Add the mount as shared directory storage once (it is cluster-wide):
@@ -774,26 +800,25 @@ not validated.
 
 ### DRBD dual-primary (`2/net/mesh/drbd`)
 
-Last verified on 0.90.130 (see "Released in an earlier version" at the top of
-this file).  Install a release package from the
+Released, and verified on the current release.  Install a release package from the
 [Releases page](https://github.com/sshoecraft/meshxfs/releases), not this
 development branch.
 
-Two hosts, each with a local disk, and no shared storage, no third machine and
-no fence hardware. The complete, tested setup is in
+Two hosts, each with a local disk, and no shared storage. The complete, tested setup is in
 [`docs/drbd-setup.md`](docs/drbd-setup.md): the release package on both, an LVM
 volume per host, the DRBD resource (protocol C, two primaries, every
 `after-sb-*` `disconnect`, `fencing resource-and-stonith` with
 `/usr/sbin/mxfs-drbd-fence-peer`), `mkfs.mxfs` once, and
 `systemctl enable --now mxfs-drbd@<resource>` to mount at boot.
 
-Fencing is on by default with no configuration. On losing the peer, the host
-with the lower DRBD address isolates the other from itself and carries on; the
-other freezes and restarts, and rejoins once it is provably out. When that
-lower-address host is the one that died, the other cannot tell it from a cut
-link and waits for it, which no two-node system without a third vote or fence
-hardware can avoid. A node fence (IPMI, a PDU, a hypervisor) replaces the
-default through `/etc/mxfs/drbd-fence.conf`. Design:
+Either host carries on when the other dies, given a third vote or a node fence
+in `/etc/mxfs/drbd-fence.conf` on both: corosync's vote with a QDevice
+(`corosync-qnetd` on any third machine, `agent=self` and `authority=quorum`),
+or a node fence that powers the lost host off (IPMI, a PDU, a hypervisor;
+`agent=exec` or `agent=ssh`). The pair mounts once it has one of them
+([`docs/drbd-setup.md`](docs/drbd-setup.md), "What happens when a node is
+lost"). The surviving host isolates the other from itself and carries on, and
+the other freezes and restarts, and rejoins once it is provably out. Design:
 [`docs/rulings/drbd-two-node-self-exclusion.md`](docs/rulings/drbd-two-node-self-exclusion.md).
 
 Never restore a node of this pair from saved memory or a VM snapshot, and never
@@ -801,9 +826,9 @@ force-promote or mount `/dev/drbd0` by hand.
 
 ### Choosing the transport
 
-`disk/caw` is released for clusters of two, four, eight and sixteen nodes, on
-`direct` and on `mpath`; `net/mesh` was last verified on 0.90.130, at the same
-sizes and on `drbd`.
+Both are released for clusters of two, four, eight and sixteen nodes, on
+`direct` and on `mpath`, and at two nodes on `direct4k`; `net/mesh` also on
+`drbd`.
 Pick one per cluster, before its first mount:
 
 | | `net/mesh` | `disk/caw` |
@@ -871,7 +896,8 @@ format.
 | `tools/` | Userspace binaries: `mkfs` / `chk` / `resize` / `fua_verify` / `caw_verify`. |
 | `include/`, `compat/` | Shared headers and compatibility shims. |
 | `tests/` | Multi-node test harness + `tests/criteria/` ship-gate verifiers. |
-| `bench/` | Measured throughput of every released shared-LUN configuration against native XFS. |
+| `integrity/` | The integrity suite: does every node read back exactly what was written? Required for every release ([`README.md`](integrity/README.md)). |
+| `bench/` | The benchmarks: how each one runs (`README.md`) and their results (`RESULTS.md`), rebuilt by every release. |
 | `scripts/` | Cluster orchestration and diagnostics. |
 | `lab/` | The test lab: the VM fleet definition and how to build it with osimager. |
 | `packaging/` | Debian, Proxmox VE and RPM packaging. |

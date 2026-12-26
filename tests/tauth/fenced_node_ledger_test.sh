@@ -6,11 +6,8 @@
 # run, with the Makefile's flags (tests/tauth/shared_objs.sh): built with `make` they kept the code
 # of a header the Makefile's rules do not list, after that header changed; the test itself is
 # compiled with the same flags.  The test
-# binary is linked into a scratch directory outside the tree and run from there: linked in place
-# it rewrote tests/tauth/fenced_node_ledger_test, a frozen file of the release candidate, so every
-# lap made the candidate it ran on INVALID
-# (D-TAUTH-LAPS-RELINK-FROZEN-TEST-BINARIES-AND-INVALIDATE-THE-CANDIDATE); objects (*.o) are not
-# frozen.  The log goes to tests/evidence/fenced_node_ledger/run_<UTC>.log.
+# binary is linked into a scratch directory outside the tree and run from there, so a lap leaves
+# the tree's own files as they were.  The log goes to /mxfs/evidence/fenced_node_ledger/run_<UTC>.log.
 #
 # Budget: four nodes in one process, each phase a few hundred ms: two view changes waited on
 # for up to 3 s each, three requests a master never answers with a grant, each three retries of
@@ -31,10 +28,10 @@ cc -I"$TOP" -I"$TOP/include" -I"$TOP/pal" -O2 -g -std=gnu11 -Wall -c \
 # shellcheck disable=SC2086
 cc -O2 -g -std=gnu11 -Wall -Wextra -Werror -o "$BIN/fenced_node_ledger_test" \
    "$BIN/fenced_node_ledger_test.o" $objs -lpthread || { echo "RESULT ABORT: link"; exit 2; }
-mkdir -p ../evidence/fenced_node_ledger
-log=../evidence/fenced_node_ledger/run_$(date -u +%Y%m%dT%H%M%SZ).log
+mkdir -p /mxfs/evidence/fenced_node_ledger
+log=/mxfs/evidence/fenced_node_ledger/run_$(date -u +%Y%m%dT%H%M%SZ).log
 timeout 60 "$BIN/fenced_node_ledger_test" > "$log" 2>&1
 rc=$?
 grep -aE 'INFO|PASS|FAIL|RESULT' "$log"
-echo "rc=$rc log=tests/evidence/fenced_node_ledger/$(basename "$log")"
+echo "rc=$rc log=/mxfs/evidence/fenced_node_ledger/$(basename "$log")"
 exit $rc

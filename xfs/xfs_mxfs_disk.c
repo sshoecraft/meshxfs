@@ -162,6 +162,53 @@ mxfs_inode_disk_di_size(struct xfs_inode *ip, uint16_t *modep, uint32_t *genp)
 }
 
 /*
+ * FUA-read this inode's on-disk dinode and return its di_size and
+ * di_changecount (the v3 core's counter at 0x68, which an XFS flush writes
+ * from the in-core i_version and a reload reads back into it).  Equal
+ * changecounts mean the in-core inode carries every change the platter
+ * holds.  Returns 0, or -EIO on any read error, short buffer or a non-inode
+ * magic.  Diagnostic helper.
+ */
+int
+mxfs_inode_disk_core(struct xfs_inode *ip, uint64_t *sizep, uint64_t *chgp)
+{
+	struct xfs_mount	*mp;
+	struct xfs_buftarg	*tp;
+	uint32_t		len, boff;
+	uint64_t		lba;
+	void			*tmp;
+	int			rc = -EIO;
+	extern int		mxfs_pal_scsi_read_fua_bdev(struct block_device *,
+					sector_t, void *, unsigned int);
+
+	if (!ip || !ip->i_mount)
+		return rc;
+	mp = ip->i_mount;
+	tp = mp->m_ddev_targp;
+	if (!tp || !tp->bt_bdev || ip->i_imap.im_len == 0)
+		return rc;
+	len = BBTOB(ip->i_imap.im_len);
+	boff = ip->i_imap.im_boffset;
+	if (len == 0 || (len & 511) || (uint32_t)boff + 0x70 > len)
+		return rc;
+	lba = (uint64_t)ip->i_imap.im_blkno + tp->bt_sector_offset;
+	tmp = kmalloc(len, GFP_NOFS);
+	if (!tmp)
+		return -ENOMEM;
+	if (mxfs_pal_scsi_read_fua_bdev(tp->bt_bdev, lba, tmp, len) == 0) {
+		const __u8 *dk = (const __u8 *)tmp + boff;
+
+		if (be16_to_cpup((const __be16 *)dk) == MXFS_DINODE_MAGIC) {
+			*sizep = be64_to_cpup((const __be64 *)(dk + 0x38));
+			*chgp = be64_to_cpup((const __be64 *)(dk + 0x68));
+			rc = 0;
+		}
+	}
+	kfree(tmp);
+	return rc;
+}
+
+/*
  * (A)-vs-(B) discriminator for the AG bnobt double-free corruption.
  * Given a bare inode NUMBER (the owner of the extent we are freeing), FUA-read
  * its on-disk dinode and return di_mode (0 = FREE on disk).  If we are freeing

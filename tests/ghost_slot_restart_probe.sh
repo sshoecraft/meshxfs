@@ -49,7 +49,7 @@ MODARGS=${MXFS_MODARGS:-$(mxfs_rig_modargs)}
 KO=/root/mxfs.ko.prep
 JOIN_BOUND=${JOIN_BOUND:-300}
 VM_RESTART=${VM_RESTART:-1}
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_ghost_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_ghost_$LABEL
 mkdir -p "$OUT"
 fails=0
 # ck: tests/lib/rig.sh (sourced above) provides it, and its version ABORTs on an EMPTY value instead of printing a FAIL about MXFS

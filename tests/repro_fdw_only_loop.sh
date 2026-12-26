@@ -7,7 +7,10 @@
 #
 # Usage: repro_fdw_only_loop.sh <N_nodes> <iters> <outdir>
 # Stops early (prints STOP_EARLY) if any node shows a crash signature
-# (invalid opcode / kernel BUG) or the P125-EVICT-SUSPECT diagnostic fires.
+# (invalid opcode / kernel BUG / any BUG: or Oops: line — a NULL dereference or a
+# general protection fault prints no 'kernel BUG') or the P125-EVICT-SUSPECT
+# diagnostic fires.  dmesg over ssh loses no line, so the 'Oops:' every x86 oops
+# prints is enough here; serial and netconsole captures use tests/lib/oops_count.sh.
 set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 SSH="$REPO/tools/mxfs_sshpass.sh"
@@ -36,12 +39,12 @@ for i in $(seq 1 "$ITERS"); do
     hit=0
     for n in $(seq 1 "$N"); do
         out=$(timeout 8 "$SSH" "test$n" "$PASS" "
-            dmesg | grep -ciE 'invalid opcode|kernel BUG|P125-EVICT-SUSPECT|P124-DWFN-BADREF'
+            dmesg | grep -cE 'invalid opcode|kernel BUG|BUG:|Oops:|P125-EVICT-SUSPECT|P124-DWFN-BADREF'
         " 2>/dev/null | tail -1)
         if [ -n "$out" ] && [ "$out" != "0" ]; then
             echo "$(date -u +%H:%M:%S) test$n HIT ($out matches) — dumping" | tee -a "$OUT/loop.log"
             timeout 10 "$SSH" "test$n" "$PASS" "
-                dmesg -T | grep -iE 'invalid opcode|kernel BUG|P125-EVICT-SUSPECT|P124-DWFN-BADREF' -A5 -B5
+                dmesg -T | grep -E 'invalid opcode|kernel BUG|BUG:|Oops:|P125-EVICT-SUSPECT|P124-DWFN-BADREF' -A5 -B5
             " 2>/dev/null > "$OUT/hit_test${n}_iter${i}.log"
             hit=1
         fi

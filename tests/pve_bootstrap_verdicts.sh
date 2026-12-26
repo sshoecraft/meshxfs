@@ -30,7 +30,7 @@
 #
 # Holds participant 1's unit stopped for the whole run so only participant 0
 # bootstraps; leaves it stopped (start it by hand once the evidence is read).
-# Evidence: tests/evidence/pve_outage_bootstrap_refused/verdicts-<UTC stamp>/
+# Evidence: /mxfs/evidence/pve_outage_bootstrap_refused/verdicts-<UTC stamp>/
 set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 SSHP="$REPO/tools/mxfs_sshpass.sh"
@@ -41,7 +41,7 @@ P1=${PAIR[1]}
 RES=${RES:-mxfs}
 MNT=${MNT:-/mnt/shared}
 MOUNT_BUDGET=${MOUNT_BUDGET:-240}
-EVID="$REPO/tests/evidence/pve_outage_bootstrap_refused/verdicts-$(date -u +%Y%m%dT%H%M%SZ)"
+EVID="/mxfs/evidence/pve_outage_bootstrap_refused/verdicts-$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$EVID" || exit 1
 
 on() {  # <host> <cmd> [timeout]

@@ -49,7 +49,7 @@ DEPTH=${PIA_DEPTH:-32}; LOAD_S=${PIA_LOAD_S:-3}; FREEZE_S=${PIA_FREEZE_S:-5}; WA
 cd "$(dirname "$0")/../.." || exit 2
 SSH=tools/mxfs_sshpass.sh
 VIRSH="virsh -c qemu:///system"
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_preempt_abort_inflight_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_preempt_abort_inflight_$LABEL
 mkdir -p "$OUT"
 KX=0x5a5a00000000a001; KY=0x5a5a00000000a002
 RUN=/run/pia.$LABEL

@@ -84,7 +84,7 @@ AUTHPUMP=${AUTHPUMP:-600000}
 HEALTH_PAUSE_MS=${HEALTH_PAUSE_MS:-600000}
 FENCE_BOUND=${FENCE_BOUND:-120}
 PURGE_BOUND=${PURGE_BOUND:-120}
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_lated_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_lated_$LABEL
 mkdir -p "$OUT"
 fails=0
 . "$(dirname "$0")/lib/rig.sh"

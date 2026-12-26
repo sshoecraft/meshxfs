@@ -31,11 +31,12 @@
 #      B's operations succeeded; both still mounted.  ARM=0 is the same-build
 #      control: A holds B to its own window and declares it.
 #
-# the budget rule (derived): prep, measured 40-44 s on a pair, bound 120 + B's
+# the budget rule (derived): the pair's power-up before the prep, bound 102 +
+# prep, measured 40-44 s on a pair, bound 120 + B's
 # and A's unmount and mount ~6 s each, bound 70 each + premise reads 2 x 30 +
 # the writer's span, 3 s before the park + one interval 2 s + PARK_MS 16 s + 8 s
 # after = 29 s, bound 60 for its collection + journal reads 2 x 30 + mount checks
-# 2 x 30 = 500 s.  Caller bound 520 s.
+# 2 x 30 = 602 s.  Caller bound 622 s.
 #
 # Usage: tests/peer_window_lap.sh <label>
 # Env:   MXFS_NODE_LIST (test1,test2), MXFS_CONFIG (2/disk/caw/direct),
@@ -55,7 +56,7 @@ SHORT_MS=${SHORT_MS:-12000}
 LONG_MS=${LONG_MS:-34000}
 PARK_MS=${PARK_MS:-16000}
 ARM=${ARM:-1}
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_peerwin_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_peerwin_$LABEL
 mkdir -p "$OUT"
 fails=0
 . "$(dirname "$0")/lib/rig.sh"
@@ -70,11 +71,47 @@ if [ "$(strings -a mxfs.ko | grep -c 'P-HB-PEER-WINDOW')" = 0 ]; then
     echo "RESULT: ABORT label=$LABEL stage=build evidence=$OUT"; exit 2
 fi
 
+# the pair is up before the bounded prep: the prep's 120 s is from preps on nodes
+# already up, and run.sh powers off nodes up inside it (14-77 s measured on
+# 2026-11-04; D-LAP-PREP-BOUNDS-OMIT-THEIR-NODES-POWER-UP), so the lap powers them
+# up first under a bound of its own, 102 s (twice the 51 s worst group power-up of
+# the 2026-10-24 lanes, as tests/live_holder_shard_lap.sh).  EXPOSED-OFF names the
+# nodes that were off when the lap started.  PW_POWER_FIRST=0 leaves the power-up
+# to run.sh inside the prep's bound, as before: the control.  The host power lock
+# another lane's power-up holds is waited out by lab_power.sh (at most its BOOT_S,
+# 240 s) and recorded, and lap_wait_bounded takes that wait out of the 102 s
+# (D-LAB-POWER-HOST-LOCK-WAIT-COUNTED-AGAINST-LAP-POWER-UP-BOUNDS).
+off=""
+for n in ${MXFS_NODE_LIST//,/ }; do
+    st=$(timeout 15 virsh -c qemu:///system domstate "$n" 2>/dev/null | head -1)
+    [ "$st" = running ] || off="$off $n"
+done
+[ -n "$off" ] && echo "EXPOSED-OFF: members powered off at the lap's start:$off"
+if [ "${PW_POWER_FIRST:-1}" != 0 ]; then
+    . tests/lib/lap_wait_bound.sh
+    lap_wait_bounded 102 $((102 + 240)) "$OUT/power_up.waits" scripts/lab_power.sh up ${MXFS_NODE_LIST//,/ } < /dev/null > "$OUT/power_up.log" 2>&1
+    urc=$?
+    echo "STAGE power-up rc=$urc wall=$(el)s waited=$(lap_wait_total "$OUT/power_up.waits")s $(tail -1 "$OUT/power_up.log" | cut -c1-140)"
+    [ $urc = 0 ] || { echo "RESULT: ABORT label=$LABEL stage=power-up rc=$urc evidence=$OUT"; exit 2; }
+fi
+
 GROUPARG=()
 [ -n "${MXFS_GROUP:-}" ] && GROUPARG=(--group "$MXFS_GROUP")
-MXFS_FORCE_PREP=1 python3 tools/lap_bounded.py 120 -- ./run.sh "$MXFS_CONFIG" "${GROUPARG[@]}" prep_cluster > "$OUT/prep.log" 2>&1
+MXFS_FORCE_PREP=1 timeout -k 10 120 ./run.sh "$MXFS_CONFIG" "${GROUPARG[@]}" prep_cluster > "$OUT/prep.log" 2>&1
 prc=$?
 echo "STAGE prep rc=$prc wall=$(el)s  $(grep -am1 'prep OK\|FAIL' "$OUT/prep.log" | cut -c1-140)"
+# PW_PREP_ONLY=1 grades that first prep alone and ends there, for the A/B of
+# D-LAP-PREP-BOUNDS-OMIT-THEIR-NODES-POWER-UP (PW_POWER_FIRST=0 the control):
+# EXPOSED-OFF above is the exposure; 'LAP pw_prep PASS' when the prep returned 0
+# inside its 120 s, 'LAP pw_prep FAIL' when it did not (rc 124: it overran).
+if [ "${PW_PREP_ONLY:-0}" = 1 ]; then
+    if [ "$prc" = 0 ]; then
+        echo "LAP pw_prep PASS: prep_cluster returned 0 inside its 120 s bound (power_first=${PW_POWER_FIRST:-1}, lap wall $(el)s)"
+        exit 0
+    fi
+    echo "LAP pw_prep FAIL: prep_cluster rc=$prc inside its 120 s bound (124 = it overran; power_first=${PW_POWER_FIRST:-1}, lap wall $(el)s)"
+    exit 1
+fi
 [ $prc = 0 ] || { echo "RESULT: ABORT label=$LABEL stage=prep evidence=$OUT"; exit 2; }
 
 # ---- 2. B on the long window, then A alone on the short one

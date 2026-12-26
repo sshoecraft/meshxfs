@@ -36,7 +36,7 @@
 set -u
 A=${1:?reader node}; B=${2:?writer node}; LAPS=${3:-10}; LABEL=${4:-sfrv}
 cd "$(dirname "$0")/.." || exit 1
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_sfrv_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_sfrv_$LABEL
 mkdir -p "$OUT"
 . tests/lib/rig.sh
 MARK="SFRV-$LABEL-$$"

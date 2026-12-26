@@ -7,6 +7,53 @@
 /* 0.85.0: acquires refused (-EAGAIN) / parked by the obligation freeze */
 static atomic64_t mxfs_dlm_stat_oblf_eagain = ATOMIC64_INIT(0);
 static atomic64_t mxfs_dlm_stat_oblf_wait = ATOMIC64_INIT(0);
+/* acquires granted after a freeze landed on their AG and given back */
+static atomic64_t mxfs_dlm_stat_oblf_late = ATOMIC64_INIT(0);
+/*
+ * The obligation freeze is checked when an acquire begins; an acquire that
+ * began before the freeze landed and was granted after it -- most often one
+ * that waited for the cluster grant while the custodian freed an extent and
+ * gave the AG back -- could allocate that extent, and a re-run would read it
+ * EMPTY and free it a second time.  1, the default: such a grant is given back
+ * and the acquire meets the freeze like any caller that arrived after it.  0 is
+ * the measurement control only.
+ */
+static int mxfs_oblf_admit_recheck = 1;
+module_param_named(oblf_admit_recheck, mxfs_oblf_admit_recheck, int, 0644);
+MODULE_PARM_DESC(oblf_admit_recheck,
+	"1 (default): an AG grant obtained after an obligation freeze landed on the AG is given back and the acquire waits for the freeze; 0: measurement control only");
+/*
+ * TEST ONLY (oblf_admit_recheck's positive control, tests/obl_late_grant_lap.sh).
+ * The task named here is held in mxfs_ag_dlm_lock_once right after the
+ * obligation freeze check has passed and before it asks for the grant, until
+ * dbg_ag_postcheck_release is written non-zero (or the bound passes): the
+ * window in which a production acquire waits for the cluster grant while a
+ * freeze lands and the custodian frees an extent and gives the AG back.  Armed
+ * only by dbg_obl_peer_take's "slot:S:hold" form, for its own task, one shot.
+ */
+struct task_struct *mxfs_dbg_ag_postcheck_task;
+static int mxfs_dbg_ag_postcheck_release;
+module_param_named(dbg_ag_postcheck_release, mxfs_dbg_ag_postcheck_release, int,
+		   0644);
+MODULE_PARM_DESC(dbg_ag_postcheck_release,
+	"TEST: 1 releases an AG acquire held after its obligation freeze check (dbg_obl_peer_take slot:S:hold)");
+#define MXFS_DBG_AG_POSTCHECK_MAX_MS	120000
+/* TEST ONLY: the fresh-acquire walk's delay (see its use); capped at 200 ms */
+static int mxfs_dbg_fresh_walk_delay_ms;
+module_param_named(dbg_fresh_walk_delay_ms, mxfs_dbg_fresh_walk_delay_ms, int,
+		   0644);
+MODULE_PARM_DESC(dbg_fresh_walk_delay_ms,
+	"TEST ONLY (default 0): a fresh AG acquire sleeps this many ms (at most 200) after its holders are visible and before its invalidation walk, so local siblings nest and read AG metadata first");
+static atomic_t mxfs_dbg_fresh_walk_delay_n = ATOMIC_INIT(0);
+static int mxfs_dbg_fresh_walk_agfl_read;
+module_param_named(dbg_fresh_walk_agfl_read, mxfs_dbg_fresh_walk_agfl_read,
+		   int, 0644);
+MODULE_PARM_DESC(dbg_fresh_walk_agfl_read,
+	"TEST ONLY (default 0): 1 = a fresh AG acquire runs, before its invalidation walk, the AGFL tenure check a nested sibling's AGFL read runs (mxfs_dbg_agfl_window_read)");
+module_param_named(dbg_fresh_walk_delay_n, mxfs_dbg_fresh_walk_delay_n.counter,
+		   int, 0444);
+MODULE_PARM_DESC(dbg_fresh_walk_delay_n,
+	"TEST ONLY: fresh AG acquires that slept for dbg_fresh_walk_delay_ms");
 /*
  * AG-grant acquires that were told "granted" while this clustered
  * mount had no DLM left to grant anything.  Not static: the departure summary
@@ -76,7 +123,7 @@ mxfs_ag_cached_phantom_drop(
 	extern long mxfs_ag_cached_phantom_total;
 
 	if (!pag->pag_dlm_cached || mxfs_v5_dlm_is_caw(dlm) ||
-	    mxfs_v5_dlm_is_single_node(dlm) ||
+	    mxfs_v5_dlm_alone_skips(dlm, MXFS_SS_AG_CACHED_PHANTOM) ||
 	    mxfs_v5_dlm_ag_strand_held(dlm, pag_agno(pag)) != 0)
 		return;
 	pag->pag_dlm_cached = false;
@@ -89,14 +136,21 @@ mxfs_ag_cached_phantom_drop(
 		pag->pag_dlm_bast_pending ? 1 : 0);
 }
 
-int
-__mxfs_ag_dlm_lock(
+/*
+ * @deadline_ms (mxfs_pal_time_ms domain, 0 = none) is used only with
+ * @nonblock: every local step stays the nonblock one, and the cluster acquire
+ * is a queued wait to that deadline instead of a NOQUEUE probe (see
+ * mxfs_ag_bounded_queued).
+ */
+static int
+mxfs_ag_dlm_lock_once(
 	struct xfs_mount	*mp,
 	struct xfs_perag	*pag,
 	bool			nonblock,
 	bool			demand,
-	bool			resfree,
-	uint32_t		*mute_master)
+	unsigned int		resfree,
+	uint32_t		*mute_master,
+	u64			deadline_ms)
 {
 	struct mxfs_v5_dlm	*dlm = mp->m_mxfs_dlm;
 	int			error;
@@ -233,6 +287,32 @@ __mxfs_ag_dlm_lock(
 				MXFS_OBLF_WAIT_BUDGET_MS);
 			return -ETIMEDOUT;
 		}
+	}
+
+	/* TEST ONLY: the held acquire (mxfs_dbg_ag_postcheck_task, above) */
+	if (unlikely(READ_ONCE(mxfs_dbg_ag_postcheck_task) == current)) {
+		unsigned long	h0 = jiffies;
+
+		WRITE_ONCE(mxfs_dbg_ag_postcheck_task, NULL);
+		WRITE_ONCE(mxfs_dbg_ag_postcheck_release, 0);
+		xfs_alert(mp,
+	"MXFS: P-DBG-AG-POSTCHECK-HOLD agno=%u frozen=%d comm=%s pid=%d -- TEST: this acquire passed the obligation freeze check and is held before it asks for the grant",
+			  pag_agno(pag),
+			  mxfs_oblf_covers_agno(mp, pag_agno(pag)) ? 1 : 0,
+			  current->comm, current->pid);
+		while (!READ_ONCE(mxfs_dbg_ag_postcheck_release) &&
+		       time_before(jiffies, h0 +
+				   msecs_to_jiffies(MXFS_DBG_AG_POSTCHECK_MAX_MS)) &&
+		       !xfs_is_shutdown(mp))
+			msleep(100);
+		WRITE_ONCE(mxfs_dbg_ag_postcheck_release, 0);
+		xfs_alert(mp,
+	"MXFS: P-DBG-AG-POSTCHECK-RELEASE agno=%u frozen=%d held_ms=%u -- TEST: the held acquire goes on to ask for the grant",
+			  pag_agno(pag),
+			  mxfs_oblf_covers_agno(mp, pag_agno(pag)) ? 1 : 0,
+			  jiffies_to_msecs(jiffies - h0));
+		if (xfs_is_shutdown(mp))
+			return -EIO;
 	}
 
 	/*
@@ -432,6 +512,12 @@ __mxfs_ag_dlm_lock(
 				current->comm);
 		}
 		mxfs_pag_dlm_unlock(pag, MXFS_SITE);
+		/* TEST ONLY (coldread_pta_window_us): exercise the cold-read
+		 * discard on this node's own cached EX, as the slow-path cached
+		 * adopt below does, while the last tenure's commits are still
+		 * in the CIL. */
+		if (unlikely(mxfs_coldread_pta_forced()))
+			mxfs_ag_meta_coldread_discard(pag, false);
 		mxfs_idbg("mxfs: P39-INSTR ag=%u FAST-PATH-ACQ cached=true->false holders=0->1 realns=%llu\n",
 			pag_agno(pag),
 			(unsigned long long)ktime_get_real_ns());
@@ -749,9 +835,33 @@ __mxfs_ag_dlm_lock(
 		 * dirty-trans grow sweep leaves a sticky revoke behind
 		 * (D-AGLOCK-...-LIVELOCK-488).
 		 */
-		error = mxfs_v5_dlm_ag_lock_nb(dlm, pag_agno(pag),
-					       READ_ONCE(pag->pag_mxfs_grant_epoch),
-					       &ag_gres, demand, mute_master);
+		if (deadline_ms) {
+			/*
+			 * The bounded queued acquire (mxfs_ag_bounded_queued).
+			 * NOT published in pag_mxfs_agwait_inflight: the
+			 * no-inode release fence counts any published AG wait
+			 * as a convoy for a frozen AIL minimum on any AG, and
+			 * the probe loop this replaces never was one.  A
+			 * directory-room walk holding its directory leaf, the
+			 * AIL minimum, while it waits is exactly the stall the
+			 * fence must keep charging (D-NOINO-RELEASE-WEDGE-...).
+			 * -ETIMEDOUT is the deadline (or the CAW retry budget,
+			 * which logs its own P-CAWEXH line): busy, as before.
+			 */
+			error = mxfs_v5_dlm_ag_lock_deadline(dlm, pag_agno(pag),
+					READ_ONCE(pag->pag_mxfs_grant_epoch),
+					&ag_gres, deadline_ms);
+			/* net/mesh: a master that cannot be reached, or a
+			 * takeover that outlasts the bound, is busy too */
+			if (error == -ETIMEDOUT || error == -ENOTCONN ||
+			    error == -EPIPE || error == -ECONNRESET ||
+			    error == -EREMCHG)
+				error = -EAGAIN;
+		} else {
+			error = mxfs_v5_dlm_ag_lock_nb(dlm, pag_agno(pag),
+					READ_ONCE(pag->pag_mxfs_grant_epoch),
+					&ag_gres, demand, mute_master);
+		}
 		if (error) {
 			mutex_unlock(&pag->pag_dlm_acquire_lock);
 			if (error == -EWOULDBLOCK)
@@ -886,9 +996,16 @@ __mxfs_ag_dlm_lock(
 			 */
 			if (atomic_inc_return(&pag->pag_mxfs_agwait_inflight) == 1)
 				WRITE_ONCE(pag->pag_mxfs_agwait_since_ns, agt0);
-			error = mxfs_v5_dlm_ag_lock(dlm, pag_agno(pag),
+			/* the pre-acquire hand-off's wait says on the wire
+			 * that it holds nothing: the master then knows this
+			 * wait cannot be what a holder's own relock is
+			 * waiting on (MXFS_LKF_HOLDSNONE,
+			 * MXFS_BAST_MODE_LOCKED_WAITER) */
+			error = mxfs_v5_dlm_ag_lock_flags(dlm, pag_agno(pag),
 						    READ_ONCE(pag->pag_mxfs_grant_epoch),
-						    &ag_gres);
+						    &ag_gres,
+						    resfree == MXFS_AG_RESFREE_HOLDSNONE ?
+						    MXFS_LKF_HOLDSNONE : 0);
 			if (atomic_dec_return(&pag->pag_mxfs_agwait_inflight) == 0)
 				WRITE_ONCE(pag->pag_mxfs_agwait_since_ns, 0);
 		}
@@ -907,7 +1024,7 @@ __mxfs_ag_dlm_lock(
 	if (unlikely(READ_ONCE(mxfs_dbg_ag_grant_trace))) {
 		static atomic_t p_agfg_n = ATOMIC_INIT(0);
 
-		if (atomic_inc_return(&p_agfg_n) <= 20000)
+		if (atomic_inc_return(&p_agfg_n) <= 100000)
 			pr_info("mxfs: P-AG-FRESH-GRANT ag=%u wait_ms=%llu nonblock=%d comm=%s pid=%d -- a fresh cluster grant of this AG\n",
 				pag_agno(pag),
 				(unsigned long long)((ktime_get_ns() - acq_t0) / 1000000),
@@ -915,15 +1032,15 @@ __mxfs_ag_dlm_lock(
 	}
 
 	/*
-	 * shared on-disk AG epoch.  The local pag_dlm_meta_gen
-	 * was effectively FROZEN — every prior session's careful read-hook
-	 * invalidation was dead code because the gen never reflected a PEER's
-	 * intervening modify.  Drive it from the CAW slot.generation (a uint32
-	 * ABA counter bumped on every acquire+release CAS of this AG's slot by
-	 * ANY node) so the epoch is genuinely cross-node.  Read it here while we
-	 * hold EX (slot stable) and BEFORE taking pag_dlm_lock (no pag_dlm_lock
-	 * across slot I/O).  TCP transport returns -ENODEV → fall back to the
-	 * old unconditional bump. */
+	 * The AG lock slot's on-disk generation, read here while we hold EX
+	 * (slot stable) and BEFORE taking pag_dlm_lock (no pag_dlm_lock across
+	 * slot I/O).  It is the slot's ABA counter, and a slot claim writes it
+	 * as 1, so after a peer's whole tenure it can read what this node last
+	 * saw: it is NOT a cross-node epoch.  A fresh grant therefore advances
+	 * pag_dlm_meta_gen whatever it reads (ag_fresh_gen_bump, default 1);
+	 * the value only feeds the moved/unchanged instrument and the
+	 * ag_fresh_gen_bump=0 control, which advances only when it moved.  TCP
+	 * returns -ENODEV and always advances. */
 	{
 		u64 disk_gen = 0;
 		u64 grant_epoch = 0;
@@ -1004,6 +1121,8 @@ __mxfs_ag_dlm_lock(
 		pag->pag_mxfs_grant_single =
 			(ag_gres.status == MXFS_GAUTH_SINGLE_NODE);
 		pag->pag_dlm_holders = 1;
+		/* until the fresh walk below has run (agfl_read_prewalk_n) */
+		WRITE_ONCE(pag->pag_mxfs_walk_pending, true);
 		mxfs_ag_stamp_holder(pag);
 		/*
 		 * 0.22.4: a pending BAST that was RECEIVED BEFORE this
@@ -1051,8 +1170,14 @@ __mxfs_ag_dlm_lock(
 		pag->ag_dlm_tenure_id++;
 		if (gen_rc == 0) {
 			/* Only treat as a fresh peer-epoch when the shared
-			 * on-disk gen actually advanced past what we last saw. */
-			if (disk_gen != pag->pag_dlm_disk_gen_seen) {
+			 * on-disk gen actually advanced past what we last saw --
+			 * or always, with ag_fresh_gen_bump: a slot claimed
+			 * afresh reads generation 1 again after a peer's tenure
+			 * (mxfs_ag_fresh_gen_outcome, xfs_mxfs_ag_meta.c). */
+			bool	moved = disk_gen != pag->pag_dlm_disk_gen_seen;
+
+			if (mxfs_ag_fresh_gen_outcome(pag, moved ? 0 : 1, disk_gen) ||
+			    moved) {
 				pag->pag_dlm_disk_gen_seen = disk_gen;
 				pag->pag_dlm_meta_gen++;
 				/* The missing piece every prior attempt skipped:
@@ -1065,10 +1190,21 @@ __mxfs_ag_dlm_lock(
 			}
 		} else {
 			/* TCP / read-fail: conservative — assume peer touched it. */
+			(void)mxfs_ag_fresh_gen_outcome(pag, 2, 0);
 			pag->pag_dlm_meta_gen++;
 			clear_bit(XFS_AGSTATE_AGF_INIT, &pag->pag_opstate);
 			clear_bit(XFS_AGSTATE_AGI_INIT, &pag->pag_opstate);
 		}
+		/*
+		 * The generation-current case above (only with
+		 * ag_fresh_gen_bump=0) leaves both summary bits
+		 * set, and the walk below clears them only after siblings can
+		 * nest: a sibling whose AGF/AGI read goes to the platter (the
+		 * header uncached, or dropped by the window drop) would keep
+		 * the previous tenure's pagf/pagi beside it.  Clear them here,
+		 * as the walk will (ag_window_drop_summary; 0 = control).
+		 */
+		mxfs_ag_grant_summary_reset(pag);
 		if (unlikely(mxfs_dirwr_enabled || mxfs_instr_enabled))
 			mxfs_probe_ratelimited("mxfs: P102-ACQ ag=%u FRESH-CAW disk_gen=%llu seen=%llu rc=%d gen->%llu\n",
 				pag_agno(pag), (unsigned long long)disk_gen,
@@ -1167,6 +1303,21 @@ __mxfs_ag_dlm_lock(
 
 	if (fresh_acquire) {
 		/*
+		 * TEST ONLY (dbg_fresh_walk_delay_ms, default 0): sleep between
+		 * making the fresh grant's holders visible (above) and the
+		 * invalidation walk below, so local siblings that nest on the grant
+		 * meanwhile read AG metadata before the walk reaches it -- the
+		 * window switch_review_p47_defer_held question 2 found real and no
+		 * lap had exercised.  Nothing of the AG's is held while it sleeps.
+		 */
+		if (unlikely(READ_ONCE(mxfs_dbg_fresh_walk_delay_ms) > 0)) {
+			atomic_inc(&mxfs_dbg_fresh_walk_delay_n);
+			msleep(min(READ_ONCE(mxfs_dbg_fresh_walk_delay_ms), 200));
+		}
+		/* TEST ONLY: a sibling's AGFL tenure check in this window */
+		if (unlikely(READ_ONCE(mxfs_dbg_fresh_walk_agfl_read)))
+			mxfs_dbg_agfl_window_read(pag);
+		/*
 		 * Drop our local cache of any AG-metadata buffer for this AG:
 		 * a peer may have modified the on-disk AGF/AGI/AGFL/btree
 		 * blocks while we did not hold the lock.  Invalidating forces
@@ -1193,6 +1344,7 @@ __mxfs_ag_dlm_lock(
 		 * buffer locks never invert with it.
 		 */
 		mxfs_ag_meta_coldread_discard(pag, true);
+		WRITE_ONCE(pag->pag_mxfs_walk_pending, false);
 
 		/*
 		 * instrumented decisive probe: does the medium's bnobt root
@@ -1213,6 +1365,64 @@ __mxfs_ag_dlm_lock(
 
 	mxfs_dlm_report_stats();
 	return 0;
+}
+
+/*
+ * Every AG acquire.  The obligation freeze is checked at the top of
+ * mxfs_ag_dlm_lock_once, but an acquire can pass that check and then wait
+ * (the cluster grant, the demote wait, the acquire mutex) while the freeze
+ * lands and the custodian frees an extent and gives the AG back.  A grant
+ * obtained that way is given back here and the acquire starts again, so it
+ * meets the freeze like any caller that arrived after it (oblf_admit_recheck).
+ * The exemptions are the check's own: the custodian, and a transaction that
+ * already retained the grant (taken while nothing could be freed in the AG).
+ */
+static int
+mxfs_ag_dlm_lock_admit(
+	struct xfs_mount	*mp,
+	struct xfs_perag	*pag,
+	bool			nonblock,
+	bool			demand,
+	unsigned int		resfree,
+	uint32_t		*mute_master,
+	u64			deadline_ms)
+{
+	int			error;
+
+	for (;;) {
+		error = mxfs_ag_dlm_lock_once(mp, pag, nonblock, demand, resfree,
+					      mute_master, deadline_ms);
+		if (error || !mp->m_mxfs_dlm ||
+		    !READ_ONCE(mxfs_oblf_admit_recheck) ||
+		    likely(!mxfs_oblf_covers_agno(mp, pag_agno(pag))) ||
+		    READ_ONCE(mp->m_mxfs_oblf_task) == current ||
+		    mxfs_trans_retains_ag(pag))
+			return error;
+		atomic64_inc(&mxfs_dlm_stat_oblf_late);
+		mxfs_probe_ratelimited(
+		    "mxfs: P-OBLF-AG-LATE agno=%u comm=%s pid=%d nonblock=%d n=%lld -- granted after an obligation freeze landed on the AG; the grant is given back and the acquire meets the freeze\n",
+			pag_agno(pag), current->comm, current->pid,
+			nonblock ? 1 : 0,
+			(long long)atomic64_read(&mxfs_dlm_stat_oblf_late));
+		mxfs_ag_dlm_unlock(mp, pag);
+		if (nonblock) {
+			atomic64_inc(&mxfs_dlm_stat_oblf_eagain);
+			return -EAGAIN;
+		}
+	}
+}
+
+int
+__mxfs_ag_dlm_lock(
+	struct xfs_mount	*mp,
+	struct xfs_perag	*pag,
+	bool			nonblock,
+	bool			demand,
+	unsigned int		resfree,
+	uint32_t		*mute_master)
+{
+	return mxfs_ag_dlm_lock_admit(mp, pag, nonblock, demand, resfree,
+				      mute_master, 0);
 }
 
 /*
@@ -1249,7 +1459,25 @@ mxfs_ag_dlm_lock_resfree(
 	 * defer trans still current (journal_info != NULL) and ILOCKs handed
 	 * off — resource-free by construction; a journal_info assertion here
 	 * fired on every seam entry (0.21.3 kernel_health FAIL, 6 nodes). */
-	return __mxfs_ag_dlm_lock(mp, pag, false, false, true, NULL);
+	return __mxfs_ag_dlm_lock(mp, pag, false, false, MXFS_AG_RESFREE, NULL);
+}
+
+/*
+ * The RESOURCE_FREE acquire of the remove/rename pre-acquire hand-off
+ * (mxfs_trans_agwait_handoff with a dropped pointer): besides no ILOCK and no
+ * transaction, the caller holds no cluster lock this wait could be holding up
+ * (its inode grants are cached and go on demand), so it tells the TCP master
+ * MXFS_LKF_HOLDSNONE.  The post-roll seam must not use this: an inactivation
+ * there keeps its inode's EX grant while it waits (lapq_yld1 lap 7: a seam
+ * waiter for AG 0 held inode 136 EX while the peer's relock waited for it).
+ */
+int
+mxfs_ag_dlm_lock_resfree_handoff(
+	struct xfs_mount	*mp,
+	struct xfs_perag	*pag)
+{
+	return __mxfs_ag_dlm_lock(mp, pag, false, false,
+				  MXFS_AG_RESFREE_HOLDSNONE, NULL);
 }
 
 /*
@@ -1298,12 +1526,100 @@ mxfs_ag_dlm_trylock_alloc(
  * minimum), whose fast-path acquire cannot block — so a full sweep cannot
  * come back empty-handed for lack of grants, only for lack of space.
  */
-int
-mxfs_ag_dlm_lock_bounded(
+/*
+ * D-32CAWMPATH-SMALL-FILE-CREATE-RENAME-STALLED-27-37S-UNDER-PEER-COLD-READS.
+ * The NOQUEUE|DEMAND loop below makes a peer that holds the AG release it, and
+ * then loses the free slot: it registers no waiter, so the release's ticket
+ * names nobody, and the holder's own next acquire takes the AG back before the
+ * next 100 ms probe reads the slot.  Measured on 32/disk/caw/mpath
+ * (reg_release_coldread ring lap, lapq_rrc3 lap 10 and lapq_drc32k lap 21):
+ * every create+rename over 10 s was a rename's directory-room walk
+ * (P-DIR-ROOM-SLOW site=rename, up to 37.2 s) whose bounded pass spent the
+ * whole 4.24 s on each of 3-9 AGs in a row; in test22's 29.9 s walk each of
+ * AGs 3-9 was released by its one holder every 520-660 ms (this loop's demand
+ * cadence) and re-taken by that holder, with no other waiter, while queued
+ * waiters on a busier AG were granted in 10-100 ms.  The walk held the
+ * directory's EX lock and the operation's ILOCKs throughout, so peers' reads of
+ * the new names waited past 30 s too.
+ * 1 (default): each try is one queued wait with the same ~4 s bound
+ * (mxfs_v5_dlm_ag_lock_deadline): the waiter bit makes the release name this
+ * node, and expiry cancels the waiter and reports busy as before.
+ * On TCP the loop is worse off still, its requests are in no queue at all: see
+ * mxfs_v5_dlm_ag_lock_deadline for the 31 s create it cost on 16 nodes.
+ * 0: the NOQUEUE|DEMAND loop: the same-build control.
+ */
+int mxfs_ag_bounded_queued = 1;
+module_param_named(ag_bounded_queued, mxfs_ag_bounded_queued, int, 0644);
+MODULE_PARM_DESC(ag_bounded_queued,
+		 "the bounded AG acquire under held locks waits queued, to the same ~4 s bound, so a releasing holder hands the AG to it (1, default); 0 = NOQUEUE|DEMAND probes every 100 ms (test control)");
+
+/* the bound of one mxfs_ag_dlm_lock_bounded call, either form */
+#define MXFS_AG_BOUNDED_MS	4000
+
+/*
+ * Per call of mxfs_ag_dlm_lock_bounded, either form: calls, calls that ended
+ * busy at the bound, and the longest call's wall (ms).  What a lap grading
+ * ag_bounded_queued reads; write 0 to reset each.  Unlocked increments, so the
+ * counts are floors.
+ */
+static unsigned long long mxfs_ag_bounded_n, mxfs_ag_bounded_busy_n;
+static unsigned long long mxfs_ag_bounded_max_ms;
+module_param_named(ag_bounded_n, mxfs_ag_bounded_n, ullong, 0644);
+MODULE_PARM_DESC(ag_bounded_n, "bounded AG acquires under held locks (a floor; write 0 to reset)");
+module_param_named(ag_bounded_busy_n, mxfs_ag_bounded_busy_n, ullong, 0644);
+MODULE_PARM_DESC(ag_bounded_busy_n, "bounded AG acquires that ended busy at the ~4 s bound (a floor; write 0 to reset)");
+module_param_named(ag_bounded_max_ms, mxfs_ag_bounded_max_ms, ullong, 0644);
+MODULE_PARM_DESC(ag_bounded_max_ms, "the longest bounded AG acquire, ms (write 0 to reset)");
+
+static void
+mxfs_ag_bounded_count(
+	u64		t0_ns,
+	int		error)
+{
+	unsigned long long	ms = (ktime_get_ns() - t0_ns) / NSEC_PER_MSEC;
+
+	WRITE_ONCE(mxfs_ag_bounded_n, mxfs_ag_bounded_n + 1);
+	if (error == -EAGAIN)
+		WRITE_ONCE(mxfs_ag_bounded_busy_n, mxfs_ag_bounded_busy_n + 1);
+	if (ms > READ_ONCE(mxfs_ag_bounded_max_ms))
+		WRITE_ONCE(mxfs_ag_bounded_max_ms, ms);
+}
+
+static int
+mxfs_ag_dlm_lock_bounded_queued(
 	struct xfs_mount	*mp,
 	struct xfs_perag	*pag)
 {
-	int	tries = 40;	/* 40 × 100ms ≈ 4s per AG worst case */
+	u64	deadline_ms = mxfs_pal_time_ms() + MXFS_AG_BOUNDED_MS;
+	int	error;
+
+	/*
+	 * A local refusal (a sibling task mid-acquire holds the acquire mutex,
+	 * the AG is mid-demote) answers -EAGAIN at once, as it does for any
+	 * nonblock acquire; it is retried until the deadline like a busy probe.
+	 * The cluster wait itself runs to the deadline.
+	 */
+	for (;;) {
+		error = mxfs_ag_dlm_lock_admit(mp, pag, true, false, false,
+					       NULL, deadline_ms);
+		if (error != -EAGAIN && error != -EWOULDBLOCK)
+			return error;
+		if (mxfs_pal_time_ms() >= deadline_ms)
+			break;
+		msleep(20);
+	}
+	mxfs_probe_ratelimited(
+		"mxfs: P5G-AGLOCK-BOUNDED-BUSY ag=%u queued=1 comm=%s -- peer-held past bound; skipping to next AG (dirty-trans grow path)\n",
+		pag_agno(pag), current->comm);
+	return -EAGAIN;
+}
+
+static int
+mxfs_ag_dlm_lock_bounded_probes(
+	struct xfs_mount	*mp,
+	struct xfs_perag	*pag)
+{
+	int	tries = MXFS_AG_BOUNDED_MS / 100;	/* 40 × 100ms ≈ 4s per AG worst case */
 	int	error;
 	/*
 	 * D-AGLOCK-...-LIVELOCK-488.  This loop is the caller that PROVED the
@@ -1343,6 +1659,95 @@ mxfs_ag_dlm_lock_bounded(
 		"mxfs: P5G-AGLOCK-BOUNDED-BUSY ag=%u comm=%s -- peer-held past bound; skipping to next AG (dirty-trans grow path)\n",
 		pag_agno(pag), current->comm);
 	return -EAGAIN;
+}
+
+int
+mxfs_ag_dlm_lock_bounded(
+	struct xfs_mount	*mp,
+	struct xfs_perag	*pag)
+{
+	u64	t0 = ktime_get_ns();
+	int	error;
+
+	if (READ_ONCE(mxfs_ag_bounded_queued) && mp->m_mxfs_dlm)
+		error = mxfs_ag_dlm_lock_bounded_queued(mp, pag);
+	else
+		error = mxfs_ag_dlm_lock_bounded_probes(mp, pag);
+	mxfs_ag_bounded_count(t0, error);
+	return error;
+}
+
+/*
+ * WHERE A NODE ALLOCATES ONCE ITS OWN AG IS FULL.
+ *
+ * Each node allocates inodes and data from its own AG (node slot % AG count).
+ * When that AG was full both walks went on at the next one up, which is the
+ * next node's own AG, and up through every other node's own AG to the first
+ * that belongs to nobody; there all the overflowing nodes met, so the walk's
+ * non-blocking pass missed it and the blocking pass took every AG on the way
+ * from its owner.  Measured on 16 nodes overwriting source trees over the
+ * network lock manager: 270,516 of 297,930 AG grants were such walks, from the
+ * node's own AG up to AGs 17-30.
+ *
+ * ag_spill_home=1 (default): the overflow starts half the volume away from the
+ * node's own AG, which gives up to agcount/2 nodes an overflow AG each, away
+ * from the other nodes' own; and it stays with the AG that last served it, so
+ * the next create finds that AG already held.  Only the place a walk starts
+ * changes: every walk still visits every AG it did.  0 = as before (the
+ * same-build control).
+ */
+static int mxfs_ag_spill_home = 1;
+module_param_named(ag_spill_home, mxfs_ag_spill_home, int, 0644);
+MODULE_PARM_DESC(ag_spill_home,
+		 "a node whose own allocation group is full allocates from an overflow group of its own, half the volume away, and stays there (1, default); 0 = it walks up through the other nodes' groups (same-build control)");
+static atomic_t mxfs_ag_spill_inode_n = ATOMIC_INIT(0);
+module_param_named(ag_spill_inode_n, mxfs_ag_spill_inode_n.counter, int, 0644);
+MODULE_PARM_DESC(ag_spill_inode_n, "inodes allocated with the node's own groups full (write 0 to reset)");
+static atomic_t mxfs_ag_spill_data_n = ATOMIC_INIT(0);
+module_param_named(ag_spill_data_n, mxfs_ag_spill_data_n.counter, int, 0644);
+MODULE_PARM_DESC(ag_spill_data_n, "block allocations whose walk started at the overflow group (write 0 to reset)");
+
+bool
+mxfs_ag_spill_on(
+	struct xfs_mount	*mp)
+{
+	return READ_ONCE(mxfs_ag_spill_home) && mp->m_mxfs_dlm &&
+	       !mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm);
+}
+
+xfs_agnumber_t
+mxfs_ag_spill_start(
+	struct xfs_mount	*mp)
+{
+	xfs_agnumber_t		agcount = mp->m_sb.sb_agcount;
+	xfs_agnumber_t		ag1 = READ_ONCE(mp->m_mxfs_spill_ag1);
+
+	if (ag1 && ag1 <= agcount)
+		return ag1 - 1;
+	return (mp->m_mxfs_node_slot % agcount + agcount / 2) % agcount;
+}
+
+/* @agno served an overflow (inode), or is where a block walk now starts (data) */
+void
+mxfs_ag_spill_note(
+	struct xfs_mount	*mp,
+	xfs_agnumber_t		agno,
+	bool			data)
+{
+	static atomic_t		n_moves = ATOMIC_INIT(0);
+	xfs_agnumber_t		was = READ_ONCE(mp->m_mxfs_spill_ag1);
+
+	atomic_inc(data ? &mxfs_ag_spill_data_n : &mxfs_ag_spill_inode_n);
+	/* never the node's own AG: once that is full again the walk would go on
+	 * into the next node's */
+	if (was == agno + 1 ||
+	    agno == mp->m_mxfs_node_slot % mp->m_sb.sb_agcount)
+		return;
+	WRITE_ONCE(mp->m_mxfs_spill_ag1, agno + 1);
+	if (atomic_inc_return(&n_moves) <= 400)
+		mxfs_probe("mxfs: P-AG-SPILL-HOME ag=%u was=%d slot=%u data=%d comm=%s -- this node's overflow allocations now start at this AG\n",
+			agno, was ? (int)(was - 1) : -1, mp->m_mxfs_node_slot,
+			data ? 1 : 0, current->comm);
 }
 
 /*
@@ -3122,11 +3527,12 @@ mxfs_dlm_ag_drain_meta_buffers(
 			 * drain only bufs with bli in AIL OR b_li_list non-empty.
 			 */
 			if (list_empty_careful(&bp->b_li_list)) {
-				struct xfs_buf_log_item *bip = bp->b_log_item;
+				unsigned long li_flags;
+				/* prefilter with no buffer lock: the log item
+				 * read lock-free under RCU (mxfs_buf_bli_peek) */
+				bool bip = mxfs_buf_bli_peek(bp, &li_flags, NULL);
 
-				if (!bip ||
-				    !test_bit(XFS_LI_IN_AIL,
-					      &bip->bli_item.li_flags)) {
+				if (!bip || !test_bit(XFS_LI_IN_AIL, &li_flags)) {
 					/*
 					 * FIX (design review): a buffer with
 					 * b_li_list empty AND bli not IN_AIL is in
@@ -3171,9 +3577,10 @@ mxfs_dlm_ag_drain_meta_buffers(
 					 * BLI-free unpinned buffer is genuinely clean.
 					 */
 					if (!xfs_buf_ispinned(bp) && !bip) {
-						if (bp->b_flags & XBF_DONE)
-							p40_done_dirty++;
-						p40_skip_no_li++;
+						/* counted as skipped below, only once it is
+						 * really not drained (a late-logged buffer is
+						 * drained: switch_review_1115bli_fix F1) */
+						bool p40_was_done = (bp->b_flags & XBF_DONE) != 0;
 						/*
 						 * FIX (the GAP — design review
 						 * "release-discard ALL bnobt/cntbt, not
@@ -3207,6 +3614,8 @@ mxfs_dlm_ag_drain_meta_buffers(
 						 * proven P93 victims and the contended cross-node
 						 * free-space RMW.
 						 */
+						bool p117_late = false;
+
 						if (bp->b_ops == &xfs_bnobt_buf_ops ||
 						    bp->b_ops == &xfs_cntbt_buf_ops) {
 							bool got = false;
@@ -3218,6 +3627,27 @@ mxfs_dlm_ag_drain_meta_buffers(
 							spin_unlock(&bp->b_lock);
 							if (got) {
 								if (xfs_buf_trylock(bp)) {
+								  if (READ_ONCE(bp->b_log_item) ||
+								      xfs_buf_ispinned(bp)) {
+									/*
+									 * "clean" was decided lock-free (the peek
+									 * above); a local transaction attached a
+									 * log item or pinned the buffer before
+									 * this lock.  Staling it now would drop a
+									 * committed change (P117's lost update),
+									 * so it takes the drain path every
+									 * logged buffer takes instead
+									 * (switch_review_1115bli O2).
+									 */
+									p117_late = true;
+									mxfs_probe_ratelimited("mxfs: P117-STALE-CLEAN-LATE-BLI agno=%u daddr=%lld %s bli=%d pin=%d -- logged or pinned since the lock-free check: drained, not discarded\n",
+										pag_agno(pag),
+										(long long)bp->b_maps[0].bm_bn,
+										mxfs_agmeta_name(bp),
+										READ_ONCE(bp->b_log_item) ? 1 : 0,
+										atomic_read(&bp->b_pin_count));
+									xfs_buf_unlock(bp);
+								  } else {
 									struct xfs_btree_block *p117bb =
 										bp->b_addr;
 
@@ -3236,14 +3666,23 @@ mxfs_dlm_ag_drain_meta_buffers(
 										p117bb ? (unsigned long long)be64_to_cpu(p117bb->bb_u.s.bb_lsn) : 0,
 										(unsigned long long)ktime_get_real_ns());
 									xfs_buf_unlock(bp);
+								  }
 								}
 								xfs_buf_rele(bp);
 							}
 						}
-						continue;
+						/* logged or pinned since the lock-free
+						 * check: drain it below like any logged buffer */
+						if (!p117_late) {
+							if (p40_was_done)
+								p40_done_dirty++;
+							p40_skip_no_li++;
+							continue;
+						}
 					}
-					/* PINNED: fall through and drain it. */
-					mxfs_probe_ratelimited("mxfs: P73-FIX drain-WRITE-pinned-no-li agno=%u daddr=%lld pin=%d bflags=0x%x realns=%llu\n",
+					/* PINNED (or logged since the check): fall through and drain it. */
+					mxfs_probe_ratelimited("mxfs: P73-FIX drain-WRITE-%s agno=%u daddr=%lld pin=%d bflags=0x%x realns=%llu\n",
+						READ_ONCE(bp->b_log_item) ? "logged-since-check" : "pinned-no-li",
 						pag_agno(pag),
 						(long long)bp->b_maps[0].bm_bn,
 						atomic_read(&bp->b_pin_count),
@@ -3314,7 +3753,23 @@ mxfs_dlm_ag_drain_meta_buffers(
 			 * (re-writes the same content).  Idempotent.
 			 */
 			{
-				int werr = xfs_bwrite(bp);
+				int werr;
+
+				/*
+				 * Drive the unpin before the write.  xfs_bwrite waits in
+				 * xfs_buf_wait_unpin, which never forces the log.  The
+				 * caller's xfs_log_force(SYNC) covers only commits made
+				 * before it; a buffer logged or pinned after it (P117's
+				 * late-bli case, or a commit between that force and this
+				 * walk) would otherwise hold this AG release in D sleep
+				 * until the log worker or the CIL threshold pushed it --
+				 * up to the 30 s sync interval -- with the peer's acquire
+				 * waiting behind it.  Same idiom as the dir-bmbt and owner
+				 * scan drains (xfs_mxfs_dir_bmbt.c).
+				 */
+				if (xfs_buf_ispinned(bp))
+					xfs_log_force(pag_mount(pag), 0);
+				werr = xfs_bwrite(bp);
 				if (werr)
 					mxfs_pal_log(MXFS_LOG_WARN,
 						"mxfs: AG %u xfs_bwrite "

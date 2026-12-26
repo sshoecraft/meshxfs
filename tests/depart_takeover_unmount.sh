@@ -92,14 +92,15 @@ cd "$(dirname "$0")/.." || exit 2
 SSH=tools/mxfs_sshpass.sh
 MNT=${MXFS_MNT:-/mnt/shared}
 VIRSH="sudo virsh -c qemu:///system"
-NCLOG=tests/evidence/netconsole.log
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_departtk_$LABEL
+NCLOG=/mxfs/evidence/netconsole.log
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_departtk_$LABEL
 mkdir -p "$OUT"
 # rs/rsx/measure/capture_require/value_now_into/window_into (tests/lib/rig.sh):
 # every capture a verdict is taken from crosses the boundary in the parent
 # shell first; a failed acquisition is an ABORT, never a count of zero or an
 # empty value.
 . "$(dirname "$0")/lib/rig.sh"
+. "$(dirname "$0")/lib/oops_count.sh"
 fails=0
 # ck: tests/lib/rig.sh (sourced above) provides it, and its version ABORTs on an EMPTY value instead of printing a FAIL about MXFS
 t0=$(date +%s)
@@ -283,7 +284,9 @@ intr_page=$(echo "$intr" | grep -ao 'at_page=[0-9]*' | cut -d= -f2)
 intr_done=$(echo "$intr" | grep -ao 'prepared=[0-9]*' | head -1 | cut -d= -f2)
 refused=$(grep -ac 'P-DEPART-WORK-REFUSED' "$OUT/dmesg_A_followed.txt" 2>/dev/null); refused=${refused:-0}
 complete=$(grep -ac 'DLM shutdown complete' "$OUT/dmesg_A_followed.txt" 2>/dev/null); complete=${complete:-0}
-bug=$(grep -ac 'BUG: unable to handle\|Oops:\|RIP: 0010:dlm_page_now_mine\|Kernel panic' "$OUT/netconsole_new.txt")
+# oopses per event, from any of their lines (a kernel RIP such as dlm_page_now_mine
+# alone counts): a netconsole capture can lose the header
+bug=$(oops_events "$OUT/netconsole_new.txt")
 mine_total=$(grep -ac "P-TAUTH-PAGE-MINE page=[0-9]* via=$VIA" "$OUT/dmesg_A_followed.txt" 2>/dev/null); mine_total=${mine_total:-0}
 depart_work=$(grep -a 'P-DEPART-WORK node\|P-DEPART-WORK-ORPHAN-SWEEP' "$OUT/dmesg_A_followed.txt" 2>/dev/null | tail -1 | cut -c1-200)
 echo "  INFO A: stuck=$stuck slow=$slow refused=$refused shutdown_complete=$complete activations_total=$mine_total"

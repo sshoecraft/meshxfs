@@ -58,7 +58,7 @@ SSH=tools/mxfs_sshpass.sh
 MNT=/mnt/shared
 P=/sys/module/mxfs/parameters
 D=$MNT/affine_$LABEL
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_affine_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_affine_$LABEL
 mkdir -p "$OUT"
 fails=0
 ck() { if [ "$2" = "$3" ]; then echo "  PASS $1 ($2)"; else echo "  FAIL $1 got=$2 want=$3"; fails=$((fails+1)); fi; }

@@ -27,7 +27,7 @@
 # the target is a closed appliance (data/rigs.json: no host image, no target
 # source), so nothing can be delayed AT the target.
 #
-# WHY NOT dm-delay (s147c, tests/evidence/20260922T044107Z_dlywrite_s147c).
+# WHY NOT dm-delay (s147c, /mxfs/evidence/20260922T044107Z_dlywrite_s147c).
 # The module's REGISTER goes through the stacked device's pr_ops
 # (pal/linux/kern.c mxfs_pal_scsi_pr_register -> dm_pr_register), and dm-delay's
 # iterate_devices hands dm_pr_register the SAME backing device three times
@@ -123,7 +123,7 @@ PAUSE_MS=${PAUSE_MS:-1710000}
 HEALTH_PAUSE_MS=${HEALTH_PAUSE_MS:-1710000}
 AUTHPUMP=${AUTHPUMP:-1710000}
 RECOV_BOUND=${RECOV_BOUND:-180}
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_dlywrite_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_dlywrite_$LABEL
 mkdir -p "$OUT"
 fails=0
 . "$(dirname "$0")/lib/rig.sh"

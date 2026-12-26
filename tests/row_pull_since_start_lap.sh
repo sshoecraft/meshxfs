@@ -102,7 +102,7 @@ if not runs:
     print("LAP row_pull ABORT: run.sh recorded no alloc_witness run on the scratch board")
     sys.exit(2)
 run = runs[-1]
-art = Path("tests/evidence") / f"run_alloc_witness_{run.get('run_id')}"
+art = Path("/mxfs/evidence") / f"run_alloc_witness_{run.get('run_id')}"
 print(f"LAP row_pull run={run.get('run_id')} outcome={run.get('outcome')} evidence={run.get('evidence', '')}")
 if run.get("outcome") == "PASS":
     print("LAP row_pull ABORT: the row passed, so it pulled nothing")

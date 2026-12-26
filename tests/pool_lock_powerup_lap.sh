@@ -37,7 +37,7 @@ GROUP=${MXFS_GROUP:?MXFS_GROUP}
 HOLD_S=${HOLD_S:-40}
 WAIT_MAX_S=${WAIT_MAX_S:-5}
 LOCK=/tmp/mxfs_host_powerup.lock
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_poollockpu_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_poollockpu_$LABEL
 mkdir -p "$OUT"
 echo "LAP pool_lock_powerup start $(date -u +%FT%TZ) label=$LABEL at=$CONFIG group=$GROUP hold_s=$HOLD_S PREFLIGHT_POWERUP_FIRST=${PREFLIGHT_POWERUP_FIRST:-(unset)} out=$OUT"
 

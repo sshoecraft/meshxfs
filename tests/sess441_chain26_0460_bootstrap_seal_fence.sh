@@ -15,9 +15,9 @@
 # bootstrap_seal_fence ~680 s (bound 720), prep2 300.
 cd /src/mxfs || exit 1
 LABEL=${1:-s441b}
-LOG=tests/evidence/sess441_chain26_0460_bootstrap_seal_fence_$LABEL.log
-EV=tests/evidence/sess441_chain26_0460_bootstrap_seal_fence_$LABEL
-GATE=tests/evidence/sess441_chain25_0453_item5a_regression_s441a.log
+LOG=/mxfs/evidence/sess441_chain26_0460_bootstrap_seal_fence_$LABEL.log
+EV=/mxfs/evidence/sess441_chain26_0460_bootstrap_seal_fence_$LABEL
+GATE=/mxfs/evidence/sess441_chain25_0453_item5a_regression_s441a.log
 mkdir -p "$EV"
 {
   echo "=== sess441 chain26 start $(date -u +%FT%TZ) ==="

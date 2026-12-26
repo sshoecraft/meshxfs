@@ -41,7 +41,7 @@ after withdrawing" and survivors showed no recovery/release line for the victim'
 question left for next session: does withdraw mean unmount, or only FS shutdown (P131-SELF-FENCE
 shutdown=1 seen in churn mode)? — do not widen the assertion without a ruling; answered in sess409 below.
 Process notes: evidence dirs defaulted to /tmp (FLN_OUT mktemp) and were lost on reboot — always pass
-FLN_OUT=tests/evidence/...; VERSION can say 0.26.5 on disk while mxfs.ko in tree is still 0.26.4 — always
+FLN_OUT=/mxfs/evidence/...; VERSION can say 0.26.5 on disk while mxfs.ko in tree is still 0.26.4 — always
 build before a rig run, never mid-run; GPT consult prompts about this material trip a cyber filter on
 words panic/crash/kill/iptables — frame as kernel-lifecycle/FS engineering instead.
 
@@ -136,6 +136,6 @@ docs/foreign-replay-inode-ordering.md; awareness xfs.md + dlm.md updated.
   assert unmount in a harness without checking this first.
 - log-path shutdowns bypass fence_notify's own withdraw call; any future new shutdown entry point needs
   the same DLM-withdraw call inline, not assumed to arrive via the fence path.
-- Evidence discipline: always pass FLN_OUT=tests/evidence/... (not the mktemp default) and never let
+- Evidence discipline: always pass FLN_OUT=/mxfs/evidence/... (not the mktemp default) and never let
   dmesg -C run inside arm_prep without capturing first — both have already lost first-occurrence evidence
   once each in this arc.

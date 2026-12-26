@@ -16,14 +16,14 @@
 # owner's incarnation at ~6 s each (MXFS_RECOV_ABANDON_MS re-proof).
 cd /src/mxfs || exit 1
 # queued behind chain 30 — wait for its DONE (it built 0.50.0)
-while ! grep -q "^DONE" tests/evidence/sess443_chain30_0490_bootstrap_layout_s443a.log 2>/dev/null; do sleep 30; done
+while ! grep -q "^DONE" /mxfs/evidence/sess443_chain30_0490_bootstrap_layout_s443a.log 2>/dev/null; do sleep 30; done
 LABEL=${1:-s443b}
-LOG=tests/evidence/sess443_chain31_0500_bootstrap_takeover_$LABEL.log
-EV=tests/evidence/sess443_chain31_0500_bootstrap_takeover_$LABEL
+LOG=/mxfs/evidence/sess443_chain31_0500_bootstrap_takeover_$LABEL.log
+EV=/mxfs/evidence/sess443_chain31_0500_bootstrap_takeover_$LABEL
 mkdir -p "$EV"
 {
   echo "=== sess443 chain31 start $(date -u +%FT%TZ) sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') VERSION=$(cat VERSION) ==="
-  if grep -q '^ABORT' tests/evidence/sess443_chain30_0490_bootstrap_layout_s443a.log; then echo "ABORT: chain 30 aborted (no 0.50.0 build to measure)"; echo "DONE $(date -u +%FT%TZ)"; exit 1; fi
+  if grep -q '^ABORT' /mxfs/evidence/sess443_chain30_0490_bootstrap_layout_s443a.log; then echo "ABORT: chain 30 aborted (no 0.50.0 build to measure)"; echo "DONE $(date -u +%FT%TZ)"; exit 1; fi
   for pt in 11 12; do
     timeout 300 ./run.sh 32/disk/caw/mpath prep_cluster; prc=$?; echo "STAGE prep_before_takeover$pt rc=$prc"
     if [ "$prc" -ne 0 ]; then echo "ABORT: prep failed before takeover $pt"; echo "DONE $(date -u +%FT%TZ)"; exit 1; fi

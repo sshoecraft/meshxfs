@@ -1,0 +1,15 @@
+# D-PR-SURRENDER-RE-REGISTERS-A-FENCED-KEY-AFTER-ITS-FENCE-CLEARED: fence_closed_guard verification,
+# then the 0.90.135 2-node TCP suite (DLM waiter fixes + reserve-ahead 32). One lane: both use
+# 2/net/mesh/direct, and run.sh's configuration lock refuses a second run on it.
+# Skewed timing (A's death grace 47 s) made the mutual fence certain before the fix (5 of 5 NONE).
+# fix47 laps 1-2 ran in lane fenceguard_20261030T044747Z (both ONE, refusal logged); 3 more here.
+export GROUP=g2
+export GRACE_A_MS=47000
+tests/net_partition_sustained.sh fix47b 3
+export A_PARAMS=fence_closed_guard=0
+tests/net_partition_sustained.sh ctl47 3
+export A_PARAMS=
+export GRACE_A_MS=
+tests/net_partition_sustained.sh def 5
+export MXFS_EXTRA_MODARGS=resv_ahead=32
+./run.sh 2/net/mesh/direct --group g2

@@ -1,0 +1,97 @@
+---
+name: compiled-run-sh-chk-clean-row-traps-wrong-script-modargs-and-stale-marker
+description: run.sh chk_clean row traps (wrong script, modargs, stale marker) plus assorted rig/lap harness traps and owner rules for benchmark reports and lap le…
+metadata:
+  type: feedback
+tags: [compiled, run.sh, chk_clean, lap-queue, traps, harness, benchmark, owner-rule, rig]
+---
+
+Part I topic: what run.sh's `chk_clean` row actually runs, and the three ways a lap queue's chk_clean line measures nothing or the wrong thing. Part II is an assorted tail absorbed from `compiled-rig-lap-harness-traps-and-benchmark-report-rules`: owner rules for benchmark reports and lap leftovers, and traps in the rig/lap harness and in reading its records (no single topic).
+
+# Part I. run.sh chk_clean
+
+## 1. Which script is the row (writing lapq_rcb1, 2026-11-07) `trap-two-chk-clean-scripts-run-sh-runs-tooling-not-criteria-and-adds-alloc-witness`
+- Error made: reading `tests/criteria/chk_clean.sh` and concluding "chk_clean formats a fresh volume, so it reads nothing a lap left" (its `fresh_cluster_mount` runs mkfs). Written into a queue header and a defect record before caught.
+- The row run.sh runs is **`tests/tooling/chk_clean.sh`**: cold whole-volume audit of the EXISTING volume. Every node unmounts, one node runs chk_mxfs and the ledger holder census (`ledger_holders=`, recorded, passes regardless), every node remounts (`verdict= remounted= ledger_holders= umount_ms= remount_ms=`).
+- `run.sh` (`in_only`, ~run.sh:2499-2507) runs `alloc_witness` ahead of any `chk_clean` request under the same run id (chk_clean's verdict needs the witness alloc_witness seals). So chk_clean audits the volume after another allocation workload, not exactly as the lap left it.
+- Apply: before describing what a board row does, find the script run.sh runs for it (suite/tooling dirs); `tests/criteria/` holds legacy scripts with the same names.
+- To check a lap's volume exactly as left (each unmount timed, chk_mxfs -v, `tools/tauth_page_auth.py --holders`): `tests/pool_volume_check.sh <label>` as the next line of a `#@pool` queue (reads MXFS_POOL_NODES, fails on any holder record, leaves nodes unmounted for the next prep).
+- A census above 0 after clean unmounts of every node is existing defect D-CLEAN-UNMOUNT-OF-EVERY-NODE-LEAVES-EX-HOLDER-RECORDS-ON-THE-TCP-LEDGER when every holder is the last-unmounting node's own EX (the pages' ACTIVE authority); grade that before calling a census hit new.
+
+## 2. Marker refusal after live params or power-up (lapq_rpb1, 2026-11-06) `trap-chk-clean-after-power-up-is-refused-check-a-leftover-volume-with-chk-mxfs-directly`
+- After a lap that set module parameters live (`tests/rig_depart_wall.sh PARAMS=...` leaves them set), run.sh refused: `marker stale: test1 runs module parameters other than those prepped` (the prep marker records the module's defaults).
+- Powering nodes back up (module reloads with defaults) does not help: `marker stale: test1 live='' want='<srcversion> MOUNTED'` -- the check wants the module loaded AND /mnt/shared mounted, which a fresh boot does not give.
+- A queue cannot be fixed in place: `tests/lap_queue.sh` reads the whole queue at its start.
+- Apply: with nothing mounted on one node of the run, run `/src/mxfs/tools/chk_mxfs -v <dev>` exactly as `tests/criteria/chk_clean.sh:30` does (`-n` check-only is the default; `-a/-p/-y` repair). A node powered off since its last deploy may lack /src/mxfs/tools: copy `tools/chk_mxfs` with `tools/mxfs_sshpass.sh <node> SCP <src> <dst>` (bare destination path) and compare sha256; the node's /usr/sbin/chk_mxfs is the installed package's, a different build. Record beside the queue's evidence (tests/evidence/rpb1_final_chk_mxfs.out). When a queue's laps set parameters live, put the chk_clean in a lap that resets them first, or check the volume directly.
+
+## 3. chk_clean line must carry the prep's MXFS_EXTRA_MODARGS (lapq_wmm3, 2026-11-06) `trap-chk-clean-line-must-carry-the-preps-mxfs-extra-modargs-or-run-sh-refuses-it`
+- If a queue preps with `MXFS_EXTRA_MODARGS="x=1"` and runs rows with it, the `./run.sh <config> --pool chk_clean` line must carry the SAME value. Otherwise run.sh refuses before checking anything, in ~11 s: `ERROR: cluster is prepped for 2/net/mesh/direct (srcver=S), you requested 2/net/mesh/direct (srcver=S).` Both sides print identical because the mismatch is in the modargs, which the message does not show.
+- Mechanism: `run.sh` `marker_matches` (~run.sh:449) compares `MK_MODARGS` (written by prep) with `run_prep_modargs` (current env) and checks `marker_live_ok`. A filtered run with differing modargs is refused, never re-prepped.
+- Cost: the stale-mmap fix's FIXED AND VERIFIED clause needed chk_clean CLEAN; line 14 measured nothing (rc=1, 11 s), the next queue's forced prep reformatted the volume, and a whole follow-up queue (lapq_wmm4) was needed for that one term.
+- Apply: copy the prep line's `MXFS_EXTRA_MODARGS` onto every later run.sh line on that volume (rows and chk_clean). Right precedents: lapq_acqsh3, lapq_ufp1, lapq_unr1. Section 2 is a different cause of the same refusal.
+
+# Part II. Assorted rig lap harness traps and benchmark-report rules
+Two groups: (A) owner rules for benchmark reports and lap leftovers; (B) traps in the rig/lap harness and in reading its records.
+
+## A. Owner rules
+
+### Benchmark data may compare filesystems; promotional text may not `feedback-benchmark-tables-may-compare-filesystems-marketing-text-may-not`
+- The 2026-10-12 rule (`compiled-release-procedure-banner-table-and-ship-on-pass` section 3.3: "Don't ever say this in any marketing. It's not comparable.") bans positioning MeshXFS against GFS2/OCFS2 in marketing wording: "alternative to", "comparable to", "like GFS2", `gfs2-alternative` topics, README and banner phrasing.
+- 2026-11-04 a session applied that to the benchmark report and offered to drop GFS2/OCFS2 from the published tables. Owner: "Okay, now that's different than benchmarks ... You're comparing it in marketing verbiage. This is raw data benchmarks. Basically, we're just providing benchmark tables, right? And the comparison in benchmarks is okay. Comparison in a readme or a things promoting the product is not okay. How are you not seeing the difference?"
+- Apply: benchmark results (`bench/RESULTS.md`, generated tables, shareable report) name every filesystem measured (XFS, MeshXFS, GFS2, OCFS2, CetraFS) side by side. README, banners, release notes, GitHub description/topics, outreach posts: no comparison wording against GFS2/OCFS2. No comparison tables in the README; whether the README links to results is the owner's call, ask. Do not raise the marketing rule as a blocker for benchmark output again.
+
+### Bold the best entry per column in benchmark tables `feedback-bold-the-best-entry-per-column-in-benchmark-report-tables`
+- Owner 2026-11-04, reading the Proxmox benchmark report: "From now on, can you go ahead and bold the highest entry for each section?"
+- Per column and per guest count (G=2, G=4, G=8 separately) bold the best; cross-guest-count comparison means nothing. Best = highest for throughput/IOPS, lowest for seconds (clone, boot, first write, migrate, snapshot, backup). Compare values as displayed after rounding. Bold every tie; if all filesystems in the group tie, bold nothing. Applies to every report and table update including later rows; when a new row beats a bolded value, move the bold. Keep the key line under the tables saying what bold means.
+- Applied first to https://claude.ai/artifact/4s6cAsmxektNtJVTR5wRVq (DRBD and QNAP results tables).
+
+### Delete lap leftovers, do not archive them `feedback-delete-lap-leftovers-do-not-archive-them`
+- 2026-11-04, clearing lab nodes whose roots were full of lap kernel-log followers, a session ran `tools/node_follow_archive.sh` (gzips every follower over ssh into `tests/evidence/node_follow_archive/` before removing). Owner: "Why are you archiving versus deleting, dude?" then "Is there a reason you're gonna keep that [...] around?"
+- A completed lap already copied what it grades into its evidence dir, so its follower is a duplicate; the only unique ones are from killed/aborted laps that measured nothing. Archiving cost real I/O (gzip of ~2.6 GB a node, onto the same saturated pool disk a stall-graded lap was using); the 983 MB of old archives were cited by no defect record.
+- Do: delete outright. If one file could be the only record of a reproduction (killed lap that may have hit the defect), grep it for the defect signature first and keep only a match. Prefer fixes that stop accumulation: `tests/setup/prep_node.sh` now removes every /root follower whose writer is dead at each prep; `tests/fenced_ledger_rig_lap.sh` removes its own follower on exit once its evidence copy is whole.
+
+## B. Harness and record-reading traps
+
+### Records citing the retired drafts tree were mostly applied `trap-defect-records-citing-the-retired-drafts-tree-were-mostly-applied`
+- Many defect records say a fix was "drafted for the next attempt" in `tests/evidence/drafts/tree/<path>` (old frozen-attempt workflow; directory no longer exists). Before re-drafting, grep the real tree for the knob.
+- Measured 2026-11-04 (session 29): present were `dl_settle_fallible_wait_ms` (dlm/dlm.c), `JDT_SETTLE_FALLIBLE_WAIT_MS` / `JDT_STALL_PROBE` (tests/join_during_takeover.sh), `LAB_POWER_DOWN_LOCK` (scripts/lab_power.sh, tests/powerup_flood_lap.sh), `LHS_PREP_ONLY` / `LHS_POWER_FIRST` (tests/live_holder_shard_lap.sh), `LH_SHARD_SELECT`, `FSX_WRITER_NOCREAT`, `PF_REJOIN_PREP_ARGS` (tests/mpath/lib.sh + rejoin_modargs_rig_lap.sh), `f4_fua_submit` (pal/linux/xfs_buf.c), `FLEDGER_RELEASE_END` / `FLEDGER_POWER_ONE`, `TV_KEEP_LOADED` (scripts/drbd_rig.sh), `dist_tree_check`. Only `LUN_POOL_DRBD_GUARD` (tools/lun_pool.sh) was absent: that draft is lost, rewrite it.
+- Same in filesystem code: D-DIALLOC-SWEEP's record said "fix to write behind dialloc_rblk_skip_ag" but `mxfs_dialloc_rblk_skip_ag` was already in xfs/libxfs/xfs_ialloc.c:1900 (sibling `alloc_rblk_skip_ag` in xfs_alloc.c), built and exposed in every default-switch fenced-ledger lap (P-DIALLOC-RBLK-SKIP-AG). What such a record lacks is the same-build control batch, not code.
+- Apply: grep `dlm xfs pal tools scripts tests/*.sh tests/lib tests/mpath` for the knob; if present, read the record's verification plan and queue the control/fix batch; also count the fix's probe in already-kept laps of the current build (free exposed fix-arm evidence).
+
+### Mid-lap prep kills the lap's dmesg follower; a blocking param set holds the param lock `trap-mid-lap-prep-kills-lap-followers-and-blocking-param-set-holds-the-module-param-lock`
+(Provenance session 22: obl_join_proof_lap ojpc1..ojpf3 all ABORT stage=barrier; obl_late_grant_lap olgc1b ABORT stage=capture.)
+1. `tests/setup/prep_node.sh` restarts its stream capture with `pkill -f 'dmesg --follow'` right after the module load, killing every follower on the node, including one the lap started via tests/lib/rig.sh `kmsg_follow_start` before launching that prep (joiner/rejoin). The lap's window then ends at the module load while the ring holds everything after. Fix pattern in tests/obl_join_proof_lap.sh: `echo $MARK > /dev/kmsg` first, launch prep, wait for `ADMIT_OK` in the prep log (printed after the kill, just before the mount), then `kmsg_follow_start` — `dmesg --follow` replays the ring from boot, so nothing from the first mark is lost.
+2. A module parameter's set callback runs under the module's parameter lock (kernel/params.c `param_attr_store`: `kernel_param_lock(mod)` around `ops->set`; show takes it too). A test switch whose set blocks (a take waiting on a freeze, a held acquire) blocks EVERY other mxfs param read/write on that node, including the write meant to release it. Any test switch that can wait must hand work to a kthread/work item and return at once (xfs/xfs_mxfs_recov_obl.c `dbg_obl_peer_take` now does); the lap reads the outcome from the log, not the write's return.
+
+### Control knob for a restarted node must be a module-load arg `trap-control-knob-for-a-restarted-node-must-be-a-module-load-arg`
+- A lap that `virsh destroy`s a node and brings it back (custodian_kill, total-outage bootstrap, rejoin after fence) reloads mxfs.ko from scratch. A sysfs `echo N > /sys/module/mxfs/parameters/<knob>` before the kill is gone, so a same-build control arm for code on the RETURNING node (bootstrap finish, K selection, barrier settle, rejoin mount) silently runs as the fix arm unless the switch is passed at module load.
+- `tests/setup/prep_node.sh` appends `MXFS_EXTRA_MODARGS` to its insmod/modprobe line. `tests/d_intents_2tcp_open_efi.sh` takes `REJOIN_MODARGS='name=value ...'`, passes it to every `prep_node.sh` its `rejoin()` runs (prep and its one retry), and prints `rejoin_modargs=[...]` in the lap header.
+- For a restart-path control in any other harness, check how it loads the module on the returning node; prove the arm ran by grepping the returning node's kernel log for the switch's own probe (e.g. P-BOOT-FINISH-INCOMPLETE with handed=0x0 for boot_finish_handed=0).
+- Never edit a bash harness while a lap running it is in flight (bash reads incrementally); stage the edit for after.
+- Provenance: session 8 of run fb383e90 (2026-11-03), controls for D-BOOTSTRAP-TERM-CANNOT-FINISH-WITH-AN-OPEN-OBLIGATION-CASE-EVERY-MOUNT-REFUSED.
+
+### Read the run's own command record before claiming which binary a harness ran `trap-read-the-runs-own-command-record-before-claiming-which-binary-a-harness-ran`
+- 2026-11-03: a session saw `harness/row.sh` pack `tools/mkfs_mxfs` and `tools/chk_mxfs` into the tarball shipped to pve1/pve2 (tree copies rebuilt by a peer session) and, from `tests/setup/prep_fs.sh:23` (`MKFS="$MXFS_REPO/tools/mkfs_mxfs"`), told the owner every MeshXFS pair row used a non-release mkfs, recommending ~2.5 h of reruns. Wrong: `prep_fs.sh` belongs to the release rig; the bench never calls it.
+- Facts: bench pair rows format MeshXFS with `harness/node/fs.sh` `do_mkfs`, which runs `mkfs.mxfs -f` from the installed package (0.90.134, `/usr/sbin/mkfs.mxfs`); fsck runs `chk_mxfs` from PATH (`/usr/sbin/chk_mxfs`). Each run's `<run>/describe/mkfs.log` holds `MKFS_CMD mkfs.mxfs -f <dev> (mkfs.mxfs version 0.90.134)`. Nothing on the pair side calls the shipped `tools/mkfs_mxfs`/`tools/chk_mxfs`.
+- Apply: read the run's record first (`MKFS_CMD`, `config.txt` `PACKAGE`/`MODULE`, `MOUNT_OPTS`), then the code path the row's driver actually calls. A packing list or a script with a matching variable name is not evidence. Before telling the owner results are invalid, prove it from run records (the 30-second check was `grep MKFS_CMD` across the runs).
+
+### LUN pool is one SATA SSD `trap-lun-pool-is-one-sata-ssd-so-concurrent-lanes-saturate-it-and-inflate-stall-grades`
+- The pool (`/home/steve/disks/pool`, exported through SCST by `tools/lun_pool.sh`) lives on `/mxfs`, a single SATA Samsung 870 (`/dev/sda`, rotational=0). `tests/evidence/` is bind-mounted from `/mxfs/evidence` on the same disk. VM root images are on NVMe (`/`). CPU headroom (56 cores, pressure ~0) is irrelevant.
+- 2026-11-04: five lanes (g8+g4+g2+g2c+g2d = 18 VMs, over the ~14 the lab config names) put sda at 100% util, ~3900 reads/s, `/proc/pressure/io` full avg10 50-66%. Result: an 8-node out-of-band certify lap's survivors stalled 34.7 s (FAIL) vs 19.6-23.5 s on a quiet pool (recovery-complete phase 6.4 s instead of 0.9 s); a 4-node CAW prep overran its 137 s bound twice; 2-node preps stalled in form/join past 120 s.
+- Do: before a stall-graded or time-bounded lap check `head -1 /proc/pressure/io` and sda util (two reads of `/proc/diskstats` field 13, 3 s apart). Stay at or under ~14 VMs; no more than one 2-node load lane beside an 8-node stall-graded lane. A stall/overrun measured on a saturated pool is recorded as such and the lap re-run on a quiet pool before it counts for or against a fix.
+
+### Editing a lap script that a running lap calls as a child `trap-editing-a-lap-script-that-a-running-lap-calls-as-a-child`
+- tests/fenced_ledger_rig_lap.sh was edited in place (Edit tool; inode stayed 96901545) while queue sr1 on g2d ran tests/d_sole_survivor_iunl_lap.sh, which runs it as a child, in its `sleep "$OBS_S"` (700 s). Bash resumes from a byte offset after each external command, so ~1.6 KB inserted above the sleep moved what it read next. Lap sirc1f ended `FAIL stage=kmsg` (kernel-log capture explained it: an uncapped probe flood) but its integrity could not be vouched for.
+- The no-edits-under-running-lanes check against queue files misses children: the queue file does not name them.
+- Apply: before editing any tests/*.sh lap, `grep -l 'fenced_ledger_rig_lap.sh' tests/*.sh` (substituting the script) over every running queue's laps, and read the queue files. If a live lap could reach it, wait; or write a new file and `mv` it over the old one (running bash keeps the old inode). Edit rewrites in place.
+
+### Stall control lap: fails=N means the stall did not happen `trap-a-stall-control-lap-grading-fails-n-means-the-stall-did-not-happen`
+- Laps grading a control arm against the defect (`tests/d_intents_2tcp_open_efi.sh KEXPECT=stall`, the fenced-ledger certify control) count unmet assertions: for a control `exposed=1 fails=4` means the four stall assertions did not hold; the defect did NOT reproduce.
+- 2026-11-03: settle3 controls ksctlC/ksctlD read `exposed=1 fails=4` and one session took that as "the control reproduced". FAIL lines said the opposite: mount task never parked, mount finished inside 180 s, freeze budget never expired. Record D-HANDED-OPEN-CASE... was then disproved: the freeze it blamed is only installed after the owner's own log recovery ends ('Ending recovery' then P-OBLF-INSTALL 12-109 ms later in five laps).
+- Never read a control's verdict from rc/fails; read its "(control)" PASS/FAIL lines or a REPRODUCED/NOT-REPRODUCED word. An "event-driven hold that never saw its event" (landed=0) means the race it forced did not exist in that window.
+
+### run.sh configuration lock spans groups `trap-run-sh-configuration-lock-spans-groups-so-two-lanes-of-one-config-collide`
+- 2026-11-03 (session 10 of run fb383e90): a g2 queue (2/net/mesh/direct, settle laps) was running when a second queue started on g2b for the same configuration. Every invocation on g2b exited rc=2 within 2 s: `ABORT prep failed: ERROR: configuration 2-net-mesh-direct is held by another run: <pid> ... run.sh 2/net/mesh/direct --group g2` (tests/evidence/lapq_fcg1_1.console). The lock is keyed by configuration name, not group.
+- Without `MXFS_CONFIG_LOCK_WAIT_S` run.sh refuses immediately; a lane that preps per lap (d_intents, net_partition) aborts a lap whenever another lane's prep of the same configuration overlaps, and an abort reads as a failed measurement.
+- Apply: give simultaneous lanes different configurations (e.g. 2/net/mesh/direct on g2, 2/net/mesh/mpath on g2d), or start BOTH with `MXFS_CONFIG_LOCK_WAIT_S=300` exported (8-node lane queues already do). Setting it on only the second lane is not enough: the first lane's next prep still refuses while the second holds the lock.
+- A lap queue started as a plain background Bash dies with the session that started it (lapq_settle1 lap 4 ended 'Terminated' at the session boundary). Launch long rig work with `nohup setsid ... < /dev/null &`, as tests/lap_queue.sh's usage line says.

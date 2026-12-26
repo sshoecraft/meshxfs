@@ -30,7 +30,7 @@
 # not waited out.  A rig node boots in ~30 s -> BOOT_S=120.
 #
 # Usage: ARM=alone|together tests/crash_mid_umount_remount.sh [victim] [peer]
-#   Evidence: tests/evidence/crash_mid_umount_remount/<arm>_<stamp>/.
+#   Evidence: /mxfs/evidence/crash_mid_umount_remount/<arm>_<stamp>/.
 #
 set -u
 
@@ -44,7 +44,7 @@ MNT=/mnt/shared
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 SSH="$HERE/tools/mxfs_sshpass.sh"
 VIRSH="virsh -c qemu:///system"
-EV="$HERE/tests/evidence/crash_mid_umount_remount/${ARM}_$(date +%Y%m%dT%H%M%S)"
+EV="/mxfs/evidence/crash_mid_umount_remount/${ARM}_$(date +%Y%m%dT%H%M%S)"
 mkdir -p "$EV"
 exec > >(tee -a "$EV/run.log") 2>&1
 say() { echo "[$(date +%T)] $*"; }

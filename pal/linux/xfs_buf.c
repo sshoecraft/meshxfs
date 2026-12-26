@@ -282,6 +282,9 @@ xfs_buf_stale(
 	ASSERT(xfs_buf_islocked(bp));
 
 	mxfs_buf_ev(bp, MXFS_BEV_STALE);
+	/* the content is discarded on purpose: nothing of it is owed to the
+	 * platter (b_mxfs_dirty_gen, xfs_buf.h) */
+	WRITE_ONCE(bp->b_mxfs_clean_gen, READ_ONCE(bp->b_mxfs_dirty_gen));
 
 	/*
 	 * Record the caller in the buffer, with what the buffer carried.  Log
@@ -408,6 +411,7 @@ xfs_buf_stale(
 	 */
 	bp->b_mxfs_idirty_mask = 0;
 	bp->b_mxfs_dir_wrcnt_max = 0;	/* reset dir-write high-water on reuse */
+	bp->b_mxfs_dir_newborn = false;	/* the incarnation that initialised it ended */
 	bp->b_mxfs_relepoch = 0;	/* reset release-epoch stamp on reuse */
 	bp->b_mxfs_stale_pending = false;	/* clear deferred-stale on reuse */
 	/* stale ends the incarnation — a P150 read-
@@ -436,7 +440,7 @@ xfs_buf_stale(
  * unload's rcu_barrier is exactly the set the slab shutdown counts as "still
  * has objects" — with a name, a hold count and its hold ring.  The 0.75.64
  * probes at the stale completion and the cache teardown both stayed silent
- * for the six leaked objects (tests/evidence/20260908T213600Z_unload_s545b),
+ * for the six leaked objects (/mxfs/evidence/20260908T213600Z_unload_s545b),
  * so they were released from their cache and never freed, or are not the
  * buffers the reproducer stales at all; this registry decides which.
  */
@@ -536,6 +540,38 @@ xfs_buf_free_callback(
 
 static void mxfs_iwr_refuse_streak_end(struct xfs_buf *bp, const char *why);
 
+/* buffers freed while their bmbt passthrough write was in flight (the
+ * P-BUF-FREED-IN-PT-WRITE tripwire in xfs_buf_free) */
+static atomic_t mxfs_buf_freed_in_pt_write = ATOMIC_INIT(0);
+module_param_named(buf_freed_in_pt_write, mxfs_buf_freed_in_pt_write.counter,
+		   int, 0444);
+MODULE_PARM_DESC(buf_freed_in_pt_write,
+	"buffers freed while their bmbt passthrough write was in flight, since load (read-only)");
+
+/* the bmbt passthrough's fallback bio verifies again an image that changed
+ * after its write verifier, and never writes one the verifier refuses (1,
+ * default); 0 = the fallback writes whatever the buffer holds, as before */
+static int mxfs_bmbt_fallback_reverify = 1;
+module_param_named(bmbt_fallback_reverify, mxfs_bmbt_fallback_reverify, int, 0644);
+MODULE_PARM_DESC(bmbt_fallback_reverify,
+	"the bmbt passthrough's fallback bio re-runs the write verifier on an image that changed since it was verified and refuses to write one it rejects (1, default); 0 = write whatever the buffer holds, as before");
+
+/*
+ * Test knob (D-BMBT-LEAF-IMAGE-ZEROED-IN-MEMORY-THEN-WRITTEN-BY-PASSTHROUGH-
+ * FALLBACK): the next dbg_bmbt_pt_stall_n bmbt passthrough writes are held,
+ * buffer locked, for dbg_bmbt_pt_stall_ms and then fail without being sent, so
+ * the fallback bio runs -- the shape a path loss gives (a command queued on a
+ * blocked device, then rejected), without cutting a path.  0 (default) = off.
+ */
+static int mxfs_dbg_bmbt_pt_stall_ms;
+module_param_named(dbg_bmbt_pt_stall_ms, mxfs_dbg_bmbt_pt_stall_ms, int, 0644);
+MODULE_PARM_DESC(dbg_bmbt_pt_stall_ms,
+	"test knob: hold each of the next dbg_bmbt_pt_stall_n bmbt passthrough writes this many ms, then fail it to its fallback bio (0 = off, default)");
+static atomic_t mxfs_dbg_bmbt_pt_stall_n = ATOMIC_INIT(0);
+module_param_named(dbg_bmbt_pt_stall_n, mxfs_dbg_bmbt_pt_stall_n.counter, int, 0644);
+MODULE_PARM_DESC(dbg_bmbt_pt_stall_n,
+	"test knob: how many more bmbt passthrough writes dbg_bmbt_pt_stall_ms holds and fails (counts down)");
+
 static void
 xfs_buf_free(
 	struct xfs_buf		*bp)
@@ -560,6 +596,33 @@ xfs_buf_free(
 			 bp->b_state, current->comm);
 		dump_stack();
 		return;
+	}
+
+	/*
+	 * INSTRUMENT, log only (D-BMBT-LEAF-IMAGE-ZEROED-IN-MEMORY-THEN-WRITTEN-
+	 * BY-PASSTHROUGH-FALLBACK): bit 1 of b_mxfs_freeflag is set while a bmbt
+	 * passthrough write is in flight (xfs_buf_submit_ex).  A free in that
+	 * window hands the buffer's pages back to the allocator under the write,
+	 * and a page reused by a new buffer comes back zeroed (__GFP_ZERO in
+	 * xfs_buf_alloc_backing_mem): the image the failed write's fallback bio
+	 * then writes.  The freeing stack and the hold ring name who dropped the
+	 * reference the write was using.
+	 */
+	if (unlikely(test_bit(1, &bp->b_mxfs_freeflag))) {
+		static atomic_t pfw = ATOMIC_INIT(0);
+
+		atomic_inc(&mxfs_buf_freed_in_pt_write);
+		if (atomic_inc_return(&pfw) <= 8) {
+			pr_alert("mxfs: P-BUF-FREED-IN-PT-WRITE daddr=%lld len=%d flags=0x%x hold=%d bli=%d li_empty=%d lru_empty=%d comm=%s -- a buffer was freed while its passthrough write was in flight\n",
+				 (long long)bp->b_rhash_key, bp->b_length,
+				 bp->b_flags, bp->b_hold,
+				 bp->b_log_item ? 1 : 0,
+				 list_empty(&bp->b_li_list) ? 1 : 0,
+				 list_empty(&bp->b_lru) ? 1 : 0,
+				 current->comm);
+			dump_stack();
+			mxfs_hold_ring_dump(bp);
+		}
 	}
 
 	mxfs_iwr_refuse_streak_end(bp, "freed");
@@ -675,6 +738,119 @@ xfs_buf_free(
 	}
 
 	call_rcu(&bp->b_rcu, xfs_buf_free_callback);
+}
+
+/*
+ * A WALK OF THE BUFFER CACHE THAT HOLDS NO REFERENCE READS THE PAYLOAD UNDER b_lock.
+ *
+ * MXFS walks the per-AG buffer cache's hash table under RCU (rhashtable_walk_*)
+ * and decides on each buffer from its payload -- a bmbt block's owner and
+ * level, a dir block's owner -- before (or without) taking a hold.  RCU keeps
+ * the struct alive, not the payload: xfs_buf_free above frees b_addr at once
+ * (vfree / kfree / folio_put) and defers only the struct.  So a payload read
+ * that races the final release reads freed memory: a page already back with
+ * the page allocator, or for a multi-page buffer an unmapped vmalloc range, a
+ * fault and an oops.
+ *
+ * Every b_hold decrement, the one to zero included, is made under b_lock, and
+ * the free runs only after it (xfs_buf_rele_cached / _uncached).  So while a
+ * walker holds b_lock having seen b_hold > 0, the payload cannot be freed.
+ * mxfs_buf_payload_enter takes b_lock and checks the hold; the caller reads
+ * what it needs and calls mxfs_buf_payload_exit before anything that sleeps or
+ * takes b_lock itself.  walk_payload_lock=0 restores the unprotected read (the
+ * same-build control).
+ *
+ * walk_payload_hold0_n counts payload reads that met b_hold == 0 (the fix skips
+ * them; the control reads them, and also counts in walk_payload_late0_n the
+ * reads whose buffer reached b_hold == 0 by the time the read was done): the
+ * witness that a walk met a dying buffer.
+ */
+static int mxfs_walk_payload_lock = 1;
+module_param_named(walk_payload_lock, mxfs_walk_payload_lock, int, 0444);
+MODULE_PARM_DESC(walk_payload_lock,
+	"buffer-cache walks read a buffer's payload under b_lock only after seeing b_hold > 0 (1, default); 0 = read without a lock or reference, as before (same-build control)");
+static atomic_t mxfs_walk_payload_hold0_n = ATOMIC_INIT(0);
+module_param_named(walk_payload_hold0_n, mxfs_walk_payload_hold0_n.counter, int, 0444);
+MODULE_PARM_DESC(walk_payload_hold0_n,
+	"buffer-cache walk payload reads that met a buffer with b_hold == 0 (skipped with walk_payload_lock=1, read with 0)");
+static atomic_t mxfs_walk_payload_late0_n = ATOMIC_INIT(0);
+module_param_named(walk_payload_late0_n, mxfs_walk_payload_late0_n.counter, int, 0444);
+MODULE_PARM_DESC(walk_payload_late0_n,
+	"walk_payload_lock=0 only: unprotected payload reads whose buffer had reached b_hold == 0 when the read ended");
+static atomic_t mxfs_walk_payload_n = ATOMIC_INIT(0);
+module_param_named(walk_payload_n, mxfs_walk_payload_n.counter, int, 0444);
+MODULE_PARM_DESC(walk_payload_n,
+	"buffer-cache walk payload reads made (either arm): the denominator of walk_payload_hold0_n");
+
+/*
+ * TEST ONLY (dbg_walk_payload_delay_us, default 0): every 64th payload read
+ * busy-waits that long first, in both arms and before either looks at the
+ * hold, so a final release that lands between the walk handing out the buffer
+ * and the read is met far more often than in the natural nanoseconds.  It
+ * holds nothing but the walk's RCU section while it waits.
+ */
+static int mxfs_dbg_walk_payload_delay_us;
+module_param_named(dbg_walk_payload_delay_us, mxfs_dbg_walk_payload_delay_us, int, 0644);
+MODULE_PARM_DESC(dbg_walk_payload_delay_us,
+	"DEBUG: busy-wait this many us (at most 500) before every dbg_walk_payload_delay_every-th buffer-cache walk payload read (0=off)");
+static int mxfs_dbg_walk_payload_delay_every = 64;
+module_param_named(dbg_walk_payload_delay_every, mxfs_dbg_walk_payload_delay_every, int, 0644);
+MODULE_PARM_DESC(dbg_walk_payload_delay_every,
+	"DEBUG: the period of dbg_walk_payload_delay_us in payload reads (default 64; 1 = every read)");
+static atomic_t mxfs_walk_payload_seq = ATOMIC_INIT(0);
+/* the observability the skip must not lose: a buffer skipped at b_hold == 0
+ * that still carried an unwritten directory image (logged_seq ahead of
+ * written_seq has no hold of its own) */
+static atomic_t mxfs_walk_payload_hold0_undest_n = ATOMIC_INIT(0);
+module_param_named(walk_payload_hold0_undest_n, mxfs_walk_payload_hold0_undest_n.counter, int, 0444);
+MODULE_PARM_DESC(walk_payload_hold0_undest_n,
+	"of walk_payload_hold0_n, buffers whose directory image had not been written (mxfs_dir_buf_is_undestaged) when the walk met them at b_hold == 0");
+
+int
+mxfs_buf_payload_enter(
+	struct xfs_buf		*bp)
+{
+	int			dly = READ_ONCE(mxfs_dbg_walk_payload_delay_us);
+
+	if (!READ_ONCE(bp->b_addr))
+		return MXFS_PAYLOAD_SKIP;
+	if (unlikely(dly > 0)) {
+		int	every = max(READ_ONCE(mxfs_dbg_walk_payload_delay_every), 1);
+
+		if (atomic_inc_return(&mxfs_walk_payload_seq) % every == 0)
+			udelay(min(dly, 500));
+	}
+	if (READ_ONCE(mxfs_walk_payload_lock)) {
+		spin_lock(&bp->b_lock);
+		if (bp->b_hold == 0 || !bp->b_addr) {
+			spin_unlock(&bp->b_lock);
+			atomic_inc(&mxfs_walk_payload_hold0_n);
+			/* struct fields only: valid under the walk's RCU */
+			if (mxfs_dir_buf_is_undestaged(bp))
+				atomic_inc(&mxfs_walk_payload_hold0_undest_n);
+			return MXFS_PAYLOAD_SKIP;
+		}
+		atomic_inc(&mxfs_walk_payload_n);
+		return MXFS_PAYLOAD_LOCKED;
+	}
+	atomic_inc(&mxfs_walk_payload_n);
+	if (READ_ONCE(bp->b_hold) == 0) {
+		atomic_inc(&mxfs_walk_payload_hold0_n);
+		if (mxfs_dir_buf_is_undestaged(bp))
+			atomic_inc(&mxfs_walk_payload_hold0_undest_n);
+	}
+	return MXFS_PAYLOAD_OPEN;
+}
+
+void
+mxfs_buf_payload_exit(
+	struct xfs_buf		*bp,
+	int			how)
+{
+	if (how == MXFS_PAYLOAD_LOCKED)
+		spin_unlock(&bp->b_lock);
+	else if (how == MXFS_PAYLOAD_OPEN && READ_ONCE(bp->b_hold) == 0)
+		atomic_inc(&mxfs_walk_payload_late0_n);
 }
 
 static int
@@ -1099,6 +1275,13 @@ xfs_buf_find_lock(
 		bp->b_mxfs_recov_slots = 0;
 		bp->b_mxfs_recov_image = false;
 	}
+	/* a tenure-end eviction that stopped waiting for this lock is applied
+	 * by its next locker, before anyone reads the cached image */
+	if (unlikely(READ_ONCE(bp->b_mxfs_tenure_drop_ino)))
+		mxfs_tenure_deferred_drop(bp);
+	/* an AG-metadata invalidation that found this buffer held, likewise */
+	if (unlikely(READ_ONCE(bp->b_mxfs_p47_mark)))
+		mxfs_p47_mark_apply(bp);
 	return 0;
 }
 
@@ -1795,6 +1978,61 @@ module_param_cb(cluster_authority_dump, &mxfs_cluster_authority_dump_ops,
 		NULL, 0644);
 
 /*
+ * r7_census class 2 (item round7-cached-cluster-install-loop): the cluster-write
+ * authority totals above, readable per counter so a row's sweep reads them
+ * without dynamic debug (P218-CLUSTER-AUTHORITY-TOTAL and
+ * P219-LOGGED-AUTHORITY-TOTAL print through mxfs_probe, a pr_debug).  0444: they
+ * move with the workload, and start at 0 with each module load.  Nothing reads
+ * them that decides.
+ */
+static int
+mxfs_r7_c2_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%lld\n",
+			  (long long)atomic64_read((atomic64_t *)kp->arg));
+}
+/* a set at module load (parse_one calls ->set unchecked) is refused, not a
+ * NULL call */
+static int
+mxfs_r7_c2_set(const char *val, const struct kernel_param *kp)
+{
+	return -EPERM;
+}
+static const struct kernel_param_ops mxfs_r7_c2_ops = {
+	.set = mxfs_r7_c2_set,
+	.get = mxfs_r7_c2_get,
+};
+#define MXFS_R7_C2(name, ctr)						\
+	module_param_cb(r7_c2_##name, &mxfs_r7_c2_ops, &ctr, 0444)
+MXFS_R7_C2(clpass_writes, mxfs_clpass_writes);
+MXFS_R7_C2(clpass_unlogged, mxfs_clpass_unlogged);
+MXFS_R7_C2(clpass_pr, mxfs_clpass_pr);
+MXFS_R7_C2(clpass_genmm, mxfs_clpass_genmm);
+MXFS_R7_C2(clpass_nocore, mxfs_clpass_nocore);
+MXFS_R7_C2(clpass_skipped, mxfs_clpass_skipped);
+MXFS_R7_C2(clpass_declined, mxfs_clpass_skip_declined);
+MXFS_R7_C2(clpass_refused, mxfs_clpass_refused);
+MXFS_R7_C2(logwr_incarn_mm, mxfs_logwr_incarn_mm);
+MXFS_R7_C2(logwr_written, mxfs_logwr_written);
+MXFS_R7_C2(logwr_nocore, mxfs_logwr_nocore);
+
+/*
+ * D-DRAIN-RESCUE-IGNORES-FAILED-CORE-WRITE-RELEASE-UNLOCKS-PLATTER-BEHIND part 2
+ * (xfs_buf_ioend_handle_error): a synchronous inode-cluster write failure shuts
+ * the mount down before the completion takes its items out of the AIL.
+ * 1 = the fix; 0 = the same-build control (upstream order: completion first,
+ * the caller's shutdown, if any, after).  icluster_syncfail_n counts the
+ * failures it saw, in either setting only when on.
+ */
+int mxfs_icluster_syncfail_shutdown = 1;	/* on since the A/B (lapq_rce6c/t) */
+module_param_named(icluster_syncfail_shutdown, mxfs_icluster_syncfail_shutdown, int, 0644);
+MODULE_PARM_DESC(icluster_syncfail_shutdown,
+	"a failed synchronous inode-cluster write shuts the mount down before its completion removes the items from the AIL (1=fix; 0=control)");
+atomic_t mxfs_icluster_syncfail_n = ATOMIC_INIT(0);
+module_param_named(icluster_syncfail_n, mxfs_icluster_syncfail_n.counter, int, 0444);
+MODULE_PARM_DESC(icluster_syncfail_n, "synchronous inode-cluster write failures shut down before completion (0 at module load)");
+
+/*
  * The slot record (D-DRBD-BOTH-HOSTS-WRITE-ONE-DINODE-AT-ONCE): every inode
  * slot an inode-cluster write sends to the device, with the class it went out
  * under and the image it carried, kept in memory and read from
@@ -2239,15 +2477,16 @@ mxfs_buf_coherent_reread_verify(struct xfs_buf *bp)
 	}
 	/* A-prime overlay, install site 2 (coherent reread): applied to
 	 * the candidate BEFORE install, per the design-consult ruling (verify the merged
-	 * candidate, never patch b_addr afterward). */
+	 * candidate, never patch b_addr afterward).  A sole survivor applies it
+	 * too (mxfs_iunl_store_overlay_at). */
 	if (bp->b_ops == &xfs_inode_buf_ops && bp->b_mount &&
-	    bp->b_mount->m_mxfs_dlm &&
-	    !mxfs_v5_dlm_is_single_node(bp->b_mount->m_mxfs_dlm)) {
-		extern int mxfs_iunl_store_overlay(struct xfs_mount *,
-				xfs_daddr_t, int, void *, unsigned int);
+	    bp->b_mount->m_mxfs_dlm) {
+		extern int mxfs_iunl_store_overlay_at(struct xfs_mount *,
+				xfs_daddr_t, int, void *, unsigned int,
+				const char *);
 
-		mxfs_iunl_store_overlay(bp->b_mount, bp->b_maps[0].bm_bn,
-					bp->b_length, mb, len);
+		mxfs_iunl_store_overlay_at(bp->b_mount, bp->b_maps[0].bm_bn,
+					   bp->b_length, mb, len, "reread");
 	}
 	memcpy(bp->b_addr, mb, len);
 	kfree(mb);
@@ -2490,6 +2729,10 @@ xfs_buf_read_map(
 				current->comm);
 			dump_stack();
 		}
+		/* the AG cold-read discard's control arm: is this a buffer it
+		 * staled over a committed, unwritten change? */
+		if (unlikely(atomic_read(&mxfs_coldread_pta_ring_n)))
+			mxfs_coldread_pta_reread(bp);
 		/*
 		 * AG-META TIME-TRAVEL FENCE (design review
 		 * Design-consult design, "flush-before-hazardous-cold-read").  A COLD
@@ -2505,7 +2748,7 @@ xfs_buf_read_map(
 		 * unflushed window (rare — storm + memory pressure).
 		 */
 		if (ops && target->bt_mount && target->bt_mount->m_mxfs_dlm &&
-		    !mxfs_v5_dlm_is_single_node(target->bt_mount->m_mxfs_dlm) &&
+		    !mxfs_v5_dlm_alone_skips(target->bt_mount->m_mxfs_dlm, MXFS_SS_FUA_READ) &&
 		    mxfs_agmeta_ops(ops)) {
 			struct xfs_mount *fmp = target->bt_mount;
 			struct xfs_perag *hpag = xfs_perag_get(fmp,
@@ -2550,7 +2793,7 @@ xfs_buf_read_map(
 
 			if (ops == &xfs_inode_buf_ops && target->bt_mount &&
 			    target->bt_mount->m_mxfs_dlm &&
-			    !mxfs_v5_dlm_is_single_node(target->bt_mount->m_mxfs_dlm)) {
+			    !mxfs_v5_dlm_alone_skips(target->bt_mount->m_mxfs_dlm, MXFS_SS_FUA_READ)) {
 				struct xfs_mount *fmp = target->bt_mount;
 				struct xfs_perag *hpag = xfs_perag_get(fmp,
 					xfs_daddr_to_agno(fmp, bp->b_maps[0].bm_bn));
@@ -2609,20 +2852,21 @@ xfs_buf_read_map(
 		/* A-prime overlay, install site 1 (cold fill — the
 		 * probe-pinned fossil vector, memory TAIL10): a fresh
 		 * platter image may predate our committed-but-unhomed
-		 * iunlink writes; restore them from the mount store. */
+		 * iunlink writes; restore them from the mount store (a sole
+		 * survivor too: mxfs_iunl_store_overlay_at). */
 		{
 			extern const struct xfs_buf_ops xfs_inode_buf_ops;
-			extern int mxfs_iunl_store_overlay(struct xfs_mount *,
+			extern int mxfs_iunl_store_overlay_at(struct xfs_mount *,
 					xfs_daddr_t, int, void *,
-					unsigned int);
+					unsigned int, const char *);
 
 			if (!error && bp->b_addr &&
 			    ops == &xfs_inode_buf_ops &&
-			    target->bt_mount->m_mxfs_dlm &&
-			    !mxfs_v5_dlm_is_single_node(target->bt_mount->m_mxfs_dlm))
-				mxfs_iunl_store_overlay(target->bt_mount,
+			    target->bt_mount->m_mxfs_dlm)
+				mxfs_iunl_store_overlay_at(target->bt_mount,
 					bp->b_maps[0].bm_bn, bp->b_length,
-					bp->b_addr, BBTOB(bp->b_length));
+					bp->b_addr, BBTOB(bp->b_length),
+					"cold-fill");
 		}
 	} else {
 		/* Buffer already read; all we need to do is check it. */
@@ -2636,17 +2880,17 @@ xfs_buf_read_map(
 		 * cannot serve a fossil next_unlinked. */
 		{
 			extern const struct xfs_buf_ops xfs_inode_buf_ops;
-			extern int mxfs_iunl_store_overlay(struct xfs_mount *,
+			extern int mxfs_iunl_store_overlay_at(struct xfs_mount *,
 					xfs_daddr_t, int, void *,
-					unsigned int);
+					unsigned int, const char *);
 
 			if (!error && bp->b_addr &&
 			    ops == &xfs_inode_buf_ops &&
-			    target->bt_mount && target->bt_mount->m_mxfs_dlm &&
-			    !mxfs_v5_dlm_is_single_node(target->bt_mount->m_mxfs_dlm))
-				mxfs_iunl_store_overlay(target->bt_mount,
+			    target->bt_mount && target->bt_mount->m_mxfs_dlm)
+				mxfs_iunl_store_overlay_at(target->bt_mount,
 					bp->b_maps[0].bm_bn, bp->b_length,
-					bp->b_addr, BBTOB(bp->b_length));
+					bp->b_addr, BBTOB(bp->b_length),
+					"readahead");
 		}
 
 		/* We do not want read in the flags */
@@ -2777,7 +3021,7 @@ xfs_buf_readahead_map(
 	 * one RA; the sync read that follows takes the fenced path.
 	 */
 	if (ops && target->bt_mount && target->bt_mount->m_mxfs_dlm &&
-	    !mxfs_v5_dlm_is_single_node(target->bt_mount->m_mxfs_dlm) &&
+	    !mxfs_v5_dlm_alone_skips(target->bt_mount->m_mxfs_dlm, MXFS_SS_FUA_READ) &&
 	    mxfs_agmeta_ops(ops)) {
 		struct xfs_perag *hpag = xfs_perag_get(target->bt_mount,
 			xfs_daddr_to_agno(target->bt_mount, map[0].bm_bn));
@@ -2830,6 +3074,36 @@ xfs_buf_read_uncached(
 	int			error;
 
 	*bpp = NULL;
+	error = xfs_buf_read_uncached_start(target, daddr, numblks, &bp, ops);
+	if (error)
+		return error;
+	error = xfs_buf_read_uncached_wait(bp);
+	if (error)
+		return error;
+	*bpp = bp;
+	return 0;
+}
+
+/*
+ * xfs_buf_read_uncached in two halves, so a caller can have several uncached
+ * reads in the device queue at once and wait for each afterwards (the delwri
+ * wait list does the same with sync writes).  _start submits the read as a
+ * sync buffer and returns it locked and in flight; _wait waits for it and
+ * returns its error, releasing the buffer on error.  Every buffer _start
+ * returns must go through _wait exactly once.
+ */
+int
+xfs_buf_read_uncached_start(
+	struct xfs_buftarg	*target,
+	xfs_daddr_t		daddr,
+	size_t			numblks,
+	struct xfs_buf		**bpp,
+	const struct xfs_buf_ops *ops)
+{
+	struct xfs_buf		*bp;
+	int			error;
+
+	*bpp = NULL;
 
 	error = xfs_buf_get_uncached(target, numblks, &bp);
 	if (error)
@@ -2843,14 +3117,20 @@ xfs_buf_read_uncached(
 	bp->b_ops = ops;
 
 	xfs_buf_submit(bp);
-	error = xfs_buf_iowait(bp);
-	if (error) {
-		xfs_buf_relse(bp);
-		return error;
-	}
-
 	*bpp = bp;
 	return 0;
+}
+
+int
+xfs_buf_read_uncached_wait(
+	struct xfs_buf		*bp)
+{
+	int			error;
+
+	error = xfs_buf_iowait(bp);
+	if (error)
+		xfs_buf_relse(bp);
+	return error;
 }
 
 int
@@ -3322,7 +3602,45 @@ xfs_buf_ioend_handle_error(
 
 	/*
 	 * Synchronous writes will have callers process the error.
+	 *
+	 * D-DRAIN-RESCUE-IGNORES-FAILED-CORE-WRITE-RELEASE-UNLOCKS-PLATTER-BEHIND,
+	 * part 2 (icluster_syncfail_shutdown): an inode-cluster write that
+	 * failed synchronously goes on to xfs_buf_inode_iodone, which takes its
+	 * inode items out of the AIL and xfs_iflush_finish marks their
+	 * obligations durable, whatever b_error says.  Its caller shuts down
+	 * only afterwards (xfs_bwrite), or never (the drain rescue's
+	 * xfs_buf_delwri_submit before part 1).  In between, a sibling inode's
+	 * drain reads its own core as home and its release can unlock, and the
+	 * deletion can move the log tail past the failed cores' records, so a
+	 * log write that follows (the shutdown's own SYNC force among them)
+	 * would let a peer's replay of this slice start after them.  Shut down
+	 * HERE, before the completion: the poison then precedes every unlock,
+	 * and the log is shut down while the tail still covers the cores.
 	 */
+	/*
+	 * A buffer still pinned (a refusal that completed it before
+	 * xfs_buf_wait_unpin) is left to its caller: the shutdown could abort
+	 * the pinning checkpoint, whose unpin takes this buffer's lock, which
+	 * this thread holds.  A node whose writes are no longer admitted (a
+	 * reservation conflict or an authority refusal, both arriving as EIO)
+	 * shuts down CLUSTER_FENCED, which skips the SYNC log force a fenced
+	 * node's withdrawal measured stalling 87 s
+	 * (D-FENCED-VICTIM-WITHDRAW-HANGS-IN-SHUTDOWN-LOG-FORCE).
+	 */
+	if (!(bp->b_flags & XBF_ASYNC) && (bp->b_flags & XBF_WRITE) &&
+	    (bp->b_ops == &xfs_inode_buf_ops ||
+	     bp->b_ops == &xfs_inode_buf_ra_ops) &&
+	    mp->m_mxfs_dlm && !xfs_buf_ispinned(bp) &&
+	    READ_ONCE(mxfs_icluster_syncfail_shutdown)) {
+		bool	fenced = !mxfs_mount_write_admitted(mp, "icluster-syncfail");
+
+		atomic_inc(&mxfs_icluster_syncfail_n);
+		pr_err("mxfs: P-ICLUSTER-SYNC-WRITE-FAIL daddr=%lld err=%d fenced=%d comm=%s -- a synchronous inode-cluster write failed; shutting down before its completion takes the items out of the AIL\n",
+		       (long long)bp->b_maps[0].bm_bn, bp->b_error,
+		       fenced ? 1 : 0, current->comm);
+		xfs_force_shutdown(mp, fenced ? SHUTDOWN_CLUSTER_FENCED :
+					       SHUTDOWN_META_IO_ERROR);
+	}
 	if (!(bp->b_flags & XBF_ASYNC))
 		goto out_stale;
 
@@ -3354,6 +3672,9 @@ xfs_buf_ioend_handle_error(
 	}
 
 	xfs_buf_ioerror(bp, 0);
+	/* the failed write landed nothing: its issued_gen must not be stamped
+	 * by a later completion (b_mxfs_issued_gen, xfs_buf.h) */
+	bp->b_mxfs_wr_issued = false;
 	/*
 	 * (D4): this generation is TERMINAL here — the buffer is
 	 * released and the AIL retries with a NEW submission — and the rest
@@ -3614,6 +3935,10 @@ __xfs_buf_ioend(
 		 */
 		if (mxfs_dir_wseq_at_completion && !bp->b_error)
 			bp->b_mxfs_written_seq = bp->b_mxfs_logged_seq;
+		/* a counted write is a real bio (the P123 fence's suppressed
+		 * write never counts), so the block's own image is on the LUN */
+		if (!bp->b_error)
+			bp->b_mxfs_dir_newborn = false;
 		bp->b_mxfs_dir_wr_counted = false;
 		mxfs_dir_wr_inflight_dec(bp, "ioend");
 	}
@@ -3689,6 +4014,10 @@ __xfs_buf_ioend(
 		bool inplace_read = bp->b_mxfs_inplace_read;
 
 		bp->b_mxfs_inplace_read = false;
+		/* a read that transferred data replaced the in-core image with
+		 * the platter's; the in-place emulation did not */
+		if (!bp->b_error && !inplace_read)
+			bp->b_mxfs_dir_newborn = false;
 		if (!bp->b_error && is_vmalloc_addr(bp->b_addr))
 			invalidate_kernel_vmap_range(bp->b_addr,
 				roundup(BBTOB(bp->b_length), PAGE_SIZE));
@@ -3976,8 +4305,10 @@ __xfs_buf_ioend(
 			 * UNKNOWN item 2): a fenced node must never hand a raw
 			 * SCSI RESERVATION CONFLICT to a syscall.  For a
 			 * SYNCHRONOUS buffer xfs_buf_ioend_handle_error below
-			 * takes the out_stale exit without a shutdown and the
-			 * waiter (xfs_bwrite / trans commit) receives b_error
+			 * takes the out_stale exit (for an inode cluster, after
+			 * shutting the mount down CLUSTER_FENCED, part 2 of the
+			 * drain-rescue fix; for any other buffer without one) and
+			 * the waiter (xfs_bwrite / trans commit) receives b_error
 			 * as-is — measured mkstemp returning EBADE(52)
 			 * on the victim, then EIO once the withdraw landed.
 			 * The conflict is counted above (three launch the
@@ -4104,8 +4435,17 @@ __xfs_buf_ioend(
 	 * given up on (staled, or a resubmit was refused above): the slots a
 	 * recovery patched are no longer owed by this image.
 	 */
-	if (bp->b_flags & XBF_WRITE)
+	if (bp->b_flags & XBF_WRITE) {
 		bp->b_mxfs_recov_slots = 0;
+		/* the content a real write carried is on the platter; a
+		 * completion that issued nothing stamps nothing.  Stamped before
+		 * XBF_WRITE clears (b_mxfs_dirty_gen, xfs_buf.h). */
+		if (!bp->b_error && bp->b_mxfs_wr_issued) {
+			WRITE_ONCE(bp->b_mxfs_clean_gen, bp->b_mxfs_issued_gen);
+			smp_wmb();
+		}
+		bp->b_mxfs_wr_issued = false;
+	}
 	bp->b_flags &= ~(XBF_READ | XBF_WRITE | XBF_READ_AHEAD |
 			 _XBF_LOGRECOVERY);
 	/*
@@ -4262,6 +4602,9 @@ xfs_bwrite(
 
 	ASSERT(xfs_buf_islocked(bp));
 
+	/* an unlogged writer's content (remote attr values, ...) is owed to the
+	 * platter until this write completes (b_mxfs_dirty_gen, xfs_buf.h) */
+	WRITE_ONCE(bp->b_mxfs_dirty_gen, bp->b_mxfs_dirty_gen + 1);
 	bp->b_flags |= XBF_WRITE;
 	bp->b_flags &= ~(XBF_ASYNC | XBF_READ | _XBF_DELWRI_Q |
 			 XBF_DONE);
@@ -4731,6 +5074,12 @@ xfs_buf_bio_end_io(
 {
 	struct xfs_buf		*bp = bio->bi_private;
 
+	/* a write that may still have a copy in flight on a failed multipath
+	 * path is not complete until that copy can no longer execute
+	 * (mp_abandoned_fence, pal/linux/kern.c) */
+	if (mxfs_pal_mp_gate_bio(bio, xfs_buf_bio_end_io))
+		return;
+
 	/*
 	 * P-H27-COMPLETE: pair with P-H27-SUBMIT-DIR3 — log write
 	 * completion for dir3 bufs. If submit fired but complete doesn't,
@@ -5164,13 +5513,47 @@ mxfs_iwr_refuse_note(
  */
 static atomic_t mxfs_dino_clobber_masked_n = ATOMIC_INIT(0);
 
+/*
+ * r7_census A6b (xfs/xfs_mxfs_dir_evict.c): a slot WRITTEN behind the platter,
+ * classified by file type (the in-memory image's, or for a LIVE->FREE revert
+ * the platter's) and by how it entered the write: recovery-owned, logged this
+ * round, buffer-logged only, or none of these (the whole and merged paths
+ * pass no masks).  Count-only.
+ */
+static void
+mxfs_r7_clob_class(
+	struct xfs_dinode	*mc,
+	struct xfs_dinode	*dk,
+	u64			slotbits,
+	u64			logged,
+	u64			blid,
+	u64			recov)
+{
+	bool reg = (be16_to_cpu(mc->di_mode) & S_IFMT) == S_IFREG ||
+		   (be16_to_cpu(dk->di_mode) & S_IFMT) == S_IFREG;
+
+	if (!reg)
+		atomic_inc(&mxfs_r7_clob_nonreg_n);
+	else if (recov & slotbits)
+		atomic_inc(&mxfs_r7_clob_reg_recov_n);
+	else if (logged & slotbits)
+		atomic_inc(&mxfs_r7_clob_reg_logged_n);
+	else if (blid & slotbits)
+		atomic_inc(&mxfs_r7_clob_reg_bli_n);
+	else
+		atomic_inc(&mxfs_r7_clob_reg_other_n);
+}
+
 static void
 mxfs_dino_clobber_probe(
 	struct xfs_buf		*bp,
 	u64			sects,
 	const char		*path,
 	u64			ub1,		/* H-UB1's slots in this write */
-	u64			nr1)		/* H-NR1's slots in this write */
+	u64			nr1,		/* H-NR1's slots in this write */
+	u64			logged,		/* r7_census: logged units, 0 on whole */
+	u64			blid,		/* r7_census: buffer-logged units */
+	u64			recov)		/* r7_census: recovery-owned units */
 {
 	extern int mxfs_dino_clobber_check;
 	extern atomic_t mxfs_dino_clobber_n;
@@ -5193,7 +5576,8 @@ mxfs_dino_clobber_probe(
 	 * cluster's does; with only xfs_inode_buf_ops admitted, a recovery's
 	 * whole write went out unmeasured.
 	 */
-	if (!(unlikely(mxfs_dino_clobber_check || mxfs_instr_enabled) &&
+	if (!(unlikely(mxfs_dino_clobber_check || mxfs_instr_enabled ||
+		       READ_ONCE(mxfs_r7_census)) &&
 	      (bp->b_flags & XBF_WRITE) && bp->b_addr && bp->b_mount &&
 	      bp->b_mount->m_mxfs_dlm && bp->b_map_count == 1 &&
 	      bp->b_target && bp->b_target->bt_bdev &&
@@ -5232,6 +5616,8 @@ mxfs_dino_clobber_probe(
 		unsigned int s, regress = 0, masked = 0, shown = 0, realloc = 0;
 		unsigned int mshown = 0;
 		unsigned int live_revert = 0, ownfree = 0, ownchurn = 0;
+		bool r7 = READ_ONCE(mxfs_r7_census) != 0;
+		bool r7_reg = false;	/* a regular-file slot is in the I/O */
 		struct xfs_buf_log_item *bip = bp->b_log_item;
 		struct xfs_perag *pag = bp->b_pag;
 		xfs_agino_t base_agino = 0;
@@ -5250,6 +5636,15 @@ mxfs_dino_clobber_probe(
 			uint64_t mcc, dcc, slotbits = 0;
 			unsigned int k;
 
+			if (r7 && !r7_reg &&
+			    (be16_to_cpu(mc->di_mode) & S_IFMT) == S_IFREG) {
+				u64 sb = 0;
+
+				for (k = 0; k < spi && s * spi + k < 64; k++)
+					sb |= 1ULL << (s * spi + k);
+				if (sects & sb)
+					r7_reg = true;
+			}
 			if (mc->di_magic != cpu_to_be16(MXFS_DINODE_MAGIC) ||
 			    dk->di_magic != cpu_to_be16(MXFS_DINODE_MAGIC) ||
 			    mc->di_version < 3 || dk->di_version < 3)
@@ -5339,6 +5734,9 @@ mxfs_dino_clobber_probe(
 					atomic_inc(&mxfs_unstaged_logged_regressed);
 				if (nr1 & slotbits)
 					atomic_inc(&mxfs_logwr_relmark_regressed);
+				if (r7)
+					mxfs_r7_clob_class(mc, dk, slotbits, logged,
+							   blid, recov);
 				regress++;
 				live_revert++;
 				if (shown < 4) {
@@ -5408,6 +5806,9 @@ mxfs_dino_clobber_probe(
 				atomic_inc(&mxfs_unstaged_logged_regressed);
 			if (nr1 & slotbits)
 				atomic_inc(&mxfs_logwr_relmark_regressed);
+			if (r7)
+				mxfs_r7_clob_class(mc, dk, slotbits, logged, blid,
+						   recov);
 			regress++;
 			if (shown < 4) {
 				snprintf(det[shown], sizeof(det[shown]),
@@ -5421,6 +5822,11 @@ mxfs_dino_clobber_probe(
 					 be32_to_cpu(mc->di_nlink));
 				shown++;
 			}
+		}
+		if (r7) {
+			atomic_inc(&mxfs_r7_clwr_n);
+			if (r7_reg)
+				atomic_inc(&mxfs_r7_clwr_reg_n);
 		}
 		/* The probe's own liveness: a cluster write that carried
 		 * reallocated slots (a new incarnation over a freed platter
@@ -7536,17 +7942,37 @@ mxfs_submit_partial_inode_write(
 		return false;		/* would write nothing -> whole write */
 	}
 
-	if (merged) {
-		mxfs_iwr_refuse_streak_end(bp, "merged");
-		mxfs_dino_clobber_probe(bp, dirty, "merged", ub1_found, nr1_written);
-		mxfs_merged_inode_write(bp, dirty, inodesize, sectsize);
-		return true;		/* it completed the buffer */
+	{
+		/* r7_census A6b: the recovery-owned slots as write units (they
+		 * are in `logged` too; the classifier tests recov first) */
+		u64 r7_recov = 0;
+
+		if (unlikely(READ_ONCE(mxfs_r7_census)) &&
+		    bp->b_mxfs_recov_slots && mxfs_recov_slots_own) {
+			int rs, rk;
+
+			for (rs = 0; rs < (int)ni && rs < 64; rs++) {
+				if (!(bp->b_mxfs_recov_slots & (1ULL << rs)))
+					continue;
+				for (rk = 0; rk < (int)spi && rs * spi + rk < 64; rk++)
+					r7_recov |= 1ULL << (rs * spi + rk);
+			}
+		}
+		if (merged) {
+			mxfs_iwr_refuse_streak_end(bp, "merged");
+			mxfs_dino_clobber_probe(bp, dirty, "merged", ub1_found,
+						nr1_written, logged, bli_dirty,
+						r7_recov);
+			mxfs_merged_inode_write(bp, dirty, inodesize, sectsize);
+			return true;		/* it completed the buffer */
+		}
+		mxfs_iwr_refuse_streak_end(bp, "partial");
+		mxfs_dino_clobber_probe(bp, dirty, "partial", ub1_found,
+					nr1_written, logged, bli_dirty, r7_recov);
 	}
 
 	base_512 = bp->b_maps[0].bm_bn + bp->b_target->bt_sector_offset;
 	vmalloc = is_vmalloc_addr(bp->b_addr);
-	mxfs_iwr_refuse_streak_end(bp, "partial");
-	mxfs_dino_clobber_probe(bp, dirty, "partial", ub1_found, nr1_written);
 	mxfs_slot_ring_record(bp, dirty, false);
 
 	/* Find the LAST contiguous owned-sector run; it becomes the parent bio. */
@@ -8974,6 +9400,168 @@ mxfs_recov_iwr_hold(
 		(long long)bp->b_maps[0].bm_bn);
 }
 
+/*
+ * buf_read_bounded (D-SILENT-PEER-DEATH-TAKES-35S-TO-DETECT-SO-SURVIVORS-STALL-OVER-30S,
+ * the ruling's F term).  A metadata read goes to the multipath map as a bio, and
+ * a bio outstanding on a path that has stopped answering waits until the
+ * transport fails the session: on 16/disk/caw/mpath path_fence_degraded (lapq_spm7
+ * lap 2) every node's read of a hot directory's data block waited 6.1 s, to its
+ * iSCSI 'session recovery timed out', and every release and reload of that
+ * directory waited behind it.  The rig mounts with fua_disable=1, so these reads
+ * never take mxfs_buf_read_fua and fua_read_bound_ms never covered them.
+ *
+ * With this set, a synchronous read of a single-map buffer of at most
+ * MXFS_BUF_RDB_MAX_LEN on a multipath map goes through the same bounded
+ * passthrough the FUA read uses (mxfs_pal_scsi_read_fua_bdev: one path's
+ * scsi_device, then the same read down another path after fua_read_bound_ms;
+ * the CDB's FUA bit follows the durability declaration, clear at fua_disable=1).
+ * Each attempt reads into its own buffer and only the first clean answer is
+ * copied into b_addr, so a late answer from the dead path lands in nothing this
+ * buffer holds; the read owns the buffer from its first submission (no bio was
+ * issued for it).  Ordering against this node's own writes: a read reaches here
+ * only for a buffer not XBF_DONE that its caller holds locked, and a buffer's
+ * write I/O holds that lock until its completion, so no write of this buffer is
+ * outstanding when the read is issued.  The completion is the bio's own tail
+ * (xfs_buf_bio_done), so every waiter, verifier and ioend count sees exactly
+ * what a completed bio gives it.  A passthrough that returns an error leaves
+ * the read to the bio, as before, counted (P-BUF-RDB-ERR); a read the timer
+ * passes over keeps waiting for an answer (never EIO from the timer).
+ * Asynchronous reads (readahead), multi-map buffers, larger buffers and non-dm
+ * devices keep the bio.  0 (default) = every read a bio, as before (the
+ * same-build control).
+ */
+#define MXFS_BUF_RDB_MAX_LEN	(64 * 1024)	/* the passthrough's own bound */
+static int mxfs_buf_read_bounded;
+module_param_named(buf_read_bounded, mxfs_buf_read_bounded, int, 0644);
+MODULE_PARM_DESC(buf_read_bounded,
+		 "a synchronous metadata read on a multipath map goes through the "
+		 "bounded per-path passthrough (fua_read_bound_ms) instead of a bio "
+		 "(1); 0 (default) = a bio, as before (same-build control)");
+static atomic_t mxfs_buf_rdb_ok = ATOMIC_INIT(0);
+module_param_named(buf_rdb_ok, mxfs_buf_rdb_ok.counter, int, 0444);
+MODULE_PARM_DESC(buf_rdb_ok, "metadata reads served by the bounded passthrough since load");
+static atomic_t mxfs_buf_rdb_err = ATOMIC_INIT(0);
+module_param_named(buf_rdb_err, mxfs_buf_rdb_err.counter, int, 0444);
+MODULE_PARM_DESC(buf_rdb_err, "bounded metadata reads that returned an error and went to the bio since load");
+
+static bool
+mxfs_buf_read_bounded_try(
+	struct xfs_buf		*bp)
+{
+	struct block_device	*bdev = bp->b_target ? bp->b_target->bt_bdev : NULL;
+	unsigned int		len = BBTOB(bp->b_length);
+	unsigned long		t0;
+	unsigned int		ms;
+	uint64_t		lba_512;
+	int			rc;
+
+	if (!READ_ONCE(mxfs_buf_read_bounded))
+		return false;
+	if (!(bp->b_flags & XBF_READ) || (bp->b_flags & (XBF_WRITE | XBF_ASYNC)))
+		return false;
+	/* no member-count test: a sole survivor's own reads wait on a dead path
+	 * the same way, and the bio it would otherwise take is the control */
+	if (!bp->b_mount || !bp->b_mount->m_mxfs_dlm)
+		return false;
+	if (bp->b_map_count != 1 || !len || len > MXFS_BUF_RDB_MAX_LEN ||
+	    (len & 511) || !bp->b_addr)
+		return false;
+	if (!bdev || !bdev->bd_disk ||
+	    strncmp(bdev->bd_disk->disk_name, "dm-", 3))
+		return false;
+
+	lba_512 = bp->b_maps[0].bm_bn + bp->b_target->bt_sector_offset;
+	t0 = jiffies;
+	rc = mxfs_pal_scsi_read_fua_bdev(bdev, lba_512, bp->b_addr, len);
+	ms = jiffies_to_msecs(jiffies - t0);
+	if (rc) {
+		static atomic_t p_err_n = ATOMIC_INIT(0);
+
+		atomic_inc(&mxfs_buf_rdb_err);
+		if (atomic_inc_return(&p_err_n) <= 200)
+			mxfs_probe("mxfs: P-BUF-RDB-ERR daddr=%lld len=%u rc=%d ms=%u ops=%s comm=%s -- the bounded read failed; the read goes to the bio, as before\n",
+				   (long long)bp->b_maps[0].bm_bn, len, rc, ms,
+				   bp->b_ops && bp->b_ops->name ?
+					bp->b_ops->name : "none",
+				   current->comm);
+		return false;
+	}
+	atomic_inc(&mxfs_buf_rdb_ok);
+	if (ms >= 1000) {
+		static atomic_t p_slow_n = ATOMIC_INIT(0);
+
+		if (atomic_inc_return(&p_slow_n) <= 400)
+			mxfs_probe("mxfs: P-BUF-RDB-SLOW daddr=%lld len=%u ms=%u ops=%s comm=%s pid=%d -- a bounded metadata read took this long\n",
+				   (long long)bp->b_maps[0].bm_bn, len, ms,
+				   bp->b_ops && bp->b_ops->name ?
+					bp->b_ops->name : "none",
+				   current->comm, current->pid);
+	}
+	mxfs_buf_ev(bp, MXFS_BEV_BIO);
+	xfs_buf_bio_done(bp);
+	return true;
+}
+
+/*
+ * buf_read_bounded, the plain reads outside the buffer cache
+ * (switch_review_1113c R7).  The directory reload's P133 comparison
+ * (xfs_mxfs_reload.c, mxfs_reload_probe_dinode_readstale) reads the inode
+ * cluster with a plain bio on every directory reload, so with the switch on the
+ * record's hot path still waited on a dead path there.  Under the same switch,
+ * and on the same terms as mxfs_buf_read_bounded_try (a multipath map, at most
+ * MXFS_BUF_RDB_MAX_LEN, 512-byte aligned), the read goes through the bounded
+ * passthrough into the caller's own buffer, which receives only a clean answer
+ * (each attempt reads into a buffer of its own).
+ * Returns 0 when the bounded read answered; 1 when the switch or the device does
+ * not apply, and the caller reads as before; < 0 when the bounded read failed.
+ * The caller must then NOT fall back to an unbounded read: that would put the
+ * dead-path wait back on the hot path.
+ */
+int
+mxfs_buf_read_plain_bounded(
+	struct xfs_buftarg	*tp,
+	uint64_t		lba_512,
+	void			*buf,
+	uint32_t		len,
+	const char		*why)
+{
+	struct block_device	*bdev = tp ? tp->bt_bdev : NULL;
+	unsigned long		t0;
+	unsigned int		ms;
+	int			rc;
+
+	if (!READ_ONCE(mxfs_buf_read_bounded))
+		return 1;
+	if (!buf || !len || len > MXFS_BUF_RDB_MAX_LEN || (len & 511))
+		return 1;
+	if (!bdev || !bdev->bd_disk ||
+	    strncmp(bdev->bd_disk->disk_name, "dm-", 3))
+		return 1;
+	t0 = jiffies;
+	rc = mxfs_pal_scsi_read_fua_bdev(bdev, lba_512, buf, len);
+	ms = jiffies_to_msecs(jiffies - t0);
+	if (rc) {
+		static atomic_t p_err_n = ATOMIC_INIT(0);
+
+		atomic_inc(&mxfs_buf_rdb_err);
+		if (atomic_inc_return(&p_err_n) <= 200)
+			mxfs_probe("mxfs: P-BUF-RDB-PLAIN-ERR lba=%llu len=%u rc=%d ms=%u why=%s comm=%s -- the bounded plain read failed; the caller skips it (no unbounded retry)\n",
+				   (unsigned long long)lba_512, len, rc, ms, why,
+				   current->comm);
+		return rc < 0 ? rc : -EIO;
+	}
+	atomic_inc(&mxfs_buf_rdb_ok);
+	if (ms >= 1000) {
+		static atomic_t p_slow_n = ATOMIC_INIT(0);
+
+		if (atomic_inc_return(&p_slow_n) <= 400)
+			mxfs_probe("mxfs: P-BUF-RDB-SLOW lba=%llu len=%u ms=%u ops=plain why=%s comm=%s pid=%d -- a bounded plain read took this long\n",
+				   (unsigned long long)lba_512, len, ms, why,
+				   current->comm, current->pid);
+	}
+	return 0;
+}
+
 static void
 xfs_buf_submit_bio(
 	struct xfs_buf		*bp)
@@ -9313,7 +9901,7 @@ xfs_buf_submit_bio(
 		return;
 	mxfs_iwr_refuse_streak_end(bp, (bp->b_flags & XBF_WRITE) ?
 					"whole" : "read");
-	mxfs_dino_clobber_probe(bp, ~0ULL, "whole", 0, 0);
+	mxfs_dino_clobber_probe(bp, ~0ULL, "whole", 0, 0, 0, 0, 0);
 	mxfs_slot_ring_record(bp, ~0ULL, true);
 
 	/*
@@ -9368,7 +9956,6 @@ xfs_buf_submit_bio(
 		    bp->b_mxfs_evring[(wrevi + 6) & 7],
 		    bp->b_mxfs_evring[(wrevi + 7) & 7]);
 	} else if ((bp->b_flags & XBF_WRITE) && bp->b_mount && bp->b_mount->m_mxfs_dlm &&
-	    !mxfs_v5_dlm_is_single_node(bp->b_mount->m_mxfs_dlm) &&
 	    (bp->b_ops == &xfs_dir3_data_buf_ops ||
 	     bp->b_ops == &xfs_dir3_block_buf_ops ||
 	     bp->b_ops == &xfs_dir3_leaf1_buf_ops ||
@@ -9384,7 +9971,10 @@ xfs_buf_submit_bio(
 	      * bmbt writes into the same completion barrier the dir data/
 	      * leaf blocks use; the release fence waits for zero in-flight
 	      * before the DLM unlock. */
-	     bp->b_ops == &xfs_bmbt_buf_ops)) {
+	     bp->b_ops == &xfs_bmbt_buf_ops) &&
+	    /* after the buffer-type test, so the per-site count is of
+	     * directory and bmbt writes only */
+	    !mxfs_v5_dlm_alone_skips(bp->b_mount->m_mxfs_dlm, MXFS_SS_DIR_WR_COUNT)) {
 		atomic_inc(&bp->b_mount->m_mxfs_dir_wr_inflight);
 		bp->b_mxfs_dir_wr_counted = true;
 	}
@@ -9392,6 +9982,14 @@ xfs_buf_submit_bio(
 	/* F4: snapshot which committed gen this write bio covers —
 	 * retire at completion compares against the latest committed gen. */
 	mxfs_f4_submit(bp);
+	/* every submission starts with nothing issued: the snapshot is taken
+	 * only where a real bio goes out (before bio_alloc below), so the
+	 * emulated completions in between (P-REINTRO-SKIP, the P61 bmbt
+	 * chokepoint skip, the dir reflush skips), which send no bio and end
+	 * with b_error 0, stamp nothing; and a write left issued by a failed
+	 * submission (the transient-error exit) cannot lend its issued_gen to
+	 * this one (b_mxfs_issued_gen, xfs_buf.h; switch_review_1113e A/B) */
+	bp->b_mxfs_wr_issued = false;
 
 	/*
 	 * COUNT-REGRESSION detector (always-on, ratelimited) — the
@@ -10201,7 +10799,7 @@ xfs_buf_submit_bio(
 			    !(bp->b_flags & _XBF_LOGRECOVERY) &&
 			    bp->b_map_count == 1 &&
 			    bp->b_mount && bp->b_mount->m_mxfs_dlm &&
-			    !mxfs_v5_dlm_is_single_node(bp->b_mount->m_mxfs_dlm) &&
+			    !mxfs_v5_dlm_alone_skips(bp->b_mount->m_mxfs_dlm, MXFS_SS_DIR_EX_WRITE_GUARD) &&
 			    dsi.is_dir_buf &&
 			    ((mxfs_dataclobber &&
 			      (mxfs_dataclobber == 1 || dc_stale)) ||
@@ -10907,6 +11505,16 @@ xfs_buf_submit_bio(
 			dump_stack();
 	}
 
+	/* buf_read_bounded: the read through the bounded passthrough instead */
+	if (!(bp->b_flags & XBF_WRITE) && mxfs_buf_read_bounded_try(bp))
+		return;
+
+	/* a real write bio goes out with the content as of now
+	 * (b_mxfs_issued_gen, xfs_buf.h) */
+	if (bp->b_flags & XBF_WRITE) {
+		bp->b_mxfs_issued_gen = READ_ONCE(bp->b_mxfs_dirty_gen);
+		bp->b_mxfs_wr_issued = true;
+	}
 	bio = bio_alloc(bp->b_target->bt_bdev, nr_vecs, xfs_buf_bio_op(bp),
 			GFP_NOIO);
 	if (is_vmalloc_addr(bp->b_addr))
@@ -11329,8 +11937,11 @@ do_fua_read:
 		 * any subsequent local modify is authoritative until release; the
 		 * next fresh acquire bumps pag_dlm_meta_gen and re-stales it.
 		 */
-		if (bp->b_pag && mxfs_buf_is_ag_metadata(bp))
+		if (bp->b_pag && mxfs_buf_is_ag_metadata(bp)) {
 			bp->b_mxfs_ag_gen = bp->b_pag->pag_dlm_meta_gen;
+			bp->b_mxfs_ag_gen_tenure = bp->b_pag->ag_dlm_tenure_id;
+			bp->b_mxfs_ag_gen_site = MXFS_AG_GEN_SITE_READ;
+		}
 		/*
 		 * P92 (storage FUA-determinism probe) TESTED + REVERTED:
 		 * two back-to-back FUA reads of the same bnobt block ALWAYS
@@ -11426,10 +12037,29 @@ xfs_buf_submit_ex(
 	 * hooks miss (P117/P121 never fire for an EX-held in-tenure push).
 	 */
 	bool mxfs_suppress_stale_agwrite = false;
+	/* the bmbt image's checksum as the write verifier passed it (see
+	 * P-BMBT-IMAGE-CHANGED-IN-WRITE below) */
+	uint32_t bmbt_verified_crc = 0;
+	bool bmbt_verified = false;
 
 	trace_xfs_buf_submit(bp, _RET_IP_);
 
 	ASSERT(!(bp->b_flags & _XBF_DELWRI_Q));
+
+	/*
+	 * A new generation has issued nothing yet (b_mxfs_issued_gen, xfs_buf.h):
+	 * only a real bio below (xfs_buf_submit_bio, the bmbt FUA passthrough)
+	 * sets b_mxfs_wr_issued again.  Cleared here, at the very start, so a
+	 * resubmit of a failed async write ('resubmit:' in
+	 * xfs_buf_ioend_handle_error), the departure-freeze rejection, the
+	 * log-shutdown fail and every pre-bio emulated completion (the P61 FUA
+	 * skip, the P123 dir fence skip, the inode surgical skip, the stale-AG
+	 * suppression, the partial-inode-write return) can never stamp
+	 * b_mxfs_clean_gen from the failed write's issued_gen with nothing
+	 * landed (switch_review_1113g).  Bookkeeping only, like the stamp
+	 * itself: the gens decide nothing unless tenure_end_defer_busy=1.
+	 */
+	bp->b_mxfs_wr_issued = false;
 
 	/*
 	 * (0.61.1, D2/D4): the departure I/O gate, at the START of the
@@ -11492,8 +12122,12 @@ xfs_buf_submit_ex(
 	 * Same exit as the log-shutdown arm directly above: no bio is issued
 	 * and the buffer completes -EIO through the ordinary error path, so
 	 * references are released and waiters wake.  The withdrawal itself is
-	 * somebody else's job — forcing a shutdown from a submission path would
-	 * wait on locks the shutdown needs.
+	 * not this arm's job.  One exception follows from the ordinary error
+	 * path: a SYNCHRONOUS inode-cluster write refused here is shut down
+	 * inside xfs_buf_ioend_handle_error (icluster_syncfail_shutdown, part 2
+	 * of the drain-rescue fix), CLUSTER_FENCED because writes are no longer
+	 * admitted, so it skips the log force that measured an 87 s stall; a
+	 * buffer still pinned at this point is left to its caller there.
 	 */
 	if (unlikely((bp->b_flags & XBF_WRITE) && bp->b_mount)) {
 		/*
@@ -11561,6 +12195,32 @@ xfs_buf_submit_ex(
 	 * xfs_buf_ioend_handle_error → P227-FR-BUFFAIL for foreign provenance
 	 * / SHUTDOWN_META_IO_ERROR for a live buffer).
 	 */
+	/* TEST ONLY (dbg_relcore_eio_ino): the armed core's copy-in marked this
+	 * write.  Fail it as a device error does: no I/O, -EIO, and the normal
+	 * completion (not xfs_buf_ioend_fail, which stales the buffer first, a
+	 * terminal shape no device error has); the production error handling
+	 * then retries an async write or returns the error to a sync waiter. */
+	if (unlikely((bp->b_flags & XBF_WRITE) &&
+		     (bp->b_mxfs_inject_eio ||
+		      mxfs_dbg_relcore_sticky_hit(bp->b_maps[0].bm_bn)))) {
+		static atomic_t	shown = ATOMIC_INIT(0);
+		bool		first = bp->b_mxfs_inject_eio;
+
+		/* cleared only by the write it was meant for, so a READ
+		 * submitted in between cannot consume it unfired */
+		bp->b_mxfs_inject_eio = false;
+		if (first || atomic_inc_return(&shown) <= 20)
+			pr_warn("mxfs: P-RELCORE-INJECT-SUBMIT daddr=%lld len=%u ops=%s flags=0x%x async=%d first=%d comm=%s -- failing the write carrying the armed core at submit (no I/O) by test injection\n",
+				(long long)bp->b_maps[0].bm_bn,
+				(unsigned int)BBTOB(bp->b_length),
+				bp->b_ops && bp->b_ops->name ? bp->b_ops->name : "?",
+				(unsigned int)bp->b_flags,
+				(bp->b_flags & XBF_ASYNC) ? 1 : 0, first ? 1 : 0,
+				current->comm);
+		xfs_buf_ioerror(bp, -EIO);
+		xfs_buf_ioend(bp);
+		return;
+	}
 	if (unlikely((bp->b_flags & XBF_WRITE) &&
 		     (READ_ONCE(mxfs_freplay_inject_write_eio) > 0 ||
 		      READ_ONCE(mxfs_buf_inject_write_eio_live) > 0))) {
@@ -11665,17 +12325,18 @@ xfs_buf_submit_ex(
 	 */
 	{
 		extern const struct xfs_buf_ops xfs_inode_buf_ops;
-		extern int mxfs_iunl_store_overlay(struct xfs_mount *,
-				xfs_daddr_t, int, void *, unsigned int);
+		extern int mxfs_iunl_store_overlay_at(struct xfs_mount *,
+				xfs_daddr_t, int, void *, unsigned int,
+				const char *);
 
 		if ((bp->b_flags & XBF_WRITE) &&
 		    bp->b_ops == &xfs_inode_buf_ops && bp->b_addr &&
 		    bp->b_map_count == 1 && bp->b_mount &&
-		    bp->b_mount->m_mxfs_dlm &&
-		    !mxfs_v5_dlm_is_single_node(bp->b_mount->m_mxfs_dlm)) {
-			int wh = mxfs_iunl_store_overlay(bp->b_mount,
+		    bp->b_mount->m_mxfs_dlm) {
+			int wh = mxfs_iunl_store_overlay_at(bp->b_mount,
 					bp->b_maps[0].bm_bn, bp->b_length,
-					bp->b_addr, BBTOB(bp->b_length));
+					bp->b_addr, BBTOB(bp->b_length),
+					"write");
 			if (wh)
 				mxfs_probe("mxfs: P-IUNLSTORE-WRSITE daddr=%lld hits=%d pin=%d delwri=%d bli=%d bli_dirty=%d in_ail=%d lseq=%u wseq=%u comm=%s -- outgoing cluster write carried fossil slot(s); corrected pre-CRC\n",
 					(long long)bp->b_maps[0].bm_bn, wh,
@@ -11791,6 +12452,10 @@ xfs_buf_submit_ex(
 		xfs_buf_ioend(bp);
 		return;
 	}
+	if ((bp->b_flags & XBF_WRITE) && bp->b_ops == &xfs_bmbt_buf_ops && bp->b_addr) {
+		bmbt_verified_crc = crc32c(0, bp->b_addr, BBTOB(bp->b_length));
+		bmbt_verified = true;
+	}
 
 	/*
 	 * run14d: the content snapshot leaving for disk includes every
@@ -11818,7 +12483,6 @@ xfs_buf_submit_ex(
 		extern int mxfs_dir_wseq_at_completion;
 		bool defer = mxfs_dir_wseq_at_completion && bp->b_mount &&
 			bp->b_mount->m_mxfs_dlm &&
-			!mxfs_v5_dlm_is_single_node(bp->b_mount->m_mxfs_dlm) &&
 			(bp->b_ops == &xfs_dir3_data_buf_ops ||
 			 bp->b_ops == &xfs_dir3_block_buf_ops ||
 			 bp->b_ops == &xfs_dir3_leaf1_buf_ops ||
@@ -11831,7 +12495,8 @@ xfs_buf_submit_ex(
 			  * in-flight (or skip-emulated) bmbt write "destaged"
 			  * so mxfs_dir_bmbt_scan's fence passed while the
 			  * committed leaf image had not landed. */
-			 bp->b_ops == &xfs_bmbt_buf_ops);
+			 bp->b_ops == &xfs_bmbt_buf_ops) &&
+			!mxfs_v5_dlm_alone_skips(bp->b_mount->m_mxfs_dlm, MXFS_SS_DIR_WR_COUNT);
 
 		if (!defer)
 			bp->b_mxfs_written_seq = bp->b_mxfs_logged_seq;
@@ -13404,7 +14069,7 @@ xfs_buf_submit_ex(
 	 */
 	if ((bp->b_flags & XBF_WRITE) && bp->b_addr && bp->b_mount &&
 	    bp->b_mount->m_mxfs_dlm &&
-	    !mxfs_v5_dlm_is_single_node(bp->b_mount->m_mxfs_dlm) &&
+	    !mxfs_v5_dlm_alone_skips(bp->b_mount->m_mxfs_dlm, MXFS_SS_DIR_SUBEX_WRITE) &&
 	    !(bp->b_flags & _XBF_LOGRECOVERY) &&
 	    (bp->b_ops == &xfs_dir3_block_buf_ops ||
 	     bp->b_ops == &xfs_dir3_data_buf_ops ||
@@ -13615,7 +14280,7 @@ xfs_buf_submit_ex(
 	    !mxfs_fua_disable &&
 	    (mxfs_fua_always || !(bp->b_flags & _XBF_FUA_FRESH)) &&
 	    bp->b_mount->m_mxfs_dlm &&
-	    !mxfs_v5_dlm_is_single_node(bp->b_mount->m_mxfs_dlm) &&
+	    !mxfs_v5_dlm_alone_skips(bp->b_mount->m_mxfs_dlm, MXFS_SS_FUA_READ) &&
 	    mxfs_buf_needs_fua_read(bp)) {
 		/*
 		 * the broad "skip FUA when AG owned" lever wedged the
@@ -13693,7 +14358,7 @@ xfs_buf_submit_ex(
 	 */
 	if ((bp->b_flags & XBF_READ) && !(bp->b_flags & XBF_WRITE) &&
 	    bp->b_mount && bp->b_mount->m_mxfs_dlm &&
-	    !mxfs_v5_dlm_is_single_node(bp->b_mount->m_mxfs_dlm) &&
+	    !mxfs_v5_dlm_alone_skips(bp->b_mount->m_mxfs_dlm, MXFS_SS_FUA_READ) &&
 	    mxfs_buf_is_ag_metadata(bp) &&
 	    mxfs_buf_has_uncheckpointed_mods(bp)) {
 		const char *opsname = (bp->b_ops && bp->b_ops->name) ?
@@ -13800,7 +14465,7 @@ xfs_buf_submit_ex(
 	 */
 	if ((bp->b_flags & XBF_READ) && !(bp->b_flags & XBF_WRITE) &&
 	    bp->b_mount && bp->b_mount->m_mxfs_dlm &&
-	    !mxfs_v5_dlm_is_single_node(bp->b_mount->m_mxfs_dlm) &&
+	    !mxfs_v5_dlm_alone_skips(bp->b_mount->m_mxfs_dlm, MXFS_SS_FUA_READ) &&
 	    bp->b_ops == &xfs_bmbt_buf_ops && bp->b_addr &&
 	    mxfs_buf_has_uncheckpointed_mods(bp)) {
 		pr_warn_ratelimited(
@@ -13883,7 +14548,7 @@ xfs_buf_submit_ex(
 	 */
 	if ((bp->b_flags & XBF_READ) && !(bp->b_flags & XBF_WRITE) &&
 	    bp->b_mount && bp->b_mount->m_mxfs_dlm &&
-	    !mxfs_v5_dlm_is_single_node(bp->b_mount->m_mxfs_dlm) &&
+	    !mxfs_v5_dlm_alone_skips(bp->b_mount->m_mxfs_dlm, MXFS_SS_FUA_READ) &&
 	    (bp->b_ops == &xfs_inode_buf_ops ||
 	     bp->b_ops == &xfs_inode_buf_ra_ops) &&
 	    bp->b_map_count == 1 && bp->b_addr &&
@@ -14108,7 +14773,7 @@ xfs_buf_submit_ex(
 	if ((bp->b_flags & XBF_WRITE) && bp->b_addr && bp->b_mount &&
 	    bp->b_mount->m_mxfs_dlm && bp->b_map_count == 1 &&
 	    bp->b_target && bp->b_target->bt_bdev &&
-	    !mxfs_v5_dlm_is_single_node(bp->b_mount->m_mxfs_dlm) &&
+	    !mxfs_v5_dlm_alone_skips(bp->b_mount->m_mxfs_dlm, MXFS_SS_FUA_READ) &&
 	    bp->b_ops == &xfs_bmbt_buf_ops) {
 		int bmbt_fuawr;
 
@@ -14164,7 +14829,85 @@ xfs_buf_submit_ex(
 		 * bio below takes the same snapshot. */
 		if (mxfs_f4_fua_submit)
 			mxfs_f4_submit(bp);
-		bmbt_fuawr = mxfs_buf_write_fua(bp);
+		/* a real write: the FUA passthrough (b_mxfs_issued_gen, xfs_buf.h);
+		 * its fallback bio re-takes the same snapshot */
+		bp->b_mxfs_issued_gen = READ_ONCE(bp->b_mxfs_dirty_gen);
+		bp->b_mxfs_wr_issued = true;
+		{
+			/*
+			 * INSTRUMENT, log only (D-BMBT-LEAF-IMAGE-ZEROED-IN-MEMORY-
+			 * THEN-WRITTEN-BY-PASSTHROUGH-FALLBACK): lapq_ptf2 lap 2 wrote
+			 * an all-zero bmbt leaf after its passthrough failed; the
+			 * write verifier had passed the image at submit.  The image's
+			 * magic, owner, numrecs and a checksum are taken here and
+			 * again after the passthrough returns: a change names the
+			 * write's own window (the buffer is locked for it), with the
+			 * buffer's state and the passthrough's wall and result.
+			 */
+			struct xfs_btree_block *pb = bp->b_addr;
+			uint32_t m0 = be32_to_cpu(pb->bb_magic), m1;
+			uint64_t o0 = be64_to_cpu(pb->bb_u.l.bb_owner), o1;
+			uint16_t n0 = be16_to_cpu(pb->bb_numrecs), n1;
+			uint32_t c0 = crc32c(0, bp->b_addr, BBTOB(bp->b_length)), c1;
+			void *a0 = bp->b_addr;
+			u64 t0 = ktime_get_ns();
+
+			/* changed between the verifier and here (this function's
+			 * own MXFS steps, the buffer locked throughout) */
+			if (bmbt_verified && c0 != bmbt_verified_crc) {
+				static atomic_t p_pre = ATOMIC_INIT(0);
+
+				if (atomic_inc_return(&p_pre) <= 200)
+					pr_warn("mxfs: P-BMBT-IMAGE-CHANGED-AFTER-VERIFY daddr=%lld magic=%#x owner=%llu numrecs=%u crc=%#x->%#x flags=%#x comm=%s -- the bmbt image changed between its write verifier and its passthrough write\n",
+						(long long)bp->b_maps[0].bm_bn, m0,
+						(unsigned long long)o0, n0,
+						bmbt_verified_crc, c0, bp->b_flags,
+						current->comm);
+			}
+			/* bit 1: the passthrough is in flight (the
+			 * P-BUF-FREED-IN-PT-WRITE tripwire in xfs_buf_free) */
+			set_bit(1, &bp->b_mxfs_freeflag);
+			if (unlikely(READ_ONCE(mxfs_dbg_bmbt_pt_stall_ms) > 0) &&
+			    atomic_dec_if_positive(&mxfs_dbg_bmbt_pt_stall_n) >= 0) {
+				/* test knob: the write a path loss gives, without
+				 * the path loss -- held locked, then failed */
+				pr_warn("mxfs: P-DBG-BMBT-PT-STALL daddr=%lld owner=%llu numrecs=%u stall_ms=%d left=%d comm=%s -- passthrough write held then failed by the test knob\n",
+					(long long)bp->b_maps[0].bm_bn,
+					(unsigned long long)o0, n0,
+					READ_ONCE(mxfs_dbg_bmbt_pt_stall_ms),
+					atomic_read(&mxfs_dbg_bmbt_pt_stall_n),
+					current->comm);
+				msleep(READ_ONCE(mxfs_dbg_bmbt_pt_stall_ms));
+				bmbt_fuawr = -EIO;
+			} else {
+				bmbt_fuawr = mxfs_buf_write_fua(bp);
+			}
+			clear_bit(1, &bp->b_mxfs_freeflag);
+			pb = bp->b_addr;
+			m1 = be32_to_cpu(pb->bb_magic);
+			o1 = be64_to_cpu(pb->bb_u.l.bb_owner);
+			n1 = be16_to_cpu(pb->bb_numrecs);
+			c1 = crc32c(0, bp->b_addr, BBTOB(bp->b_length));
+			if (c1 != c0 || a0 != bp->b_addr) {
+				static atomic_t p_chg = ATOMIC_INIT(0);
+				int k = atomic_inc_return(&p_chg);
+
+				if (k <= 200)
+					pr_warn("mxfs: P-BMBT-IMAGE-CHANGED-IN-WRITE daddr=%lld rc=%d write_ms=%llu magic=%#x->%#x owner=%llu->%llu numrecs=%u->%u crc=%#x->%#x addr_moved=%d flags=%#x hold=%u freed=%d bli=%d logged_seq=%u written_seq=%u comm=%s -- the bmbt image changed while its passthrough write held the buffer\n",
+						(long long)bp->b_maps[0].bm_bn, bmbt_fuawr,
+						(unsigned long long)((ktime_get_ns() - t0) / 1000000),
+						m0, m1, (unsigned long long)o0,
+						(unsigned long long)o1, n0, n1, c0, c1,
+						a0 != bp->b_addr ? 1 : 0, bp->b_flags,
+						READ_ONCE(bp->b_hold),
+						test_bit(0, &bp->b_mxfs_freeflag) ? 1 : 0,
+						bp->b_log_item ? 1 : 0,
+						bp->b_mxfs_logged_seq, bp->b_mxfs_written_seq,
+						current->comm);
+				if (k <= 2)
+					dump_stack();
+			}
+		}
 
 		{
 			struct xfs_btree_block *wb = bp->b_addr;
@@ -14267,6 +15010,43 @@ xfs_buf_submit_ex(
 		mxfs_probe_ratelimited(
 			"mxfs: P63-BMBT-FUAWR-FALLBACK daddr=%lld rc=%d -- SCSI FUA passthrough write failed, falling back to bio\n",
 			(long long)bp->b_maps[0].bm_bn, bmbt_fuawr);
+		/*
+		 * The fallback writes the image the write verifier passed, or
+		 * nothing.  An image that changed after the verifier (a failed
+		 * passthrough handed the buffer's own memory zeroed it once:
+		 * D-BMBT-LEAF-IMAGE-ZEROED-IN-MEMORY-THEN-WRITTEN-BY-PASSTHROUGH-
+		 * FALLBACK) is verified again; one the verifier refuses is never
+		 * written, and the filesystem shuts down as for any in-core
+		 * corruption the verifier catches at submit.
+		 */
+		if (bmbt_verified && READ_ONCE(mxfs_bmbt_fallback_reverify) &&
+		    crc32c(0, bp->b_addr, BBTOB(bp->b_length)) != bmbt_verified_crc) {
+			bool ok = xfs_buf_verify_write(bp);
+
+			pr_warn("mxfs: P-BMBT-FALLBACK-IMAGE-CHANGED daddr=%lld magic=%#x verify=%s comm=%s -- the bmbt image changed after its write verifier; %s\n",
+				(long long)bp->b_maps[0].bm_bn,
+				be32_to_cpu(((struct xfs_btree_block *)bp->b_addr)->bb_magic),
+				ok ? "pass" : "refused", current->comm,
+				ok ? "verified again, written" :
+				     "not written, the filesystem shuts down");
+			if (!ok) {
+				xfs_force_shutdown(bp->b_mount, SHUTDOWN_CORRUPT_INCORE);
+				if (!bp->b_error)
+					bp->b_error = -EFSCORRUPTED;
+				xfs_buf_ioend(bp);
+				return;
+			}
+		}
+		/* the failed passthrough may still execute on its path: the
+		 * fallback (a newer copy of the same block) waits until the
+		 * failed path can execute nothing more; nothing proven, the
+		 * write fails (mp_abandoned_fence, D-MPATH-PASSTHROUGH-WRITE-
+		 * FALLS-BACK-TO-A-BIO-WHILE-ITS-COPY-MAY-STILL-EXECUTE) */
+		if (mxfs_pal_mp_sync_wait(bp->b_target->bt_bdev)) {
+			bp->b_error = -EIO;
+			xfs_buf_ioend(bp);
+			return;
+		}
 	}
 
 	xfs_buf_submit_bio(bp);
@@ -14846,6 +15626,9 @@ xfs_buf_delwri_queue_recovery(
 	struct list_head	*buffer_list,
 	bool			foreign)
 {
+	/* a replayed image or a recovery owner change: unlogged here, owed to
+	 * the platter until written (b_mxfs_dirty_gen, xfs_buf.h) */
+	WRITE_ONCE(bp->b_mxfs_dirty_gen, bp->b_mxfs_dirty_gen + 1);
 	if (xfs_buf_delwri_queue(bp, buffer_list)) {
 		bp->b_mxfs_foreign_recovery = foreign;
 		return 0;

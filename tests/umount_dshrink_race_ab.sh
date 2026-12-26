@@ -55,7 +55,7 @@ SSH=tools/mxfs_sshpass.sh
 read -r A B rest <<< "$(tools/mxfs_lab.sh group "$GROUP")"
 [ -n "${A:-}" ] && [ -n "${B:-}" ] || { echo "RESULT: ABORT umount_dshrink_race label=$LABEL -- group $GROUP has no two nodes"; exit 2; }
 NODES="$A $B${rest:+ $rest}"
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_umount_dshrink_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_umount_dshrink_$LABEL
 mkdir -p "$OUT"
 rsx() { local t=$1 n=$2; shift 2; timeout "$t" $SSH "$n" "$*" < /dev/null 2>/dev/null | grep -av '^Warning\|^Unauthorized\|^If you'; }
 . tests/lib/runlock.sh

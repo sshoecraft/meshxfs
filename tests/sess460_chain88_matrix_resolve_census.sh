@@ -19,8 +19,8 @@
 # 2 ~6 min (per-row budgets from the manifest inside run.sh).
 cd /src/mxfs || exit 1
 LABEL=${1:-s460c}
-GATE=${GATE:-tests/evidence/sess460_chain87_ndr_streak_s460b.log}
-LOG=tests/evidence/sess460_chain88_matrix_resolve_$LABEL.log
+GATE=${GATE:-/mxfs/evidence/sess460_chain87_ndr_streak_s460b.log}
+LOG=/mxfs/evidence/sess460_chain88_matrix_resolve_$LABEL.log
 while ! grep -q "^DONE" "$GATE" 2>/dev/null; do sleep 30; done
 lap() { # <budget_s> <label> <cmd...>
   local b="$1" l="$2"; shift 2
@@ -31,9 +31,9 @@ SSH=tools/mxfs_sshpass.sh
 {
   echo "=== sess460 chain88 START $(date -u +%FT%TZ) tree VERSION=$(cat VERSION) sv_before=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') ==="
   T0=$(date +%s)
-  timeout 600 make modules > tests/evidence/sess460_chain88_build_$LABEL.log 2>&1; brc=$?
-  timeout 120 make tools >> tests/evidence/sess460_chain88_build_$LABEL.log 2>&1
-  echo "STAGE build rc=$brc wall=$(( $(date +%s) - T0 ))s sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') errors=$(grep -c 'error:' tests/evidence/sess460_chain88_build_$LABEL.log) resolve_string=$(strings -a mxfs.ko | grep -c 'P383-RESOLVE')"
+  timeout 600 make modules > /mxfs/evidence/sess460_chain88_build_$LABEL.log 2>&1; brc=$?
+  timeout 120 make tools >> /mxfs/evidence/sess460_chain88_build_$LABEL.log 2>&1
+  echo "STAGE build rc=$brc wall=$(( $(date +%s) - T0 ))s sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') errors=$(grep -c 'error:' /mxfs/evidence/sess460_chain88_build_$LABEL.log) resolve_string=$(strings -a mxfs.ko | grep -c 'P383-RESOLVE')"
   if [ "$brc" != 0 ] || [ "$(strings -a mxfs.ko | grep -c 'P383-RESOLVE')" = 0 ]; then echo "ABORT: build failed or probe string missing"; echo "DONE $(date -u +%FT%TZ)"; exit 1; fi
   lap 300 prep ./run.sh 32/disk/caw/mpath prep_cluster
   lap 300 "slot_cost 32x8 resolve census" tests/shared_dir_slot_cost.sh 32 8
@@ -51,8 +51,8 @@ SSH=tools/mxfs_sshpass.sh
   for c in 16/disk/caw/mpath 8/disk/caw/mpath 2/disk/caw/mpath; do
     s=${c//\//-}
     lap 300 "prep $c" ./run.sh "$c" prep_cluster
-    T1=$(date +%s); ./run.sh "$c" > tests/evidence/sess460_chain88_board_${s}_$LABEL.log 2>&1; echo "STAGE board $c rc=$? wall=$(( $(date +%s) - T1 ))s"
-    grep -a 'Total:\|FAIL \|POLICY' tests/evidence/sess460_chain88_board_${s}_$LABEL.log | tail -n 6 | cut -c1-200
+    T1=$(date +%s); ./run.sh "$c" > /mxfs/evidence/sess460_chain88_board_${s}_$LABEL.log 2>&1; echo "STAGE board $c rc=$? wall=$(( $(date +%s) - T1 ))s"
+    grep -a 'Total:\|FAIL \|POLICY' /mxfs/evidence/sess460_chain88_board_${s}_$LABEL.log | tail -n 6 | cut -c1-200
   done
   lap 300 prep_final ./run.sh 32/disk/caw/mpath prep_cluster
   echo "DONE $(date -u +%FT%TZ)"

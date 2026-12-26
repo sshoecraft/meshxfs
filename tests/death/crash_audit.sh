@@ -70,7 +70,7 @@ W=${NODES_CSV%%,*}
 V=${NODES_CSV##*,}
 PEERS=$(for n in ${NODES_CSV//,/ }; do [ "$n" = "$W" ] || [ "$n" = "$V" ] || printf '%s ' "$n"; done)
 export TDR_MEMBERS=$NODES_CSV
-OUT=tests/evidence/board_${RUN}_crash_audit
+OUT=/mxfs/evidence/board_${RUN}_crash_audit
 mkdir -p "$OUT"
 LABEL="ca_$RUN"
 t0=$(date +%s)

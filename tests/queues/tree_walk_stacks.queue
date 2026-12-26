@@ -1,0 +1,5 @@
+# real-tree count and rm, sampled (current build baseline for items 3 and 4)
+export GROUP=g2e
+export CONFIG=2/net/mesh/direct4k
+export KNOBS=resv_ahead=32
+tests/tree_walk_stacks_lap.sh tw0

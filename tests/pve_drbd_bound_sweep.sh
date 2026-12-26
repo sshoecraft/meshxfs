@@ -25,13 +25,13 @@
 # Budget: per bound ~70 s lone write + the write-bound test's LOAD_S (300) +
 # ~60 s checks; the outer timeout is that times the number of bounds.
 #
-# Evidence: tests/evidence/pve_drbd_bound_sweep/<UTC stamp>/
+# Evidence: /mxfs/evidence/pve_drbd_bound_sweep/<UTC stamp>/
 set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 SSHP="$REPO/tools/mxfs_sshpass.sh"
 read -r -a H <<<"${PVE_PAIR:-192.168.1.80 192.168.1.81}"
 BOUNDS=${BOUNDS:-4096 8192 16384 32768}
-EVID="$REPO/tests/evidence/pve_drbd_bound_sweep/$(date -u +%Y%m%dT%H%M%SZ)"
+EVID="/mxfs/evidence/pve_drbd_bound_sweep/$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$EVID" || exit 2
 say() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$EVID/log"; }
 on() {  # <host> <cmd> [timeout]

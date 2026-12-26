@@ -40,7 +40,7 @@
 # nodes, so two minutes are hundreds of release drains per node.
 #
 # Usage: tests/sf_base_overlap.sh <configuration> <delay_us> [label]
-# Evidence: tests/evidence/sf_base_overlap/<UTC>_<N-class-method-attach>_<label>/
+# Evidence: /mxfs/evidence/sf_base_overlap/<UTC>_<N-class-method-attach>_<label>/
 # Exit 0 iff the verdict is PASS; 2 when the measurement could not be made.
 #
 set -u
@@ -65,12 +65,12 @@ DIR_WRITE_DELAY_MS="${DIR_WRITE_DELAY_MS:-0}"
 case "$DIR_WRITE_DELAY_MS" in ''|*[!0-9]*) echo "DIR_WRITE_DELAY_MS must be a count of milliseconds (got '$DIR_WRITE_DELAY_MS')" >&2; exit 2 ;; esac
 MNT="${MXFS_MNT:-/mnt/shared}"
 DEV="${MXFS_DEV:-$(python3 tools/configuration.py get "$CONFIG" device)}"
-EV="$HERE/tests/evidence/sf_base_overlap/$(date -u +%Y%m%dT%H%M%SZ)_${SLUG}_$LABEL"
+EV="/mxfs/evidence/sf_base_overlap/$(date -u +%Y%m%dT%H%M%SZ)_${SLUG}_$LABEL"
 mkdir -p "$EV"
 S="$EV/summary.txt"
 FAULTS='BUG:|Oops|Kernel panic|general protection|kernel NULL pointer|soft lockup|hard LOCKUP|scheduling while atomic|rcu_preempt self-detected'
 SHUT='Filesystem has been shut down|xfs_do_force_shutdown|P-WITHDRAW'
-NETCON="$HERE/tests/evidence/netconsole.log"
+NETCON="/mxfs/evidence/netconsole.log"
 P=/sys/module/mxfs/parameters
 
 say() { echo "[$(date -u +%T)] $*" | tee -a "$S"; }

@@ -1,7 +1,7 @@
 #!/bin/bash
 # lane_stop_at.sh — end a running rig lane when it starts a given step.
 #
-# A running lane reads its own copy of its queue (tests/evidence/lanes/<lane>/queue), so a
+# A running lane reads its own copy of its queue (/mxfs/evidence/lanes/<lane>/queue), so a
 # queue edit cannot take a step out of it, and editing scripts/rig_lane.sh under a running
 # lane changes the script bash is still reading.  When a lane's later segment must not run
 # beside another lane (a solo segment found sharing the rig), this waits for the lane's

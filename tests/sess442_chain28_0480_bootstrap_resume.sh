@@ -21,8 +21,8 @@
 # full_restart ~1000 s (bound 1080), resume ~1100 s (bound 1260) x3.
 cd /src/mxfs || exit 1
 LABEL=${1:-s442a}
-LOG=tests/evidence/sess442_chain28_0480_bootstrap_resume_$LABEL.log
-EV=tests/evidence/sess442_chain28_0480_bootstrap_resume_$LABEL
+LOG=/mxfs/evidence/sess442_chain28_0480_bootstrap_resume_$LABEL.log
+EV=/mxfs/evidence/sess442_chain28_0480_bootstrap_resume_$LABEL
 mkdir -p "$EV"
 {
   echo "=== sess442 chain28 start $(date -u +%FT%TZ) ==="

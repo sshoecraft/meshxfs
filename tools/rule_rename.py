@@ -15,7 +15,7 @@ What it never touches:
     protocol's own rules (only uppercase RULE is matched anyway)
   - identifiers such as RULE0_CALIBRATE: a citation needs a space or hyphen
     between RULE and its number
-  - .git, tests/evidence, .ccloop/runs, dist, .claude/worktrees, *.backup*
+  - .git, /mxfs/evidence, .ccloop/runs, dist, .claude/worktrees, *.backup*
     copies, NFS silly-rename files, and this file
 
 data/defects.json is rewritten through tools/defects.py's own lock, load() and

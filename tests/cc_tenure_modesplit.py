@@ -15,7 +15,7 @@ mxfs-CCph rank= lines are ignored (not malformed — out of scope for this
 report).
 
 Persisted so it survives a reboot (tests/ harness, not /tmp). See sess436 evidence dir
-tests/evidence/sess436_tenure_modesplit/ for the run this was built against.
+/mxfs/evidence/sess436_tenure_modesplit/ for the run this was built against.
 """
 import sys
 import re

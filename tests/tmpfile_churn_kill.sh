@@ -33,7 +33,7 @@
 # the source-tree rule: lives in tests/.
 #
 # Usage: tests/tmpfile_churn_kill.sh <label> <victims: testA,testB> [inj=20] [iters=2000] [nodes=32] [--no-prep]
-# Env:   TCK_OUT (evidence dir — put it under tests/evidence/, NOT the scratchpad)
+# Env:   TCK_OUT (evidence dir — put it under /mxfs/evidence/, NOT the scratchpad)
 #        TCK_KILL_AFTER (s after churn start before the first kill, default 4)
 #        TCK_VICTIM_GAP (s between kills, default 5)
 #        MXFS_MKFS_OPTS (default "-d 50G": 25 AGs, the shared-AG geometry)

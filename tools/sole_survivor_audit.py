@@ -41,6 +41,12 @@ Usage:
     tools/sole_survivor_audit.py                 # positive guards, grouped
     tools/sole_survivor_audit.py --inverted      # !is_single_node() sites too
     tools/sole_survivor_audit.py --csv           # file,line,function,shape
+    tools/sole_survivor_audit.py --csv --all     # every condition on the family, counted or not
+
+Every form counts (find_guards, below): a condition over several lines, the
+predicate negated over a block of peer-only work, an else-branch skipped, the
+predicate reached through a wrapper function or a cached local.
+MXFS_GUARD_FORMS=0 is the control: the old one-line matcher.
 """
 import argparse
 import json
@@ -105,6 +111,224 @@ def source_files(root):
                 yield os.path.join(dirpath, fn)
 
 
+# ---------------------------------------------------------------------------
+# EVERY FORM OF THE GUARD (D-GUARD-CENSUS-MISSES-MULTI-LINE-AND-INVERTED-SINGLE-NODE-GUARDS).
+#
+# The line matcher below (classify + follows_with_exit) saw a guard only when
+# the predicate's line was followed by an exit: a condition that went on to a
+# second line ("if (!dlm || is_single_node(dlm) ||\n !S_ISDIR(...))\n
+# return;", the shape of mxfs_dir_bmbt_invalidate_stale) was invisible, a
+# negated guard over a block of peer-only work ("if (!is_single_node(dlm))
+# { coherency step }") was never counted, and a predicate reached through a
+# wrapper (mxfs_dlm_mount_is_single_node, mxfs_ag_meta_alone_skips) or a cached
+# local ("bool alone = is_single_node(dlm); ... if (alone) return;") was not
+# a predicate to it at all.  So guard_census reading new=0 did not mean every
+# guard of the class had been judged.
+#
+# find_guards() reads conditions, not lines: comments and strings blanked,
+# every if (...) matched to its closing parenthesis across lines, its body
+# read as a block or one statement, an else noted.  A site counts as a guard
+# when being alone SKIPS WORK:
+#   pos-exit   alone makes the condition true and the branch exits
+#   pos-else   alone takes the then-branch, so the else-branch's work is skipped
+#   neg-block  the predicate is negated and guards a block: its work runs only
+#              with peers (the read-time coherency sites of pal/linux/xfs_buf.c)
+#   mixed      the condition holds the predicate both negated and not
+# Listed but not counted (being alone does not skip work there):
+#   neg-exit   'if (!alone) return;' -- the work after it runs only alone
+#   pos-block  extra work done only when alone, nothing skipped
+# MXFS_GUARD_FORMS=0 is the control: the line matcher alone, as before.
+FORMS = os.environ.get("MXFS_GUARD_FORMS", "1") != "0"
+# any identifier ending in is_single_node or sole_survivor, ever_multi, ->single_node.  Anchored on the
+# literal suffix: a leading '\w*' made the engine re-scan every identifier of every function body.
+FAMILY = r"(?:is_single_node\b|sole_survivor\b|\bever_multi\b|->\s*single_node\b)"
+FAMILY_RE = re.compile(FAMILY)
+MEMBER_CHAIN = re.compile(r"(?:[A-Za-z_]\w*(?:\[[^\]]*\])?\s*(?:->|\.)\s*)+$")
+EXIT_RE = re.compile(r"^(return\b[^;]*;|goto\s+\w+\s*;|break\s*;|continue\s*;)")
+PROBE_RE = re.compile(r"^(MXFS_SOLE_SKIP_NOTE|pr_warn|pr_info|pr_debug|printk|mxfs_pal_log|"
+                      r"trace_|atomic_inc|atomic64_inc|WRITE_ONCE\s*\(\s*\w+_noted)\b")
+
+
+# one pass over the text: a block comment, a line comment, a string or a char literal (one regex, so the
+# census of ~465k lines stays near a second, the guard_census row's measured budget)
+COMMENT_OR_LITERAL = re.compile(r"/\*.*?\*/|//[^\n]*|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'", re.S)
+NOT_NEWLINE = re.compile(r"[^\n]")
+
+
+def strip_c(text):
+    """Blank comments, string and char literals; keep every newline (line numbers hold)."""
+    def spaces(s):
+        if "\n" not in s:
+            return " " * len(s)
+        return "\n".join(" " * len(part) for part in s.split("\n"))
+
+    def blank(m):
+        s = m.group(0)
+        if s[0] in "\"'":
+            return s[0] + spaces(s[1:-1]) + s[-1]
+        return spaces(s)
+    return COMMENT_OR_LITERAL.sub(blank, text)
+
+
+BRACKETS = {"(": re.compile(r"[()]"), "{": re.compile(r"[{}]")}
+ASSIGN_RE = re.compile(r"\b([A-Za-z_]\w*)\s*=(?!=)([^;]*);")
+
+
+def match_close(s, i, open_c, close_c):
+    """Index just past the bracket matching s[i] == open_c, or -1."""
+    depth = 0
+    for m in BRACKETS[open_c].finditer(s, i):
+        if m.group(0) == open_c:
+            depth += 1
+        else:
+            depth -= 1
+            if depth == 0:
+                return m.end()
+    return -1
+
+
+def func_bodies(stripped):
+    """(name, body_start, body_end) for each column-0 function definition."""
+    out = []
+    # "type name(" on one line, or the kernel's "name(" at column 0 with the type on the line above
+    for m in re.finditer(r"(?m)^(?:([A-Za-z_][\w \t\*]*[\s\*]))?([A-Za-z_]\w*)\s*\(", stripped):
+        name = m.group(2)
+        if name in SKIP_KEYWORDS or NOT_FUNC.match(name):
+            continue
+        rtype = m.group(1) or ""
+        if not rtype:
+            ps = stripped.rfind("\n", 0, max(m.start() - 1, 0))
+            rtype = stripped[ps + 1:m.start()]
+        if rtype.split()[:1] and rtype.split()[0] in SKIP_KEYWORDS:
+            continue
+        p = match_close(stripped, m.end() - 1, "(", ")")
+        if p < 0:
+            continue
+        k = p
+        while k < len(stripped) and stripped[k] in " \t\n":
+            k += 1
+        if k < len(stripped) and stripped[k] == "{":
+            e = match_close(stripped, k, "{", "}")
+            if e > 0:
+                out.append((name, rtype, k, e))
+    return out
+
+
+def find_wrappers(files):
+    """Functions that answer the membership question for their callers.
+
+    A short (at most 25 lines) bool-returning function whose body consults
+    the family: mxfs_dlm_mount_is_single_node, mxfs_ag_meta_alone_skips,
+    mxfs_pubob_free_owed.  Iterated to a fixpoint, so a wrapper of a wrapper is one too.
+    The family's own definitions in dlm/ are not wrappers of themselves."""
+    names = set()
+    defs = []
+    for path, stripped, bodies in files:
+        for name, rtype, b, e in bodies:
+            # bool only: an int function that consults the family returns an error code
+            # (mxfs_quar_gate_locked), and 'error = f(...); if (error)' is not a membership
+            # decision -- taken as one it listed every 'if (error)' of xfs_rename as a guard
+            if not re.search(r"\b(bool|_Bool)\b", rtype):
+                continue
+            body = stripped[b:e]
+            if body.count("\n") > 25:
+                continue
+            defs.append((name, body))
+    while True:
+        pat = re.compile(FAMILY + (r"|\b(?:" + "|".join(map(re.escape, sorted(names))) + r")\s*\(" if names else ""))
+        added = {n for n, body in defs if n not in names and not FAMILY_RE.fullmatch(n)
+                 and not re.fullmatch(r"\w*(is_single_node|sole_survivor)", n) and pat.search(body)}
+        if not added:
+            return names
+        names |= added
+
+
+def find_guards(stripped, wrappers, bodies):
+    """Rows (line_index, shape, counted, condition text) for every condition on the family."""
+    starts = [0]
+    for m in re.finditer("\n", stripped):
+        starts.append(m.end())
+
+    def line_of(pos):
+        lo, hi = 0, len(starts) - 1
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if starts[mid] <= pos:
+                lo = mid
+            else:
+                hi = mid - 1
+        return lo
+
+    wrap_alt = (r"|\b(?:" + "|".join(map(re.escape, sorted(wrappers))) + r")\s*\(") if wrappers else ""
+    pred = FAMILY + wrap_alt
+    pred_re = re.compile(pred)
+    rows = []
+    for name, _rtype, b, e in bodies:
+        body = stripped[b:e]
+        if not pred_re.search(body):
+            continue
+        # cached locals: 'x = <expr on the family>;' (a declaration or an assignment, not '==')
+        locals_ = set()
+        for m in ASSIGN_RE.finditer(body):
+            if m.group(1) not in SKIP_KEYWORDS and pred_re.search(m.group(2)):
+                locals_.add(m.group(1))
+        tok_re = (re.compile(pred + r"|\b(?:" + "|".join(map(re.escape, sorted(locals_))) + r")\b(?!\s*\()")
+                  if locals_ else pred_re)
+        for m in re.finditer(r"\bif\s*\(", body):
+            cs = m.end() - 1
+            ce = match_close(body, cs, "(", ")")
+            if ce < 0:
+                continue
+            cond = body[cs + 1:ce - 1]
+            hits = list(tok_re.finditer(cond))
+            if not hits:
+                continue
+            # negated: a '!' before the operand, looking past a member chain ('!ctx->ever_multi',
+            # '!mp->m_dlm->single_node') and opening parentheses
+            def ident_start(p):
+                while p > 0 and (cond[p - 1].isalnum() or cond[p - 1] == "_"):
+                    p -= 1
+                return p
+            neg = [bool(re.search(r"!\s*\(*\s*$", re.sub(MEMBER_CHAIN, "", cond[:ident_start(h.start())])))
+                   for h in hits]
+            k = ce
+            while k < len(body) and body[k] in " \t\n":
+                k += 1
+            if k < len(body) and body[k] == "{":
+                be = match_close(body, k, "{", "}")
+                if be < 0:
+                    continue
+                inner = body[k + 1:be - 1]
+                stmts = [s.strip() for s in re.split(r";", inner) if s.strip()]
+                first = ""
+                for s in stmts:
+                    s2 = s + ";"
+                    if PROBE_RE.match(s2) or s2.startswith("{"):
+                        continue
+                    first = s2
+                    break
+                is_exit = bool(EXIT_RE.match(first))
+                after = be
+            else:
+                se = body.find(";", k)
+                if se < 0:
+                    continue
+                first = body[k:se + 1].strip()
+                is_exit = bool(EXIT_RE.match(first))
+                after = se + 1
+            rest = body[after:after + 40].lstrip()
+            has_else = rest.startswith("else") and not re.match(r"else\s+if\b", rest)
+            if all(neg):
+                shape = "neg-exit" if is_exit else "neg-block"
+            elif not any(neg):
+                shape = "pos-exit" if is_exit else ("pos-else" if has_else else "pos-block")
+            else:
+                shape = "mixed"
+            counted = shape in ("pos-exit", "pos-else", "neg-block", "mixed")
+            rows.append((line_of(b + m.start()), shape, counted, " ".join(cond.split())[:160]))
+    return rows
+
+
 def classify(line):
     """positive = single-node takes the branch; inverted = the opposite."""
     # Strip the negated form first so a compound test is judged on the
@@ -158,6 +382,9 @@ def main():
     ap.add_argument("--inverted", action="store_true",
                     help="also list !is_single_node() sites")
     ap.add_argument("--csv", action="store_true")
+    ap.add_argument("--all", action="store_true",
+                    help="with --csv: every condition on the family, counted or not "
+                         "(neg-exit, pos-block), the exit column empty for an uncounted one")
     ap.add_argument("--baseline", action="store_true",
                     help="write the reviewed site inventory and exit")
     ap.add_argument("--check", action="store_true",
@@ -174,28 +401,68 @@ def main():
     root = os.path.abspath(args.root)
     rows = []
     sole_sites = []
+    texts = []
     for path in sorted(source_files(root)):
         try:
-            lines = open(path, errors="replace").read().split("\n")
+            text = open(path, errors="replace").read()
         except OSError:
             continue
-        if PRED not in "\n".join(lines) and SOLE not in "\n".join(lines):
-            continue
-        funcs = enclosing_functions(lines)
-        rel = os.path.relpath(path, root)
-        for i, line in enumerate(lines):
-            if SOLE in line and "bool " + SOLE not in line:
-                sole_sites.append((rel, i + 1, funcs[i] or "?"))
-            if PRED not in line:
+        texts.append((path, text))
+    if FORMS:
+        # parse only the files whose text names the family or a wrapper found so far, to a fixpoint (a
+        # wrapper of a wrapper may live in a file that never names the family); the rest of the tree
+        # cannot hold a guard
+        parsed = {}
+        wrappers = set()
+        while True:
+            for p, t in texts:
+                if p in parsed:
+                    continue
+                if FAMILY_RE.search(t) or any(w in t for w in wrappers):
+                    s = strip_c(t)
+                    parsed[p] = (p, s, func_bodies(s))
+            found = find_wrappers(list(parsed.values()))
+            if found <= wrappers:
+                break
+            wrappers |= found
+        for path, text in texts:
+            if path not in parsed:
                 continue
-            kind = classify(line)
-            exit_stmt = follows_with_exit(lines, i)
-            rows.append((rel, i + 1, funcs[i] or "?", kind, exit_stmt,
-                         line.strip()))
-
-    positive = [r for r in rows if r[3] == "positive"]
-    inverted = [r for r in rows if r[3] == "inverted"]
-    guards = [r for r in positive if r[4]]
+            _p, stripped, bodies = parsed[path]
+            if not FAMILY_RE.search(stripped) and not any(w in stripped for w in wrappers):
+                continue
+            lines = text.split("\n")
+            funcs = enclosing_functions(lines)
+            rel = os.path.relpath(path, root)
+            for i, line in enumerate(lines):
+                if SOLE in line and "bool " + SOLE not in line:
+                    sole_sites.append((rel, i + 1, funcs[i] or "?"))
+            for li, shape, counted, cond in find_guards(stripped, wrappers, bodies):
+                kind = "inverted" if shape.startswith("neg") else "positive"
+                rows.append((rel, li + 1, funcs[li] or "?", kind,
+                             shape if counted else "", "%s: if (%s)" % (shape, cond)))
+        guards = [r for r in rows if r[4]]
+        positive = [r for r in rows if r[3] == "positive"]
+        inverted = [r for r in rows if r[3] == "inverted"]
+    else:
+        for path, text in texts:
+            lines = text.split("\n")
+            if PRED not in text and SOLE not in text:
+                continue
+            funcs = enclosing_functions(lines)
+            rel = os.path.relpath(path, root)
+            for i, line in enumerate(lines):
+                if SOLE in line and "bool " + SOLE not in line:
+                    sole_sites.append((rel, i + 1, funcs[i] or "?"))
+                if PRED not in line:
+                    continue
+                kind = classify(line)
+                exit_stmt = follows_with_exit(lines, i)
+                rows.append((rel, i + 1, funcs[i] or "?", kind, exit_stmt,
+                             line.strip()))
+        positive = [r for r in rows if r[3] == "positive"]
+        inverted = [r for r in rows if r[3] == "inverted"]
+        guards = [r for r in positive if r[4]]
 
     inv_path = args.inventory or os.path.join(
         root, "tests", "criteria", "sole_survivor_sites.json")
@@ -378,7 +645,7 @@ def main():
 
     if args.csv:
         print("file,line,function,shape,exit")
-        for r in guards:
+        for r in (rows if args.all else guards):
             print("%s,%d,%s,%s,%s" % (r[0], r[1], r[2], r[3],
                                       r[4].replace(",", ";")))
         return 0

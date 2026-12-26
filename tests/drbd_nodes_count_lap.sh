@@ -48,7 +48,7 @@
 set -u
 LABEL=${1:?label}
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-OUT="$REPO/tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_drbdnodes_$LABEL"
+OUT="/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_drbdnodes_$LABEL"
 mkdir -p "$OUT" || exit 2
 BOUND=25
 echo "LAP drbd_nodes_count start $(date -u +%FT%TZ) DRBD_RIG_NODES_COUNT=${DRBD_RIG_NODES_COUNT:-unset} DRBD_ARM_GROUP=${DRBD_ARM_GROUP:-unset} out=$OUT" | tee "$OUT/lap.log"

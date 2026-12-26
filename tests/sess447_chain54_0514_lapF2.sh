@@ -14,15 +14,15 @@
 # budget: prep 300; lap: churn 11 + gap 45 + detect 62 + replay 5 + park/hold
 # <= 150 + B replay 70 + wait 95 ~= 440 s (bound 600); prep2 300.
 cd /src/mxfs || exit 1
-while ! grep -q "^DONE" tests/evidence/sess447_chain53_0514_fix_verify_s447c.log 2>/dev/null; do sleep 30; done
+while ! grep -q "^DONE" /mxfs/evidence/sess447_chain53_0514_fix_verify_s447c.log 2>/dev/null; do sleep 30; done
 LABEL=${1:-s447d}
-LOG=tests/evidence/sess447_chain54_0514_lapF2_$LABEL.log
+LOG=/mxfs/evidence/sess447_chain54_0514_lapF2_$LABEL.log
 {
   echo "=== sess447 chain54 start $(date -u +%FT%TZ) sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') VERSION=$(cat VERSION) ==="
   timeout 300 ./run.sh 32/disk/caw/mpath prep_cluster; prc=$?; echo "STAGE prep rc=$prc"
   if [ "$prc" -ne 0 ]; then echo "ABORT: prep failed"; echo "DONE $(date -u +%FT%TZ)"; exit 1; fi
   timeout 30 tools/mxfs_sshpass.sh test1 "echo 30000 > /sys/module/mxfs/parameters/dbg_sweep_hold_ms; echo knob=\$(cat /sys/module/mxfs/parameters/dbg_sweep_hold_ms)" 2>/dev/null | grep -a knob
-  OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0514_fixF2_$LABEL; mkdir -p "$OUT"
+  OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0514_fixF2_$LABEL; mkdir -p "$OUT"
   T0=$(date +%s); TCK_PARAMS="target_cache_protected=1 foreign_replay_token_enforce=1" TCK_VICTIM_GAP=45 TCK_OUT="$OUT" timeout 600 tests/tmpfile_churn_kill.sh d0514F2_$LABEL auto:shared 20 2000 32 --no-prep; echo "STAGE lapF2 rc=$? wall=$(( $(date +%s) - T0 ))s out=$OUT"
   K0=$(grep -ao '^KILL .* 20[0-9-]*T[0-9:.]*Z' "$OUT/kills.txt" 2>/dev/null | head -1 | grep -o '[0-9][0-9]:[0-9][0-9]:[0-9][0-9]' | head -1)
   echo "--- test1 D-0514 trail (lap F2, lines after first kill $K0) ---"

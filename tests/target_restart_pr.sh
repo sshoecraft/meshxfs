@@ -115,7 +115,7 @@ case $MODE in
     *) echo "ABORT: MODE must be service or host (got '$MODE')"; exit 2 ;;
 esac
 PARM=/sys/module/mxfs/parameters
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_trpr_${MODE}_${LABEL}
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_trpr_${MODE}_${LABEL}
 mkdir -p "$OUT"
 fails=0
 . "$(dirname "$0")/lib/rig.sh"

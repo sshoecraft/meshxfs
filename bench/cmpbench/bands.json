@@ -1,0 +1,1025 @@
+{
+ "231a5395a64b": {
+  "fio-own": {
+   "rand_read": {
+    "median": 81403.477,
+    "n": 2,
+    "source": "results-qual/gfs2/v-sata/gfs2/2n/20261031T005521Z",
+    "spread_pct": 0.3
+   },
+   "rand_read_MiBs": {
+    "median": 317.986,
+    "n": 2,
+    "source": "results-qual/gfs2/v-sata/gfs2/2n/20261031T005521Z",
+    "spread_pct": 0.3
+   },
+   "rand_write": {
+    "median": 84297.362,
+    "n": 2,
+    "source": "results-qual/gfs2/v-sata/gfs2/2n/20261031T005521Z",
+    "spread_pct": 0.02
+   },
+   "rand_write_MiBs": {
+    "median": 329.29,
+    "n": 2,
+    "source": "results-qual/gfs2/v-sata/gfs2/2n/20261031T005521Z",
+    "spread_pct": 0.02
+   },
+   "seq_read": {
+    "median": 539.837,
+    "n": 2,
+    "source": "results-qual/gfs2/v-sata/gfs2/2n/20261031T005521Z",
+    "spread_pct": 0.0
+   },
+   "seq_write": {
+    "median": 500.053,
+    "n": 2,
+    "source": "results-qual/gfs2/v-sata/gfs2/2n/20261031T005521Z",
+    "spread_pct": 0.19
+   }
+  },
+  "fio-own-buf": {
+   "rand_read_buf": {
+    "median": 9705.447,
+    "n": 2,
+    "source": "results-qual/gfs2/v-sata/gfs2/2n/20261031T005521Z",
+    "spread_pct": 2.14
+   },
+   "rand_read_buf_MiBs": {
+    "median": 37.916,
+    "n": 2,
+    "source": "results-qual/gfs2/v-sata/gfs2/2n/20261031T005521Z",
+    "spread_pct": 2.14
+   },
+   "rand_write_buf": {
+    "median": 92465.247,
+    "n": 2,
+    "source": "results-qual/gfs2/v-sata/gfs2/2n/20261031T005521Z",
+    "spread_pct": 1.5
+   },
+   "rand_write_buf_MiBs": {
+    "median": 361.195,
+    "n": 2,
+    "source": "results-qual/gfs2/v-sata/gfs2/2n/20261031T005521Z",
+    "spread_pct": 1.5
+   }
+  },
+  "fio-shared-overlap": {
+   "measure_read": {
+    "median": 37429.997,
+    "n": 2,
+    "source": "results-qual/gfs2/v-sata/gfs2/2n/20261030T232853Z",
+    "spread_pct": 0.51
+   },
+   "measure_read_MiBs": {
+    "median": 146.212,
+    "n": 2,
+    "source": "results-qual/gfs2/v-sata/gfs2/2n/20261030T232853Z",
+    "spread_pct": 0.51
+   },
+   "measure_write": {
+    "median": 37383.349,
+    "n": 2,
+    "source": "results-qual/gfs2/v-sata/gfs2/2n/20261030T232853Z",
+    "spread_pct": 0.49
+   },
+   "measure_write_MiBs": {
+    "median": 146.03,
+    "n": 2,
+    "source": "results-qual/gfs2/v-sata/gfs2/2n/20261030T232853Z",
+    "spread_pct": 0.49
+   }
+  },
+  "fio-shared-stripe": {
+   "measure_write": {
+    "median": 40464.211,
+    "n": 2,
+    "source": "results-qual/gfs2/v-sata/gfs2/2n/20261030T232853Z",
+    "spread_pct": 4.6
+   },
+   "measure_write_MiBs": {
+    "median": 158.062,
+    "n": 2,
+    "source": "results-qual/gfs2/v-sata/gfs2/2n/20261030T232853Z",
+    "spread_pct": 4.6
+   }
+  },
+  "md-private": {
+   "create": {
+    "median": 9061.461,
+    "n": 2,
+    "source": "results-qual/gfs2/v-sata/gfs2/2n/20261031T005521Z",
+    "spread_pct": 6.52
+   },
+   "stat": {
+    "median": 182518.98,
+    "n": 2,
+    "source": "results-qual/gfs2/v-sata/gfs2/2n/20261031T005521Z",
+    "spread_pct": 0.93
+   },
+   "unlink": {
+    "median": 36702.582,
+    "n": 2,
+    "source": "results-qual/gfs2/v-sata/gfs2/2n/20261031T005521Z",
+    "spread_pct": 7.35
+   }
+  },
+  "md-shared": {
+   "create": {
+    "median": 1596.477,
+    "n": 2,
+    "source": "results-qual/gfs2/v-sata/gfs2/2n/20261030T232853Z",
+    "spread_pct": 2.72
+   },
+   "stat": {
+    "median": 105816.47,
+    "n": 2,
+    "source": "results-qual/gfs2/v-sata/gfs2/2n/20261030T232853Z",
+    "spread_pct": 2.31
+   },
+   "unlink": {
+    "median": 2119.328,
+    "n": 2,
+    "source": "results-qual/gfs2/v-sata/gfs2/2n/20261030T232853Z",
+    "spread_pct": 0.02
+   }
+  },
+  "platform": [
+   "LUN iqn.2026-10.local.mxfs:cmpbench-sata portal=192.168.121.1 size_mb/o_direct/write_through=65536 1 [key] 0",
+   "GUEST test11 vcpus=3 mem_kib=4194304",
+   "GUEST test12 vcpus=3 mem_kib=4194304",
+   "GUEST STORAGE_VCPU dev=eth1 vio=virtio4 irqs=38:2 39:2 user=0-1 system=0-1",
+   "GUEST STORAGE_VCPU dev=eth1 vio=virtio4 irqs=38:2 39:2 user=0-1 system=0-1",
+   "PIN_APPLIED vcpus=2-7 io=8-9 cmpsata=10-11 iscsi=12-13",
+   "6.8.0-101-generic"
+  ],
+  "tree-untar-rm": {
+   "rm": {
+    "median": 13.554,
+    "n": 2,
+    "source": "results-qual/gfs2/v-sata/gfs2/2n/20261031T005521Z",
+    "spread_pct": 6.09
+   },
+   "untar": {
+    "median": 32.559,
+    "n": 2,
+    "source": "results-qual/gfs2/v-sata/gfs2/2n/20261031T005521Z",
+    "spread_pct": 3.77
+   }
+  },
+  "tree-walk": {
+   "find": {
+    "median": 5.879,
+    "n": 2,
+    "source": "results-dev/tree-walk/v-sata/gfs2/2n/20261031T025439Z",
+    "spread_pct": 0.1
+   },
+   "ls": {
+    "median": 47.43,
+    "n": 2,
+    "source": "results-dev/tree-walk/v-sata/gfs2/2n/20261031T025439Z",
+    "spread_pct": 1.8
+   }
+  }
+ },
+ "3cb1df43da39": {
+  "fio-own": {
+   "rand_read": {
+    "median": 55318.636,
+    "n": 2,
+    "source": "results-qual/xfs/v-sata/xfs/1n/20261031T003413Z",
+    "spread_pct": 1.89
+   },
+   "rand_read_MiBs": {
+    "median": 216.09,
+    "n": 2,
+    "source": "results-qual/xfs/v-sata/xfs/1n/20261031T003413Z",
+    "spread_pct": 1.89
+   },
+   "rand_write": {
+    "median": 58379.177,
+    "n": 2,
+    "source": "results-qual/xfs/v-sata/xfs/1n/20261031T003413Z",
+    "spread_pct": 0.48
+   },
+   "rand_write_MiBs": {
+    "median": 228.045,
+    "n": 2,
+    "source": "results-qual/xfs/v-sata/xfs/1n/20261031T003413Z",
+    "spread_pct": 0.48
+   },
+   "seq_read": {
+    "median": 539.957,
+    "n": 2,
+    "source": "results-qual/xfs/v-sata/xfs/1n/20261031T003413Z",
+    "spread_pct": 0.02
+   },
+   "seq_write": {
+    "median": 510.913,
+    "n": 2,
+    "source": "results-qual/xfs/v-sata/xfs/1n/20261031T003413Z",
+    "spread_pct": 0.34
+   }
+  },
+  "fio-own-buf": {
+   "rand_read_buf": {
+    "median": 5169.906,
+    "n": 2,
+    "source": "results-qual/xfs/v-sata/xfs/1n/20261031T003413Z",
+    "spread_pct": 0.72
+   },
+   "rand_read_buf_MiBs": {
+    "median": 20.197,
+    "n": 2,
+    "source": "results-qual/xfs/v-sata/xfs/1n/20261031T003413Z",
+    "spread_pct": 0.72
+   },
+   "rand_write_buf": {
+    "median": 72999.902,
+    "n": 2,
+    "source": "results-qual/xfs/v-sata/xfs/1n/20261031T003413Z",
+    "spread_pct": 0.97
+   },
+   "rand_write_buf_MiBs": {
+    "median": 285.157,
+    "n": 2,
+    "source": "results-qual/xfs/v-sata/xfs/1n/20261031T003413Z",
+    "spread_pct": 0.97
+   }
+  },
+  "md-private": {
+   "create": {
+    "median": 37290.486,
+    "n": 2,
+    "source": "results-qual/xfs/v-sata/xfs/1n/20261031T003413Z",
+    "spread_pct": 1.47
+   },
+   "stat": {
+    "median": 344608.008,
+    "n": 2,
+    "source": "results-qual/xfs/v-sata/xfs/1n/20261031T003413Z",
+    "spread_pct": 0.37
+   },
+   "unlink": {
+    "median": 45654.739,
+    "n": 2,
+    "source": "results-qual/xfs/v-sata/xfs/1n/20261031T003413Z",
+    "spread_pct": 0.53
+   }
+  },
+  "platform": [
+   "LUN iqn.2026-10.local.mxfs:cmpbench-sata portal=192.168.121.1 size_mb/o_direct/write_through=65536 1 [key] 0",
+   "GUEST test11 vcpus=3 mem_kib=4194304",
+   "GUEST STORAGE_VCPU dev=eth1 vio=virtio4 irqs=38:2 39:2 user=0-1 system=0-1",
+   "PIN_APPLIED vcpus=2-4 io=5-6 cmpsata=7-9 iscsi=10-13",
+   "6.8.0-101-generic"
+  ],
+  "tree-untar-rm": {
+   "rm": {
+    "median": 3.893,
+    "n": 2,
+    "source": "results-qual/xfs/v-sata/xfs/1n/20261031T003413Z",
+    "spread_pct": 0.33
+   },
+   "untar": {
+    "median": 9.221,
+    "n": 2,
+    "source": "results-qual/xfs/v-sata/xfs/1n/20261031T003413Z",
+    "spread_pct": 1.94
+   }
+  },
+  "tree-walk": {
+   "find": {
+    "median": 0.978,
+    "n": 2,
+    "source": "results-qual/xfs/v-sata/xfs/1n/20261031T003413Z",
+    "spread_pct": 1.94
+   },
+   "ls": {
+    "median": 1.592,
+    "n": 2,
+    "source": "results-qual/xfs/v-sata/xfs/1n/20261031T003413Z",
+    "spread_pct": 2.39
+   }
+  }
+ },
+ "3ea35a8f5bae": {
+  "guests-2": {
+   "backup": {
+    "median": 24.175,
+    "n": 2,
+    "source": "../../../../.local/state/mxfs/bench/results-qual/guestsd-xfs/A/p-drbd/xfs/1n/20261102T193156Z ../../../../.local/state/mxfs/bench/results-qual/guestsd-xfs/B/p-drbd/xfs/1n/20261102T195749Z",
+    "spread_pct": 0.95
+   },
+   "boot": {
+    "median": 25.81,
+    "n": 2,
+    "source": "../../../../.local/state/mxfs/bench/results-qual/guestsd-xfs/A/p-drbd/xfs/1n/20261102T193156Z ../../../../.local/state/mxfs/bench/results-qual/guestsd-xfs/B/p-drbd/xfs/1n/20261102T195749Z",
+    "spread_pct": 4.65
+   },
+   "clone": {
+    "median": 37.895,
+    "n": 2,
+    "source": "../../../../.local/state/mxfs/bench/results-qual/guestsd-xfs/A/p-drbd/xfs/1n/20261102T193156Z ../../../../.local/state/mxfs/bench/results-qual/guestsd-xfs/B/p-drbd/xfs/1n/20261102T195749Z",
+    "spread_pct": 0.9
+   },
+   "first_write": {
+    "median": 112.044,
+    "n": 2,
+    "source": "../../../../.local/state/mxfs/bench/results-qual/guestsd-xfs/A/p-drbd/xfs/1n/20261102T193156Z ../../../../.local/state/mxfs/bench/results-qual/guestsd-xfs/B/p-drbd/xfs/1n/20261102T195749Z",
+    "spread_pct": 2.25
+   },
+   "first_write_all": {
+    "median": 24.585,
+    "n": 2,
+    "source": "../../../../.local/state/mxfs/bench/results-qual/guestsd-xfs/A/p-drbd/xfs/1n/20261102T193156Z ../../../../.local/state/mxfs/bench/results-qual/guestsd-xfs/B/p-drbd/xfs/1n/20261102T195749Z",
+    "spread_pct": 0.12
+   },
+   "rand_read": {
+    "median": 50659.102,
+    "n": 2,
+    "source": "../../../../.local/state/mxfs/bench/results-qual/guestsd-xfs/A/p-drbd/xfs/1n/20261102T193156Z ../../../../.local/state/mxfs/bench/results-qual/guestsd-xfs/B/p-drbd/xfs/1n/20261102T195749Z",
+    "spread_pct": 0.65
+   },
+   "rand_write": {
+    "median": 22239.479,
+    "n": 2,
+    "source": "../../../../.local/state/mxfs/bench/results-qual/guestsd-xfs/A/p-drbd/xfs/1n/20261102T193156Z ../../../../.local/state/mxfs/bench/results-qual/guestsd-xfs/B/p-drbd/xfs/1n/20261102T195749Z",
+    "spread_pct": 0.6
+   },
+   "seq_read": {
+    "median": 273.353,
+    "n": 2,
+    "source": "../../../../.local/state/mxfs/bench/results-qual/guestsd-xfs/A/p-drbd/xfs/1n/20261102T193156Z ../../../../.local/state/mxfs/bench/results-qual/guestsd-xfs/B/p-drbd/xfs/1n/20261102T195749Z",
+    "spread_pct": 0.18
+   },
+   "seq_write": {
+    "median": 112.799,
+    "n": 2,
+    "source": "../../../../.local/state/mxfs/bench/results-qual/guestsd-xfs/A/p-drbd/xfs/1n/20261102T193156Z ../../../../.local/state/mxfs/bench/results-qual/guestsd-xfs/B/p-drbd/xfs/1n/20261102T195749Z",
+    "spread_pct": 2.76
+   },
+   "snapshot": {
+    "median": 1.94,
+    "n": 2,
+    "source": "../../../../.local/state/mxfs/bench/results-qual/guestsd-xfs/A/p-drbd/xfs/1n/20261102T193156Z ../../../../.local/state/mxfs/bench/results-qual/guestsd-xfs/B/p-drbd/xfs/1n/20261102T195749Z",
+    "spread_pct": 0.0
+   },
+   "snapshot_delete": {
+    "median": 1.255,
+    "n": 2,
+    "source": "../../../../.local/state/mxfs/bench/results-qual/guestsd-xfs/A/p-drbd/xfs/1n/20261102T193156Z ../../../../.local/state/mxfs/bench/results-qual/guestsd-xfs/B/p-drbd/xfs/1n/20261102T195749Z",
+    "spread_pct": 2.39
+   }
+  },
+  "guests-4": {
+   "backup": {
+    "median": 23.95,
+    "n": 2,
+    "source": "../../../../.local/state/mxfs/bench/results-qual/guestsd3-xfs/A/p-drbd/xfs/1n/20261103T060016Z ../../../../.local/state/mxfs/bench/results-qual/guestsd3-xfs/B/p-drbd/xfs/1n/20261103T064610Z",
+    "spread_pct": 0.0
+   },
+   "boot": {
+    "median": 32.39,
+    "n": 2,
+    "source": "../../../../.local/state/mxfs/bench/results-qual/guestsd3-xfs/A/p-drbd/xfs/1n/20261103T060016Z ../../../../.local/state/mxfs/bench/results-qual/guestsd3-xfs/B/p-drbd/xfs/1n/20261103T064610Z",
+    "spread_pct": 1.05
+   },
+   "clone": {
+    "median": 41.774,
+    "n": 2,
+    "source": "../../../../.local/state/mxfs/bench/results-qual/guestsd3-xfs/A/p-drbd/xfs/1n/20261103T060016Z ../../../../.local/state/mxfs/bench/results-qual/guestsd3-xfs/B/p-drbd/xfs/1n/20261103T064610Z",
+    "spread_pct": 0.27
+   },
+   "first_write": {
+    "median": 113.444,
+    "n": 2,
+    "source": "../../../../.local/state/mxfs/bench/results-qual/guestsd3-xfs/A/p-drbd/xfs/1n/20261103T060016Z ../../../../.local/state/mxfs/bench/results-qual/guestsd3-xfs/B/p-drbd/xfs/1n/20261103T064610Z",
+    "spread_pct": 4.52
+   },
+   "first_write_all": {
+    "median": 42.825,
+    "n": 2,
+    "source": "../../../../.local/state/mxfs/bench/results-qual/guestsd3-xfs/A/p-drbd/xfs/1n/20261103T060016Z ../../../../.local/state/mxfs/bench/results-qual/guestsd3-xfs/B/p-drbd/xfs/1n/20261103T064610Z",
+    "spread_pct": 2.55
+   },
+   "rand_read": {
+    "median": 50201.11,
+    "n": 2,
+    "source": "../../../../.local/state/mxfs/bench/results-qual/guestsd3-xfs/A/p-drbd/xfs/1n/20261103T060016Z ../../../../.local/state/mxfs/bench/results-qual/guestsd3-xfs/B/p-drbd/xfs/1n/20261103T064610Z",
+    "spread_pct": 0.4
+   },
+   "rand_write": {
+    "median": 13207.326,
+    "n": 2,
+    "source": "../../../../.local/state/mxfs/bench/results-qual/guestsd3-xfs/A/p-drbd/xfs/1n/20261103T060016Z ../../../../.local/state/mxfs/bench/results-qual/guestsd3-xfs/B/p-drbd/xfs/1n/20261103T064610Z",
+    "spread_pct": 0.68
+   },
+   "seq_read": {
+    "median": 272.772,
+    "n": 2,
+    "source": "../../../../.local/state/mxfs/bench/results-qual/guestsd3-xfs/A/p-drbd/xfs/1n/20261103T060016Z ../../../../.local/state/mxfs/bench/results-qual/guestsd3-xfs/B/p-drbd/xfs/1n/20261103T064610Z",
+    "spread_pct": 0.14
+   },
+   "seq_write": {
+    "median": 111.876,
+    "n": 2,
+    "source": "../../../../.local/state/mxfs/bench/results-qual/guestsd3-xfs/A/p-drbd/xfs/1n/20261103T060016Z ../../../../.local/state/mxfs/bench/results-qual/guestsd3-xfs/B/p-drbd/xfs/1n/20261103T064610Z",
+    "spread_pct": 0.12
+   },
+   "snapshot": {
+    "median": 1.995,
+    "n": 2,
+    "source": "../../../../.local/state/mxfs/bench/results-qual/guestsd3-xfs/A/p-drbd/xfs/1n/20261103T060016Z ../../../../.local/state/mxfs/bench/results-qual/guestsd3-xfs/B/p-drbd/xfs/1n/20261103T064610Z",
+    "spread_pct": 2.51
+   },
+   "snapshot_delete": {
+    "median": 1.255,
+    "n": 2,
+    "source": "../../../../.local/state/mxfs/bench/results-qual/guestsd3-xfs/A/p-drbd/xfs/1n/20261103T060016Z ../../../../.local/state/mxfs/bench/results-qual/guestsd3-xfs/B/p-drbd/xfs/1n/20261103T064610Z",
+    "spread_pct": 2.39
+   }
+  },
+  "guests-8": {
+   "backup": {
+    "median": 29.12,
+    "n": 2,
+    "source": "../../../../.local/state/mxfs/bench/results-qual/guestsd2-xfs/A/p-drbd/xfs/1n/20261103T043830Z ../../../../.local/state/mxfs/bench/results-qual/guestsd2-xfs/B/p-drbd/xfs/1n/20261103T050620Z",
+    "spread_pct": 0.41
+   },
+   "boot": {
+    "median": 35.445,
+    "n": 2,
+    "source": "../../../../.local/state/mxfs/bench/results-qual/guestsd2-xfs/A/p-drbd/xfs/1n/20261103T043830Z ../../../../.local/state/mxfs/bench/results-qual/guestsd2-xfs/B/p-drbd/xfs/1n/20261103T050620Z",
+    "spread_pct": 0.14
+   },
+   "clone": {
+    "median": 44.999,
+    "n": 2,
+    "source": "../../../../.local/state/mxfs/bench/results-qual/guestsd2-xfs/A/p-drbd/xfs/1n/20261103T043830Z ../../../../.local/state/mxfs/bench/results-qual/guestsd2-xfs/B/p-drbd/xfs/1n/20261103T050620Z",
+    "spread_pct": 0.25
+   },
+   "first_write": {
+    "median": 114.034,
+    "n": 2,
+    "source": "../../../../.local/state/mxfs/bench/results-qual/guestsd2-xfs/A/p-drbd/xfs/1n/20261103T043830Z ../../../../.local/state/mxfs/bench/results-qual/guestsd2-xfs/B/p-drbd/xfs/1n/20261103T050620Z",
+    "spread_pct": 1.28
+   },
+   "first_write_all": {
+    "median": 79.46,
+    "n": 2,
+    "source": "../../../../.local/state/mxfs/bench/results-qual/guestsd2-xfs/A/p-drbd/xfs/1n/20261103T043830Z ../../../../.local/state/mxfs/bench/results-qual/guestsd2-xfs/B/p-drbd/xfs/1n/20261103T050620Z",
+    "spread_pct": 0.05
+   },
+   "rand_read": {
+    "median": 49978.798,
+    "n": 2,
+    "source": "../../../../.local/state/mxfs/bench/results-qual/guestsd2-xfs/A/p-drbd/xfs/1n/20261103T043830Z ../../../../.local/state/mxfs/bench/results-qual/guestsd2-xfs/B/p-drbd/xfs/1n/20261103T050620Z",
+    "spread_pct": 0.07
+   },
+   "rand_write": {
+    "median": 14829.576,
+    "n": 2,
+    "source": "../../../../.local/state/mxfs/bench/results-qual/guestsd2-xfs/A/p-drbd/xfs/1n/20261103T043830Z ../../../../.local/state/mxfs/bench/results-qual/guestsd2-xfs/B/p-drbd/xfs/1n/20261103T050620Z",
+    "spread_pct": 0.16
+   },
+   "seq_read": {
+    "median": 277.559,
+    "n": 2,
+    "source": "../../../../.local/state/mxfs/bench/results-qual/guestsd2-xfs/A/p-drbd/xfs/1n/20261103T043830Z ../../../../.local/state/mxfs/bench/results-qual/guestsd2-xfs/B/p-drbd/xfs/1n/20261103T050620Z",
+    "spread_pct": 0.08
+   },
+   "seq_write": {
+    "median": 114.854,
+    "n": 2,
+    "source": "../../../../.local/state/mxfs/bench/results-qual/guestsd2-xfs/A/p-drbd/xfs/1n/20261103T043830Z ../../../../.local/state/mxfs/bench/results-qual/guestsd2-xfs/B/p-drbd/xfs/1n/20261103T050620Z",
+    "spread_pct": 0.73
+   },
+   "snapshot": {
+    "median": 1.94,
+    "n": 2,
+    "source": "../../../../.local/state/mxfs/bench/results-qual/guestsd2-xfs/A/p-drbd/xfs/1n/20261103T043830Z ../../../../.local/state/mxfs/bench/results-qual/guestsd2-xfs/B/p-drbd/xfs/1n/20261103T050620Z",
+    "spread_pct": 4.12
+   },
+   "snapshot_delete": {
+    "median": 1.18,
+    "n": 2,
+    "source": "../../../../.local/state/mxfs/bench/results-qual/guestsd2-xfs/A/p-drbd/xfs/1n/20261103T043830Z ../../../../.local/state/mxfs/bench/results-qual/guestsd2-xfs/B/p-drbd/xfs/1n/20261103T050620Z",
+    "spread_pct": 3.39
+   }
+  },
+  "platform": [
+   "LUN /dev/drbd0 DRBD mxfs role:Primary disk:UpToDate peer role:Primary replication:Established peer-disk:UpToDate",
+   "7.0.14-24-pve"
+  ]
+ },
+ "6968a3b7f061": {
+  "fio-own": {
+   "rand_read": {
+    "median": 82103.923,
+    "n": 2,
+    "source": "results-dev/requal-gfs2-fio/v-sata/gfs2/2n/20261031T123858Z",
+    "spread_pct": 0.48
+   },
+   "rand_read_MiBs": {
+    "median": 320.722,
+    "n": 2,
+    "source": "results-dev/requal-gfs2-fio/v-sata/gfs2/2n/20261031T123858Z",
+    "spread_pct": 0.48
+   },
+   "rand_write": {
+    "median": 84288.104,
+    "n": 2,
+    "source": "results-dev/requal-gfs2-fio/v-sata/gfs2/2n/20261031T123858Z",
+    "spread_pct": 0.02
+   },
+   "rand_write_MiBs": {
+    "median": 329.253,
+    "n": 2,
+    "source": "results-dev/requal-gfs2-fio/v-sata/gfs2/2n/20261031T123858Z",
+    "spread_pct": 0.02
+   },
+   "seq_read": {
+    "median": 539.886,
+    "n": 2,
+    "source": "results-dev/requal-gfs2-fio/v-sata/gfs2/2n/20261031T123858Z",
+    "spread_pct": 0.01
+   },
+   "seq_write": {
+    "median": 495.815,
+    "n": 2,
+    "source": "results-dev/requal-gfs2-fio/v-sata/gfs2/2n/20261031T123858Z",
+    "spread_pct": 0.25
+   }
+  },
+  "fio-own-buf": {
+   "rand_read_buf": {
+    "median": 9733.379,
+    "n": 2,
+    "source": "results-dev/requal-gfs2-fio/v-sata/gfs2/2n/20261031T123858Z",
+    "spread_pct": 0.63
+   },
+   "rand_read_buf_MiBs": {
+    "median": 38.024,
+    "n": 2,
+    "source": "results-dev/requal-gfs2-fio/v-sata/gfs2/2n/20261031T123858Z",
+    "spread_pct": 0.63
+   },
+   "rand_write_buf": {
+    "median": 92450.371,
+    "n": 2,
+    "source": "results-dev/requal-gfs2-fio/v-sata/gfs2/2n/20261031T123858Z",
+    "spread_pct": 0.14
+   },
+   "rand_write_buf_MiBs": {
+    "median": 361.138,
+    "n": 2,
+    "source": "results-dev/requal-gfs2-fio/v-sata/gfs2/2n/20261031T123858Z",
+    "spread_pct": 0.14
+   }
+  },
+  "fio-shared-overlap": {
+   "measure_read": {
+    "median": 37204.538,
+    "n": 2,
+    "source": "results-dev/requal-gfs2-fio/v-sata/gfs2/2n/20261031T123858Z",
+    "spread_pct": 0.12
+   },
+   "measure_read_MiBs": {
+    "median": 145.332,
+    "n": 2,
+    "source": "results-dev/requal-gfs2-fio/v-sata/gfs2/2n/20261031T123858Z",
+    "spread_pct": 0.12
+   },
+   "measure_write": {
+    "median": 37160.747,
+    "n": 2,
+    "source": "results-dev/requal-gfs2-fio/v-sata/gfs2/2n/20261031T123858Z",
+    "spread_pct": 0.11
+   },
+   "measure_write_MiBs": {
+    "median": 145.16,
+    "n": 2,
+    "source": "results-dev/requal-gfs2-fio/v-sata/gfs2/2n/20261031T123858Z",
+    "spread_pct": 0.11
+   }
+  },
+  "fio-shared-stripe": {
+   "measure_write": {
+    "median": 42531.683,
+    "n": 2,
+    "source": "results-dev/fio-shared-stripe/v-sata/gfs2/2n/20261031T123102Z",
+    "spread_pct": 0.12
+   },
+   "measure_write_MiBs": {
+    "median": 166.14,
+    "n": 2,
+    "source": "results-dev/fio-shared-stripe/v-sata/gfs2/2n/20261031T123102Z",
+    "spread_pct": 0.12
+   }
+  },
+  "md-private": {
+   "create": {
+    "median": 9529.857,
+    "n": 2,
+    "source": "results-dev/md-private/v-sata/gfs2/2n/20261031T132726Z",
+    "spread_pct": 1.33
+   },
+   "stat": {
+    "median": 179937.316,
+    "n": 2,
+    "source": "results-dev/md-private/v-sata/gfs2/2n/20261031T132726Z",
+    "spread_pct": 0.13
+   },
+   "unlink": {
+    "median": 41926.177,
+    "n": 2,
+    "source": "results-dev/md-private/v-sata/gfs2/2n/20261031T132726Z",
+    "spread_pct": 0.77
+   }
+  },
+  "platform": [
+   "LUN iqn.2026-10.local.mxfs:cmpbench-sata portal=192.168.121.1 size_mb/o_direct/write_through=65536 1 [key] 0",
+   "GUEST test11 vcpus=3 mem_kib=4194304 mem_alloc=immediate",
+   "GUEST test12 vcpus=3 mem_kib=4194304 mem_alloc=immediate",
+   "GUEST STORAGE_VCPU dev=eth1 vio=virtio4 irqs=38:2 39:2 user=0-1 system=0-1",
+   "GUEST STORAGE_VCPU dev=eth1 vio=virtio4 irqs=38:2 39:2 user=0-1 system=0-1",
+   "PIN_APPLIED vcpus=2-7 io=8-9 cmpsata=10-11 iscsi=12-13 mem=node0",
+   "6.8.0-101-generic"
+  ],
+  "tree-untar-rm": {
+   "rm": {
+    "median": 36.558,
+    "n": 2,
+    "source": "results-dev/tree-untar-rm/v-sata/gfs2/2n/20261031T143002Z",
+    "spread_pct": 1.18
+   },
+   "untar": {
+    "median": 32.124,
+    "n": 2,
+    "source": "results-dev/tree-untar-rm/v-sata/gfs2/2n/20261031T143002Z",
+    "spread_pct": 2.54
+   }
+  },
+  "tree-walk": {
+   "find": {
+    "median": 6.197,
+    "n": 2,
+    "source": "results-dev/tree-walk/v-sata/gfs2/2n/20261031T035522Z",
+    "spread_pct": 1.13
+   },
+   "ls": {
+    "median": 48.496,
+    "n": 2,
+    "source": "results-dev/tree-walk/v-sata/gfs2/2n/20261031T035522Z",
+    "spread_pct": 0.63
+   }
+  }
+ },
+ "774630148e1c": {
+  "fio-own": {
+   "rand_read": {
+    "median": 57619.956,
+    "n": 2,
+    "source": "results-qual/final-xfs-1n/A/v-sata/xfs/1n/20261101T195630Z results-qual/final-xfs-1n/B/v-sata/xfs/1n/20261101T202138Z",
+    "spread_pct": 0.82
+   },
+   "rand_read_MiBs": {
+    "median": 225.08,
+    "n": 2,
+    "source": "results-qual/final-xfs-1n/A/v-sata/xfs/1n/20261101T195630Z results-qual/final-xfs-1n/B/v-sata/xfs/1n/20261101T202138Z",
+    "spread_pct": 0.82
+   },
+   "rand_write": {
+    "median": 58646.173,
+    "n": 2,
+    "source": "results-qual/final-xfs-1n/A/v-sata/xfs/1n/20261101T195630Z results-qual/final-xfs-1n/B/v-sata/xfs/1n/20261101T202138Z",
+    "spread_pct": 0.79
+   },
+   "rand_write_MiBs": {
+    "median": 229.088,
+    "n": 2,
+    "source": "results-qual/final-xfs-1n/A/v-sata/xfs/1n/20261101T195630Z results-qual/final-xfs-1n/B/v-sata/xfs/1n/20261101T202138Z",
+    "spread_pct": 0.79
+   },
+   "seq_read": {
+    "median": 540.16,
+    "n": 2,
+    "source": "results-qual/final-xfs-1n/A/v-sata/xfs/1n/20261101T195630Z results-qual/final-xfs-1n/B/v-sata/xfs/1n/20261101T202138Z",
+    "spread_pct": 0.03
+   },
+   "seq_write": {
+    "median": 512.278,
+    "n": 2,
+    "source": "results-qual/final-xfs-1n/A/v-sata/xfs/1n/20261101T195630Z results-qual/final-xfs-1n/B/v-sata/xfs/1n/20261101T202138Z",
+    "spread_pct": 0.04
+   }
+  },
+  "fio-own-buf": {
+   "rand_read_buf": {
+    "median": 5493.056,
+    "n": 2,
+    "source": "results-qual/final-xfs-1n-fiobuf3/A/v-sata/xfs/1n/20261102T051145Z results-qual/final-xfs-1n-fiobuf3/B/v-sata/xfs/1n/20261102T052107Z",
+    "spread_pct": 0.69
+   },
+   "rand_read_buf_MiBs": {
+    "median": 21.459,
+    "n": 2,
+    "source": "results-qual/final-xfs-1n-fiobuf3/A/v-sata/xfs/1n/20261102T051145Z results-qual/final-xfs-1n-fiobuf3/B/v-sata/xfs/1n/20261102T052107Z",
+    "spread_pct": 0.69
+   },
+   "rand_write_buf": {
+    "median": 73199.307,
+    "n": 2,
+    "source": "results-qual/final-xfs-1n-fiobuf3/A/v-sata/xfs/1n/20261102T051145Z results-qual/final-xfs-1n-fiobuf3/B/v-sata/xfs/1n/20261102T052107Z",
+    "spread_pct": 1.01
+   },
+   "rand_write_buf_MiBs": {
+    "median": 285.936,
+    "n": 2,
+    "source": "results-qual/final-xfs-1n-fiobuf3/A/v-sata/xfs/1n/20261102T051145Z results-qual/final-xfs-1n-fiobuf3/B/v-sata/xfs/1n/20261102T052107Z",
+    "spread_pct": 1.01
+   }
+  },
+  "md-private": {
+   "create": {
+    "median": 36605.435,
+    "n": 2,
+    "source": "results-qual/final-xfs-1n/A/v-sata/xfs/1n/20261101T195630Z results-qual/final-xfs-1n/B/v-sata/xfs/1n/20261101T202138Z",
+    "spread_pct": 0.47
+   },
+   "stat": {
+    "median": 352073.224,
+    "n": 2,
+    "source": "results-qual/final-xfs-1n/A/v-sata/xfs/1n/20261101T195630Z results-qual/final-xfs-1n/B/v-sata/xfs/1n/20261101T202138Z",
+    "spread_pct": 1.94
+   },
+   "unlink": {
+    "median": 45720.858,
+    "n": 2,
+    "source": "results-qual/final-xfs-1n/A/v-sata/xfs/1n/20261101T195630Z results-qual/final-xfs-1n/B/v-sata/xfs/1n/20261101T202138Z",
+    "spread_pct": 1.1
+   }
+  },
+  "platform": [
+   "LUN iqn.2026-10.local.mxfs:cmpbench-sata portal=192.168.121.1 size_mb/o_direct/write_through=65536 1 [key] 0",
+   "GUEST test11 vcpus=3 mem_kib=4194304 mem_alloc=immediate",
+   "GUEST STORAGE_VCPU dev=eth1 vio=virtio4 irqs=38:2 39:2 user=0-1 system=0-1",
+   "PIN_APPLIED vcpus=2-4 io=5-6 cmpsata=7-9 iscsi=10-13 mem=node0",
+   "GUEST HOSTMAP nx_huge_pages=N thp_floor=99%",
+   "6.8.0-101-generic"
+  ],
+  "tree-untar-rm": {
+   "rm": {
+    "median": 4.721,
+    "n": 2,
+    "source": "results-qual/final-xfs-1n/A/v-sata/xfs/1n/20261101T195630Z results-qual/final-xfs-1n/B/v-sata/xfs/1n/20261101T202138Z",
+    "spread_pct": 0.28
+   },
+   "untar": {
+    "median": 8.966,
+    "n": 2,
+    "source": "results-qual/final-xfs-1n/A/v-sata/xfs/1n/20261101T195630Z results-qual/final-xfs-1n/B/v-sata/xfs/1n/20261101T202138Z",
+    "spread_pct": 0.39
+   }
+  },
+  "tree-walk": {
+   "find": {
+    "median": 0.847,
+    "n": 2,
+    "source": "results-qual/final-xfs-1n/A/v-sata/xfs/1n/20261101T195630Z results-qual/final-xfs-1n/B/v-sata/xfs/1n/20261101T202138Z",
+    "spread_pct": 0.47
+   },
+   "ls": {
+    "median": 1.479,
+    "n": 2,
+    "source": "results-qual/final-xfs-1n/A/v-sata/xfs/1n/20261101T195630Z results-qual/final-xfs-1n/B/v-sata/xfs/1n/20261101T202138Z",
+    "spread_pct": 0.14
+   }
+  }
+ },
+ "da946c696a84": {
+  "fio-own": {
+   "rand_read": {
+    "median": 81781.812,
+    "n": 2,
+    "source": "results-qual/final-gfs2-2n/A/v-sata/gfs2/2n/20261101T204819Z results-qual/final-gfs2-2n/B/v-sata/gfs2/2n/20261101T214502Z",
+    "spread_pct": 1.17
+   },
+   "rand_read_MiBs": {
+    "median": 319.463,
+    "n": 2,
+    "source": "results-qual/final-gfs2-2n/A/v-sata/gfs2/2n/20261101T204819Z results-qual/final-gfs2-2n/B/v-sata/gfs2/2n/20261101T214502Z",
+    "spread_pct": 1.17
+   },
+   "rand_write": {
+    "median": 84157.006,
+    "n": 2,
+    "source": "results-qual/final-gfs2-2n/A/v-sata/gfs2/2n/20261101T204819Z results-qual/final-gfs2-2n/B/v-sata/gfs2/2n/20261101T214502Z",
+    "spread_pct": 0.41
+   },
+   "rand_write_MiBs": {
+    "median": 328.742,
+    "n": 2,
+    "source": "results-qual/final-gfs2-2n/A/v-sata/gfs2/2n/20261101T204819Z results-qual/final-gfs2-2n/B/v-sata/gfs2/2n/20261101T214502Z",
+    "spread_pct": 0.41
+   },
+   "seq_read": {
+    "median": 540.234,
+    "n": 2,
+    "source": "results-qual/final-gfs2-2n/A/v-sata/gfs2/2n/20261101T204819Z results-qual/final-gfs2-2n/B/v-sata/gfs2/2n/20261101T214502Z",
+    "spread_pct": 0.01
+   },
+   "seq_write": {
+    "median": 497.323,
+    "n": 2,
+    "source": "results-qual/final-gfs2-2n/A/v-sata/gfs2/2n/20261101T204819Z results-qual/final-gfs2-2n/B/v-sata/gfs2/2n/20261101T214502Z",
+    "spread_pct": 0.07
+   }
+  },
+  "fio-own-buf": {
+   "rand_read_buf": {
+    "median": 10176.897,
+    "n": 2,
+    "source": "results-qual/final-gfs2-2n/A/v-sata/gfs2/2n/20261101T204819Z results-qual/final-gfs2-2n/B/v-sata/gfs2/2n/20261101T214502Z",
+    "spread_pct": 1.89
+   },
+   "rand_read_buf_MiBs": {
+    "median": 39.756,
+    "n": 2,
+    "source": "results-qual/final-gfs2-2n/A/v-sata/gfs2/2n/20261101T204819Z results-qual/final-gfs2-2n/B/v-sata/gfs2/2n/20261101T214502Z",
+    "spread_pct": 1.89
+   },
+   "rand_write_buf": {
+    "median": 94879.38,
+    "n": 2,
+    "source": "results-qual/final-gfs2-2n/A/v-sata/gfs2/2n/20261101T204819Z results-qual/final-gfs2-2n/B/v-sata/gfs2/2n/20261101T214502Z",
+    "spread_pct": 2.01
+   },
+   "rand_write_buf_MiBs": {
+    "median": 370.626,
+    "n": 2,
+    "source": "results-qual/final-gfs2-2n/A/v-sata/gfs2/2n/20261101T204819Z results-qual/final-gfs2-2n/B/v-sata/gfs2/2n/20261101T214502Z",
+    "spread_pct": 2.01
+   }
+  },
+  "fio-shared-overlap": {
+   "measure_read": {
+    "median": 37403.038,
+    "n": 2,
+    "source": "results-qual/final-gfs2-2n/A/v-sata/gfs2/2n/20261101T204819Z results-qual/final-gfs2-2n/B/v-sata/gfs2/2n/20261101T214502Z",
+    "spread_pct": 3.58
+   },
+   "measure_read_MiBs": {
+    "median": 146.107,
+    "n": 2,
+    "source": "results-qual/final-gfs2-2n/A/v-sata/gfs2/2n/20261101T204819Z results-qual/final-gfs2-2n/B/v-sata/gfs2/2n/20261101T214502Z",
+    "spread_pct": 3.58
+   },
+   "measure_write": {
+    "median": 37354.464,
+    "n": 2,
+    "source": "results-qual/final-gfs2-2n/A/v-sata/gfs2/2n/20261101T204819Z results-qual/final-gfs2-2n/B/v-sata/gfs2/2n/20261101T214502Z",
+    "spread_pct": 3.56
+   },
+   "measure_write_MiBs": {
+    "median": 145.917,
+    "n": 2,
+    "source": "results-qual/final-gfs2-2n/A/v-sata/gfs2/2n/20261101T204819Z results-qual/final-gfs2-2n/B/v-sata/gfs2/2n/20261101T214502Z",
+    "spread_pct": 3.56
+   }
+  },
+  "fio-shared-stripe": {
+   "measure_write": {
+    "median": 42737.679,
+    "n": 2,
+    "source": "results-qual/final-gfs2-2n/A/v-sata/gfs2/2n/20261101T204819Z results-qual/final-gfs2-2n/B/v-sata/gfs2/2n/20261101T214502Z",
+    "spread_pct": 0.31
+   },
+   "measure_write_MiBs": {
+    "median": 166.945,
+    "n": 2,
+    "source": "results-qual/final-gfs2-2n/A/v-sata/gfs2/2n/20261101T204819Z results-qual/final-gfs2-2n/B/v-sata/gfs2/2n/20261101T214502Z",
+    "spread_pct": 0.31
+   }
+  },
+  "md-private": {
+   "create": {
+    "median": 9994.558,
+    "n": 2,
+    "source": "results-qual/final-gfs2-2n/A/v-sata/gfs2/2n/20261101T204819Z results-qual/final-gfs2-2n/B/v-sata/gfs2/2n/20261101T214502Z",
+    "spread_pct": 0.57
+   },
+   "stat": {
+    "median": 184816.514,
+    "n": 2,
+    "source": "results-qual/final-gfs2-2n/A/v-sata/gfs2/2n/20261101T204819Z results-qual/final-gfs2-2n/B/v-sata/gfs2/2n/20261101T214502Z",
+    "spread_pct": 0.59
+   },
+   "unlink": {
+    "median": 41723.487,
+    "n": 2,
+    "source": "results-qual/final-gfs2-2n/A/v-sata/gfs2/2n/20261101T204819Z results-qual/final-gfs2-2n/B/v-sata/gfs2/2n/20261101T214502Z",
+    "spread_pct": 0.28
+   }
+  },
+  "md-shared": {
+   "create": {
+    "median": 68.82,
+    "n": 2,
+    "source": "results-qual/final-mxfs-caw-2n-mdshared/A/v-sata/mxfs-caw/2n/20261101T224557Z results-qual/final-mxfs-caw-2n-mdshared/B/v-sata/mxfs-caw/2n/20261101T224855Z",
+    "spread_pct": 3.33
+   },
+   "unlink": {
+    "median": 187.793,
+    "n": 2,
+    "source": "results-qual/final-mxfs-caw-2n-mdshared/A/v-sata/mxfs-caw/2n/20261101T224557Z results-qual/final-mxfs-caw-2n-mdshared/B/v-sata/mxfs-caw/2n/20261101T224855Z",
+    "spread_pct": 0.41
+   }
+  },
+  "platform": [
+   "LUN iqn.2026-10.local.mxfs:cmpbench-sata portal=192.168.121.1 size_mb/o_direct/write_through=65536 1 [key] 0",
+   "GUEST test11 vcpus=3 mem_kib=4194304 mem_alloc=immediate",
+   "GUEST test12 vcpus=3 mem_kib=4194304 mem_alloc=immediate",
+   "GUEST STORAGE_VCPU dev=eth1 vio=virtio4 irqs=38:2 39:2 user=0-1 system=0-1",
+   "GUEST STORAGE_VCPU dev=eth1 vio=virtio4 irqs=38:2 39:2 user=0-1 system=0-1",
+   "PIN_APPLIED vcpus=2-7 io=8-9 cmpsata=10-11 iscsi=12-13 mem=node0",
+   "GUEST HOSTMAP nx_huge_pages=N thp_floor=99%",
+   "6.8.0-101-generic"
+  ],
+  "tree-untar-rm": {
+   "rm": {
+    "median": 34.056,
+    "n": 2,
+    "source": "results-qual/final-gfs2-2n/A/v-sata/gfs2/2n/20261101T204819Z results-qual/final-gfs2-2n/B/v-sata/gfs2/2n/20261101T214502Z",
+    "spread_pct": 1.26
+   },
+   "untar": {
+    "median": 30.06,
+    "n": 2,
+    "source": "results-qual/final-gfs2-2n/A/v-sata/gfs2/2n/20261101T204819Z results-qual/final-gfs2-2n/B/v-sata/gfs2/2n/20261101T214502Z",
+    "spread_pct": 0.5
+   }
+  },
+  "tree-walk": {
+   "find": {
+    "median": 5.511,
+    "n": 2,
+    "source": "results-qual/final-gfs2-2n/A/v-sata/gfs2/2n/20261101T204819Z results-qual/final-gfs2-2n/B/v-sata/gfs2/2n/20261101T214502Z",
+    "spread_pct": 1.29
+   },
+   "ls": {
+    "median": 44.207,
+    "n": 2,
+    "source": "results-qual/final-gfs2-2n/A/v-sata/gfs2/2n/20261101T204819Z results-qual/final-gfs2-2n/B/v-sata/gfs2/2n/20261101T214502Z",
+    "spread_pct": 2.14
+   }
+  }
+ },
+ "f97f5e1ae1b7": {
+  "fio-own": {
+   "rand_read": {
+    "median": 54437.909,
+    "n": 5,
+    "source": "results-qual/xfs/v-sata/xfs/1n/20261030T220040Z",
+    "spread_pct": 2.9
+   },
+   "rand_read_MiBs": {
+    "median": 212.649,
+    "n": 5,
+    "source": "results-qual/xfs/v-sata/xfs/1n/20261030T220040Z",
+    "spread_pct": 2.9
+   },
+   "rand_write": {
+    "median": 57595.657,
+    "n": 5,
+    "source": "results-qual/xfs/v-sata/xfs/1n/20261030T220040Z",
+    "spread_pct": 1.61
+   },
+   "rand_write_MiBs": {
+    "median": 224.984,
+    "n": 5,
+    "source": "results-qual/xfs/v-sata/xfs/1n/20261030T220040Z",
+    "spread_pct": 1.61
+   },
+   "seq_read": {
+    "median": 539.944,
+    "n": 5,
+    "source": "results-qual/xfs/v-sata/xfs/1n/20261030T220040Z",
+    "spread_pct": 0.07
+   },
+   "seq_write": {
+    "median": 511.213,
+    "n": 5,
+    "source": "results-qual/xfs/v-sata/xfs/1n/20261030T220040Z",
+    "spread_pct": 0.8
+   }
+  },
+  "platform": [
+   "LUN iqn.2026-10.local.mxfs:cmpbench-sata portal=192.168.121.1 size_mb/o_direct/write_through=65536 1 [key] 0",
+   "GUEST STORAGE_VCPU dev=eth1 vio=virtio4 irqs=38:2 39:2 user=0-1 system=0-1",
+   "PIN_APPLIED vcpus=2-4 io=5-6 cmpsata=7-9 iscsi=10-13",
+   "6.8.0-101-generic"
+  ]
+ }
+}

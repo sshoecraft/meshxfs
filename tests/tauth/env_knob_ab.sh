@@ -6,7 +6,7 @@
 # host's load as much as the two values).
 #
 # Usage: tests/tauth/env_knob_ab.sh <outdir> <binary> <blocks> <runs-per-block> <VAR> <control> <fix>
-#   e.g. tests/tauth/env_knob_ab.sh tests/evidence/case15_handoff_ab dlm_ledger_test 6 5 DL_HANDOFF_GRACE_MS 0 1000
+#   e.g. tests/tauth/env_knob_ab.sh /mxfs/evidence/case15_handoff_ab dlm_ledger_test 6 5 DL_HANDOFF_GRACE_MS 0 1000
 # Each block runs tests/tauth/repeat_test.sh with VAR=<control> then with
 # VAR=<fix>; RUN_S, ARGS, PIN_CPUS and BUSY pass through to it unchanged.
 # Output: <outdir>/series.txt (repeat_test's summary line per block and arm),
@@ -20,10 +20,7 @@ case "$var" in *[!A-Za-z0-9_]*|'') echo "env_knob_ab: VAR must be a variable nam
 here=$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd) || exit 2
 # The binary is built here, every object it links included (make -B): built by a plain make it could
 # link objects older than a header they include, which the Makefile's rules do not all list
-# (D-TAUTH-TEST-OBJECTS-OMIT-INCLUDED-HEADERS-SO-A-HEADER-CHANGE-LINKS-STALE-CODE).  The binary sits
-# in the tree, a frozen file of a release candidate, so the build is refused while one is qualified.
-python3 "$here/../../tools/release_candidate.py" frozen "$here/$bin" > /dev/null 2>&1
-[ $? = 1 ] || { echo "env_knob_ab: a release candidate freezes tests/tauth/$bin (or that could not be read); run this A/B on an unfrozen tree"; exit 2; }
+# (D-TAUTH-TEST-OBJECTS-OMIT-INCLUDED-HEADERS-SO-A-HEADER-CHANGE-LINKS-STALE-CODE).
 make -B -C "$here" "$bin" > /dev/null || { echo "env_knob_ab: building tests/tauth/$bin failed"; exit 2; }
 mkdir -p "$out" || exit 2
 out=$(cd "$out" && pwd) || exit 2

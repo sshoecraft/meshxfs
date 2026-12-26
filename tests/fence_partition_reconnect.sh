@@ -152,7 +152,7 @@ DISC_PORT=${DISC_PORT:-7601}
 CHK=/src/mxfs/tools/chk_mxfs
 DUMP=/src/mxfs/tools/disklock_hb_dump.py
 PARM=/sys/module/mxfs/parameters
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_fpart_${ARM}_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_fpart_${ARM}_$LABEL
 mkdir -p "$OUT"
 fails=0
 . "$(dirname "$0")/lib/rig.sh"
@@ -317,7 +317,7 @@ for i in range(900):
 PY
 )
 measure "$B" 30 "$OUT/B_writer_start.txt" '^WRITER_STARTED$' "the write oracle on $B" \
-    "d=$MNT/fpart_${LABEL}_$ARM; echo $WRITER_B64 | base64 -d > /run/fpart_writer.py; nohup python3 /run/fpart_writer.py \$d /src/mxfs/$OUT/B_writer.txt > /dev/null 2>&1 & echo \$! > /run/fpart_writer.pid; sleep 3; echo WRITER_STARTED"
+    "d=$MNT/fpart_${LABEL}_$ARM; echo $WRITER_B64 | base64 -d > /run/fpart_writer.py; nohup python3 /run/fpart_writer.py \$d $OUT/B_writer.txt > /dev/null 2>&1 & echo \$! > /run/fpart_writer.pid; sleep 3; echo WRITER_STARTED"
 
 # ---- 4. the PR sampler on A.  The reconnect's subject is a TRANSITION, so the
 #         target's state is sampled continuously from before the partition to
@@ -342,7 +342,7 @@ PY
 )
 SAMPLE_S=$(( PART_S + 120 ))
 measure "$A" 30 "$OUT/A_sampler_start.txt" '^SAMPLER_STARTED$' "the PR sampler on $A" \
-    "echo $SAMPLER_B64 | base64 -d > /run/fpart_sampler.py; nohup python3 /run/fpart_sampler.py $MXFS_DEV /src/mxfs/$OUT/A_keysamp.txt $SAMPLE_S > /dev/null 2>&1 & echo \$! > /run/fpart_sampler.pid; sleep 3; echo SAMPLER_STARTED"
+    "echo $SAMPLER_B64 | base64 -d > /run/fpart_sampler.py; nohup python3 /run/fpart_sampler.py $MXFS_DEV $OUT/A_keysamp.txt $SAMPLE_S > /dev/null 2>&1 & echo \$! > /run/fpart_sampler.pid; sleep 3; echo SAMPLER_STARTED"
 
 # ---- 5. PARTITION
 rs 20 "$A" "echo $MARK > /dev/kmsg" >/dev/null 2>&1

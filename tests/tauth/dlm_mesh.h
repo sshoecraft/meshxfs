@@ -10,6 +10,7 @@
 #ifndef MXFS_TAUTH_DLM_MESH_H
 #define MXFS_TAUTH_DLM_MESH_H
 #include "tauth_testlib.h"
+#include "dlm/dlm_shared.h"
 #include "dlm/dlm.h"
 #include "dlm/tauth_ledger.h"
 #pragma GCC diagnostic ignored "-Wunused-function"
@@ -18,9 +19,26 @@
 #define NNODES 4
 #endif
 
+/*
+ * Every engine context this process creates masters pages by rendezvous
+ * (dl_page_master_hrw=1, the module's default), the vnodes' and a test's own
+ * scratch routing contexts alike, set before main() so no context is created
+ * first; MXFS_TEST_PAGE_MASTER_HRW=0: the modulo mapping, the control
+ * (tests/tauth/mesh_hrw_ab.sh runs each mesh test both ways).
+ */
+extern int mxfs_dl_page_master_hrw;
+
+__attribute__((constructor)) static void mesh_page_master_from_env(void)
+{
+    const char *hrw = getenv("MXFS_TEST_PAGE_MASTER_HRW");
+
+    mxfs_dl_page_master_hrw = !(hrw && hrw[0] == '0');
+}
+
 struct vmsg {
     struct vmsg *next;
     size_t len;
+    uint64_t due_ms;                    /* not handled before (rx_delay_ms); 0 = at once */
     unsigned char buf[512];
 };
 
@@ -37,6 +55,7 @@ struct vnode {
     struct vmsg     *head, *tail;
     mxfs_thread_t   *rx;
     mxfs_thread_t   *tick;              /* handoff + release ticks */
+    volatile unsigned int rx_delay_ms;  /* every message sent here from now on is handled this much later, in order */
     volatile int     stop;
     /* odd while the tick thread is inside its handoff and release ticks: the
      * handoff tick takes every loaded ledger page's lock in turn, so a check
@@ -45,10 +64,15 @@ struct vnode {
     volatile int     tick_pause;        /* the tick thread runs no tick */
     /* knobs / observations */
     volatile int     drop_grants;       /* drop this many inbound GRANTs */
+    volatile int     drop_rel_acks;     /* drop this many inbound RELEASE_ACKs */
     volatile int     hold_denies;       /* park this many inbound DENYs until
                                          * release_held_denies(): a reply that
                                          * arrives after its attempt gave up */
     struct vmsg     *held;              /* the parked DENYs, under qlock */
+    volatile int     hold_grants;       /* park this many inbound GRANTs until
+                                         * release_held_grants(): a grant the
+                                         * transport delivers late */
+    struct vmsg     *held_gr;           /* the parked GRANTs, under qlock */
     volatile int     auto_release;      /* unlock on BAST */
     volatile int     nak_unheld;        /* answer a BAST for a grant this node
                                          * does not hold as the mount layer
@@ -66,6 +90,16 @@ struct vnode {
     volatile int     lockreq_rx;        /* inbound LOCK_REQs: requests this
                                          * node was asked to master */
     volatile int     handoff_rx[8];     /* inbound PAGE_HANDOFFs, by kind */
+    volatile int     teardown;          /* this node's teardown has begun: its
+                                         * receive path drops what the mount
+                                         * layer's teardown quiesce drops */
+    volatile int     teardown_drops;
+    volatile int     hold_releases;     /* park this many inbound LOCK_RELEASEs,
+                                         * in arrival order, until
+                                         * release_held_releases_batch() hands
+                                         * them to the batch as a request
+                                         * worker's runs would */
+    struct vmsg     *held_rel, *held_rel_tail;  /* under qlock */
 };
 
 static struct vnode nodes[NNODES];
@@ -87,13 +121,28 @@ static struct vnode *node_by_id(mxfs_node_id_t id)
 
 /* ─── the mesh ─── */
 
+/* the next LOCK_REQ for this inode is held this long in its sender, or until slow_req_go is set, so that one sent
+ * after it overtakes it; slow_req_ms is 0 once it is held */
+static volatile uint64_t slow_req_ino;
+static volatile unsigned int slow_req_ms;
+static volatile int slow_req_go;
+
 static int vsend(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t target,
                  const void *msg, size_t len)
 {
     struct vnode *to = node_by_id(target);
+    const struct mxfs_dlm_lock_req *rq = msg;
     struct vmsg *m;
 
     (void)ctx;
+    if (slow_req_ms && rq->hdr.type == MXFS_MSG_LOCK_REQ && len >= sizeof(*rq) && rq->resource.ino == slow_req_ino) {
+        uint64_t end = mxfs_pal_time_ms() + slow_req_ms;
+
+        slow_req_go = 0;
+        slow_req_ms = 0;
+        while (!slow_req_go && mxfs_pal_time_ms() < end)
+            mxfs_pal_sleep_ms(1);
+    }
     if (!to || to->stop || len > sizeof(m->buf))
         return -ENOTCONN;
     m = calloc(1, sizeof(*m));
@@ -101,6 +150,8 @@ static int vsend(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t target,
         return -ENOMEM;
     m->len = len;
     memcpy(m->buf, msg, len);
+    if (to->rx_delay_ms)
+        m->due_ms = mxfs_pal_time_ms() + to->rx_delay_ms;
     mxfs_pal_mutex_lock(to->qlock);
     if (to->tail)
         to->tail->next = m;
@@ -110,6 +161,31 @@ static int vsend(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t target,
     mxfs_pal_cond_signal(to->qcond);
     mxfs_pal_mutex_unlock(to->qlock);
     return 0;
+}
+
+/* auto_release: a recall gives the lock back once its task has it.  The filesystem
+ * defers a recall while the acquire is under way; given back between the grant and
+ * the task's wake-up, the lock is gone when the task looks and the task asks again,
+ * behind the others (dl_grant_gone_n).  A grant no task comes for goes back after
+ * the bound. */
+static void recall_release(struct vnode *me, const struct mxfs_resource_id *res)
+{
+    uint32_t b = resource_hash_raw(res) % me->dlm->bucket_count;
+    int i, unclaimed = 1;
+
+    for (i = 0; i < 200 && unclaimed; i++) {
+        struct mxfs_lock *lk;
+
+        unclaimed = 0;
+        mxfs_pal_rwlock_rdlock(me->dlm->table_rwlock);
+        for (lk = me->dlm->buckets[b]; lk; lk = lk->next)
+            if (lk->owner == me->id && lk->unclaimed && resource_equal(&lk->resource, res))
+                unclaimed = 1;
+        mxfs_pal_rwlock_unlock(me->dlm->table_rwlock);
+        if (unclaimed)
+            mxfs_pal_sleep_ms(1);
+    }
+    mxfs_dlm_unlock(me->dlm, res);
 }
 
 static void vbast(struct mxfs_dlm_ctx *ctx, const struct mxfs_resource_id *res,
@@ -160,9 +236,24 @@ static void vrx_fn(void *arg)
         if (!me->head)
             me->tail = NULL;
         mxfs_pal_mutex_unlock(me->qlock);
+        while (m->due_ms && mxfs_pal_time_ms() < m->due_ms)
+            mxfs_pal_sleep_ms(1);
 
         me->msgs_rx++;
         hdr = (const struct mxfs_dlm_msg_hdr *)m->buf;
+        /* the teardown quiesce of v5_peer_msg_cb_tcp_dispatch, once mounted
+         * is clear: only releases, their acknowledgements, page asks
+         * (FREEZE_REQ) and departure announcements are processed */
+        if (me->teardown && hdr->type != MXFS_MSG_LOCK_RELEASE &&
+            hdr->type != MXFS_MSG_LOCK_RELEASE_ACK &&
+            !(hdr->type == MXFS_MSG_PAGE_HANDOFF &&
+              m->len >= sizeof(struct mxfs_dlm_page_handoff) &&
+              (((const struct mxfs_dlm_page_handoff *)m->buf)->kind == MXFS_HANDOFF_FREEZE_REQ ||
+               ((const struct mxfs_dlm_page_handoff *)m->buf)->kind == MXFS_HANDOFF_DEPARTING))) {
+            me->teardown_drops++;
+            free(m);
+            continue;
+        }
         if (me->dlm) {
             switch (hdr->type) {
             case MXFS_MSG_LOCK_REQ:
@@ -177,6 +268,14 @@ static void vrx_fn(void *arg)
                     me->drop_grants--;
                     break;
                 }
+                if (hdr->type == MXFS_MSG_LOCK_GRANT && me->hold_grants > 0) {
+                    me->hold_grants--;
+                    mxfs_pal_mutex_lock(me->qlock);
+                    m->next = me->held_gr;
+                    me->held_gr = m;
+                    mxfs_pal_mutex_unlock(me->qlock);
+                    continue;
+                }
                 if (hdr->type == MXFS_MSG_LOCK_DENY && me->hold_denies > 0) {
                     me->hold_denies--;
                     mxfs_pal_mutex_lock(me->qlock);
@@ -190,11 +289,37 @@ static void vrx_fn(void *arg)
                                                   (const struct mxfs_dlm_lock_resp *)m->buf);
                 break;
             case MXFS_MSG_LOCK_RELEASE:
+                if (me->hold_releases > 0) {
+                    me->hold_releases--;
+                    m->next = NULL;
+                    mxfs_pal_mutex_lock(me->qlock);
+                    if (me->held_rel_tail)
+                        me->held_rel_tail->next = m;
+                    else
+                        me->held_rel = m;
+                    me->held_rel_tail = m;
+                    mxfs_pal_mutex_unlock(me->qlock);
+                    continue;
+                }
                 if (m->len >= sizeof(struct mxfs_dlm_lock_release))
                     mxfs_dlm_process_remote_release(me->dlm, hdr->sender,
                                                     (const struct mxfs_dlm_lock_release *)m->buf);
                 break;
+            case MXFS_MSG_LOCK_CANCEL:
+                if (m->len >= sizeof(struct mxfs_dlm_lock_cancel))
+                    mxfs_dlm_process_cancel(me->dlm, hdr->sender,
+                                            (const struct mxfs_dlm_lock_cancel *)m->buf);
+                break;
+            case MXFS_MSG_LOCK_CANCEL_ACK:
+                if (m->len >= sizeof(struct mxfs_dlm_cancel_ack))
+                    mxfs_dlm_process_cancel_ack(me->dlm,
+                                                (const struct mxfs_dlm_cancel_ack *)m->buf);
+                break;
             case MXFS_MSG_LOCK_RELEASE_ACK:
+                if (me->drop_rel_acks > 0) {
+                    me->drop_rel_acks--;
+                    break;
+                }
                 if (m->len >= sizeof(struct mxfs_dlm_release_ack))
                     mxfs_dlm_process_release_ack(me->dlm,
                                                  (const struct mxfs_dlm_release_ack *)m->buf);
@@ -234,7 +359,7 @@ static void vrx_fn(void *arg)
                     mxfs_dlm_answer_unheld(me->dlm, &b->resource, hdr->sender) == 0)
                     me->answered++;
                 if (me->auto_release)
-                    mxfs_dlm_unlock(me->dlm, &b->resource);
+                    recall_release(me, &b->resource);
                 else if (me->nak_unheld &&
                          mxfs_dlm_held_mode(me->dlm, &b->resource) == MXFS_LOCK_NL)
                     mxfs_dlm_release_orphan_if_unheld(me->dlm, &b->resource);
@@ -248,6 +373,53 @@ static void vrx_fn(void *arg)
     }
 }
 
+/* the LOCK_RELEASEs hold_releases parked, handed to
+ * mxfs_dlm_process_remote_release_batch in runs as the kernel's request worker
+ * forms them (lock_rx_release_batch): consecutive messages from one sender on
+ * one ledger page, in arrival order, at most 64 a run.  Returns how many the
+ * batches applied; *nreleases and *nruns (when not NULL) say how many releases
+ * and runs there were. */
+static inline int release_held_releases_batch(struct vnode *n, int *nreleases, int *nruns)
+{
+    struct mxfs_dlm_lock_release run[64];
+    struct vmsg *m, *list;
+    mxfs_node_id_t sender = 0;
+    uint32_t page = 0;
+    int k = 0, applied = 0, total = 0, runs = 0;
+
+    mxfs_pal_mutex_lock(n->qlock);
+    list = n->held_rel;
+    n->held_rel = n->held_rel_tail = NULL;
+    mxfs_pal_mutex_unlock(n->qlock);
+    while ((m = list) != NULL) {
+        const struct mxfs_dlm_lock_release *rel = (const struct mxfs_dlm_lock_release *)m->buf;
+        uint32_t pg = mxfs_dlm_resource_page(n->dlm, &rel->resource);
+
+        list = m->next;
+        /* dl_rrel_batch_pages: a run may span pages, as the worker forms it */
+        if (k && (rel->hdr.sender != sender || (pg != page && !mxfs_dl_rrel_batch_pages) ||
+                  k == 64)) {
+            applied += mxfs_dlm_process_remote_release_batch(n->dlm, sender, run, k);
+            runs++;
+            k = 0;
+        }
+        sender = rel->hdr.sender;
+        page = pg;
+        run[k++] = *rel;
+        total++;
+        free(m);
+    }
+    if (k) {
+        applied += mxfs_dlm_process_remote_release_batch(n->dlm, sender, run, k);
+        runs++;
+    }
+    if (nreleases)
+        *nreleases = total;
+    if (nruns)
+        *nruns = runs;
+    return applied;
+}
+
 /* deliver the DENYs hold_denies parked, now; returns how many */
 static int release_held_denies(struct vnode *n)
 {
@@ -257,6 +429,27 @@ static int release_held_denies(struct vnode *n)
     mxfs_pal_mutex_lock(n->qlock);
     list = n->held;
     n->held = NULL;
+    mxfs_pal_mutex_unlock(n->qlock);
+    while ((m = list) != NULL) {
+        list = m->next;
+        if (n->dlm && m->len >= sizeof(struct mxfs_dlm_lock_resp))
+            mxfs_dlm_process_remote_grant(n->dlm,
+                                          (const struct mxfs_dlm_lock_resp *)m->buf);
+        free(m);
+        c++;
+    }
+    return c;
+}
+
+/* deliver the GRANTs hold_grants parked, now; returns how many */
+static inline int release_held_grants(struct vnode *n)
+{
+    struct vmsg *m, *list;
+    int c = 0;
+
+    mxfs_pal_mutex_lock(n->qlock);
+    list = n->held_gr;
+    n->held_gr = NULL;
     mxfs_pal_mutex_unlock(n->qlock);
     while ((m = list) != NULL) {
         list = m->next;

@@ -69,7 +69,7 @@ for lap in $(seq 1 "$LAPS"); do
     log="$OUT/lap$lap.out"
     env PVE_PAIR="$PAIR_S" timeout "$LAP_BUDGET" "$REPO/tests/pve_cluster_write_authority.sh" > "$log" 2>&1
     rc=$?
-    evid=$(grep -o -E "$REPO/tests/evidence/pve_cluster_write_authority/[0-9TZ]+" "$log" | tail -1)
+    evid=$(grep -o -E "/mxfs/evidence/pve_cluster_write_authority/[0-9TZ]+" "$log" | tail -1)
     iters=$(sed -n 's/.*churn rc=[0-9]* (iterations \([^:]*\):.*/\1/p' "$log" | head -1)
     restarted=$(grep -c 'RESTARTED in the window' "$log")
     conflicts=$(sed -n 's/^conflicts: \([0-9]*\)$/\1/p' "$log" | tail -1)

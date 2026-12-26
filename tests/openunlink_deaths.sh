@@ -39,7 +39,7 @@ say() { echo "[$(date +%H:%M:%S)] $*"; }
 # the recovery harnesses do (tests/d_recov_advance_bounded_verify.sh) so the
 # death arms measure what they claim to; the default-on question stays #1's.
 NODES="${OUD_NODES:-32}"
-EVK="$REPO/tests/evidence/oud_${RUNID}_knobs"; mkdir -p "$EVK"
+EVK="/mxfs/evidence/oud_${RUNID}_knobs"; mkdir -p "$EVK"
 # sess447 (0.54.0): PRODUCTION DEFAULTS — no harness arming.  The knob
 # defaults to 1 and prep declares target_cache_protected=1 at insmod; this
 # harness only VERIFIES the fleet is in that state (a node not at enforce=1
@@ -150,7 +150,7 @@ unlinker_death)
   # harness artefact could not be told.  Preserve the discriminators NOW:
   # the holder's state and dd rc (harness side), and A's kernel log for the
   # ino since the marker (FS side), in the evidence tree.
-  EVD="$REPO/tests/evidence/oud_${RUNID}_unlinker_death"; mkdir -p "$EVD"
+  EVD="/mxfs/evidence/oud_${RUNID}_unlinker_death"; mkdir -p "$EVD"
   $SSH "$NA" "P=\$(cat /tmp/${RUNID}.pid 2>/dev/null); echo pid=\$P alive=\$(kill -0 \$P 2>/dev/null && echo 1 || echo 0); ls -l /proc/\$P/fd/9 2>&1; dd if=/proc/\$P/fd/9 bs=256 count=1 2>&1 | tail -3; echo dd_rc=\${PIPESTATUS[0]}; stat -c 'path ino=%i nlink=%h size=%s' $D/f 2>&1" > "$EVD/holder_A.txt" 2>&1
   $SSH "$NA" "journalctl -k --no-pager -o short-precise --since '-15 min' 2>/dev/null | grep -a 'ino=${INO} \|P97-\|P89-\|P87-\|P163\|P238\|P233\|foreign replay\|${RUNID}\|slot=' | cut -c1-240" > "$EVD/journal_A.txt" 2>&1
   say "forensics: $EVD ($(wc -l < "$EVD/journal_A.txt") journal lines; $(head -1 "$EVD/holder_A.txt"))"

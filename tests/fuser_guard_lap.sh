@@ -68,7 +68,8 @@ else
     # run.sh's timeout kill: its command assigned from the helper, and no 'fuser -k -m' text of
     # its own left on a line that is not a comment
     uses=$(grep -c 'tkill=$(fuser_inmounts_cmd ' "$HERE/run.sh")
-    left=$(grep -n 'fuser -k -m' "$HERE/run.sh" | grep -v ':[0-9]*:\s*#')
+    # grep -n on one file prints 'N:text' with no file name, so a comment line reads 'N:   # ...'
+    left=$(grep -n 'fuser -k -m' "$HERE/run.sh" | grep -vE '^[0-9]+:[[:space:]]*#')
     if [ "$uses" != 1 ] || [ -n "$left" ]; then
         echo "LAP fuser_guard ABORT: run.sh's timeout kill does not take its text from fuser_inmounts_cmd alone (uses=$uses; own kills: $(tr '\n' '|' <<<"$left" | cut -c1-300))"
         exit 2
@@ -108,5 +109,11 @@ fi
 echo "LAP fuser_guard FAIL: the cleanup's command on $DIR (no mount there) ended processes of the root filesystem on $NODE"
 echo "  restoring $NODE: powered off and on again"
 timeout 30 "$HERE/scripts/lab_power.sh" down "$NODE" >/dev/null 2>&1
-timeout 100 "$HERE/scripts/lab_power.sh" up "$NODE" 2>&1 | tail -1 | sed 's/^/  /'
+# the host power lock another lane's power-up holds is waited out by lab_power.sh
+# (at most its BOOT_S, 240 s) and recorded; lap_wait_bounded takes that wait out
+# of the 100 s (D-LAB-POWER-HOST-LOCK-WAIT-COUNTED-AGAINST-LAP-POWER-UP-BOUNDS)
+. "$HERE/tests/lib/lap_wait_bound.sh"
+pwf=$(mktemp /tmp/fuserlap_power_waits.XXXXXX)
+lap_wait_bounded 100 $((100 + 240)) "$pwf" "$HERE/scripts/lab_power.sh" up "$NODE" 2>&1 | tail -1 | sed 's/^/  /'
+echo "  the restoring power-up waited $(lap_wait_total "$pwf") s on other lanes' locks"
 exit 1

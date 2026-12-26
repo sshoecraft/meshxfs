@@ -38,16 +38,22 @@ LEDGER = os.path.join(REPO, "tests", "criteria", "OPEN_DEFECTS.json")
 # of this tool followed only the first, which made 79 of 106 closed records look
 # like they cited nothing at all.  In fact much closure evidence is a
 # timestamped evidence DIRECTORY -- D-RECOV-ADVANCE-UNBOUNDED-RETRY closes on
-# "chain 20 s439b, tests/evidence/20260829T045853Z_radv_takeover", and the two
+# "chain 20 s439b, /mxfs/evidence/20260829T045853Z_radv_takeover", and the two
 # .log files it also names are superseded re-run attempts the record itself
 # labels as such.  Following only .log paths therefore both overstated the
 # unauditable fraction and pointed the audit at the wrong artifacts.
-EVIDENCE_RE = re.compile(r"tests/evidence/[A-Za-z0-9_./-]+\.log")
-EVIDENCE_DIR_CITE_RE = re.compile(r"tests/evidence/\d{8}T\d{6}Z[A-Za-z0-9_-]*")
+# Older records and logs cite the store as tests/evidence/, from when it was
+# mounted inside the tree; the files are the same ones under /mxfs/evidence/.
+EVIDENCE_RE = re.compile(r"(?:(?<![\w/.-])tests|/mxfs)/evidence/[A-Za-z0-9_./-]+\.log")
+EVIDENCE_DIR_CITE_RE = re.compile(r"(?:(?<![\w/.-])tests|/mxfs)/evidence/\d{8}T\d{6}Z[A-Za-z0-9_-]*")
+
+
+def store_path(cited):
+    return "/mxfs/evidence/" + cited.split("/evidence/", 1)[1]
 
 TS_RE = re.compile(r"(\d{8}T\d{6}Z)")
 ISO_RE = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)")
-EVID_DIR_RE = re.compile(r"EVIDENCE\s+tests/evidence/(board_\d{8}T\d{6}Z[A-Za-z0-9_]*)")
+EVID_DIR_RE = re.compile(r"EVIDENCE\s+(?:tests|/mxfs)/evidence/(board_\d{8}T\d{6}Z[A-Za-z0-9_]*)")
 
 # A run that was refused never produced a result; anything printed after this
 # describes a previous run.
@@ -84,7 +90,7 @@ def cited_logs(rec):
     blob = " ".join(str(v) for v in rec.values())
     out = []
     for m in EVIDENCE_RE.finditer(blob):
-        p = m.group(0)
+        p = store_path(m.group(0))
         if p not in out:
             out.append(p)
     return out
@@ -94,7 +100,7 @@ def cited_dirs(rec):
     blob = " ".join(str(v) for v in rec.values())
     out = []
     for m in EVIDENCE_DIR_CITE_RE.finditer(blob):
-        p = m.group(0)
+        p = store_path(m.group(0))
         if p not in out and os.path.isdir(os.path.join(REPO, p)):
             out.append(p)
     return out

@@ -44,7 +44,7 @@
 #              host and inode, how long each EX tenure was held and how many
 #              operations it served (tools/tenure_report.py)
 #
-# Evidence: tests/evidence/pve_churn_fairness/<UTC stamp>-<participant 0>/
+# Evidence: /mxfs/evidence/pve_churn_fairness/<UTC stamp>-<participant 0>/
 set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 SSHP="$REPO/tools/mxfs_sshpass.sh"
@@ -63,7 +63,7 @@ if python3 -I -c 'import ipaddress, sys; sys.exit(0 if ipaddress.ip_address(sys.
 else
     P0=${PAIR[1]}; P1=${PAIR[0]}
 fi
-EVID="$REPO/tests/evidence/pve_churn_fairness/$STAMP-$P0"
+EVID="/mxfs/evidence/pve_churn_fairness/$STAMP-$P0"
 mkdir -p "$EVID" || exit 1
 D=$MNT/churnfair/$STAMP
 

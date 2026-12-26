@@ -17,14 +17,26 @@ const char *mxfs_prledger_state_name(uint16_t state)
 	}
 }
 
+/*
+ * The CRC covers the entry with its crc32c field read as zero, then the
+ * index.  Both PAL CRCs are raw chained CRCs (no pre- or post-inversion), so
+ * it is taken in three runs around the field instead of over a zeroed copy of
+ * the entry: that 512-byte copy, inlined through prl_cas, put a second entry
+ * on the stack of every caller already holding one, 1056-1064-byte frames on
+ * gcc 14.  The value is unchanged (tests/prledger_crc_test.sh).
+ */
 uint32_t mxfs_prledger_entry_crc(const struct mxfs_prledger_entry *e,
 				 uint32_t idx)
 {
-	struct mxfs_prledger_entry t = *e;
+	const uint8_t *p = (const uint8_t *)e;
+	const size_t at = offsetof(struct mxfs_prledger_entry, crc32c);
+	const size_t past = at + sizeof(e->crc32c);
+	const uint32_t zero = 0;
 	uint32_t c;
 
-	t.crc32c = 0;
-	c = mxfs_pal_crc32c(~0U, &t, sizeof(t));
+	c = mxfs_pal_crc32c(~0U, p, at);
+	c = mxfs_pal_crc32c(c, &zero, sizeof(zero));
+	c = mxfs_pal_crc32c(c, p + past, sizeof(*e) - past);
 	return mxfs_pal_crc32c(c, &idx, sizeof(idx));
 }
 
@@ -61,6 +73,118 @@ static int prl_read(struct mxfs_prledger *l, uint32_t idx,
 		    struct mxfs_prledger_entry *e)
 {
 	return mxfs_pal_bdev_read_prio(l->dev, prl_off(l, idx), e, sizeof(*e));
+}
+
+/*
+ * D-BOOTSTRAP-MOUNT-HAS-A-25S-SCAN-FLOOR-AND-RAN-35-41S-WHEN-SHARED-STORAGE-
+ * SLOWED: every read-only walk of the ledger issued one 512-byte read per
+ * entry, 256 commands in a row.  On a quiet LUN that is 25 ms; when the LUN's
+ * latency rose to ~33 ms per command, key selection alone took 8.3 s of a
+ * remount (the unlogged gap between "scsipr: initialized" and
+ * P-PRKEY-SELECTED in lapq_csd6), and every mount walks the ledger again for
+ * its predecessor.  prledger_bulk_read=1 reads the whole region in one command
+ * and walks the copy; a failed bulk read falls back to the per-entry reads.
+ * 0 = one read per entry (same-build control).  Walks that write (CAS) still
+ * read the exact entry they swap from.
+ */
+#ifdef __KERNEL__
+#include <linux/moduleparam.h>
+static int mxfs_prledger_bulk_read = 1;
+module_param_named(prledger_bulk_read, mxfs_prledger_bulk_read, int, 0644);
+MODULE_PARM_DESC(prledger_bulk_read,
+		 "read-only walks of the PR registrant ledger read the whole "
+		 "region in one command (1, default); 0 = one 512-byte read per "
+		 "entry (same-build control)");
+#else
+static int mxfs_prledger_bulk_read = 1;
+#endif
+
+/*
+ * A FENCED or RETIRED entry whose key READ KEYS still shows is the only record
+ * that names a residue registration (prledger.h): a REGISTER that executed late,
+ * after its key was fenced or retired.  Reusing that entry for a new key erases
+ * the name, and the registration becomes one nobody can attribute: refused by a
+ * whole-cluster bootstrap and never removed by its host's next boot
+ * (D-REGISTER-OF-UNKNOWN-OUTCOME-CAN-LAND-AFTER-THE-NODES-FENCE-AND-IS-TRUSTED).
+ * prledger_keep_residue=1 makes key selection pass such an entry over while any
+ * other reusable entry exists; 0 is the control (the first reusable entry).
+ */
+#ifdef __KERNEL__
+static int mxfs_prledger_keep_residue = 1;
+module_param_named(prledger_keep_residue, mxfs_prledger_keep_residue, int, 0644);
+MODULE_PARM_DESC(prledger_keep_residue,
+		 "1 (default): key selection does not reuse a FENCED or RETIRED "
+		 "ledger entry whose key is still registered at the target while "
+		 "another reusable entry exists; 0: the first reusable entry (the "
+		 "control)");
+#else
+static int mxfs_prledger_keep_residue = 1;
+#endif
+
+static bool prl_entry_gone(const struct mxfs_prledger_entry *e)
+{
+	return e->state == MXFS_PRLEDGER_FENCED ||
+	       e->state == MXFS_PRLEDGER_RETIRED;
+}
+
+struct prl_walk {
+	uint8_t *all;           /* the whole region, or NULL: per-entry reads */
+	uint32_t reads;         /* per-entry reads issued */
+	int bulk_rc;
+	bool begun;
+	uint64_t t0;
+};
+
+static void prl_walk_begin(struct mxfs_prledger *l, struct prl_walk *w)
+{
+	size_t sz = (size_t)l->entries * MXFS_PRLEDGER_ENTRY_BYTES;
+
+	memset(w, 0, sizeof(*w));
+	w->begun = true;
+	w->t0 = mxfs_pal_time_ms();
+	w->bulk_rc = -EOPNOTSUPP;
+	if (!mxfs_prledger_bulk_read)
+		return;
+	w->all = mxfs_pal_alloc_io(sz);
+	if (!w->all) {
+		w->bulk_rc = -ENOMEM;
+		return;
+	}
+	w->bulk_rc = mxfs_pal_bdev_read_prio(l->dev, l->offset, w->all, sz);
+	if (w->bulk_rc) {
+		mxfs_pal_free_io(w->all);
+		w->all = NULL;
+	}
+}
+
+static int prl_walk_read(struct mxfs_prledger *l, struct prl_walk *w,
+			 uint32_t idx, struct mxfs_prledger_entry *e)
+{
+	if (w->all) {
+		memcpy(e, w->all + (size_t)idx * MXFS_PRLEDGER_ENTRY_BYTES,
+		       sizeof(*e));
+		return 0;
+	}
+	w->reads++;
+	return prl_read(l, idx, e);
+}
+
+static void prl_walk_end(struct prl_walk *w, const char *who)
+{
+	/* a handful per mount (select, predecessor) and per fence or seal
+	 * classification: logged every time */
+	if (!w->begun)
+		return;
+	w->begun = false;
+	mxfs_pal_log(MXFS_LOG_INFO,
+		     "mxfs: P-PRKEY-LEDGER-WALK who=%s bulk=%d bulk_rc=%d "
+		     "entry_reads=%u ms=%llu -- one read-only walk of the PR "
+		     "registrant ledger (prledger_bulk_read)",
+		     who, w->all ? 1 : 0, w->bulk_rc, w->reads,
+		     (unsigned long long)(mxfs_pal_time_ms() - w->t0));
+	if (w->all)
+		mxfs_pal_free_io(w->all);
+	w->all = NULL;
 }
 
 /* CAS from the exact image `cur` to `want` at idx; seals want's crc. */
@@ -148,6 +272,14 @@ uint64_t mxfs_prledger_derive_key(const uint8_t host_uuid[16],
 		key |= MXFS_PRLEDGER_KEY_MIN;   /* never a legacy 32-bit node_id key */
 	if (key == ~0ULL)
 		key ^= 1;
+	/* never an offline tool's key (dlm/scsipr.h MXFS_TOOL_KEY_PREFIX, "MXRZ"): a
+	 * mount and the bootstrap preempt those, so a module key that happened to
+	 * carry the prefix (one draw in 2^32) would be fenced as a tool's leftover */
+	if ((key & 0xFFFFFFFF00000000ULL) == 0x4D58525A00000000ULL)
+		key ^= 1ULL << 32;
+	/* nor an offline run's ("MXOR", dlm/scsipr.h MXFS_RUN_KEY_PREFIX) */
+	if ((key & 0xFFFFFFFF00000000ULL) == 0x4D584F5200000000ULL)
+		key ^= 1ULL << 32;
 	return key;
 }
 
@@ -156,7 +288,8 @@ int mxfs_prledger_select(struct mxfs_prledger *l,
 			 void *arg, uint64_t *key, uint32_t *key_gen)
 {
 	struct mxfs_prledger_entry *e;
-	uint32_t i, free_idx = ~0U;
+	struct prl_walk w;
+	uint32_t i, free_idx = ~0U, kept_idx = ~0U;
 	uint64_t k;
 	int rc = 0;
 
@@ -166,6 +299,7 @@ int mxfs_prledger_select(struct mxfs_prledger *l,
 	if (!e)
 		return -ENOMEM;
 
+	memset(&w, 0, sizeof(w));           /* not begun: end() does nothing */
 	mxfs_pal_mutex_lock(l->lock);
 	if (l->own_idx >= 0) {
 		*key = l->own.pr_key;
@@ -175,8 +309,9 @@ int mxfs_prledger_select(struct mxfs_prledger *l,
 	k = mxfs_prledger_derive_key(l->host_uuid, l->boot_uuid, l->fs_uuid);
 	l->derived_key = k;
 
+	prl_walk_begin(l, &w);
 	for (i = 0; i < l->entries; i++) {
-		rc = prl_read(l, i, e);
+		rc = prl_walk_read(l, &w, i, e);
 		if (rc)
 			goto out;
 		if (!mxfs_prledger_entry_valid(e, i)) {
@@ -220,8 +355,27 @@ int mxfs_prledger_select(struct mxfs_prledger *l,
 			rc = -EEXIST;
 			goto out;
 		}
-		if (free_idx == ~0U && !prl_entry_owned(e))
-			free_idx = i;
+		if (free_idx == ~0U && !prl_entry_owned(e)) {
+			if (mxfs_prledger_keep_residue && key_present &&
+			    prl_entry_gone(e) && e->pr_key && e->pr_key != k &&
+			    key_present(arg, e->pr_key)) {
+				mxfs_pal_log(MXFS_LOG_WARN,
+					     "mxfs: P-PRKEY-RESIDUE-KEPT idx=%u key=0x%llx "
+					     "state=%s node=%u -- READ KEYS still shows the "
+					     "key of this %s entry (a registration that "
+					     "came after it was removed); the entry is not "
+					     "reused while another is free, so its owner "
+					     "stays named", i,
+					     (unsigned long long)e->pr_key,
+					     mxfs_prledger_state_name(e->state),
+					     e->node_id,
+					     mxfs_prledger_state_name(e->state));
+				if (kept_idx == ~0U)
+					kept_idx = i;
+			} else {
+				free_idx = i;
+			}
+		}
 		/*
 		 * A REGISTERED entry whose key the target no longer holds belongs to
 		 * a registrant that departed without reaching RETIRED (late-release
@@ -238,6 +392,14 @@ int mxfs_prledger_select(struct mxfs_prledger *l,
 				     (unsigned long long)e->pr_key, e->node_id);
 			free_idx = i;
 		}
+	}
+	if (free_idx == ~0U && kept_idx != ~0U) {
+		mxfs_pal_log(MXFS_LOG_ERR,
+			     "mxfs: P-PRKEY-RESIDUE-OVERWRITTEN idx=%u -- every "
+			     "reusable entry names a key that is still registered; "
+			     "reusing the first, so that registration loses its "
+			     "owner's name", kept_idx);
+		free_idx = kept_idx;
 	}
 	if (free_idx == ~0U) {
 		mxfs_pal_log(MXFS_LOG_ERR,
@@ -261,6 +423,7 @@ int mxfs_prledger_select(struct mxfs_prledger *l,
 		     "to the ledger only after a verified REGISTER",
 		     (unsigned long long)k, free_idx, l->seen_on_target ? 1 : 0);
 out:
+	prl_walk_end(&w, "select");
 	mxfs_pal_mutex_unlock(l->lock);
 	mxfs_pal_free(e);
 	return rc;
@@ -454,6 +617,7 @@ int mxfs_prledger_find_by_key(struct mxfs_prledger *l, uint64_t key,
 			      struct mxfs_prledger_entry *out)
 {
 	struct mxfs_prledger_entry *cur;
+	struct prl_walk w;
 	uint32_t i;
 	int rc = -ENOENT;
 
@@ -463,8 +627,9 @@ int mxfs_prledger_find_by_key(struct mxfs_prledger *l, uint64_t key,
 	if (!cur)
 		return -ENOMEM;
 	mxfs_pal_mutex_lock(l->lock);
+	prl_walk_begin(l, &w);
 	for (i = 0; i < l->entries; i++) {
-		rc = prl_read(l, i, cur);
+		rc = prl_walk_read(l, &w, i, cur);
 		if (rc)
 			break;
 		rc = -ENOENT;
@@ -475,6 +640,7 @@ int mxfs_prledger_find_by_key(struct mxfs_prledger *l, uint64_t key,
 			break;
 		}
 	}
+	prl_walk_end(&w, "find-by-key");
 	mxfs_pal_mutex_unlock(l->lock);
 	mxfs_pal_free(cur);
 	return rc;
@@ -483,6 +649,7 @@ int mxfs_prledger_find_by_key(struct mxfs_prledger *l, uint64_t key,
 uint64_t mxfs_prledger_key_of_node(struct mxfs_prledger *l, uint32_t node_id)
 {
 	struct mxfs_prledger_entry *cur;
+	struct prl_walk w;
 	uint64_t key = 0;
 	uint32_t i;
 
@@ -492,8 +659,9 @@ uint64_t mxfs_prledger_key_of_node(struct mxfs_prledger *l, uint32_t node_id)
 	if (!cur)
 		return 0;
 	mxfs_pal_mutex_lock(l->lock);
+	prl_walk_begin(l, &w);
 	for (i = 0; i < l->entries; i++) {
-		if (prl_read(l, i, cur))
+		if (prl_walk_read(l, &w, i, cur))
 			break;
 		if (mxfs_prledger_entry_valid(cur, i) && prl_entry_owned(cur) &&
 		    cur->node_id == node_id) {
@@ -501,6 +669,7 @@ uint64_t mxfs_prledger_key_of_node(struct mxfs_prledger *l, uint32_t node_id)
 			break;
 		}
 	}
+	prl_walk_end(&w, "key-of-node");
 	mxfs_pal_mutex_unlock(l->lock);
 	mxfs_pal_free(cur);
 	return key;
@@ -512,6 +681,7 @@ int mxfs_prledger_find_predecessor(struct mxfs_prledger *l,
 				   uint8_t old_boot[16], uint32_t *old_gen)
 {
 	struct mxfs_prledger_entry *e;
+	struct prl_walk w;
 	uint32_t i, found = 0;
 	int rc = 0;
 
@@ -522,8 +692,9 @@ int mxfs_prledger_find_predecessor(struct mxfs_prledger *l,
 		return -ENOMEM;
 	*old_key = 0;
 	mxfs_pal_mutex_lock(l->lock);
+	prl_walk_begin(l, &w);
 	for (i = 0; i < l->entries; i++) {
-		rc = prl_read(l, i, e);
+		rc = prl_walk_read(l, &w, i, e);
 		if (rc)
 			goto out;
 		if (!mxfs_prledger_entry_valid(e, i) || !prl_entry_owned(e))
@@ -557,6 +728,7 @@ int mxfs_prledger_find_predecessor(struct mxfs_prledger *l,
 	else if (found > 1)
 		rc = -EEXIST;
 out:
+	prl_walk_end(&w, "find-predecessor");
 	mxfs_pal_mutex_unlock(l->lock);
 	mxfs_pal_free(e);
 	return rc;
@@ -569,6 +741,7 @@ int mxfs_prledger_find_successor(struct mxfs_prledger *l, uint64_t old_key,
 				 uint8_t new_boot[16])
 {
 	struct mxfs_prledger_entry *e;
+	struct prl_walk w;
 	uint32_t i, found = 0;
 	int rc = 0;
 
@@ -582,8 +755,9 @@ int mxfs_prledger_find_successor(struct mxfs_prledger *l, uint64_t old_key,
 	if (new_boot)
 		memset(new_boot, 0, 16);
 	mxfs_pal_mutex_lock(l->lock);
+	prl_walk_begin(l, &w);
 	for (i = 0; i < l->entries; i++) {
-		rc = prl_read(l, i, e);
+		rc = prl_walk_read(l, &w, i, e);
 		if (rc)
 			goto out;
 		if (!mxfs_prledger_entry_valid(e, i) ||
@@ -607,7 +781,140 @@ int mxfs_prledger_find_successor(struct mxfs_prledger *l, uint64_t old_key,
 	else if (found > 1)
 		rc = -EEXIST;
 out:
+	prl_walk_end(&w, "find-successor");
 	mxfs_pal_mutex_unlock(l->lock);
 	mxfs_pal_free(e);
 	return rc;
+}
+
+int mxfs_prledger_own_residue(struct mxfs_prledger *l,
+			      bool (*key_present)(void *arg, uint64_t key),
+			      void *arg, bool include_owned, uint64_t *keys,
+			      uint16_t *states, uint32_t max, uint32_t *n)
+{
+	struct mxfs_prledger_entry *e;
+	struct prl_walk w;
+	uint64_t *owned, *cand, k;
+	uint16_t *cstate;
+	uint32_t i, j, nowned = 0, ncand = 0, nout = 0, over = 0;
+	bool prev;
+	int rc = 0;
+
+	if (!l || !key_present || !keys || !n)
+		return -EINVAL;
+	*n = 0;
+	/* every candidate is held until the owned and present filters ran: a cap
+	 * taken during the walk would drop a real residue behind older entries of
+	 * this host's earlier boots */
+	e = mxfs_pal_alloc(sizeof(*e));
+	owned = mxfs_pal_alloc(sizeof(*owned) * l->entries);
+	cand = mxfs_pal_alloc(sizeof(*cand) * l->entries);
+	cstate = mxfs_pal_alloc(sizeof(*cstate) * l->entries);
+	if (!e || !owned || !cand || !cstate) {
+		mxfs_pal_free(e);
+		mxfs_pal_free(owned);
+		mxfs_pal_free(cand);
+		mxfs_pal_free(cstate);
+		return -ENOMEM;
+	}
+	k = mxfs_prledger_derive_key(l->host_uuid, l->boot_uuid, l->fs_uuid);
+	mxfs_pal_mutex_lock(l->lock);
+	prl_walk_begin(l, &w);
+	for (i = 0; i < l->entries; i++) {
+		rc = prl_walk_read(l, &w, i, e);
+		if (rc)
+			goto out;
+		if (!mxfs_prledger_entry_valid(e, i) || !e->pr_key)
+			continue;
+		prev = e->pr_key != k &&
+		       memcmp(e->host_uuid, l->host_uuid, 16) == 0 &&
+		       memcmp(e->fs_uuid, l->fs_uuid, 16) == 0 &&
+		       memcmp(e->boot_uuid, l->boot_uuid, 16) != 0;
+		if (prl_entry_owned(e) && !(include_owned && prev)) {
+			owned[nowned++] = e->pr_key;
+			continue;
+		}
+		if (!prev || (!prl_entry_owned(e) && !prl_entry_gone(e)))
+			continue;
+		for (j = 0; j < ncand; j++)
+			if (cand[j] == e->pr_key)
+				break;
+		if (j == ncand) {
+			cand[ncand] = e->pr_key;
+			cstate[ncand++] = e->state;
+		} else if (prl_entry_owned(e)) {
+			cstate[j] = e->state;   /* an owned record of the key rules */
+		}
+	}
+out:
+	prl_walk_end(&w, "own-residue");
+	mxfs_pal_mutex_unlock(l->lock);
+	if (rc == 0) {
+		/* a key some owned entry carries is that entry's registration */
+		for (i = 0; i < ncand; i++) {
+			for (j = 0; j < nowned; j++)
+				if (owned[j] == cand[i])
+					break;
+			if (j < nowned || !key_present(arg, cand[i]))
+				continue;
+			if (nout < max) {
+				if (states)
+					states[nout] = cstate[i];
+				keys[nout++] = cand[i];
+			} else {
+				over++;
+			}
+		}
+		*n = nout;
+		if (over)
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P-PRKEY-RESIDUE-OVERFLOW returned=%u more=%u "
+				     "-- more residue keys of this host's previous boots "
+				     "than the caller takes; the rest wait for the next "
+				     "mount", nout, over);
+	}
+	mxfs_pal_free(cstate);
+	mxfs_pal_free(cand);
+	mxfs_pal_free(owned);
+	mxfs_pal_free(e);
+	return rc;
+}
+
+int mxfs_prledger_find_residue_by_key(struct mxfs_prledger *l, uint64_t key,
+				      struct mxfs_prledger_entry *out)
+{
+	struct mxfs_prledger_entry *cur;
+	struct prl_walk w;
+	uint32_t i;
+	bool found = false, owned = false;
+	int rc = 0;
+
+	if (!l || !key || !out)
+		return -EINVAL;
+	cur = mxfs_pal_alloc(sizeof(*cur));
+	if (!cur)
+		return -ENOMEM;
+	mxfs_pal_mutex_lock(l->lock);
+	prl_walk_begin(l, &w);
+	for (i = 0; i < l->entries; i++) {
+		rc = prl_walk_read(l, &w, i, cur);
+		if (rc)
+			break;
+		if (!mxfs_prledger_entry_valid(cur, i) || cur->pr_key != key)
+			continue;
+		if (prl_entry_owned(cur)) {
+			owned = true;
+			break;
+		}
+		if (!found && prl_entry_gone(cur)) {
+			*out = *cur;
+			found = true;
+		}
+	}
+	prl_walk_end(&w, "find-residue");
+	mxfs_pal_mutex_unlock(l->lock);
+	mxfs_pal_free(cur);
+	if (rc)
+		return rc;
+	return found && !owned ? 0 : -ENOENT;
 }

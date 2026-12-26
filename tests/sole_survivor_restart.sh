@@ -68,7 +68,7 @@ NF=${NF:-60}
 JOIN_BOUND=${JOIN_BOUND:-300}
 REJOIN=${REJOIN:-1}
 D=$MNT/.sole_survivor
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_solesurv_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_solesurv_$LABEL
 mkdir -p "$OUT"
 fails=0
 ck()   { if [ "$2" = "$3" ]; then echo "  PASS $1 ($2)"; else echo "  FAIL $1 got=$2 want=$3"; fails=$((fails+1)); fi; }

@@ -23,7 +23,7 @@
 #   WRITE_BUDGET  seconds per write (default 20: 2.4 s measured on the nested
 #              pair, with room for a loaded clyde)
 #   CYCLE      1 = stop/start the first host's unit afterwards (default 1)
-# Evidence: tests/evidence/pve_split_write/<UTC stamp>/log
+# Evidence: /mxfs/evidence/pve_split_write/<UTC stamp>/log
 set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 SSHP="$REPO/tools/mxfs_sshpass.sh"
@@ -34,7 +34,7 @@ LAPS=${LAPS:-3}
 WRITE_BUDGET=${WRITE_BUDGET:-20}
 CYCLE=${CYCLE:-1}
 MNT=/mnt/shared
-EVID="$REPO/tests/evidence/pve_split_write/$(date -u +%Y%m%dT%H%M%SZ)"
+EVID="/mxfs/evidence/pve_split_write/$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$EVID" || exit 2
 bad=0
 

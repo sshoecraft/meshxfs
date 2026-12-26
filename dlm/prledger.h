@@ -221,6 +221,36 @@ uint64_t mxfs_prledger_key_of_node(struct mxfs_prledger *l, uint32_t node_id);
 int mxfs_prledger_find_by_key(struct mxfs_prledger *l, uint64_t key,
 			      struct mxfs_prledger_entry *out);
 
+/*
+ * A RESIDUE registration: a key READ KEYS still shows whose only ledger record
+ * says it is gone -- a FENCED or RETIRED entry carries it and no PREPARED or
+ * REGISTERED entry does.  A REGISTER that executed late at the target, after its
+ * key was fenced or retired, leaves one (measured on the lab's SCST target: a
+ * REGISTER the initiator was told failed executed ~25 s later, after a peer's
+ * PREEMPT AND ABORT of that key).
+ *
+ * own_residue: the residue keys of PREVIOUS boots of THIS host on this LUN
+ * (host_uuid and fs_uuid ours, boot_uuid not ours, never this boot's derived
+ * key).  A previous boot of this host cannot be registering now, so nothing
+ * legitimate is registered under such a key, and this host is the one place
+ * that may remove it.  include_owned also returns a previous boot's REGISTERED
+ * or PREPARED entry whose key is present: a clean departure leaves its entry
+ * REGISTERED (its unregister follows its last ledger write), so a late REGISTER
+ * after it looks exactly like that; the CALLER must leave out any key a
+ * heartbeat record still names (a dirty slot, whose recovery owns the key).
+ * 0 with keys[0..*n) set (at most `max`) and, when states is not NULL, each
+ * key's entry state (an owned entry's state when one carries it), <0 on I/O.
+ *
+ * find_residue_by_key: the first FENCED or RETIRED entry carrying `key` when no
+ * owned entry carries it.  0 (*out filled), -ENOENT, <0 on I/O.
+ */
+int mxfs_prledger_own_residue(struct mxfs_prledger *l,
+			      bool (*key_present)(void *arg, uint64_t key),
+			      void *arg, bool include_owned, uint64_t *keys,
+			      uint16_t *states, uint32_t max, uint32_t *n);
+int mxfs_prledger_find_residue_by_key(struct mxfs_prledger *l, uint64_t key,
+				      struct mxfs_prledger_entry *out);
+
 /* Entry validation shared with chk_mxfs. */
 uint32_t mxfs_prledger_entry_crc(const struct mxfs_prledger_entry *e,
 				 uint32_t idx);

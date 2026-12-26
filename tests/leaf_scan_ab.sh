@@ -37,7 +37,7 @@ for v in $SEQ; do
     last=$(echo "$out" | grep -a 'BATCH ' | tail -1 | grep -ao 'per_create_us=[0-9]*' | cut -d= -f2)
     maxb=$(echo "$out" | grep -a 'BATCH ' | grep -ao 'per_create_us=[0-9]*' | cut -d= -f2 | sort -n | tail -1)
     rm=$(echo "$out" | grep -ao 'RMRF files=[0-9]* ms=[0-9]*' | grep -ao 'ms=[0-9]*' | cut -d= -f2)
-    evid=$(echo "$out" | grep -ao 'out=tests/evidence/[^ ]*probe.txt' | head -1 | cut -d= -f2)
+    evid=$(echo "$out" | grep -ao 'out=/mxfs/evidence/[^ ]*probe.txt' | head -1 | cut -d= -f2)
     echo "  AB run=$i knob=$v create_total_ms=${tot:-?} first_batch_us=${first:-?} last_batch_us=${last:-?} max_batch_us=${maxb:-?} rmrf_ms=${rm:-?} evidence=${evid:-?}"
 done
 timeout 20 $SSH "$NODE" "echo ${start:-1} > $KNOB" >/dev/null 2>&1

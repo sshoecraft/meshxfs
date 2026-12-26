@@ -1,0 +1,4 @@
+# build C561F4DC3BCA34D67CFD425: full CAW suite after serialA (bound 15 x 1025 s)
+scripts/lane_after.sh serialAb4 4 15375
+sleep 60
+./run.sh 2/disk/caw/direct --group g2c

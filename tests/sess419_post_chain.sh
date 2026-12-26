@@ -17,7 +17,7 @@
 # Usage: setsid nohup tests/sess419_post_chain.sh <label> <chain-log>
 LABEL=${1:?label}; CHAIN=${2:?chain log}
 cd "$(dirname "$0")/.." || exit 2
-LOG=tests/evidence/sess419_post_chain_${LABEL}.log
+LOG=/mxfs/evidence/sess419_post_chain_${LABEL}.log
 MXFS_DEV=${MXFS_DEV:?this chain ran net/mesh/mpath, TCP over the multipath LUN: name that LUN with MXFS_DEV (never assumed from a rig path)}
 TCPENV="MXFS_DEV=$MXFS_DEV MXFS_CRIT=/src/mxfs/criteria.net-mesh-mpath.json"
 {
@@ -29,23 +29,23 @@ TCPENV="MXFS_DEV=$MXFS_DEV MXFS_CRIT=/src/mxfs/criteria.net-mesh-mpath.json"
   done
   echo "chain DONE seen after ${w}s $(date -u +%FT%TZ)"
   echo "--- build $(cat VERSION)"
-  timeout 400 make modules > "tests/evidence/sess419_build_${LABEL}.log" 2>&1
+  timeout 400 make modules > "/mxfs/evidence/sess419_build_${LABEL}.log" 2>&1
   brc=$?
-  timeout 120 make tools >> "tests/evidence/sess419_build_${LABEL}.log" 2>&1
-  echo "STAGE build rc=$brc sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') warnings=$(grep -c 'warning:' "tests/evidence/sess419_build_${LABEL}.log")"
+  timeout 120 make tools >> "/mxfs/evidence/sess419_build_${LABEL}.log" 2>&1
+  echo "STAGE build rc=$brc sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') warnings=$(grep -c 'warning:' "/mxfs/evidence/sess419_build_${LABEL}.log")"
   if [ $brc -ne 0 ]; then echo "ABORT: build failed"; echo "DONE $(date -u +%FT%TZ)"; exit 1; fi
   echo "--- caw prep $(date -u +%FT%TZ)"
-  timeout 300 ./run.sh 32/disk/caw/mpath prep_cluster > "tests/evidence/sess419_prep_caw1_${LABEL}.log" 2>&1
+  timeout 300 ./run.sh 32/disk/caw/mpath prep_cluster > "/mxfs/evidence/sess419_prep_caw1_${LABEL}.log" 2>&1
   echo "STAGE prep caw1 rc=$?"
   timeout 90 tests/f2_iclus_refusal.sh "$LABEL" test5
   echo "STAGE f2_iclus rc=$?"
   echo "--- tcp prep $(date -u +%FT%TZ)"
-  env $TCPENV timeout 300 ./run.sh 32/net/mesh/direct prep_cluster > "tests/evidence/sess419_prep_tcp1_${LABEL}.log" 2>&1
+  env $TCPENV timeout 300 ./run.sh 32/net/mesh/direct prep_cluster > "/mxfs/evidence/sess419_prep_tcp1_${LABEL}.log" 2>&1
   echo "STAGE prep tcp1 rc=$?"
   timeout 200 tests/d0287_remaster_measure.sh "$LABEL"
   echo "STAGE d0287 rc=$?"
   echo "--- caw prep (leave rig in board condition) $(date -u +%FT%TZ)"
-  timeout 300 ./run.sh 32/disk/caw/mpath prep_cluster > "tests/evidence/sess419_prep_caw2_${LABEL}.log" 2>&1
+  timeout 300 ./run.sh 32/disk/caw/mpath prep_cluster > "/mxfs/evidence/sess419_prep_caw2_${LABEL}.log" 2>&1
   echo "STAGE prep caw2 rc=$?"
   echo "DONE $(date -u +%FT%TZ)"
 } >> "$LOG" 2>&1

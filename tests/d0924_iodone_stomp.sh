@@ -43,7 +43,7 @@ B=${NODES##*,}
 SSH=tools/mxfs_sshpass.sh
 MNT=/mnt/shared
 D=$MNT/d0924_$LABEL
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0924stomp_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0924stomp_$LABEL
 mkdir -p "$OUT"
 fails=0
 ck()   { if [ "$2" = "$3" ]; then echo "  PASS $1 ($2)"; else echo "  FAIL $1 got=$2 want=$3"; fails=$((fails+1)); fi; }

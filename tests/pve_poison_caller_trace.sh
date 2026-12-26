@@ -22,7 +22,7 @@
 #             tests/pve_poison_caller_trace.sh env PVE_PAIR="..." CHURN=8 WORK_S=60 tests/pve_churn_fairness.sh
 # Env:   PVE_PAIR (default "192.168.1.80 192.168.1.81"), STACKS (stacks kept
 #        verbatim per host, default 6)
-# Evidence: tests/evidence/pve_poison_caller_trace/<UTC stamp>-<addr>/
+# Evidence: /mxfs/evidence/pve_poison_caller_trace/<UTC stamp>-<addr>/
 set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 SSHP="$REPO/tools/mxfs_sshpass.sh"
@@ -31,7 +31,7 @@ read -r -a PAIR <<<"${PVE_PAIR:-192.168.1.80 192.168.1.81}"
 [ "$#" -gt 0 ] || { echo "usage: $0 <command ...>"; exit 2; }
 STACKS=${STACKS:-6}
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-EVID="$REPO/tests/evidence/pve_poison_caller_trace/$STAMP-${PAIR[0]}"
+EVID="/mxfs/evidence/pve_poison_caller_trace/$STAMP-${PAIR[0]}"
 mkdir -p "$EVID" || exit 1
 say() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$EVID/log"; }
 on() {  # <host> <cmd> [timeout]

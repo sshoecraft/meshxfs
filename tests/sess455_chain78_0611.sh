@@ -19,8 +19,8 @@
 cd /src/mxfs || exit 1
 LABEL=${1:-s455b}
 OLD_SV=${2:-923EB92DAA8D9A3385402CD}
-GATE=tests/evidence/sess454_chain77_0610_s454d.log
-LOG=tests/evidence/sess455_chain78_0611_$LABEL.log
+GATE=/mxfs/evidence/sess454_chain77_0610_s454d.log
+LOG=/mxfs/evidence/sess455_chain78_0611_$LABEL.log
 while ! grep -q "^DONE" "$GATE" 2>/dev/null; do sleep 30; done
 lap() { # <budget_s> <label> <cmd...>
   local b="$1" l="$2"; shift 2
@@ -30,8 +30,8 @@ lap() { # <budget_s> <label> <cmd...>
 {
   echo "=== sess455 chain78 START $(date -u +%FT%TZ) tree VERSION=$(cat VERSION) old_sv=$OLD_SV ==="
   T0=$(date +%s)
-  timeout 600 make modules > tests/evidence/sess455_chain78_build_$LABEL.log 2>&1; brc=$?
-  echo "STAGE build rc=$brc wall=$(( $(date +%s) - T0 ))s errors=$(grep -c 'error:' tests/evidence/sess455_chain78_build_$LABEL.log) warnings=$(grep -c 'warning:' tests/evidence/sess455_chain78_build_$LABEL.log)"
+  timeout 600 make modules > /mxfs/evidence/sess455_chain78_build_$LABEL.log 2>&1; brc=$?
+  echo "STAGE build rc=$brc wall=$(( $(date +%s) - T0 ))s errors=$(grep -c 'error:' /mxfs/evidence/sess455_chain78_build_$LABEL.log) warnings=$(grep -c 'warning:' /mxfs/evidence/sess455_chain78_build_$LABEL.log)"
   NEW_SV=$(modinfo mxfs.ko | awk '/srcversion/{print $2}')
   echo "srcversion now $NEW_SV"
   if [ "$brc" != 0 ] || [ "$NEW_SV" = "$OLD_SV" ] || [ "$(strings -a mxfs.ko | grep -c 'P304-RETIRE-DRAIN-STALL')" = 0 ]; then
@@ -50,7 +50,7 @@ lap() { # <budget_s> <label> <cmd...>
   tests/sess452_chain71_retire_pending.sh s455a "$NEW_SV"
   echo "=== laps done $(date -u +%FT%TZ); full board 32/disk/caw/mpath ==="
   T0=$(date +%s)
-  ./run.sh 32/disk/caw/mpath > tests/evidence/sess455_chain78_board_$LABEL.log 2>&1; echo "STAGE board rc=$? wall=$(( $(date +%s) - T0 ))s"
+  ./run.sh 32/disk/caw/mpath > /mxfs/evidence/sess455_chain78_board_$LABEL.log 2>&1; echo "STAGE board rc=$? wall=$(( $(date +%s) - T0 ))s"
   tools/criteria.py 32/disk/caw/mpath 2>&1 | tail -40
   echo "DONE $(date -u +%FT%TZ)"
 } >> "$LOG" 2>&1

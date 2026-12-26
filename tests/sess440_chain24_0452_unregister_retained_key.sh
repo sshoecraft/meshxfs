@@ -11,9 +11,9 @@
 # prep 66-95 s (bound 300), remount_refused bound 100.
 cd /src/mxfs || exit 1
 LABEL=${1:-s440c}
-LOG=tests/evidence/sess440_chain24_0452_unregister_retained_key_$LABEL.log
-EV=tests/evidence/sess440_chain24_0452_unregister_retained_key_$LABEL
-GATE=tests/evidence/sess440_chain23_0451_dm_rollback_key_retention_s440b.log
+LOG=/mxfs/evidence/sess440_chain24_0452_unregister_retained_key_$LABEL.log
+EV=/mxfs/evidence/sess440_chain24_0452_unregister_retained_key_$LABEL
+GATE=/mxfs/evidence/sess440_chain23_0451_dm_rollback_key_retention_s440b.log
 mkdir -p "$EV"
 {
   echo "=== sess440 chain24 start $(date -u +%FT%TZ) ==="

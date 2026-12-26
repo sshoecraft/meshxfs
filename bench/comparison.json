@@ -1,0 +1,769 @@
+{
+ "generated_utc": "2026-10-27T13:18:14Z",
+ "method": "bench/README.md, 'Comparison against GFS2, OCFS2 and XFS'",
+ "raw": "cmpbench/results",
+ "cells": [],
+ "runs": [],
+ "shakeout": {
+  "note": "The harness's first runs (2026-10-27, NVMe LUN, 2 nodes): one run per workload, on a harness with defects since fixed. Never part of the cells above. Every run's metrics are kept, passed or not. tree-walk failed on every row because the harness compared ls -lR's line count, which is lower than the file count on every filesystem; fio-shared-stripe was not time-bounded. MeshXFS rows were removed: they ran a development build, not the release users run.",
+  "raw": "cmpbench/shakeout",
+  "runs": [
+   {
+    "track": "v-nvme-20261027",
+    "row": "gfs2",
+    "nodes": 2,
+    "workload": "fio-own-buf",
+    "invocation": "20261027T060212Z",
+    "run": "r1",
+    "passed": true,
+    "reason": null,
+    "dnf_bound_s": null,
+    "host": null,
+    "metrics": {
+     "rand_write_buf": {
+      "unit": "IOPS",
+      "agg": 13908.321554999999,
+      "per": [
+       6836.083739,
+       7072.237816
+      ],
+      "p50_us": 266.752,
+      "p99_us": 16908.288,
+      "max_us": 18773742.537
+     },
+     "rand_read_buf": {
+      "unit": "IOPS",
+      "agg": 11256.545725,
+      "per": [
+       5687.005217,
+       5569.540508
+      ],
+      "p50_us": 5472.256,
+      "p99_us": 6455.296,
+      "max_us": 9034.714
+     }
+    },
+    "raw": "shakeout/v-nvme-20261027/gfs2/2n/20261027T060212Z/fio-own-buf/r1"
+   },
+   {
+    "track": "v-nvme-20261027",
+    "row": "gfs2",
+    "nodes": 2,
+    "workload": "fio-own",
+    "invocation": "20261027T060212Z",
+    "run": "r1",
+    "passed": true,
+    "reason": null,
+    "dnf_bound_s": null,
+    "host": null,
+    "metrics": {
+     "seq_write": {
+      "unit": "MiB/s",
+      "agg": 237.07421875,
+      "per": [
+       114.1279296875,
+       122.9462890625
+      ],
+      "p50_us": 163577.856,
+      "p99_us": 1484783.616,
+      "max_us": 4329974.088
+     },
+     "seq_read": {
+      "unit": "MiB/s",
+      "agg": 1663.474609375,
+      "per": [
+       746.8427734375,
+       916.6318359375
+      ],
+      "p50_us": 27262.976000000002,
+      "p99_us": 641728.512,
+      "max_us": 857763.071
+     },
+     "rand_write": {
+      "unit": "IOPS",
+      "agg": 13221.78891,
+      "per": [
+       6584.887422,
+       6636.901488
+      ],
+      "p50_us": 3293.184,
+      "p99_us": 34340.864,
+      "max_us": 67256.78
+     },
+     "rand_read": {
+      "unit": "IOPS",
+      "agg": 75334.57775699999,
+      "per": [
+       38721.987967,
+       36612.58979
+      ],
+      "p50_us": 737.28,
+      "p99_us": 1384.448,
+      "max_us": 4093.214
+     }
+    },
+    "raw": "shakeout/v-nvme-20261027/gfs2/2n/20261027T060212Z/fio-own/r1"
+   },
+   {
+    "track": "v-nvme-20261027",
+    "row": "gfs2",
+    "nodes": 2,
+    "workload": "fio-shared-overlap",
+    "invocation": "20261027T060212Z",
+    "run": "r1",
+    "passed": true,
+    "reason": null,
+    "dnf_bound_s": null,
+    "host": null,
+    "metrics": {
+     "measure_read": {
+      "unit": "IOPS",
+      "agg": 12098.988883,
+      "per": [
+       6009.56571,
+       6089.423173
+      ],
+      "p50_us": 292.86400000000003,
+      "p99_us": 1744.896,
+      "max_us": 33023.224
+     },
+     "measure_write": {
+      "unit": "IOPS",
+      "agg": 12092.323186,
+      "per": [
+       6004.416225,
+       6087.906961
+      ],
+      "p50_us": 3833.8559999999998,
+      "p99_us": 33423.36,
+      "max_us": 67040.499
+     }
+    },
+    "raw": "shakeout/v-nvme-20261027/gfs2/2n/20261027T060212Z/fio-shared-overlap/r1"
+   },
+   {
+    "track": "v-nvme-20261027",
+    "row": "gfs2",
+    "nodes": 2,
+    "workload": "fio-shared-stripe",
+    "invocation": "20261027T060212Z",
+    "run": "r1",
+    "passed": true,
+    "reason": null,
+    "dnf_bound_s": null,
+    "host": null,
+    "metrics": {
+     "measure_write": {
+      "unit": "IOPS",
+      "agg": 13544.081333999999,
+      "per": [
+       6771.581439,
+       6772.499895
+      ],
+      "p50_us": 3457.024,
+      "p99_us": 34340.864,
+      "max_us": 72190.959
+     }
+    },
+    "raw": "shakeout/v-nvme-20261027/gfs2/2n/20261027T060212Z/fio-shared-stripe/r1"
+   },
+   {
+    "track": "v-nvme-20261027",
+    "row": "gfs2",
+    "nodes": 2,
+    "workload": "md-private",
+    "invocation": "20261027T060212Z",
+    "run": "r1",
+    "passed": true,
+    "reason": null,
+    "dnf_bound_s": null,
+    "host": null,
+    "metrics": {
+     "create": {
+      "unit": "ops/s",
+      "agg": 6791.592,
+      "per": [],
+      "p50_us": null,
+      "p99_us": null,
+      "max_us": null
+     },
+     "stat": {
+      "unit": "ops/s",
+      "agg": 17229.765,
+      "per": [],
+      "p50_us": null,
+      "p99_us": null,
+      "max_us": null
+     },
+     "unlink": {
+      "unit": "ops/s",
+      "agg": 15514.184,
+      "per": [],
+      "p50_us": null,
+      "p99_us": null,
+      "max_us": null
+     }
+    },
+    "raw": "shakeout/v-nvme-20261027/gfs2/2n/20261027T060212Z/md-private/r1"
+   },
+   {
+    "track": "v-nvme-20261027",
+    "row": "gfs2",
+    "nodes": 2,
+    "workload": "md-samename",
+    "invocation": "20261027T060212Z",
+    "run": "r1",
+    "passed": true,
+    "reason": null,
+    "dnf_bound_s": null,
+    "host": null,
+    "metrics": {
+     "ops": {
+      "unit": "ops/s",
+      "agg": 7176.1,
+      "per": [
+       5112.3,
+       2063.8
+      ],
+      "p50_us": null,
+      "p99_us": 27979,
+      "max_us": 507807,
+      "lost_races": 226
+     }
+    },
+    "raw": "shakeout/v-nvme-20261027/gfs2/2n/20261027T060212Z/md-samename/r1"
+   },
+   {
+    "track": "v-nvme-20261027",
+    "row": "gfs2",
+    "nodes": 2,
+    "workload": "md-shared",
+    "invocation": "20261027T060212Z",
+    "run": "r1",
+    "passed": true,
+    "reason": null,
+    "dnf_bound_s": null,
+    "host": null,
+    "metrics": {
+     "create": {
+      "unit": "ops/s",
+      "agg": 1512.77,
+      "per": [],
+      "p50_us": null,
+      "p99_us": null,
+      "max_us": null
+     },
+     "stat": {
+      "unit": "ops/s",
+      "agg": 90358.106,
+      "per": [],
+      "p50_us": null,
+      "p99_us": null,
+      "max_us": null
+     },
+     "unlink": {
+      "unit": "ops/s",
+      "agg": 2017.133,
+      "per": [],
+      "p50_us": null,
+      "p99_us": null,
+      "max_us": null
+     }
+    },
+    "raw": "shakeout/v-nvme-20261027/gfs2/2n/20261027T060212Z/md-shared/r1"
+   },
+   {
+    "track": "v-nvme-20261027",
+    "row": "gfs2",
+    "nodes": 2,
+    "workload": "tree-untar-rm",
+    "invocation": "20261027T060212Z",
+    "run": "r1",
+    "passed": true,
+    "reason": null,
+    "dnf_bound_s": null,
+    "host": null,
+    "metrics": {
+     "untar": {
+      "unit": "s (slowest node)",
+      "agg": 34.79,
+      "per": [
+       34.79,
+       34.332
+      ],
+      "p50_us": null,
+      "p99_us": null,
+      "max_us": null
+     },
+     "rm": {
+      "unit": "s (slowest node)",
+      "agg": 16.356,
+      "per": [
+       16.356,
+       15.734
+      ],
+      "p50_us": null,
+      "p99_us": null,
+      "max_us": null
+     }
+    },
+    "raw": "shakeout/v-nvme-20261027/gfs2/2n/20261027T060212Z/tree-untar-rm/r1"
+   },
+   {
+    "track": "v-nvme-20261027",
+    "row": "gfs2",
+    "nodes": 2,
+    "workload": "tree-walk",
+    "invocation": "20261027T060212Z",
+    "run": "r1",
+    "passed": false,
+    "reason": "WORKLOAD_RC 1 GATE_OK",
+    "dnf_bound_s": null,
+    "host": null,
+    "metrics": {
+     "find": {
+      "unit": "s (slowest node)",
+      "agg": 7.698,
+      "per": [
+       3.193,
+       7.698
+      ],
+      "p50_us": null,
+      "p99_us": null,
+      "max_us": null
+     },
+     "ls": {
+      "unit": "s (slowest node)",
+      "agg": 44.928,
+      "per": [
+       29.656,
+       44.928
+      ],
+      "p50_us": null,
+      "p99_us": null,
+      "max_us": null
+     }
+    },
+    "raw": "shakeout/v-nvme-20261027/gfs2/2n/20261027T060212Z/tree-walk/r1"
+   },
+   {
+    "track": "v-nvme-20261027",
+    "row": "ocfs2",
+    "nodes": 2,
+    "workload": "fio-own-buf",
+    "invocation": "20261027T063323Z",
+    "run": "r1",
+    "passed": true,
+    "reason": null,
+    "dnf_bound_s": null,
+    "host": null,
+    "metrics": {
+     "rand_write_buf": {
+      "unit": "IOPS",
+      "agg": 33339.911263,
+      "per": [
+       16670.976018,
+       16668.935245
+      ],
+      "p50_us": 409.6,
+      "p99_us": 16449.536,
+      "max_us": 4604280.248
+     },
+     "rand_read_buf": {
+      "unit": "IOPS",
+      "agg": 11894.718422,
+      "per": [
+       5981.516975,
+       5913.201447
+      ],
+      "p50_us": 5177.344,
+      "p99_us": 6324.224,
+      "max_us": 10650.758
+     }
+    },
+    "raw": "shakeout/v-nvme-20261027/ocfs2/2n/20261027T063323Z/fio-own-buf/r1"
+   },
+   {
+    "track": "v-nvme-20261027",
+    "row": "ocfs2",
+    "nodes": 2,
+    "workload": "fio-own",
+    "invocation": "20261027T063323Z",
+    "run": "r1",
+    "passed": true,
+    "reason": null,
+    "dnf_bound_s": null,
+    "host": null,
+    "metrics": {
+     "seq_write": {
+      "unit": "MiB/s",
+      "agg": 443.2529296875,
+      "per": [
+       221.62890625,
+       221.6240234375
+      ],
+      "p50_us": 125304.832,
+      "p99_us": 379584.512,
+      "max_us": 1314293.717
+     },
+     "seq_read": {
+      "unit": "MiB/s",
+      "agg": 2229.4404296875,
+      "per": [
+       1301.8056640625,
+       927.634765625
+      ],
+      "p50_us": 29687.808,
+      "p99_us": 39059.456,
+      "max_us": 74303.538
+     },
+     "rand_write": {
+      "unit": "IOPS",
+      "agg": 24505.85804,
+      "per": [
+       12152.99235,
+       12352.86569
+      ],
+      "p50_us": 2326.528,
+      "p99_us": 7307.264,
+      "max_us": 66297.811
+     },
+     "rand_read": {
+      "unit": "IOPS",
+      "agg": 74470.558824,
+      "per": [
+       39779.987,
+       34690.571824
+      ],
+      "p50_us": 839.6800000000001,
+      "p99_us": 1253.376,
+      "max_us": 6504.61
+     }
+    },
+    "raw": "shakeout/v-nvme-20261027/ocfs2/2n/20261027T063323Z/fio-own/r1"
+   },
+   {
+    "track": "v-nvme-20261027",
+    "row": "ocfs2",
+    "nodes": 2,
+    "workload": "fio-shared-overlap",
+    "invocation": "20261027T063323Z",
+    "run": "r1",
+    "passed": true,
+    "reason": null,
+    "dnf_bound_s": null,
+    "host": null,
+    "metrics": {
+     "measure_read": {
+      "unit": "IOPS",
+      "agg": 102.089878,
+      "per": [
+       50.175807,
+       51.914071
+      ],
+      "p50_us": 276824.064,
+      "p99_us": 767557.632,
+      "max_us": 960099.332
+     },
+     "measure_write": {
+      "unit": "IOPS",
+      "agg": 105.239562,
+      "per": [
+       51.758903,
+       53.480659
+      ],
+      "p50_us": 278921.216,
+      "p99_us": 775946.24,
+      "max_us": 1010881.391
+     }
+    },
+    "raw": "shakeout/v-nvme-20261027/ocfs2/2n/20261027T063323Z/fio-shared-overlap/r1"
+   },
+   {
+    "track": "v-nvme-20261027",
+    "row": "ocfs2",
+    "nodes": 2,
+    "workload": "fio-shared-stripe",
+    "invocation": "20261027T063323Z",
+    "run": "r1",
+    "passed": true,
+    "reason": null,
+    "dnf_bound_s": null,
+    "host": null,
+    "metrics": {
+     "measure_write": {
+      "unit": "IOPS",
+      "agg": 394.206762,
+      "per": [
+       197.16142,
+       197.045342
+      ],
+      "p50_us": 156237.824,
+      "p99_us": 173015.04,
+      "max_us": 4672691.983
+     }
+    },
+    "raw": "shakeout/v-nvme-20261027/ocfs2/2n/20261027T063323Z/fio-shared-stripe/r1"
+   },
+   {
+    "track": "v-nvme-20261027",
+    "row": "ocfs2",
+    "nodes": 2,
+    "workload": "md-private",
+    "invocation": "20261027T063323Z",
+    "run": "r1",
+    "passed": true,
+    "reason": null,
+    "dnf_bound_s": null,
+    "host": null,
+    "metrics": {
+     "create": {
+      "unit": "ops/s",
+      "agg": 2331.464,
+      "per": [],
+      "p50_us": null,
+      "p99_us": null,
+      "max_us": null
+     },
+     "stat": {
+      "unit": "ops/s",
+      "agg": 231572.446,
+      "per": [],
+      "p50_us": null,
+      "p99_us": null,
+      "max_us": null
+     },
+     "unlink": {
+      "unit": "ops/s",
+      "agg": 21346.37,
+      "per": [],
+      "p50_us": null,
+      "p99_us": null,
+      "max_us": null
+     }
+    },
+    "raw": "shakeout/v-nvme-20261027/ocfs2/2n/20261027T063323Z/md-private/r1"
+   },
+   {
+    "track": "v-nvme-20261027",
+    "row": "ocfs2",
+    "nodes": 2,
+    "workload": "md-samename",
+    "invocation": "20261027T063323Z",
+    "run": "r1",
+    "passed": true,
+    "reason": null,
+    "dnf_bound_s": null,
+    "host": null,
+    "metrics": {
+     "ops": {
+      "unit": "ops/s",
+      "agg": 252.5,
+      "per": [
+       94.3,
+       158.2
+      ],
+      "p50_us": null,
+      "p99_us": 55340,
+      "max_us": 73305,
+      "lost_races": 12
+     }
+    },
+    "raw": "shakeout/v-nvme-20261027/ocfs2/2n/20261027T063323Z/md-samename/r1"
+   },
+   {
+    "track": "v-nvme-20261027",
+    "row": "ocfs2",
+    "nodes": 2,
+    "workload": "md-shared",
+    "invocation": "20261027T063323Z",
+    "run": "r1",
+    "passed": true,
+    "reason": null,
+    "dnf_bound_s": null,
+    "host": null,
+    "metrics": {
+     "create": {
+      "unit": "ops/s",
+      "agg": 187.881,
+      "per": [],
+      "p50_us": null,
+      "p99_us": null,
+      "max_us": null
+     },
+     "stat": {
+      "unit": "ops/s",
+      "agg": 96526.705,
+      "per": [],
+      "p50_us": null,
+      "p99_us": null,
+      "max_us": null
+     },
+     "unlink": {
+      "unit": "ops/s",
+      "agg": 113.537,
+      "per": [],
+      "p50_us": null,
+      "p99_us": null,
+      "max_us": null
+     }
+    },
+    "raw": "shakeout/v-nvme-20261027/ocfs2/2n/20261027T063323Z/md-shared/r1"
+   },
+   {
+    "track": "v-nvme-20261027",
+    "row": "ocfs2",
+    "nodes": 2,
+    "workload": "tree-untar-rm",
+    "invocation": "20261027T063323Z",
+    "run": "r1",
+    "passed": true,
+    "reason": null,
+    "dnf_bound_s": null,
+    "host": null,
+    "metrics": {
+     "untar": {
+      "unit": "s (slowest node)",
+      "agg": 84.376,
+      "per": [
+       84.376,
+       82.458
+      ],
+      "p50_us": null,
+      "p99_us": null,
+      "max_us": null
+     },
+     "rm": {
+      "unit": "s (slowest node)",
+      "agg": 45.308,
+      "per": [
+       45.308,
+       44.888
+      ],
+      "p50_us": null,
+      "p99_us": null,
+      "max_us": null
+     }
+    },
+    "raw": "shakeout/v-nvme-20261027/ocfs2/2n/20261027T063323Z/tree-untar-rm/r1"
+   },
+   {
+    "track": "v-nvme-20261027",
+    "row": "ocfs2",
+    "nodes": 2,
+    "workload": "tree-walk",
+    "invocation": "20261027T063323Z",
+    "run": "r1",
+    "passed": false,
+    "reason": "WORKLOAD_RC 1 GATE_OK",
+    "dnf_bound_s": null,
+    "host": null,
+    "metrics": {
+     "find": {
+      "unit": "s (slowest node)",
+      "agg": 6.625,
+      "per": [
+       5.456,
+       6.625
+      ],
+      "p50_us": null,
+      "p99_us": null,
+      "max_us": null
+     },
+     "ls": {
+      "unit": "s (slowest node)",
+      "agg": 86.447,
+      "per": [
+       71.72,
+       86.447
+      ],
+      "p50_us": null,
+      "p99_us": null,
+      "max_us": null
+     }
+    },
+    "raw": "shakeout/v-nvme-20261027/ocfs2/2n/20261027T063323Z/tree-walk/r1"
+   },
+   {
+    "track": "v-nvme-xfs-stopped-20261027",
+    "row": "xfs",
+    "nodes": 1,
+    "workload": "fio-own",
+    "invocation": "20261027T124025Z",
+    "run": "r1",
+    "passed": false,
+    "reason": "filesystem check failed: invocation stopped before its filesystem check",
+    "dnf_bound_s": null,
+    "host": null,
+    "metrics": {
+     "seq_write": {
+      "unit": "MiB/s",
+      "agg": 484.1025390625,
+      "per": [
+       484.1025390625
+      ],
+      "p50_us": 61079.552,
+      "p99_us": 141557.76,
+      "max_us": 211858.683
+     },
+     "seq_read": {
+      "unit": "MiB/s",
+      "agg": 1356.5791015625,
+      "per": [
+       1356.5791015625
+      ],
+      "p50_us": 23724.032,
+      "p99_us": 28442.624,
+      "max_us": 237509.976
+     },
+     "rand_write": {
+      "unit": "IOPS",
+      "agg": 13883.257783,
+      "per": [
+       13883.257783
+      ],
+      "p50_us": 1777.664,
+      "p99_us": 4751.36,
+      "max_us": 43894.234
+     },
+     "rand_read": {
+      "unit": "IOPS",
+      "agg": 34081.631973,
+      "per": [
+       34081.631973
+      ],
+      "p50_us": 921.6,
+      "p99_us": 1155.072,
+      "max_us": 5136.65
+     }
+    },
+    "raw": "shakeout/v-nvme-xfs-stopped-20261027/xfs/1n/20261027T124025Z/fio-own/r1"
+   },
+   {
+    "track": "v-nvme-xfs-stopped-20261027",
+    "row": "xfs",
+    "nodes": 1,
+    "workload": "fio-own",
+    "invocation": "20261027T124025Z",
+    "run": "r2",
+    "passed": false,
+    "reason": "filesystem check failed: invocation stopped before its filesystem check",
+    "dnf_bound_s": null,
+    "host": null,
+    "metrics": {
+     "seq_write": {
+      "unit": "MiB/s",
+      "agg": 343.923828125,
+      "per": [
+       343.923828125
+      ],
+      "p50_us": 68681.728,
+      "p99_us": 337641.472,
+      "max_us": 1287943.565
+     }
+    },
+    "raw": "shakeout/v-nvme-xfs-stopped-20261027/xfs/1n/20261027T124025Z/fio-own/r2"
+   }
+  ]
+ }
+}

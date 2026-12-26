@@ -59,7 +59,10 @@ SCST_ROOT=/sys/kernel/scst_tgt
 # The test LUNs are the pool's images (tools/lun_pool.sh): its directory is
 # what carries them.
 IMG="${MXFS_SCST_IMG:-$("$(dirname "$(readlink -f "$0")")/../tools/mxfs_lab.sh" get paths pool 2>/dev/null)}"
-VMDIR="${MXFS_VM_DIR:-$("$(dirname "$(readlink -f "$0")")/../tools/mxfs_lab.sh" get paths vmdir 2>/dev/null)}"
+# The guests' disk images live under the lab's qemu_root (on clyde a link into /mxfs, sda); vmdir is only the
+# domains' parent directory and sits on the root disk, so measuring it named the wrong device for the images.
+VMDIR="${MXFS_VM_DIR:-$("$(dirname "$(readlink -f "$0")")/../tools/mxfs_lab.sh" get paths qemu_root 2>/dev/null)}"
+[ -n "$VMDIR" ] || VMDIR="$("$(dirname "$(readlink -f "$0")")/../tools/mxfs_lab.sh" get paths vmdir 2>/dev/null)"
 
 KMSG_SECS="${MXFS_PREFLIGHT_KMSG_SECS:-3}"
 KMSG_MAX="${MXFS_PREFLIGHT_KMSG_MAX:-40}"
@@ -293,6 +296,32 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# 3b. Host I/O pressure, recorded in the run's console.  The LUN images and the
+#     guests' root images share sda, so a host task reading or writing it
+#     slows every lap on the rig.  On 2026-11-13 a session's `grep -rln` over
+#     /mxfs/evidence (400 GB) read sda at ~540 MB/s from 21:02:11Z to 21:13:11Z,
+#     under the whole of queue csd6: its mounts ran 10-200x slower per I/O than
+#     the same laps on csd5, and nothing in csd6's consoles showed the host was
+#     saturated (D-RIG-SESSION-RECURSIVE-READ-OF-THE-EVIDENCE-TREE-SATURATES-SDA-UNDER-LAPS).
+#     It records rather than refuses: a busy sda is a confound for the grader to see,
+#     not a host-safety hazard, and a lane's own I/O is meant to load it.
+#     The WARN names the top tasks so the source is on the record.
+# ---------------------------------------------------------------------------
+echo "-- host I/O pressure"
+hostio=$($SUDO timeout 15 python3 -I "$REPO/tools/clyde_io_census.py" --brief 1 2>&1)
+case $hostio in
+    HOSTIO\ *)
+        io_full10=$(printf '%s' "$hostio" | sed -n 's/.* io_full10=\([0-9.]*\) .*/\1/p')
+        if awk -v v="${io_full10:-0}" 'BEGIN { exit !(v >= 10) }'; then
+            warn "host I/O is stalling tasks (io full avg10=${io_full10}%): a lap run now measures a loaded host"
+            warn "  $hostio"
+        else
+            ok "$hostio"
+        fi ;;
+    *) warn "could not sample host I/O (tools/clyde_io_census.py: ${hostio:-no output})" ;;
+esac
+
+# ---------------------------------------------------------------------------
 # 4. Free space on every filesystem the rig writes to.
 #
 # The shared LUN, all 32 guest qcow2 images and the persistent journal share
@@ -343,6 +372,14 @@ check_fs() {
 }
 check_fs "$IMG"        "test LUN pool"
 check_fs "$VMDIR"      "guest images"
+# The rig's standing sda setting (blk-wbt off) keeps a full-LUN row from stalling the guests' own root disks past the
+# hung-task limit; without it such a row's FAIL measures the rig.  A warning, not a refusal: an A/B of sda settings
+# (tests/guest_root_io_lap.sh queues) legitimately runs laps under other settings.
+sda_check=$("$REPO/tools/rig_sda_io.sh" check 2>/dev/null)
+case $sda_check in
+    "RIG_SDA_IO_CHECK ok"*) ok "sda I/O setting: ${sda_check#RIG_SDA_IO_CHECK }" ;;
+    *) warn "sda I/O setting is not the rig's standing one (${sda_check:-rig_sda_io.sh check printed nothing}); tools/rig_sda_io.sh standing restores it" ;;
+esac
 check_fs /var/log      "journal"
 check_fs "$REPO"       "source tree"
 
@@ -396,7 +433,7 @@ if "$REPO/tools/netconsole_listen.sh" status >/dev/null 2>&1; then
 else
     if "$REPO/tools/netconsole_listen.sh" start >/dev/null 2>&1 &&
        "$REPO/tools/netconsole_listen.sh" status >/dev/null 2>&1; then
-        ok "netconsole listener was down; started it (tests/evidence/netconsole.log)"
+        ok "netconsole listener was down; started it (/mxfs/evidence/netconsole.log)"
     else
         warn "netconsole listener is DOWN and could not be started — a guest panic in this run will leave NO record anywhere"
     fi

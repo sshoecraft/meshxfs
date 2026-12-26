@@ -9,10 +9,10 @@
 # NEVER `make modules` before this prints DONE.
 cd /src/mxfs || exit 1
 LABEL=${1:-s434b}
-LOG=tests/evidence/sess434_chain2_0401_$LABEL.log
+LOG=/mxfs/evidence/sess434_chain2_0401_$LABEL.log
 {
   echo "=== sess434 chain2 start $(date -u +%FT%TZ) sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') ==="
-  for t in $(seq 1 120); do grep -q '^DONE' tests/evidence/sess434_chain1_0401_s434a.log 2>/dev/null && [ -f tests/evidence/.s434_mwindow_fixed ] && break; sleep 10; done
+  for t in $(seq 1 120); do grep -q '^DONE' /mxfs/evidence/sess434_chain1_0401_s434a.log 2>/dev/null && [ -f /mxfs/evidence/.s434_mwindow_fixed ] && break; sleep 10; done
   echo "gate passed at $(date -u +%FT%TZ) (iter $t)"
   timeout 220 tests/d_mount_window_death_verify.sh ${LABEL}_mw window;  echo "STAGE mwindow_window rc=$?"
   for t in $(seq 1 20); do timeout 10 tools/mxfs_sshpass.sh test8 "uptime" >/dev/null 2>&1 && break; sleep 10; done

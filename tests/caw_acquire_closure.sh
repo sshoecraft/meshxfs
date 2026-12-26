@@ -32,7 +32,7 @@
 #
 # Usage: tests/caw_acquire_closure.sh [H=test1] [W=test2]
 # Env:   MXFS_MNT (/mnt/shared), PAUSE_MS (300000), LEASE_PARK_MS (120000),
-#        WATCH_S (120), BOUND_S (10).  Evidence: tests/evidence/caw_closure/<stamp>/.
+#        WATCH_S (120), BOUND_S (10).  Evidence: /mxfs/evidence/caw_closure/<stamp>/.
 #        Exit 0 PASS, 1 FAIL, 2 INFRA, 3 VACUOUS.
 #
 set -u
@@ -47,7 +47,7 @@ BOUND_S="${BOUND_S:-10}"
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 SSH="$HERE/tools/mxfs_sshpass.sh"
 P=/sys/module/mxfs/parameters
-EV="$HERE/tests/evidence/caw_closure/$(date +%Y%m%dT%H%M%S)"
+EV="/mxfs/evidence/caw_closure/$(date +%Y%m%dT%H%M%S)"
 mkdir -p "$EV"
 exec > >(tee -a "$EV/run.log") 2>&1
 t0=$(date +%s)

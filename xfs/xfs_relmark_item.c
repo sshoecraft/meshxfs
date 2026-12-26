@@ -34,6 +34,18 @@ static atomic64_t mxfs_relmark_published = ATOMIC64_INIT(0);
 static atomic64_t mxfs_relmark_publish_fail = ATOMIC64_INIT(0);
 static atomic64_t mxfs_relmark_publish_skip_noid = ATOMIC64_INIT(0);
 static atomic64_t mxfs_relmark_on_frozen = ATOMIC64_INIT(0);
+static atomic64_t mxfs_relmark_skip_sealed_n = ATOMIC64_INIT(0);
+
+/*
+ * 1 (default): a release served after a clean SB summary seal publishes no
+ * marker (see mxfs_relmark_publish).  0: publish it as before, which dirties
+ * the sealed log: the same-build control of
+ * D-UNMOUNT-AFTER-KILLED-WORKLOAD-DIRTIED-AFTER-SB-SEAL-NODE-CANNOT-REMOUNT.
+ */
+static int mxfs_relmark_skip_sealed = 1;
+module_param_named(relmark_skip_sealed, mxfs_relmark_skip_sealed, int, 0644);
+MODULE_PARM_DESC(relmark_skip_sealed,
+	"1 (default): a lock released after a clean unmount seal writes no clean-release marker (the sealed log is covered and empty, so the marker would certify nothing and only dirty the departure); 0: write it as before");
 
 static inline struct xfs_relmark_item *RELMARK_ITEM(struct xfs_log_item *lip)
 {
@@ -151,6 +163,51 @@ mxfs_relmark_publish(
 		 */
 		atomic64_inc(&mxfs_relmark_publish_skip_noid);
 		return -ENOENT;
+	}
+
+	/*
+	 * A RELEASE SERVED AFTER THE UNMOUNT'S SB SUMMARY SEAL.  After put_super's
+	 * final SB summary sync seals the mount (m_mxfs_sb_sealed) nothing may
+	 * log: the sealed quiesce counts any transaction since and refuses the
+	 * unmount record for it (P-SB-LATE-DIRTY-COVER), so the departure is
+	 * dirty, the slot is kept and a peer must fence this node and replay its
+	 * slice before it can mount again.  But a peer's lock request still
+	 * reaches a sealed node until its DLM goes down, through the cluster
+	 * purge and the AG force-release drains that follow the seal (seconds on
+	 * a node with dirty state), and serving it published this marker: when
+	 * two nodes unmount together, the second one's final sync asks for the SB
+	 * summary lock the first one's sync left cached there.  Measured
+	 * (2/disk/caw/direct, run 20261030T083948Z-g2c): test29 'P-SB-SEALED'
+	 * 09:01:31, 'P-SB-SEAL-TRANS ... comm=kworker/0:6
+	 * caller=mxfs_relmark_publish+0x118' 09:01:34 while test30 sealed, then
+	 * 'P-SB-LATE-DIRTY-COVER ... trans=1' and a remount refused.
+	 *
+	 * After a clean seal the marker certifies nothing.  The seal follows a
+	 * quiesce under the summary lock that left the log covered: the AIL and
+	 * CIL empty, every image any tenure logged written back.  (When a dead
+	 * node whose recovery is blocked held the summary key out of reach, the
+	 * quiesce wrote the unmount record instead, with the AIL head moved past
+	 * it, which leaves the same: sb_final_nocover_blocked,
+	 * mxfs_log_final_nocover.)  With no
+	 * transaction since (the seal counters zero) a replay of this slice holds
+	 * no image of the tenure being released, which is what the marker exists
+	 * to classify REDUNDANT_CLEAN.  So it is skipped.  When the seal was not
+	 * clean, or anything logged after it, the departure is dirty already and
+	 * the marker is published as before.  A tenure released unmarked refuses
+	 * at foreign replay, so a skip that turned out wrong fails closed, never
+	 * open.  relmark_skip_sealed=0 publishes it after the seal as before.
+	 */
+	if (READ_ONCE(mp->m_mxfs_sb_sealed) && READ_ONCE(mxfs_relmark_skip_sealed) &&
+	    !READ_ONCE(mp->m_mxfs_sb_late_dirty) &&
+	    atomic_read(&mp->m_mxfs_seal_trans) == 0 &&
+	    atomic_read(&mp->m_mxfs_seal_syncsb) == 0 &&
+	    atomic_read(&mp->m_mxfs_seal_sbwrite) == 0) {
+		atomic64_inc(&mxfs_relmark_skip_sealed_n);
+		mxfs_probe_ratelimited("mxfs: P-RELMARK-SKIP-SEALED class=%u res=%llu gepoch=%llu who=%s skipped=%lld -- release served after a clean unmount seal; the covered log holds nothing this marker would classify, so none is written\n",
+			(unsigned)auth_class, (unsigned long long)resource,
+			(unsigned long long)grant_epoch, who ? who : "?",
+			(long long)atomic64_read(&mxfs_relmark_skip_sealed_n));
+		return 0;
 	}
 
 	if (mp->m_super->s_writers.frozen == SB_FREEZE_COMPLETE) {

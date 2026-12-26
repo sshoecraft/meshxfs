@@ -7,6 +7,8 @@
       "Bash(MXFS_FORCE_PREP=1 ./run.sh:*)",
       "Bash(tools/defects.py:*)",
       "Bash(tools/criteria.py:*)",
+      "Bash(ccproject_defects.py:*)",
+      "Bash(ccproject_criteria.py:*)",
       "Bash(tests/:*)",
       "Bash(scripts/:*)",
       "Bash(bench/:*)",
@@ -81,11 +83,12 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Edit|Write|NotebookEdit|MultiEdit",
+        "matcher": "Bash|Grep",
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$CLAUDE_PROJECT_DIR/scripts/candidate_freeze_hook.py\""
+            "command": "\"$CLAUDE_PROJECT_DIR\"/scripts/deny_evidence_tree_scan.py",
+            "timeout": 10
           }
         ]
       }

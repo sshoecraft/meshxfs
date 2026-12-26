@@ -48,7 +48,7 @@ LBA=${MXFS_SCRATCH_LBA:-131087}
 KS=0xfeed0904 ; KS2=0xfeed0905
 cd "$(dirname "$0")/.." || exit 2
 SSH=tools/mxfs_sshpass.sh
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_prsk0_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_prsk0_$LABEL
 mkdir -p "$OUT"
 # rs/rsx/measure/capture_require/value_now_into/window_into (tests/lib/rig.sh):
 # every capture a verdict is taken from crosses the boundary in the parent

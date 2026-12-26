@@ -34,8 +34,7 @@
 # The switch is read back on every node before and after each run (a module
 # reload in between would put it back to its default and void the arm).
 #
-# Runs from the checkout holding this script, so a sibling (tools/sibling_sync.sh)
-# boards its own build.
+# Runs from the tree holding this script, on its own build.
 # Budget per run: PRE_ROWS' manifest budgets (fio_perf 120 + cache_coherency 60
 # + strong_consistency 30 = 210 s, measured 51 s on the board) + run.sh setup
 # and aggregation (~40 s) = 250 s; posix_multi's 30 s + ~40 s = 70 s (the
@@ -47,7 +46,7 @@ CFG=${1:?configuration}; G=${2:?rig group}; NODES=${3:?comma list of the group n
 PAIRS=${4:-2}; LABEL=${5:-pmab}
 KNOB=${KNOB:-lookup_dir_incarn_verify}
 PRE_ROWS=${PRE_ROWS-fio_perf cache_coherency strong_consistency}
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_pmincarn_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_pmincarn_$LABEL
 mkdir -p "$OUT"
 echo "=== posix_multi_incarn_ab knob=$KNOB pre=[$PRE_ROWS] cfg=$CFG group=$G nodes=$NODES pairs=$PAIRS tree=$(pwd) sv=$(modinfo -F srcversion mxfs.ko) out=$OUT $(date -u +%FT%TZ) ==="
 MXFS_FORCE_PREP=1 timeout 300 ./run.sh "$CFG" --group "$G" prep_cluster > "$OUT/prep.log" 2>&1

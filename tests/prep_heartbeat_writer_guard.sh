@@ -36,7 +36,7 @@ mxfs_dev_resolve "${MXFS_NODE_LIST%%,*}"; export MXFS_DEV=$MXFS_DEV_RESOLVED
 A=${MXFS_NODE_LIST%%,*}          # runs the format script
 B=${MXFS_NODE_LIST##*,}          # stays mounted: the live writer
 MNT=/mnt/shared
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_prepguard_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_prepguard_$LABEL
 mkdir -p "$OUT"
 fails=0
 c() { grep -ac "$1" "$2"; }

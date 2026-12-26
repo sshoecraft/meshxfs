@@ -171,6 +171,57 @@ EXPORT_SYMBOL(mxfs_destage_kick);
  * the inversion is broken).
  */
 /*
+ * D-DRAIN-RESCUE-IGNORES-FAILED-CORE-WRITE-RELEASE-UNLOCKS-PLATTER-BEHIND: the
+ * P136 rescue below resubmits an orphaned IFLUSHING cluster buffer with a
+ * synchronous xfs_buf_delwri_submit.  When that write fails the dinode is not
+ * home, but the failed write's completion has already taken the inode item out
+ * of the AIL (xfs_buf_inode_iodone ignores b_error) and marked its obligation
+ * durable (xfs_iflush_finish), so the drain loop reads it as drained.  Measured
+ * (lapq_rce5c laps 4 and 6, 2/disk/caw/mpath): the release then unlocked and
+ * the peer read a 1 MiB file as size 0.
+ *
+ * drain_rescue_fail_shutdown=1: a failed resubmission shuts the mount down
+ * (SHUTDOWN_META_IO_ERROR, the response xfs_bwrite gives a failed synchronous
+ * metadata write) and the drain returns false.  The shutdown poisons the DLM
+ * session synchronously, so the release that called this drain has its unlock
+ * refused, and withdraws the node, so the peers fence it and replay its slice,
+ * which holds the change.  0: the error is counted and printed, and the drain
+ * goes on as before (the same-build control).  drain_rescue_fail_n counts
+ * failed resubmissions in either setting.  Design and review:
+ * /mxfs/evidence/drain_rescue_fix_design_1124.txt, _review_1124.txt.
+ */
+int mxfs_drain_rescue_fail_shutdown = 1;	/* on since the A/B (lapq_rce6c/t) */
+module_param_named(drain_rescue_fail_shutdown, mxfs_drain_rescue_fail_shutdown, int, 0644);
+MODULE_PARM_DESC(drain_rescue_fail_shutdown,
+	"a failed P136 drain-rescue resubmission shuts the mount down instead of being read as drained (1=fix; 0=control)");
+static atomic_t mxfs_drain_rescue_fail_n = ATOMIC_INIT(0);
+module_param_named(drain_rescue_fail_n, mxfs_drain_rescue_fail_n.counter, int, 0444);
+MODULE_PARM_DESC(drain_rescue_fail_n, "P136 drain-rescue resubmissions that failed (0 at module load)");
+
+/* returns whether the fix acted (the drain then reports not durable) */
+static noinline bool
+mxfs_drain_rescue_failed(struct xfs_inode *ip, int err)
+{
+	struct xfs_mount	*mp = ip->i_mount;
+	bool			fix = READ_ONCE(mxfs_drain_rescue_fail_shutdown);
+
+	atomic_inc(&mxfs_drain_rescue_fail_n);
+	pr_err("mxfs: P136-DRAIN-RESCUE-FAIL ino=%llu mode=0%o err=%d dlm_mode=%u in_ail=%d shutdown=%d fix=%d -- the rescue's resubmission of the inode cluster failed: the core is not home%s\n",
+	       (unsigned long long)ip->i_ino, VFS_I(ip)->i_mode, err,
+	       ip->i_dlm_mode,
+	       (ip->i_itemp && test_bit(XFS_LI_IN_AIL,
+					&ip->i_itemp->ili_item.li_flags)) ? 1 : 0,
+	       xfs_is_shutdown(mp) ? 1 : 0, fix ? 1 : 0,
+	       fix ? "; shutting the mount down" : " (control: drain continues)");
+	/* unconditional: a caller that set the shutdown bit may not have
+	 * poisoned yet, and a second xfs_force_shutdown waits for the first
+	 * (xlog_shutdown_wait) */
+	if (fix)
+		xfs_force_shutdown(mp, SHUTDOWN_META_IO_ERROR);
+	return fix;
+}
+
+/*
  * Core drain loop.  deadline_ns==0 => unbounded (original behavior, invariant #1
  * forward-progress contract).  deadline_ns!=0 => bounded: return false if the
  * deadline elapses before the inode item is durable (caller must have an
@@ -314,11 +365,29 @@ mxfs_ail_drain_inode_to(struct xfs_inode *ip, u64 deadline_ns)
 						iter, lbp->b_flags,
 						iip ? iip->ili_last_fields : 0);
 					if (xfs_buf_delwri_queue(lbp, &rs_list)) {
+						int	rserr;
+
 						xfs_buf_relse(lbp);
 						held_lbp = NULL;
-						(void)xfs_buf_delwri_submit(&rs_list);
+						rserr = xfs_buf_delwri_submit(&rs_list);
 						mxfs_blkdev_flush_epoch(mp);
 						rescued = true;
+						/*
+						 * D-DRAIN-RESCUE-IGNORES-FAILED-CORE-WRITE-RELEASE-
+						 * UNLOCKS-PLATTER-BEHIND: a failed resubmission
+						 * means this dinode is not home, yet its
+						 * completion has already taken the item off the
+						 * AIL (xfs_buf_inode_iodone does not look at
+						 * b_error), so the loop below would read it as
+						 * drained and the release would unlock over an
+						 * unlanded core.  Fail as a failed synchronous
+						 * metadata write does: shut down, which poisons
+						 * the session before any unlock on this thread
+						 * and withdraws the node for fence and replay.
+						 */
+						if (unlikely(rserr) &&
+						    mxfs_drain_rescue_failed(ip, rserr))
+							return false;
 					} else {
 						xfs_buf_unlock(lbp);
 					}
@@ -643,7 +712,7 @@ mxfs_inode_cluster_durable(struct xfs_inode *ip)
 		 */
 		if ((rtry & 31) == 0 && S_ISDIR(VFS_I(ip)->i_mode) &&
 		    mp->m_mxfs_dlm &&
-		    !mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm) &&
+		    !mxfs_v5_dlm_alone_skips(mp->m_mxfs_dlm, MXFS_SS_CLUSTER_DURABLE_VERIFY) &&
 		    mxfs_v5_dlm_transport_caw(mp->m_mxfs_dlm) &&
 		    /*  skip the on-disk tenure verify
 		     * when holdership was granted/confirmed <100ms ago (the
@@ -668,6 +737,32 @@ mxfs_inode_cluster_durable(struct xfs_inode *ip)
 				(unsigned long long)ip->i_ino,
 				icd_releasing ? 1 : 0, rtry,
 				ip->i_dlm_state, ip->i_dlm_mode);
+			/*
+			 * An in-core EX the slot does not carry is how a live
+			 * node reached P237-EVICT-OBLIGATION and shut down
+			 * (D-2CAWMPATH-LIVE-NODE-SHUTS-DOWN-ON-UNLINKED-DIR-EVICT-OBLIGATION):
+			 * the slot read said "not ours" with no record of
+			 * whether the slot was gone or our bit absent, and of
+			 * who held it.  P142-STALE-IMG prints the slot image.
+			 */
+			if (ip->i_dlm_mode == MXFS_LOCK_EX) {
+				static atomic_t tenure_dump_n = ATOMIC_INIT(0);
+
+				if (atomic_inc_return(&tenure_dump_n) <= 200) {
+					pr_warn("mxfs: P-ICD-TENURE-EX-MISS ino=%llu gen=%u nlink=%u imode=0%o pend=%llu dur=%llu heldchk_age_ms=%u comm=%s -- in-core EX, slot says not ours; slot image follows (P142-STALE-IMG)\n",
+						(unsigned long long)ip->i_ino,
+						VFS_I(ip)->i_generation,
+						VFS_I(ip)->i_nlink,
+						VFS_I(ip)->i_mode,
+						(unsigned long long)ip->i_mxfs_pub_pending_seq,
+						(unsigned long long)ip->i_mxfs_pub_durable_seq,
+						jiffies_to_msecs(jiffies -
+								 ip->i_dlm_heldchk_j),
+						current->comm);
+					mxfs_v5_dlm_inode_dump_slot(mp->m_mxfs_dlm,
+								    ip->i_ino);
+				}
+			}
 			return false;
 		}
 		/*

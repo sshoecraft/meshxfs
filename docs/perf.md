@@ -209,7 +209,7 @@ D-CRASH-CONSISTENCY-FLEETWIDE-BARRIER-TIMEOUT-401.
 ### sess436 — cycle anatomy by lock mode (0.41.6) and design-consult ruling
 
 `tests/cc_tenure_modesplit.py` over the 01:00-01:06Z journals
-(`tests/evidence/sess436_tenure_modesplit/report.txt`):
+(`/mxfs/evidence/sess436_tenure_modesplit/report.txt`):
 
 | measurement | EX (mode=5) | PR (mode=3) |
 |---|---|---|

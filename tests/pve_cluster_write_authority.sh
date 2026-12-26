@@ -61,7 +61,7 @@
 # record of that number from both hosts in time order: which host last wrote
 # the live image the allocator found, and whether it did so after the free.
 #
-# Evidence: tests/evidence/pve_cluster_write_authority/<UTC stamp>/
+# Evidence: /mxfs/evidence/pve_cluster_write_authority/<UTC stamp>/
 set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 SSHP="$REPO/tools/mxfs_sshpass.sh"
@@ -71,7 +71,7 @@ read -r -a PAIR <<<"$PAIR_S"
 PROFILE=${PROFILE:-1}
 ROUNDS=${ROUNDS:-1}
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-EVID="$REPO/tests/evidence/pve_cluster_write_authority/$STAMP"
+EVID="/mxfs/evidence/pve_cluster_write_authority/$STAMP"
 mkdir -p "$EVID" || exit 1
 FORMATS="P219-LOGGED-NO-AUTHORITY P-FREEPUB-WRITE P218-CLUSTER-PASSENGER P218-CLUSTER-AUTHORITY-TOTAL P219-LOGGED-AUTHORITY-TOTAL"
 

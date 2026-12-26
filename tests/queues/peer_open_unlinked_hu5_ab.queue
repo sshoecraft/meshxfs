@@ -8,7 +8,7 @@
 # freezes, and the next no-inode release fence shuts the node down
 # (P-NOINO-RELFENCE-WEDGE).  The H-U4 tenure step (unlprev_tenure=1) re-takes
 # the predecessor's EX within a millisecond of its B6 release: hu4f1 and hu4f2
-# (tests/evidence/lapq_hu4ab.log, lapq_hu4ab2.log, build
+# (/mxfs/evidence/lapq_hu4ab.log, lapq_hu4ab2.log, build
 # E7205F34DF105614363FC7F) each shut test29 down this way after one iteration.
 # The fix, module parameter b6_release_drain (1 = on, 0 = the same-build
 # control): the B6 exit forces the log, settles the pin, drains the inode's

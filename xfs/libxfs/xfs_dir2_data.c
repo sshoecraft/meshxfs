@@ -1366,6 +1366,14 @@ xfs_dir3_data_init(
 	 * durable loss.  dp is the owning dir inode.
 	 */
 	bp->b_mxfs_dir_incarn = VFS_I(dp)->i_generation;
+	/*
+	 * The block's content now comes from this initialisation, not from the
+	 * LUN: until it is written back (or read again) the platter under it
+	 * holds what the block held before it was freed.  The placement probes
+	 * in xfs_dir2_data_log_entry read that as residue
+	 * (D-DIR-STALEBASE-PROBES-REPORT-A-REUSED-BLOCKS-RESIDUE-AS-DURABLE-DIRENTS).
+	 */
+	bp->b_mxfs_dir_newborn = true;
 	*bpp = bp;
 	return 0;
 }
@@ -1412,6 +1420,105 @@ mxfs_dirblk_has_name(
 		}
 	}
 	return false;
+}
+
+/*
+ * D-P13-PROBE-READS-A-PLATTER-FREE-REGIONS-STALE-BYTES-AS-A-DURABLE-DIRENT:
+ * where a placement offset falls in the PLATTER image's own layout of this
+ * directory's block.  P13-COLLIDE parses whatever bytes sit at the in-core
+ * offset, but on the platter that offset can lie inside a free region (only a
+ * region's first two bytes carry the free tag; its interior keeps whatever was
+ * there before) or, on a block-form image, in the leaf entries and tail, and
+ * neither holds a dirent.  Walks the image from the first entry, as the P49
+ * walk does, up to the end of its data area: the block-form leaf area's start
+ * (from the tail's count) or the block's end.  Returns an MXFS_P13_AT_* class
+ * and the containing region's start and length.  Pure in-memory, no I/O.
+ */
+enum {
+	MXFS_P13_AT_ENTRY = 0,	/* an active entry begins at the offset */
+	MXFS_P13_AT_INSIDE,	/* the offset is inside an active entry */
+	MXFS_P13_AT_FREE,	/* the offset is inside a free region */
+	MXFS_P13_AT_LEAF,	/* block form: the leaf entries or the tail */
+	MXFS_P13_AT_UNPARSED,	/* the walk met an invalid region first */
+};
+
+static const char *const mxfs_p13_at_name[] = {
+	"entry", "inside", "free", "leaf", "unparsed",
+};
+
+static int
+mxfs_p13_platter_class(
+	struct xfs_mount	*mp,
+	const void		*img,
+	uint32_t		blen,
+	uint32_t		dmagic,
+	uint32_t		off,
+	uint32_t		*rstart,
+	uint32_t		*rlen)
+{
+	uint32_t	woff = mp->m_dir_geo->data_entry_offset;
+	uint32_t	bend = mp->m_dir_geo->blksize;
+	uint32_t	end;
+
+	*rstart = 0;
+	*rlen = 0;
+	if (bend > blen)
+		bend = blen;
+	end = bend;
+	if (off < woff)
+		return MXFS_P13_AT_UNPARSED;
+	if (dmagic == MXFS_DIR3_BLOCK_MAGIC || dmagic == MXFS_DIR2_BLOCK_MAGIC) {
+		const struct xfs_dir2_block_tail *btp;
+		uint32_t count;
+
+		if (bend < woff + sizeof(*btp))
+			return MXFS_P13_AT_UNPARSED;
+		btp = (const struct xfs_dir2_block_tail *)
+			((const char *)img + bend - sizeof(*btp));
+		count = be32_to_cpu(btp->count);
+		if (count > (bend - woff - sizeof(*btp)) /
+			    sizeof(struct xfs_dir2_leaf_entry))
+			return MXFS_P13_AT_UNPARSED;
+		end = bend - sizeof(*btp) -
+		      count * sizeof(struct xfs_dir2_leaf_entry);
+	}
+	if (off >= end) {
+		*rstart = end;
+		*rlen = bend - end;
+		return MXFS_P13_AT_LEAF;
+	}
+	while (woff + 8 <= end) {
+		const struct xfs_dir2_data_unused *du =
+			(const struct xfs_dir2_data_unused *)((const char *)img + woff);
+		const struct xfs_dir2_data_entry *de =
+			(const struct xfs_dir2_data_entry *)((const char *)img + woff);
+		uint32_t len;
+
+		if (be16_to_cpu(du->freetag) == XFS_DIR2_DATA_FREE_TAG) {
+			len = be16_to_cpu(du->length);
+			if (len < 8 || (len & 7) || woff + len > end)
+				return MXFS_P13_AT_UNPARSED;
+			if (off < woff + len) {
+				*rstart = woff;
+				*rlen = len;
+				return MXFS_P13_AT_FREE;
+			}
+		} else {
+			if (de->namelen == 0)
+				return MXFS_P13_AT_UNPARSED;
+			len = xfs_dir2_data_entsize(mp, de->namelen);
+			if (woff + len > end)
+				return MXFS_P13_AT_UNPARSED;
+			if (off < woff + len) {
+				*rstart = woff;
+				*rlen = len;
+				return off == woff ? MXFS_P13_AT_ENTRY :
+						     MXFS_P13_AT_INSIDE;
+			}
+		}
+		woff += len;
+	}
+	return MXFS_P13_AT_UNPARSED;
 }
 
 /*
@@ -1586,6 +1693,12 @@ xfs_dir2_data_log_entry(
 		void *tmp = (blen && (blen & 511) == 0) ?
 				kmalloc(blen, GFP_NOFS) : NULL;
 		uint64_t lba = bp->b_maps[0].bm_bn + bp->b_target->bt_sector_offset;
+		extern int mxfs_dir_probe_newborn_residue;
+		extern atomic_t mxfs_dir_probe_newborn_seen;
+		extern atomic_t mxfs_dir_probe_newborn_mismatch;
+		extern atomic_t mxfs_dir_probe_residue_n;
+		extern int mxfs_dir_probe_p13_walk;
+		extern atomic_t mxfs_dir_probe_p13_notentry_n;
 
 		if (tmp && off + 10 <= blen &&
 		    mxfs_pal_bdev_read_plain_bdev(bp->b_target->bt_bdev,
@@ -1597,6 +1710,26 @@ xfs_dir2_data_log_entry(
 			int disk_is_ourdir = (dmagic == MXFS_DIR3_DATA_MAGIC ||
 					      dmagic == MXFS_DIR3_BLOCK_MAGIC) &&
 					     downer == args->dp->i_ino;
+			/*
+			 * A block this node initialised (b_mxfs_dir_newborn) and
+			 * has not written back: this platter image is what the
+			 * block held before it was freed, so a difference from it
+			 * is residue, not a durable dirent about to be clobbered
+			 * (D-DIR-STALEBASE-PROBES-REPORT-A-REUSED-BLOCKS-RESIDUE-AS-DURABLE-DIRENTS).
+			 * With dir_probe_newborn_residue both probes say so
+			 * (P-DIRPROBE-RESIDUE) instead of printing their clobber
+			 * lines; the counters measure the case either way.  The
+			 * residue line keeps the platter's magic and owner: from
+			 * the platter alone no probe can tell a freed block's
+			 * leftovers from a block another owner still uses.
+			 */
+			bool newborn = READ_ONCE(bp->b_mxfs_dir_newborn);
+			bool residue = newborn &&
+				       READ_ONCE(mxfs_dir_probe_newborn_residue);
+			bool differs = false;
+
+			if (newborn)
+				atomic_inc(&mxfs_dir_probe_newborn_seen);
 
 			/* 0xffff freetag => free on disk (no collision). */
 			if (be16_to_cpu(*ftag) != XFS_DIR2_DATA_FREE_TAG) {
@@ -1624,18 +1757,69 @@ xfs_dir2_data_log_entry(
 					int cpin = xfs_buf_ispinned(bp);
 					int cdelwri = !!(bp->b_flags & _XBF_DELWRI_Q);
 					int cdone = !!(bp->b_flags & XBF_DONE);
-					mxfs_probe_ratelimited(
-					    "mxfs: P13-COLLIDE ino=%llu daddr=%lld off=%u our=[%.*s] disk=[%.*s] comm=%s dirty=%d inail=%d pin=%d delwri=%d done=%d bufgen=%llu dirgen=%llu cohgen=%u dmagic=0x%x downer=%llu ourdir=%d -- placing onto a DIFFERENT durable dirent (stale-base free-slot double-alloc)\n",
-					    (unsigned long long)args->dp->i_ino,
-					    (long long)bp->b_maps[0].bm_bn, off,
-					    (int)dep->namelen, dep->name,
-					    (int)dnl, de->name, current->comm,
-					    cdirty, cinail, cpin, cdelwri, cdone,
-					    (unsigned long long)bp->b_mxfs_dir_gen,
-					    (unsigned long long)args->dp->i_dlm_dir_gen,
-					    bp->b_mxfs_coherent_gen,
-					    dmagic, (unsigned long long)downer,
-					    disk_is_ourdir);
+
+					differs = true;
+					if (residue) {
+						atomic_inc(&mxfs_dir_probe_residue_n);
+						mxfs_probe_ratelimited(
+						    "mxfs: P-DIRPROBE-RESIDUE probe=P13 ino=%llu daddr=%lld off=%u our=[%.*s] disk=[%.*s] comm=%s dirty=%d done=%d dmagic=0x%x downer=%llu ourdir=%d -- this node initialised the block and has not written it back, so the platter holds what the block held before it was freed: residue, not a durable dirent\n",
+						    (unsigned long long)args->dp->i_ino,
+						    (long long)bp->b_maps[0].bm_bn, off,
+						    (int)dep->namelen, dep->name,
+						    (int)dnl, de->name, current->comm,
+						    cdirty, cdone,
+						    dmagic, (unsigned long long)downer,
+						    disk_is_ourdir);
+					} else {
+						/*
+						 * Where the offset falls in the
+						 * platter's own layout (only on
+						 * this directory's own block:
+						 * another owner's block is not
+						 * walked, platter=other).  On a
+						 * block this node did not
+						 * initialise, an offset inside a
+						 * platter free region or the
+						 * block-form leaf area holds no
+						 * dirent:
+						 * D-P13-PROBE-READS-A-PLATTER-FREE-REGIONS-STALE-BYTES-AS-A-DURABLE-DIRENT.
+						 */
+						uint32_t rs = 0, rl = 0;
+						int at = disk_is_ourdir ?
+							mxfs_p13_platter_class(mp, tmp,
+								blen, dmagic, off,
+								&rs, &rl) : -1;
+						const char *atn = at < 0 ? "other" :
+							mxfs_p13_at_name[at];
+						bool notentry = !newborn &&
+							(at == MXFS_P13_AT_FREE ||
+							 at == MXFS_P13_AT_LEAF);
+
+						if (notentry)
+							atomic_inc(&mxfs_dir_probe_p13_notentry_n);
+						if (notentry &&
+						    READ_ONCE(mxfs_dir_probe_p13_walk))
+							mxfs_probe_ratelimited(
+							    "mxfs: P-DIRPROBE-P13-NOTENTRY ino=%llu daddr=%lld off=%u our=[%.*s] platter=%s region=%u+%u comm=%s dirty=%d done=%d dmagic=0x%x -- the platter's own layout holds no entry at this offset (a free region's interior or the block-form leaf area), so its bytes there are not a durable dirent\n",
+							    (unsigned long long)args->dp->i_ino,
+							    (long long)bp->b_maps[0].bm_bn, off,
+							    (int)dep->namelen, dep->name,
+							    atn, rs, rl, current->comm,
+							    cdirty, cdone, dmagic);
+						else
+							mxfs_probe_ratelimited(
+							    "mxfs: P13-COLLIDE ino=%llu daddr=%lld off=%u our=[%.*s] disk=[%.*s] comm=%s dirty=%d inail=%d pin=%d delwri=%d done=%d bufgen=%llu dirgen=%llu cohgen=%u dmagic=0x%x downer=%llu ourdir=%d platter=%s region=%u+%u -- placing onto a DIFFERENT durable dirent (stale-base free-slot double-alloc)\n",
+							    (unsigned long long)args->dp->i_ino,
+							    (long long)bp->b_maps[0].bm_bn, off,
+							    (int)dep->namelen, dep->name,
+							    (int)dnl, de->name, current->comm,
+							    cdirty, cinail, cpin, cdelwri, cdone,
+							    (unsigned long long)bp->b_mxfs_dir_gen,
+							    (unsigned long long)args->dp->i_dlm_dir_gen,
+							    bp->b_mxfs_coherent_gen,
+							    dmagic, (unsigned long long)downer,
+							    disk_is_ourdir, atn, rs, rl);
+					}
 				}
 			}
 
@@ -1703,25 +1887,40 @@ xfs_dir2_data_log_entry(
 					int spin = xfs_buf_ispinned(bp);
 					int sdelwri = !!(bp->b_flags & _XBF_DELWRI_Q);
 					int sdone = !!(bp->b_flags & XBF_DONE);
-					mxfs_probe_ratelimited(
-					    /* the trailing prose used to repeat the count
-					     * with a %d that had NO argument — 16 specifiers, 15
-					     * args.  vsnprintf then read an uninitialised va_arg,
-					     * so this probe's own summary line printed garbage.
-					     * missing= above already carries the count. */
-					    "mxfs: P49-STALEBASE ino=%llu daddr=%lld adding=[%.*s] missing=%d firstmiss=[%s] dirty=%d inail=%d pin=%d delwri=%d done=%d buf_epoch=%llu valid_epoch=%llu prior_tenure=%d dirgen=%llu -- in-core base missing the durable peer dirent(s) listed above; whole-block writeback will clobber them\n",
-					    (unsigned long long)args->dp->i_ino,
-					    (long long)bp->b_maps[0].bm_bn,
-					    (int)dep->namelen, dep->name,
-					    misses, firstmiss,
-					    sdirty, sinail, spin, sdelwri, sdone,
-					    (unsigned long long)bp->b_mxfs_dir_epoch,
-					    (unsigned long long)args->dp->i_dlm_dir_valid_epoch,
-					    (bp->b_mxfs_dir_epoch <
-					     args->dp->i_dlm_dir_valid_epoch) ? 1 : 0,
-					    (unsigned long long)args->dp->i_dlm_dir_gen);
+
+					differs = true;
+					if (residue) {
+						atomic_inc(&mxfs_dir_probe_residue_n);
+						mxfs_probe_ratelimited(
+						    "mxfs: P-DIRPROBE-RESIDUE probe=P49 ino=%llu daddr=%lld adding=[%.*s] missing=%d firstmiss=[%s] dirty=%d done=%d comm=%s -- this node initialised the block and has not written it back, so the platter holds what the block held before it was freed: residue, not durable peer dirents\n",
+						    (unsigned long long)args->dp->i_ino,
+						    (long long)bp->b_maps[0].bm_bn,
+						    (int)dep->namelen, dep->name,
+						    misses, firstmiss, sdirty, sdone,
+						    current->comm);
+					} else {
+						mxfs_probe_ratelimited(
+						    /* the trailing prose used to repeat the count
+						     * with a %d that had NO argument — 16 specifiers, 15
+						     * args.  vsnprintf then read an uninitialised va_arg,
+						     * so this probe's own summary line printed garbage.
+						     * missing= above already carries the count. */
+						    "mxfs: P49-STALEBASE ino=%llu daddr=%lld adding=[%.*s] missing=%d firstmiss=[%s] dirty=%d inail=%d pin=%d delwri=%d done=%d buf_epoch=%llu valid_epoch=%llu prior_tenure=%d dirgen=%llu -- in-core base missing the durable peer dirent(s) listed above; whole-block writeback will clobber them\n",
+						    (unsigned long long)args->dp->i_ino,
+						    (long long)bp->b_maps[0].bm_bn,
+						    (int)dep->namelen, dep->name,
+						    misses, firstmiss,
+						    sdirty, sinail, spin, sdelwri, sdone,
+						    (unsigned long long)bp->b_mxfs_dir_epoch,
+						    (unsigned long long)args->dp->i_dlm_dir_valid_epoch,
+						    (bp->b_mxfs_dir_epoch <
+						     args->dp->i_dlm_dir_valid_epoch) ? 1 : 0,
+						    (unsigned long long)args->dp->i_dlm_dir_gen);
+					}
 				}
 			}
+			if (newborn && differs)
+				atomic_inc(&mxfs_dir_probe_newborn_mismatch);
 		}
 		if (tmp)
 			kfree(tmp);

@@ -148,11 +148,11 @@ OPEN.
 
 Preflight started failing at session end (88% used, floor <88%). Measured root cause: clyde's ROOT
 ext4 (`/dev/nvme0n1p2`, 1.8T, 226G free) carries the SCST LUN image and VM images — the rig itself —
-not the project tree (`/src` is NFS, 1.3T free; `tests/evidence` at 18G lives there and is not the
+not the project tree (`/src` is NFS, 1.3T free; `/mxfs/evidence` at 18G lives there and is not the
 consumer). The actual eater: `/tmp/claude-1000` at 15G, almost entirely `tools/scratch_build.sh`
 copying the whole tree per version into per-session scratchpads (~600-700MB each; one session alone
 accumulated 3.2G across 5 versions). All regenerable — frozen kos/tools already live on NFS under
-`tests/evidence/*_frozen_*`. Fix filed as a to-do, not yet done: remove scratch trees by explicit
+`/mxfs/evidence/*_frozen_*`. Fix filed as a to-do, not yet done: remove scratch trees by explicit
 full path (the permission-prompt rule bars `rm` on a variable/glob path), and make `scratch_build.sh` clean up after
 freezing, or point scratch builds at NFS instead of local `/tmp`
 (`docs/history/docs/history/docs/history/compiled-sess489-492-departure-dirent-loss.md`).

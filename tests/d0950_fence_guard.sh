@@ -40,7 +40,7 @@ MNT=/mnt/shared
 KNOB=/sys/module/mxfs/parameters/dbg_fence_probe_key
 
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-OUT="$REPO/tests/evidence/${STAMP}_d0950_fence_guard"
+OUT="/mxfs/evidence/${STAMP}_d0950_fence_guard"
 mkdir -p "$OUT"
 FAILS=0
 say() { echo "[guard] $*"; }

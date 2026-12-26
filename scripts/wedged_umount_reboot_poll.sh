@@ -12,7 +12,7 @@ set -u
 mode=${1:?mode}
 EV=${2:?evidence dir}
 SCR=${3:?scratch dir}
-SSH=/home/steve/src/mxfs/tools/mxfs_sshpass.sh
+SSH="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)/tools/mxfs_sshpass.sh"
 VIC=192.168.120.212
 SUR=192.168.120.211
 BANNER='Warning:|Unauthorized|disconnect immediately|^If you'

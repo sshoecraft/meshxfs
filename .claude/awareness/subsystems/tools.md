@@ -13,7 +13,7 @@ Standalone user-space binaries that build against the user-PAL variant. Used for
 |---|---|---|
 | `mkfs_mxfs` | `mkfs_mxfs.c` (~1500 LOC) | Format a device with the MXFS envelope (super @ off=0, journal, disklock, then native XFS data region). Bumps version per format change. |
 | `chk_mxfs` | `chk_mxfs.c` | Read MXFS super + structural checks. |
-| `resize_mxfs` | `resize_mxfs.c` | Grow XFS data region (envelope's data tail). |
+| `resize_mxfs` | `resize_mxfs.c` | Grow XFS data region (envelope's data tail). Offline, one run at a time: see "resize_mxfs: the offline contract" below. |
 | `fua_verify` | `fua_verify.c` (sess22) | Validate FUA-read passthrough — write a known pattern, read back via FUA, ensure no stale-cache on peer. |
 | `caw_verify` | `caw_verify.c` (sess24; `--retry-ua` 2026-07-05) | Validate cross-init CAW coherence — raw SCSI CAW(0x89)+READ(16)FUA via SG_IO on a block dev, no mxfs. Also used as the storage-layer CAW probe for the SCST/multipath infra conditions. |
 | `caw_slotdump` | `caw_slotdump.c` (sess241) | **Offline forensic dump of the live disklock region**: heartbeat slot table + every CAW lock slot (holders/waiters bitmaps, modes, epochs, lineage, `revoke`). The primary post-mortem instrument for DLM defects — reads the platter directly via SG_IO, so it works when every node's FS is shut down. |
@@ -36,7 +36,7 @@ These are CLI binaries; no library API.
 mkfs_mxfs [-f] [-n COUNT] [-v] [-V] /dev/sda   # -n = per-node XFS log slices (1-64, default 4); -V prints version
 chk_mxfs [-v] [-a|-p|-y|-n] /dev/sda           # check (+repair with -a/-y); exit 0 clean, 1 corrected, 4 errors
 chk_mxfs -U /dev/sda                           # --upgrade-protogate: offline C7 format upgrade (O_EXCL + HB-liveness proof)
-resize_mxfs /dev/sda
+resize_mxfs [-v] [-n] [-r] /dev/sda                # -r finishes a run whose mark is on the primary sb
 fua_verify {write|read} /dev/sda LBA HEX_PATTERN
 caw_verify [--retry-ua] {write|read} <dev> LBA HEX_PATTERN   # dev may be /dev/sda OR /dev/mapper/mpathX
 caw_slotdump <dev> [--type {ag|inode|...}] [--held-only]     # run ON A NODE; dev = /dev/mapper/mpatha
@@ -105,6 +105,19 @@ mkfs_mxfs writes super, zeros journal+disklock regions, then runs `format_xfs_na
 1. **`mkfs_mxfs` MUST write superblock at offset 0 atomically** — if super write succeeds but journal-zero fails, a subsequent mount sees a valid super but garbage journal. mkfs writes super last, after journal+disklock zeroing succeeds.
 2. **The MXFS envelope offsets are immutable post-format.** `journal_offset`, `disklock_offset`, `xfs_data_offset` cannot move; doing so would orphan all in-flight DLM grants and journal entries.
 3. **Tools build against user-PAL only.** No kernel headers in `tools/`.
+4. **An in-place envelope rewrite changes sector 0 only.** Every field of `struct mxfs_ondisk_super` (crc
+   included) ends by byte 264; `reserved[]` is mkfs's zero fill and nothing writes it. Every writer
+   (`resize_mxfs` step 11, `mxfs_admin -c/-O`, `chk_mxfs -U` and its CRC repair) reads the whole 4 KiB,
+   changes fields, writes it back, so a power loss on a 512-byte LUN leaves the old or the new envelope,
+   never a CRC-failing mix. Never build the envelope from a fresh struct over a live volume (that would
+   rewrite reserved bytes), and never place a field at byte 512+: `_Static_assert` in `mxfs_super.h`
+   refuses the second; `tests/envelope_torn_mix_lap.sh` measures both. Design: `docs/envelope-format.md`.
+5. **One envelope magic, "MXFS", on every volume.** A 4K-native volume is marked by
+   `MXFS_FORMAT_F_LBS` + `logical_block_size`, never by a magic. No on-disk field exists to refuse an
+   earlier release's binaries: every node runs the same release (owner directive, 2026-11-28). Format
+   changes are envelope flags, which every writer and the module refuse when unknown. The offline run
+   exclusion (mark, reservation, second look) holds between this release's tools and module. Design:
+   `docs/run-exclusion-format.md`; offline check `tests/one_magic_check.sh`.
 
 ## Known Pitfalls
 
@@ -744,14 +757,14 @@ as QUARANTINE).  O_DIRECT reads need 4 KiB-aligned buffers (`posix_memalign`).
 
 ## sess475 (2026-09-02) — `tools/scratch_build.sh <label> [marker]`
 
-- Builds `mxfs.ko` + the userspace tools from an rsync scratch copy (objects/kbuild lists/evidence excluded per ccmemory trap-scratch-compile-rsync-copies-mxfs-mod-links-tree-objects), freezes to `tests/evidence/<label>_frozen_<ver>/{mxfs.ko,tools/}`, verifies the marker string with `strings -a` and that `mxfs.mod` names no tree objects.  Measured 39-42 s at -j$(nproc).  Never touches `/src/mxfs/mxfs.ko`.  Env `SCRATCH_ROOT` / `CLAUDE_SCRATCHPAD`, `JOBS`.
+- Builds `mxfs.ko` + the userspace tools from an rsync scratch copy (objects/kbuild lists/evidence excluded per ccmemory trap-scratch-compile-rsync-copies-mxfs-mod-links-tree-objects), freezes to `/mxfs/evidence/<label>_frozen_<ver>/{mxfs.ko,tools/}`, verifies the marker string with `strings -a` and that `mxfs.mod` names no tree objects.  Measured 39-42 s at -j$(nproc).  Never touches `/src/mxfs/mxfs.ko`.  Env `SCRATCH_ROOT` / `CLAUDE_SCRATCHPAD`, `JOBS`.
 
 ## 2026-09-03 (sess481): `tools/p132_attribute.py` — where a create's milliseconds go
 
     tools/p132_attribute.py <evidence-dir-or-kernlog>...
 
 Parses `mxfs: P132-CREATE` lines out of node kernel logs (plain or `.gz`; give it
-a `tests/evidence/run_*` directory and it finds the `kernlog_*` files itself) and
+a `/mxfs/evidence/run_*` directory and it finds the `kernlog_*` files itself) and
 prints per-bucket `n / sum / mean / p50 / p90 / max / share of total`, split into
 ALL / file creates / directory creates, plus a **per-AG `total_ms` table** — which
 is how allocation-group contention shows itself when node-to-AG placement collides.
@@ -861,7 +874,7 @@ that read `ls -dt … | head -1` and would have scored the previous lap.
 
 ### `tools/closure_evidence_audit.py` — screen CLOSED records for vacuous verification
 
-Reads the ledger, follows each record's cited evidence (both `tests/evidence/*.log`
+Reads the ledger, follows each record's cited evidence (both `/mxfs/evidence/*.log`
 files **and** timestamped evidence directories — following only the former made 79
 of 106 closed records appear to cite nothing), and scans for signatures: a run that
 reported DONE within seconds of START while printing a PASS; a verdict printed after
@@ -956,7 +969,7 @@ would change the acceptance criteria mid-verification.
 | entry point | contract |
 |---|---|
 | `load_records()` | tolerates both the `{"defects": [...]}` wrapper and a bare list |
-| `cited_logs(rec)` / `cited_dirs(rec)` | evidence is cited BOTH as `tests/evidence/*.log` and as timestamped directories; `cited_dirs` returns only those that exist |
+| `cited_logs(rec)` / `cited_dirs(rec)` | evidence is cited BOTH as `/mxfs/evidence/*.log` and as timestamped directories; `cited_dirs` returns only those that exist |
 | `scan_log(path) -> (signatures, stats)` | signatures are strings, some suffixed `:<token>`; `stats` carries `bytes`, `lines`, `span_s` (None when unparseable), `evidence_dirs` |
 | CLI | `--status` selects the bucket (default `FIXED AND VERIFIED`), `--verbose` prints `stats` |
 
@@ -1170,7 +1183,7 @@ That is not a redundant channel — on this rig it is the *only* one:
 tools/netconsole_listen.sh start|stop|status|tail [n]
 ```
 
-Log: `tests/evidence/netconsole.log`, appended, never truncated. It parses
+Log: `/mxfs/evidence/netconsole.log`, appended, never truncated. It parses
 nothing on purpose — messages arriving mid-panic are the last thing that should
 be filtered by anything clever.
 
@@ -1348,10 +1361,27 @@ fail a run the harness passed.
 `tests/degraded_member_cascade.sh`, `tests/net2/gate3_cawsanity.sh` still parse the archived
 `categories[].tests[].runs[]` schema. One-off session harnesses, not the board path.
 
+### ccproject front-end: `.ccproject/driver.py`
+
+Sessions use `ccproject_defects.py` and `ccproject_criteria.py`. `.ccproject/config.json` points
+them at `data/defects.json` and `data/criteria.json`, and `.ccproject/driver.py` imports
+`tools/criteria.py` and `tools/defects.py` and grades, records and gates through them.
+There is no second implementation, so the two front-ends cannot disagree.
+`tests/ccproject_driver_parity.py` proves that on the live data, for every configuration, and
+`tests/ccproject_driver_writes.py` exercises every write in a sandbox. The harness (`run.sh` and
+the scripts) still calls `tools/*.py` directly.
+
+Both front-ends lock each file under the same name: `data/.criteria.json.lock` and
+`data/.defects.json.lock`. A driver annotation (amend/infra) runs under the lock ccproject already
+holds, so `tools/criteria.py take_lock` returns at once when the process holds it. ccproject
+refuses a result at a configuration whose board is its own (drbd's, or `MXFS_CRIT`), because its
+rig records those. It also refuses to run while `MXFS_SPEC` or `MXFS_DEFECTS` points the tools at a
+replay copy.
+
 ### `tools/defects.py` — what is broken and still needs work
 
-Data: `data/defects.json`. **Sole reader and sole writer**; hand-editing the JSON is how two
-sessions end up disagreeing about what is open.
+Data: `data/defects.json`. The only writers are this file and `ccproject_defects.py` through the
+driver above. Hand-editing the JSON is how two sessions end up disagreeing about what is open.
 
 **It is a work queue, never an archive, and it has NO `status` FIELD.** A fixed defect is `remove`d
 and the fix becomes a `CHANGELOG.md` entry; `--why` on `remove` is mandatory and prints the entry
@@ -1409,8 +1439,8 @@ are refused with the replacement named. `defects.py 2` alone means every configu
 size, and `2/disk` every disk one; `criteria.py 2` alone is refused, because a cell is one exact
 column and picking one silently is how a TCP green gets read as a CAW one.
 
-**Grading is from the run ledger, and nothing ages out** (0.90.133, owner's decisions in
-`docs/rulings/release-verification-rework.md`; the design is `docs/release-process.md`). The
+**Grading is from the run ledger, and nothing ages out** (the design is
+`docs/release-process.md`). The
 FLAKY rule, its 11-run window (`FLAKE_WINDOW`), the `RIG_NOISE` reason regex and the lap tools that
 pushed failures out of the window are gone:
 
@@ -1421,11 +1451,11 @@ pushed failures out of the window are gone:
   it happened (run.sh's split pre-assert: not mounted is INCOMPLETE, mounted but unreadable or a
   silent node is a stability FAIL). An unknown status is recorded as FAIL, never refused. A stall
   over the policy's `stall_limit_s` is a FAIL.
-- `--candidate C` grades on runs of C only; without one, by build. `incidents` lists every FAIL
-  and INCOMPLETE on the release boards, any build, that no open record names and no reviewed
+- A cell is graded by build: `--build`, or the build of the row's newest run. `incidents` lists
+  every FAIL and INCOMPLETE on the release boards, any build, that no open record names and no
   disposition settles, and exits 1 while there is one.
 - A run under a module knob, a test environment or rig budgets is a `variant`: it never grades a
-  candidate, and its failures are still incidents.
+  release, and its failures are still incidents.
 
 **`applies()` filters the board to what is runnable in a configuration**, from the criterion's
 `transport` + `min_nodes`/`max_nodes`. Without it the 2/net/mesh/direct board printed 44 rows against
@@ -1742,3 +1772,115 @@ Design: `docs/quarantine-repair.md`.
   plain pread/pwrite on an image file.
 - Tests: `tests/chk_quarantine_repair_unit.sh` (image on /dev/shm, archive on
   /var/tmp), `tests/drbd_quarantine_repair.sh full|verify` (rig g2).
+
+## resize_mxfs: the offline contract
+
+resize_mxfs edits logged metadata in place (the primary and secondary
+superblocks, the AGF/AGI and free-space btrees of an AG it extends, the
+envelope), and the kernel refuses growfs on a cluster volume.  So it runs only
+with no node mounted and only one run at a time, and it enforces both itself.
+
+**The superblock mark is the run's claim.**  A mount reads the primary
+superblock (refusing `sb_inprogress`, upstream XFS) BEFORE it claims its
+heartbeat slot inside `mxfs_v5_dlm_init`, on both transports.  So:
+
+- the tool marks first, then looks: (1) scan the 64 heartbeat slots and the
+  device's writers (any registered PR key on SCSI; on DRBD the link Connected on
+  protocol C, this replica Primary, the peer Secondary) and plan; (2) mark the
+  primary superblock sector (`sb_inprogress`, one sector, by COMPARE AND WRITE
+  from the image the plan was made from on SCSI); (3) look again: the slot table
+  byte for byte, the device's writers, the envelope byte for byte, all as
+  planned; (4) edit, checking before each phase that its own marked image is
+  still there; (5) commit with the primary superblock sector, by COMPARE AND
+  WRITE from its marked image.
+- the mount looks again after it claims (module switch `resize_mark_recheck`,
+  default 1): before its first write it reads the primary superblock again (FUA)
+  and refuses if it is marked or differs from the image it read in anything but
+  the fields live peers rewrite (lazy counters, `sb_lsn`, CRC, log-incompat
+  word), or if the envelope's CRC changed (`P-MOUNT-OFFLINE-TOOL-MARK`, a
+  retryable refusal).
+
+Either the tool's second look sees the mount's slot or key, or the mount's
+second read sees the tool's mark or its finished edits.  Two tools: on SCSI the
+COMPARE AND WRITE lets one mark; a mark found at the start is never resumed
+automatically (it may be a run live on another node): `-r` says none is.
+
+**Every read that feeds a write is a FUA READ(16)** on SCSI (without the bit on
+a target that refuses it), direct elsewhere.  A SCSI target with no COMPARE AND
+WRITE is refused, never marked with a plain write.  On a non-SCSI device (loop,
+DRBD with its peer Secondary, a regular file under `flock`) the mark is a direct
+write, and an unmark after a lost race is not attempted (a plain rewrite could
+land over the mounting node's own superblock write, which clears the mark
+itself).
+
+**Interrupted runs:** the mark stays, every module version refuses the mount,
+`chk_mxfs` reports it, and `resize_mxfs -r` finishes the run from any state it
+stopped in (it moves the mark byte on, 1..255, by COMPARE AND WRITE, so of two
+`-r` runs one proceeds).
+
+Switches and test hooks: `RESIZE_MXFS_RUN_EXCLUSION=0` (the control: the order
+before the exclusion), `RESIZE_MXFS_TEST_HOLD=<premark|scanned>:<s>`,
+`RESIZE_MXFS_TEST_STOP=<stage>`; module `resize_mark_recheck=0` (control),
+`dbg_preclaim_delay_ms` (holds a mount between its superblock read and its
+claim).  Proof harnesses: `tests/resize_offline_check.sh` (EXCL2, SLOTCHG
+cases), `tests/resize_grow_lap.sh EXCL=mount|mountfull|plan|resize2|caw|kill`.
+Design and review: `/mxfs/evidence/resize_run_exclusion_design.md`,
+`/mxfs/evidence/review_resize_run_exclusion_design.txt`.
+
+### Taking a stopped offline run over: the owner proof (`tools/mxfs_offline.h`)
+
+One function judges a mark's owner for every tool: `mxfs_off_owner_state(o, listed)`.
+`chk_mxfs -y -r`, the journalled resumes (`--clear-bootstrap`,
+`--accept-quarantine-loss`), `mkfs_mxfs -f` over its own stopped mark and
+`resize_mxfs -r` all go through it (`mxfs_off_owner_dead_here`,
+`mxfs_off_owner_alive_here`, `mxfs_off_owner_this_boot`; resize calls the state
+function directly, always with `listed`).
+
+- **A run of this machine** is one whose record carries this `/etc/machine-id`
+  AND, on a block device, a boot id listed in this machine's boot record beside
+  its hardware UUID (`/var/lib/mxfs/resize_boots`, `MXFS_OFF_BOOT_RECORD`; THIS
+  MACHINE'S BOOTS).  A run lists its boot before it marks, never while it judges
+  another run's mark.  On a regular-file image the boot record is not asked
+  (the `flock` and the machine identity decide; an unprivileged user cannot read
+  the hardware UUID).  resize_mxfs asks on images too.
+- **`-D` (mkfs: `-R`) is never taken for a run of this machine in this boot**
+  (another PID namespace): the host is running.
+- **A pid that answers is the owner only while it carries the owner's start
+  time.**  The start time (clock ticks since boot) is stored in `host[32..39]` of
+  the owner record when the hostname's NUL falls inside `host[0..31]`; every
+  reader of `host[]` reads a string, so nothing else sees those bytes.  Do not
+  `memcmp` or hash `host[]`, and do not shorten the field.
+
+Controls (unset = on): `MXFS_OFF_TAKEOVER_PROOF`, `MXFS_OFF_BOOT_PROOF`,
+`MXFS_OFF_DOWN_THIS_BOOT`, `MXFS_OFF_PID_START`; chk_mxfs's
+`CHK_MXFS_READBACK_KEEPS_MARK` (a read-back mismatch keeps the mark) and
+`CHK_MXFS_OWN_MARK_EXIT` (`-a` exits 4 over its own stranded mark).  Test holds:
+`MXFS_OFF_TEST_HOLD=<marked|claimed|midwrite|prerelease>:<s>[,...]`; injector
+`CHK_MXFS_TEST_READBACK_DIFF=<put_sector|zero_slice|upgrade|clear_bootstrap>`.
+Harnesses: `tests/offline_writers_check.sh` (LIVE, FOREIGNHOST, STALL, CLONE,
+DOWNHERE, PIDREUSE, OWNMARK), `tests/chk_quarantine_repair_unit.sh` (readback,
+clone), `tests/bootrec_version_check.sh` (readback at `-U` and
+`--clear-bootstrap`); forged owner records come from
+`tests/offline_mark_write.py`.  These loop-device harnesses must pass
+`MXFS_OFF_BOOT_RECORD` to every tool run (or the host's own boot record is
+written), and their exit cleanup must detach only loops still backed by their
+own images: a loop number is reused by whichever harness asks next.
+
+### chk_mxfs repairs decide from reads made under the claim
+
+`write_at` takes the offline run claim at the run's FIRST write, so anything a
+repair read before that write predates the mark and the claim's second look.  A
+repair must not write such an image back wider than the bytes it changes.
+`scan_record_tails` (4096-byte volumes: a record's block tail must be zero) did:
+it wrote back the whole 1 MiB chunk it had scanned, reverting any record another
+node wrote into that megabyte after the look.  `zero_record_tails` now takes the
+claim first (`write_at(fd, buf, 0, off)`: a write of no bytes is the run's first
+write), reads each block with a nonzero tail again through an O_DIRECT
+descriptor (`read_block_platter`), and writes that one block.  Control:
+`CHK_MXFS_TAIL_REREAD=0` (the whole chunk as first read).  Harness:
+`tests/chk_record_tail_claim_check.sh` (two 4096-byte loops over one image, chk
+held at `CHK_MXFS_TEST_HOLD=claimed`, a record written beside it through the
+second loop; block I/O by `tests/rec_block_io.py`); the repair itself is graded
+by `tests/chk_4kn_controls.sh`.  A format over an existing envelope watches the
+heartbeat table for `MXFS_OFF_HB_RECHECK_MS` (10 s) first: a harness that formats
+one device twice must budget for it or use a fresh image.

@@ -96,7 +96,7 @@ DEPART=${DEPART:-depart}
 JOIN_BOUND=${JOIN_BOUND:-300}
 UMOUNT_BOUND=${UMOUNT_BOUND:-$(( PAUSE_MS / 1000 + 120 ))}
 PARAM=/sys/module/mxfs/parameters/dbg_purge_pause_ms
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0932own_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0932own_$LABEL
 mkdir -p "$OUT"
 fails=0
 ck()   { if [ "$2" = "$3" ]; then echo "  PASS $1 ($2)"; else echo "  FAIL $1 got=$2 want=$3"; fails=$((fails+1)); fi; }

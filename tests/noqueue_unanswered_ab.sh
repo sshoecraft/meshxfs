@@ -80,7 +80,7 @@ cd "$(dirname "$0")/.." || exit 2
 SSH=tools/mxfs_sshpass.sh
 read -r A B C rest <<< "$(tools/mxfs_lab.sh group "$GROUP")"
 [ -n "${A:-}" ] && [ -n "${B:-}" ] && [ -n "${C:-}" ] || { echo "RESULT: ABORT label=$LABEL -- group $GROUP has no three nodes"; exit 2; }
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_nqu_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_nqu_$LABEL
 mkdir -p "$OUT"
 MARK="NQU-$LABEL-$$"
 P=/sys/module/mxfs/parameters

@@ -7,11 +7,8 @@
 # run, with the Makefile's flags (tests/tauth/shared_objs.sh): built with `make` they kept the code
 # of a header the Makefile's rules do not list, after that header changed; the test itself is
 # compiled with the same flags.  The test
-# binary is linked into a scratch directory outside the tree and run from there: linked in place
-# it rewrote tests/tauth/adopted_grant_handoff_test, a frozen file of the release candidate, so
-# every lap made the candidate it ran on INVALID
-# (D-TAUTH-LAPS-RELINK-FROZEN-TEST-BINARIES-AND-INVALIDATE-THE-CANDIDATE); objects (*.o) are not
-# frozen.  The log goes to tests/evidence/adopted_grant_handoff/run_<UTC>.log.
+# binary is linked into a scratch directory outside the tree and run from there, so a lap leaves
+# the tree's own files as they were.  The log goes to /mxfs/evidence/adopted_grant_handoff/run_<UTC>.log.
 #
 # Budget: four nodes in one process.  Step 2 is one acquire attempt (MXFS_LOCK_ACQUIRE_WAIT_MS,
 # 1 s) plus the 4 s gap the test sets; step 6 is B's two attempts against a held EX (about 2 s
@@ -33,10 +30,11 @@ cc -I"$TOP" -I"$TOP/include" -I"$TOP/pal" -O2 -g -std=gnu11 -Wall -c \
 # shellcheck disable=SC2086
 cc -O2 -g -std=gnu11 -Wall -Wextra -Werror -o "$BIN/adopted_grant_handoff_test" \
    "$BIN/adopted_grant_handoff_test.o" $objs -lpthread || { echo "RESULT ABORT: link"; exit 2; }
-mkdir -p ../evidence/adopted_grant_handoff
-log=../evidence/adopted_grant_handoff/run_$(date -u +%Y%m%dT%H%M%SZ).log
-timeout 60 "$BIN/adopted_grant_handoff_test" > "$log" 2>&1
+mkdir -p /mxfs/evidence/adopted_grant_handoff
+log=/mxfs/evidence/adopted_grant_handoff/run_$(date -u +%Y%m%dT%H%M%SZ).log
+# the scenario needs a page that moves between two members that stay, which only the modulo mapping does
+MXFS_TEST_PAGE_MASTER_HRW=0 timeout 60 "$BIN/adopted_grant_handoff_test" > "$log" 2>&1
 rc=$?
 grep -aE 'INFO|PASS|FAIL|RESULT|EXPOSURE|P958-ACQ|P-TAUTH-DOUBLE-GRANT|P-TAUTH-PAGE-MINE' "$log" | cut -c1-260
-echo "rc=$rc log=tests/evidence/adopted_grant_handoff/$(basename "$log")"
+echo "rc=$rc log=/mxfs/evidence/adopted_grant_handoff/$(basename "$log")"
 exit $rc

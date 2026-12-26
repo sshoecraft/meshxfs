@@ -121,7 +121,9 @@ set -e
 echo "Removing MXFS ${VERSION} from DKMS ..."
 dkms remove -m mxfs -v ${VERSION} --all 2>/dev/null || true
 rm -f /etc/udev/rules.d/60-mxfs-blkid.rules
+rm -f /etc/udev/rules.d/61-mxfs-probe.rules
 rm -f /etc/udev/rules.d/61-mxfs-stranded-path.rules
+rm -f /etc/udev/rules.d/61-mxfs-rejoin.rules
 [ "\$1" = remove ] && { systemctl disable mxfs-vcenter-tag.service 2>/dev/null || true; }
 [ "\$1" = remove ] && { systemctl disable mxfs-quorumd.service 2>/dev/null || true; }
 udevadm control --reload-rules 2>/dev/null || true

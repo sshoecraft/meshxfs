@@ -684,11 +684,34 @@ static inline void shrinker_free(struct shrinker *s)
 }
 #endif
 
+/* does the running task hold @cap in the initial user namespace, asked without
+ * an audit record */
+static inline bool mxfs_current_capable_noaudit(int cap)
+{
+#ifdef MXFS_HAVE_HAS_CAPABILITY_NOAUDIT
+	return has_capability_noaudit(current, cap);
+#else
+	return ns_capable_noaudit(&init_user_ns, cap);
+#endif
+}
+
 /* a dentry's children are an hlist from 6.8, a list_head before */
 #ifdef MXFS_HAVE_DENTRY_D_CHILDREN
 #define mxfs_dentry_has_children(d)	(!hlist_empty(&(d)->d_children))
 #else
 #define mxfs_dentry_has_children(d)	(!list_empty(&(d)->d_subdirs))
+#endif
+
+/*
+ * Walk an inode's dentries, i_lock held.  The list node is a direct member of
+ * struct dentry where its d_u union is anonymous, a member of d_u before.
+ */
+#ifdef MXFS_HAVE_DENTRY_D_ALIAS_DIRECT
+#define mxfs_for_each_alias(de, inode) \
+	hlist_for_each_entry(de, &(inode)->i_dentry, d_alias)
+#else
+#define mxfs_for_each_alias(de, inode) \
+	hlist_for_each_entry(de, &(inode)->i_dentry, d_u.d_alias)
 #endif
 
 #ifndef MXFS_HAVE_LIST_COUNT_NODES
@@ -818,9 +841,13 @@ static inline struct file *fd_file(struct fd f) { return f.file; }
 #endif
 
 /* struct file_kattr renamed from struct fileattr in v6.17 (commit
- * ca115d7e7546) */
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 17, 0)
+ * ca115d7e7546).  <linux/fileattr.h> declares it and fileattr_fill_xflags()
+ * on every kernel and is included on every kernel: on 6.17 nothing else
+ * pal/linux/xfs_iops.c includes pulls it in, and the build against
+ * 6.17.2-1-pve (one of Proxmox VE 9's kernels) failed on both names; later
+ * kernels only happened to include it through other headers. */
 #include <linux/fileattr.h>
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 17, 0)
 #define file_kattr fileattr
 #endif
 

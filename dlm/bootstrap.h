@@ -61,6 +61,9 @@
  * (docs/whole-cluster-restart.md §6.8, PROTO_GEN 17). */
 #define MXFS_BOOTSTRAP_VERSION      5
 
+/* The record (MXBS) carries the region's version. */
+#define MXFS_BOOTSTRAP_REC_VERSION      MXFS_BOOTSTRAP_VERSION
+
 /* Sector map of the region (docs/whole-cluster-restart.md §6.8). */
 #define MXFS_BOOT_SEC_RECORD        0
 #define MXFS_BOOT_SEC_MF_A          1       /* 15 sectors */
@@ -543,7 +546,18 @@ int mxfs_bootstrap_release_claim(struct mxfs_bootstrap *b);
 int mxfs_bootstrap_set_recovering(struct mxfs_bootstrap *b);
 int mxfs_bootstrap_slot_complete(struct mxfs_bootstrap *b, int slot);
 int mxfs_bootstrap_registrant_done(struct mxfs_bootstrap *b);
-int mxfs_bootstrap_complete(struct mxfs_bootstrap *b);
+/*
+ * RECOVERY_COMPLETE.  Every sealed victim must be resolved: K by the owner's
+ * own log mount (K_REPLAY_OK), every other slot either by its completion bit
+ * (the ladder reached GRANTS_RELEASED; the bit means exactly that) or by
+ * `handed`: a slot the caller proved holds an OPEN obligation case whose
+ * dead node's grants THIS owner retired, handed to the live completion that
+ * runs once the mount is up (docs/whole-cluster-restart.md 6.6).  A handed
+ * slot gets no bit and no tombstone; its sector and descriptor stay for the
+ * ladder, which publishes it the ordinary way.  `handed` must name sealed
+ * victims that carry no bit.
+ */
+int mxfs_bootstrap_complete(struct mxfs_bootstrap *b, uint64_t handed);
 
 /*
  * Liveness view for descriptor-owner checks (v5_incarnation_state): does the
@@ -629,16 +643,54 @@ const char *mxfs_bootstrap_refuse_name(uint32_t reason);
  * two heartbeat intervals.  *unread counts sectors that could not be read
  * (the caller fails closed); *noident counts victims whose record carries no
  * identity block (unclassifiable: the caller refuses).
+ *
+ * legacy_window_ms != 0 asks for the live monitor's rule: the scan lasts at
+ * least the longest death window any occupied record's writer published
+ * (legacy_window_ms for a record that published none), and it ends only at a
+ * read pass that STARTED at least the window after the baseline reads
+ * completed, so a slow pass cannot shorten what each record was watched for.
+ * 0 keeps `window_ms` as given and the old end test (a pass that ended past
+ * it): the same-build control, and the PR dead-gate scan's own window.
+ *
+ * base_out (may be NULL): on a clean frozen verdict (nothing moved, nothing
+ * unreadable) the scan hands over its baseline -- all 64 records as read, the
+ * monotonic instant those reads had completed, and the window it watched --
+ * for mxfs_bootstrap_seal_rescan.  The caller owns base_out->rec and frees it
+ * with mxfs_pal_free.  Left untouched otherwise.
+ *
+ * mxfs_bootstrap_seal_rescan: the seal's fresh sample after the claim, one
+ * read of all 64 records compared whole-record against such a baseline.  Any
+ * difference counts in *moved_out, an unreadable slot in *unread_out; with
+ * neither, the victim entries are built exactly as the scan builds them.
+ * -ERANGE when the read would come less than base->window_ms after the
+ * baseline (the caller runs the full scan instead).
  */
+struct mxfs_disklock_heartbeat;
+struct mxfs_bootstrap_scan_base {
+	struct mxfs_disklock_heartbeat *rec;    /* MXFS_DISKLOCK_HB_SLOTS records */
+	uint64_t done_ms;                       /* baseline reads completed */
+	uint32_t window_ms;                     /* the window the scan watched */
+	unsigned int occupied;
+};
 #define MXFS_BOOTSTRAP_SCAN_EARLY_MS    2500
 int mxfs_bootstrap_survivor_scan(mxfs_bdev_t *dev, uint64_t disklock_offset,
 				 uint32_t fs_gen, uint32_t slice_count,
 				 uint32_t window_ms, uint32_t early_ms,
+				 uint32_t legacy_window_ms,
 				 struct mxfs_bootstrap_mf_entry *e,
 				 unsigned int max, unsigned int *n_out,
 				 uint64_t *victims_out, unsigned int *moved_out,
 				 unsigned int *unread_out,
-				 unsigned int *noident_out);
+				 unsigned int *noident_out,
+				 struct mxfs_bootstrap_scan_base *base_out);
+int mxfs_bootstrap_seal_rescan(mxfs_bdev_t *dev, uint64_t disklock_offset,
+			       uint32_t fs_gen, uint32_t slice_count,
+			       const struct mxfs_bootstrap_scan_base *base,
+			       struct mxfs_bootstrap_mf_entry *e,
+			       unsigned int max, unsigned int *n_out,
+			       uint64_t *victims_out, unsigned int *moved_out,
+			       unsigned int *unread_out,
+			       unsigned int *noident_out);
 
 /*
  * (§6.8.4): completion tombstones.  write: exact-image CAW of the

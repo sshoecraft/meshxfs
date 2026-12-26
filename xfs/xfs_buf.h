@@ -282,6 +282,8 @@ struct xfs_buf {
 	uint32_t		b_mxfs_written_seq;	/* run14d: snapshot of b_mxfs_logged_seq at write submit; logged != written => committed-unwritten LOCAL mods (cross-node-safe destage test — payload LSNs are stamped by whichever node last wrote the block, so LSN compares across journals are meaningless) */
 	u64			b_mxfs_wr_flush_epoch;	/* mount m_mxfs_flush_epoch snapshot at this buffer's last successful WRITE completion.  == current epoch => no device flush since this content was written => the platter may be BEHIND this buffer (target write cache) => never regress it from a platter/FUA read (xfs_iread_bmbt_block P34B guard).  0 = never written by this node (mount epoch starts at 1). */
 	u64			b_mxfs_ag_gen;	/* pag->pag_dlm_meta_gen stamp at last fresh AG-meta read; read-time AG free-space coherency (anti double-alloc) */
+	u64			b_mxfs_ag_gen_tenure;	/* instrument: pag->ag_dlm_tenure_id when b_mxfs_ag_gen was last set (a stamp in the current tenure was set after this grant's generation check) */
+	u8			b_mxfs_ag_gen_site;	/* instrument: which site last set b_mxfs_ag_gen: 1 FUA read completion, 2 read-time hook discard, 3 pre-walk window drop (MXFS_AG_GEN_SITE_*) */
 	u64			b_tenure_id;	/* pag->ag_dlm_tenure_id stamp at last AG-meta read under the current AG-DLM hold; == current => this-node-authoritative, NEVER discard mid-tenure (replaces failed gen/LSN preserve-vs-discard heuristics for the AGI unlinked-list lost-update) */
 	uint32_t		b_mxfs_grant_gen;	/* owning dir inode's i_dlm_cached_grant_gen (acked-TCP per-grant token) at last COHERENT read of this dir block. design review: freshness must mean "read under the CURRENT grant", NOT the lossy i_dlm_dir_gen (stamped fresh over stale content -> the 4/tcp dir_reuse stale_base=0 durable clobber). An EX RMW whose target block's b_mxfs_grant_gen != the inode's current grant gen was last read under an OLDER grant (we lost+reacquired EX since = a peer modified) -> re-read before the RMW. 0 = never stamped. */
 	uint32_t		b_mxfs_dir_epoch;	/* design review tenure model: owning dir inode's i_dlm_dir_valid_epoch (reliable level-triggered cross-node handoff epoch) at last COHERENT read of this dir block. If b_mxfs_dir_epoch < dp->i_dlm_dir_valid_epoch, this block was read under an EARLIER tenure than the inode now knows coherent (a peer was granted + modified the LUN since) -> the cached payload is a STALE RMW base -> re-read before use, OVERRIDING the payload-LSN undestaged keep-guard (epoch only advances after WE released EX, whose work Invariant-1 drained durable -> nothing un-drained to resurrect). 0 = never handed off (single-node / never-BAST'd) -> never stale. */
@@ -296,6 +298,7 @@ struct xfs_buf {
 	struct mxfs_icwr_entry	*b_mxfs_icwr_ent;	/* keyed registry entry this buffer's counted write belongs to; paired with b_mxfs_iclus_wr_counted at the same submit (entries are never freed until unmount, so the pointer cannot dangle). */
 	bool			b_mxfs_fence_skipped;	/*  (FENCE-V1): the P123 dir-block write fence SUPPRESSED this buffer's most recent write submission (sub-EX, no log obligation): the "success" completion the submitter saw put NOTHING on the LUN.  Consumed by mxfs_dir_flush_one_daddr's werr==0 postlude to skip the raw SCSI FUA re-publish (mxfs_dir_release_fua_write), which would otherwise bypass the fence and land the suppressed stale bytes on the platter anyway (the run-185647Z leaf1@PR regression).  Set in the fence's suppress arm; cleared whenever a dir-block write passes the fence (both under b_sema at submit). */
 	uint32_t		b_mxfs_dir_wrcnt_max;	/* COUNT-REGRESSION detector: high-water mark of the active-dirent count this dir DATA/block buffer has ever WRITTEN.  A subsequent write with a LOWER count (without a matching in-txn remove) = this node RMW'd a stale base that lost entries it previously held = the silent dir_reuse readdir=799 lost-update that dataclobber's disk-superset compare MISSES (disk also lacked the entry at submit).  Logged as P-COUNTREGRESS at xfs_buf_submit_bio; reset to 0 on xfs_buf_stale (buffer reuse). */
+	bool			b_mxfs_dir_newborn;	/* this node initialised the block in core (xfs_dir3_data_init) and has not read it from or written it to the LUN since, so the platter under it still holds whatever the block held before it was freed.  Set by xfs_dir3_data_init; cleared by a completed read that transferred data (not the in-place read emulation), by a completed counted dir-block write (b_mxfs_dir_wr_counted: a real bio, never the P123 fence's suppressed write) and by xfs_buf_stale.  Read by the dir placement probes (xfs_dir2_data_log_entry): their platter compare on such a block measures residue, not a durable dirent (dir_probe_newborn_residue). */
 	uint32_t		b_mxfs_relepoch;	/* PROVEN dir_reuse cross-node clobber fix: owning dir inode's i_dlm_epoch (RELIABLE LOCAL release counter — bumped on EVERY grant loss/stale, xfs_mxfs_dlm.c:9327 et al; immune to the unreliable grant_gen/i_mxfs_ex_grant_seq handoff-underfire) at the last time THIS node read/modified this dir DATA/leaf block coherently.  If at writeback b_mxfs_relepoch != 0 && < ip->i_dlm_epoch, this node RELEASED the dir grant since this image was coherent -> a peer may have superseded the block on the shared LUN (PROVEN: xnode=1, disk_cnt=buf_cnt+1, peer wrote the extra dirent) -> xfsaild flushing this stale image durably REVERTS the peer's add (the readdir=799 single-dirent loss).  Skip the reflush (buffer is CLEAN = already-durable from the release drain, so nothing is lost) and re-read.  0 = never stamped (fresh) -> never skipped. */
 	bool			b_mxfs_inplace_read;	/* v0.10.32 (46efd8b6): this READ is being completed IN PLACE from the in-core image (no DMA) — set by the P91-FUA-SKIP-LOGGED guard just before its emulated xfs_buf_ioend.  __xfs_buf_ioend consumes it and SKIPS verify_read: the in-core image of a logged buffer is authoritative by definition, but its embedded CRC is only stamped at write submit, so CRC-verifying a modified-since-last-write image manufactures EFSBADCRC out of thin air (run 154203Z test1: every read of its own dirty bmbt leaf returned "Metadata CRC error" with the LUN fully valid -> 40 min of ENOENT; same family as the P15I inobt corpse). */
 	bool			b_mxfs_stale_pending;	/* the acquire-side dir reload (mxfs_dlm_reload_inode) wanted to STALE this cached dir block (fresh peer EX grant → its content is a prior-tenure base a peer superseded) but could not xfs_buf_trylock it (in-flight writeback / held).  Set under b_lock; the next xfs_da_read_buf of this dir DATA block force-invalidates (clears XBF_DONE) so the addname RMW cold-reads the peer's coherent image instead of the stale cached base (the dir_reuse readdir-undercount lost-update: acquire-reload locked_skip=1 left a stale block that addname RMW'd → 100 dirents clobbered).  Cleared on the forced re-read and on xfs_buf_stale (incarnation end).  Loss-safe: only set at a fresh acquire where Invariant-1 drained our own work durable, so the block is destaged and re-reading disk loses nothing. */
@@ -370,6 +373,14 @@ struct xfs_buf {
 	 * log and the shutdown is correct containment.
 	 */
 	bool			b_mxfs_foreign_recovery;
+	/*
+	 * TEST ONLY (dbg_relcore_eio_ino, xfs/xfs_mxfs_debug.c): set under the
+	 * buffer lock by the release landing loop just before its xfs_bwrite
+	 * when the one-shot arm takes this write; consumed at submit, which
+	 * fails the write with -EIO through xfs_buf_ioend_fail.  Never set
+	 * otherwise.
+	 */
+	bool			b_mxfs_inject_eio;
 	/*
 	 * This cached image was written by the replay of a dead peer's
 	 * journal slice and no read on this node has refreshed it since.  It
@@ -448,6 +459,62 @@ struct xfs_buf {
 	 */
 	pid_t			b_mxfs_lock_pid;
 	unsigned long		b_mxfs_lock_jif;
+	/*
+	 * A tenure-end eviction that could not lock this buffer within its
+	 * bound (tenure_end_defer_busy=1) leaves the inode number here instead
+	 * of waiting; the next cache lookup that locks the buffer applies the
+	 * eviction's own test under the lock (mxfs_tenure_deferred_drop).
+	 * 0 = nothing pending.  Set at the eviction's FIRST failed trylock, so
+	 * every locker after that applies the test; b_mxfs_tenure_deferred is
+	 * set only once the eviction has stopped waiting and the grant may be
+	 * gone, which is when an apply that meets local work is a failure.
+	 */
+	xfs_ino_t		b_mxfs_tenure_drop_ino;
+	bool			b_mxfs_tenure_deferred;
+	/*
+	 * An AG-metadata invalidation (mxfs_dlm_invalidate_ag_meta) that found
+	 * this buffer locked by another task: MXFS_P47_MARK_DEFER, the walk left
+	 * the invalidation to the next cache lookup that locks the buffer
+	 * (mxfs_p47_mark_apply, under the lock); MXFS_P47_MARK_CLEARED, the
+	 * control (p47_defer_held=0) cleared XBF_DONE under the holder and the
+	 * next locker only counts what it finds.  0 = nothing pending.  Read
+	 * and written under b_lock or the buffer lock.
+	 */
+	uint8_t			b_mxfs_p47_mark;
+	/*
+	 * Content this node must still write: b_mxfs_dirty_gen is bumped, under
+	 * the buffer lock, by the paths that put content in a buffer of the
+	 * tenure-end eviction's classes that the platter does not have yet
+	 * (inode cluster and dquot flushes, and the plain delwri queues of AG
+	 * and superblock buffers, do not bump it; inode buffers never stamp,
+	 * so "unequal" is not "local work" for them) -- xfs_trans_dirty_buf (logged and
+	 * ordered changes), xfs_bwrite (unlogged synchronous writers such as
+	 * remote attr values, bumped before the write) and
+	 * xfs_buf_delwri_queue_recovery (replayed images and recovery's
+	 * owner changes).  b_mxfs_clean_gen takes dirty_gen's value when a
+	 * write completes without error and when the buffer is staled (its
+	 * content discarded -- also after a failed write, so the eviction's
+	 * deferral refuses XBF_STALE rather than trust equal gens on a stale
+	 * buffer).  Unequal = local work.  Unlike the
+	 * logged/written seq pair (directory semantics, xfs_trans_log_buf only)
+	 * this covers ordered and unlogged content, and it can be read without
+	 * the buffer lock or the log item: clean_gen is stamped before
+	 * XBF_WRITE is cleared (smp_wmb), so a reader that reads b_flags first
+	 * (smp_rmb) never pairs a cleared XBF_WRITE with a stale clean_gen.
+	 * Read by the tenure-end eviction's deferral test.
+	 */
+	uint32_t		b_mxfs_dirty_gen;
+	uint32_t		b_mxfs_clean_gen;
+	/* dirty_gen as of the moment a REAL write was issued (xfs_buf_submit_bio
+	 * just before bio_alloc, the bmbt FUA passthrough); a completion stamps
+	 * clean_gen from it only if one was issued, so a short-circuit
+	 * completion that sent nothing (log shutdown, the stale-AG and
+	 * chokepoint skip emulations) never reads as written.  wr_issued is
+	 * cleared at the start of every xfs_buf_submit_bio and at the
+	 * transient-error exit, so a failed write never lends its issued_gen to
+	 * a later completion. */
+	uint32_t		b_mxfs_issued_gen;
+	bool			b_mxfs_wr_issued;
 
 	/*
 	 * Who last marked this buffer stale, and what it carried then: the
@@ -547,11 +614,45 @@ int xfs_buf_get_uncached(struct xfs_buftarg *target, size_t numblks,
 int xfs_buf_read_uncached(struct xfs_buftarg *target, xfs_daddr_t daddr,
 		size_t numblks, struct xfs_buf **bpp,
 		const struct xfs_buf_ops *ops);
+int xfs_buf_read_uncached_start(struct xfs_buftarg *target, xfs_daddr_t daddr,
+		size_t numblks, struct xfs_buf **bpp,
+		const struct xfs_buf_ops *ops);
+int xfs_buf_read_uncached_wait(struct xfs_buf *bp);
 int _xfs_buf_read(struct xfs_buf *bp);
 void xfs_buf_hold(struct xfs_buf *bp);
 
 /* Releasing Buffers */
 extern void xfs_buf_rele(struct xfs_buf *);
+
+/*
+ * Reading a buffer's payload (b_addr) from a walk of the buffer cache's hash
+ * table that holds no reference on it (pal/linux/xfs_buf.c): enter returns
+ * MXFS_PAYLOAD_SKIP when the payload must not be read, otherwise the caller
+ * reads it, copies what it needs, and calls exit with enter's value before
+ * anything that sleeps or takes bp->b_lock.
+ */
+#define MXFS_PAYLOAD_SKIP	0	/* dying or empty: do not read b_addr */
+#define MXFS_PAYLOAD_OPEN	1	/* walk_payload_lock=0: read unprotected */
+#define MXFS_PAYLOAD_LOCKED	2	/* b_lock held with b_hold > 0 */
+int mxfs_buf_payload_enter(struct xfs_buf *bp);
+void mxfs_buf_payload_exit(struct xfs_buf *bp, int how);
+/*
+ * A payload test from such a walk: false when the payload must not be read (a
+ * buffer whose last hold is gone is being freed and is nobody's to act on),
+ * else the value of expr, evaluated between enter and exit.  expr must not
+ * sleep or take bp->b_lock.
+ */
+#define MXFS_WALK_PAYLOAD_TEST(bp, expr)				\
+	({								\
+		int	walk_pl = mxfs_buf_payload_enter(bp);		\
+		bool	walk_ok = false;				\
+									\
+		if (walk_pl != MXFS_PAYLOAD_SKIP) {			\
+			walk_ok = (expr);				\
+			mxfs_buf_payload_exit((bp), walk_pl);		\
+		}							\
+		walk_ok;						\
+	})
 
 /* Locking and Unlocking Buffers */
 extern int xfs_buf_trylock(struct xfs_buf *);

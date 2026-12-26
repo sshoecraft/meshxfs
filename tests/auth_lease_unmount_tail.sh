@@ -31,11 +31,22 @@
 #          the lease being consulted (tail_blind>0, zero refusals) and the node
 #          writes its unmount record on the far side of its own deadline.
 #
-#   gated  park, no blind.  The same ordering, the fix in force.  The tail must
-#          be REFUSED (P290-AUTH-REFUSED-LOG, tail_refuse>0), the departure is
-#          dirty and that is the correct outcome, and the unmount must still
-#          COMPLETE — a refused write that becomes a hung task would trade one
-#          release blocker for another.
+#   gated  park, no blind, dl_late_beat=0.  The same ordering with nothing
+#          renewing the lease after the heartbeat join.  The tail must be
+#          REFUSED (P290-AUTH-REFUSED-LOG, tail_refuse>0), the departure is
+#          dirty, and the unmount must still COMPLETE — a refused write that
+#          becomes a hung task would trade one release blocker for another.
+#          Since the default window became 6 checks the lease is 8 s, and a
+#          real unmount's tail outran it (2/net/mesh/mpath chk_clean
+#          2026-10-25T13:22:34Z: a clean unmount shut down,
+#          D-UNMOUNT-FINAL-LOG-WRITE-REFUSED-AFTER-LEASE-EXPIRES-SHUTS-NODE-DOWN),
+#          so this arm is now that defect's same-build control.
+#
+#   beat   park, no blind, dl_late_beat=1 (the default).  The departing slot
+#          keeps beating until its release commit, so the lease is renewed by
+#          beats the peer sees and the parked tail is ADMITTED BY THE LEASE:
+#          nothing refused, the lease never closed, the unmount clean, and the
+#          late heartbeat logged starting and stopping (P-LATE-BEAT).
 #
 # In every arm: no_authority must read 0, neither node may log a BUG or an
 # Oops, and the peer must still be serving at the end.
@@ -64,7 +75,7 @@ TAIL_MS=${TAIL_MS:-45000}
 SSH=tools/mxfs_sshpass.sh
 MNT=/mnt/shared
 PARM=/sys/module/mxfs/parameters
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_authtail_${LABEL}_$ARM
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_authtail_${LABEL}_$ARM
 mkdir -p "$OUT"
 fails=0
 . "$(dirname "$0")/lib/rig.sh"
@@ -83,14 +94,14 @@ el() { echo $(( $(date +%s) - s0 )); }
 # an anchored reader returns "" for every field after the first.
 field(){ grep -aoE "(^| )$2=[^ ]*" "$1" | head -1 | cut -d= -f2; }
 
-case "$ARM" in clean|blind|gated) ;; *) echo "ABORT: unknown ARM=$ARM"; exit 2;; esac
+case "$ARM" in clean|blind|gated|beat) ;; *) echo "ABORT: unknown ARM=$ARM"; exit 2;; esac
 
 for sym in P291-AUTH-TAIL P290-AUTH-CLOSED; do
     [ "$(strings -a mxfs.ko | grep -c "$sym")" != 0 ] || {
         echo "ABORT: mxfs.ko carries no $sym, so there is nothing here to measure"
         echo "RESULT: ABORT label=$LABEL stage=build evidence=$OUT"; exit 2; }
 done
-for knob in dbg_unmount_tail_delay_ms dbg_auth_tail_blind; do
+for knob in dbg_unmount_tail_delay_ms dbg_auth_tail_blind dl_late_beat; do
     modinfo mxfs.ko 2>/dev/null | grep -q "parm: *$knob" || {
         echo "ABORT: mxfs.ko has no $knob parameter; this arm cannot reach its ordering"
         echo "RESULT: ABORT label=$LABEL stage=build evidence=$OUT"; exit 2; }
@@ -132,6 +143,10 @@ fi
 if [ "$ARM" = blind ]; then
     ARMLINE="$ARMLINE echo 1 > $PARM/dbg_auth_tail_blind;"
 fi
+case "$ARM" in
+  gated) ARMLINE="$ARMLINE echo 0 > $PARM/dl_late_beat;" ;;
+  beat)  ARMLINE="$ARMLINE echo 1 > $PARM/dl_late_beat;" ;;
+esac
 # META=1 ARMS THE ONE PRODUCER THAT CAN REACH THE METADATA ARM AFTER THE
 # DETACH, and it is not an invention of this harness — dbg_sb_late_dirty is the
 # sess475 late-dirty invariant arm, already in the tree, and what it does is
@@ -161,13 +176,14 @@ if [ -n "${EXTRA_ARM:-}" ]; then
     ARMLINE="$ARMLINE $EXTRA_ARM"
 fi
 measure "$B" 30 "$OUT/B_arm.txt" '^ARMED ' "the arming of $ARM on $B" \
-    "$ARMLINE echo ARMED park=\$(cat $PARM/dbg_unmount_tail_delay_ms) blind=\$(cat $PARM/dbg_auth_tail_blind)"
-APARK=$(field "$OUT/B_arm.txt" park); ABLIND=$(field "$OUT/B_arm.txt" blind)
-echo "STAGE armed park=$APARK blind=$ABLIND extra='${EXTRA_ARM:-}' at +$(el)s"
+    "$ARMLINE echo ARMED park=\$(cat $PARM/dbg_unmount_tail_delay_ms) blind=\$(cat $PARM/dbg_auth_tail_blind) late=\$(cat $PARM/dl_late_beat)"
+APARK=$(field "$OUT/B_arm.txt" park); ABLIND=$(field "$OUT/B_arm.txt" blind); ALATE=$(field "$OUT/B_arm.txt" late)
+echo "STAGE armed park=$APARK blind=$ABLIND late_beat=$ALATE extra='${EXTRA_ARM:-}' at +$(el)s"
 case "$ARM" in
   clean) [ "$APARK" = 0 ] && [ "$ABLIND" = 0 ] || { echo "  the clean arm must carry no injection"; echo "RESULT: ABORT label=$LABEL stage=arm evidence=$OUT"; exit 2; } ;;
   blind) [ "$APARK" = "$TAIL_MS" ] && [ "$ABLIND" = 1 ] || { echo "  the blind arm did not arm"; echo "RESULT: ABORT label=$LABEL stage=arm evidence=$OUT"; exit 2; } ;;
-  gated) [ "$APARK" = "$TAIL_MS" ] && [ "$ABLIND" = 0 ] || { echo "  the gated arm did not arm, or the blind knob is still set from a previous lap"; echo "RESULT: ABORT label=$LABEL stage=arm evidence=$OUT"; exit 2; } ;;
+  gated) [ "$APARK" = "$TAIL_MS" ] && [ "$ABLIND" = 0 ] && [ "$ALATE" = 0 ] || { echo "  the gated arm did not arm, or the blind knob is still set from a previous lap"; echo "RESULT: ABORT label=$LABEL stage=arm evidence=$OUT"; exit 2; } ;;
+  beat)  [ "$APARK" = "$TAIL_MS" ] && [ "$ABLIND" = 0 ] && [ "$ALATE" = 1 ] || { echo "  the beat arm did not arm"; echo "RESULT: ABORT label=$LABEL stage=arm evidence=$OUT"; exit 2; } ;;
 esac
 
 # ---- 3. THE MEASUREMENT.  The umount blocks for the whole park; its own bound
@@ -289,6 +305,20 @@ gated)
     # by a pointer that teardown happens to have cleared.
     [ "${META:-0}" = 1 ] && ckge "the post-detach METADATA write was refused by the lease" "$REFMETA" 1
     ;;
+beat)
+    # The departing slot kept beating through the park: the tail was
+    # admitted by a lease its beats renewed, nothing was refused, and the
+    # departure is clean.
+    ckge "the late heartbeat started at the handoff" "$(cnt "$OUT/B_journal.txt" 'P-LATE-BEAT start rc=0')" 1
+    ckge "the late heartbeat stopped at the release commit, the unmount clean" "$(cnt "$OUT/B_journal.txt" 'P-LATE-BEAT stop unmount_clean=1')" 1
+    ckge "the parked tail was admitted by the lease" "${TADM:-0}" 1
+    ck "nothing in the parked tail was refused" "${TREF:-x}" 0
+    ck "no authority refusal of any kind" "$REFANY" 0
+    ck "the lease never closed" "$CLOSED" 0
+    ck "the slot was not retained as a dirty departure" "$(cnt "$OUT/B_journal.txt" 'P277-SLOT-RETAINED-UNMOUNT-DIRTY')" 0
+    ck "the unmount reported success" "$URC" 0
+    ck "the pre-fix gate was not in force" "${TBLD:-x}" 0
+    ;;
 esac
 
 ck "B: zero BUG / Oops" "$(cnt "$OUT/B_journal.txt" 'BUG:\|Oops')" 0
@@ -303,7 +333,7 @@ measure "$A" 60 "$OUT/A_journal.txt" '^JOURNAL_END$' "the peer's journal from th
 ck "peer: zero BUG / Oops" "$(cnt "$OUT/A_journal.txt" 'BUG:\|Oops')" 0
 
 # ---- 6. never leave an injection armed for the next lap
-rs 20 "$B" "echo 0 > $PARM/dbg_auth_tail_blind 2>/dev/null; echo 0 > $PARM/dbg_unmount_tail_delay_ms 2>/dev/null; true" >/dev/null 2>&1
+rs 20 "$B" "echo 0 > $PARM/dbg_auth_tail_blind 2>/dev/null; echo 0 > $PARM/dbg_unmount_tail_delay_ms 2>/dev/null; echo 1 > $PARM/dl_late_beat 2>/dev/null; true" >/dev/null 2>&1
 
 echo "RESULT: $( [ $fails = 0 ] && echo PASS || echo FAIL ) label=$LABEL arm=$ARM fails=$fails wall=$(el)s evidence=$OUT"
 [ $fails = 0 ]

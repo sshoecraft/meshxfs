@@ -25,6 +25,61 @@ MODULE_PARM_DESC(dir_persig_flush,
 	"per-modify dir durable-signal flush: 1=always(gen>0), 0=never, 2=only when peer-wants-EX (default 1)");
 
 /*
+ * TEST ONLY: the eviction-ring consumer's generation order as it was before
+ * 0.89.76.  Today an INODE_FREE entry acts only on the freed incarnation
+ * (i_generation == gen or gen - 1) and leaves any other one alone
+ * (EVICT-RING-OTHER-INCARN); before 0.89.76 it flagged every live cached
+ * shell with i_generation <= gen, and poisoned an open one, a coin flip on a
+ * reused number because generations are random.  1 = the old order with the
+ * poison (0.89.0-0.89.75); 2 = the old order, flag only (before 0.89.0 the
+ * ring poisoned nothing, which is the 2026-09-04 build's shape).  0 (default)
+ * = today's rule, the decision unchanged.  For the
+ * D-32CAWMPATH-DIR-REUSE-ROUND7 control.
+ */
+static int mxfs_dbg_evict_ring_gen_le;
+module_param_named(dbg_evict_ring_gen_le, mxfs_dbg_evict_ring_gen_le, int, 0644);
+MODULE_PARM_DESC(dbg_evict_ring_gen_le,
+	"TEST: eviction ring flags shells at or behind the freed generation, the rule before 0.89.76: 1 = flag and poison an open one, 2 = flag only (0 = off)");
+
+/*
+ * TEST ONLY (tests/sole_survivor_difree_lap.sh SHAPE=held,
+ * D-SOLE-SURVIVOR-SHUTS-DOWN-ON-PEER-RESIDUE-THE-MULTI-PATH-HEALS site 54):
+ * this node does not apply a peer's INODE_FREE entry for this one inode
+ * number, as if the peer had left before this node's monitor read its ring.
+ * That is the order a sole survivor meets a shell whose peer-free it never
+ * learned of, which no timing on the rig produces on demand.  Sticky until
+ * cleared; 0 = off (default).  Never set in production.
+ */
+static unsigned long long mxfs_dbg_evict_ring_skip_ino;
+module_param_named(dbg_evict_ring_skip_ino, mxfs_dbg_evict_ring_skip_ino, ullong, 0644);
+MODULE_PARM_DESC(dbg_evict_ring_skip_ino,
+	"TEST: a peer's eviction-ring free of this inode number is not applied on this node (0 = off)");
+
+/*
+ * Counted in every setting of the switch above: a free entry meeting an open
+ * (usable descriptor) live shell of ANOTHER incarnation that the old order
+ * would have flagged and poisoned.  The first 64 each print one
+ * unratelimited line (P-RING-GEN-FLIP).
+ */
+static atomic_t mxfs_ring_gen_flip_open = ATOMIC_INIT(0);
+module_param_named(ring_gen_flip_open, mxfs_ring_gen_flip_open.counter, int, 0444);
+MODULE_PARM_DESC(ring_gen_flip_open,
+	"Open other-incarnation shells the pre-0.89.76 eviction-ring order would poison, since load (read-only)");
+
+static void
+mxfs_ring_gen_flip_note(struct xfs_inode *ip, uint32_t igen, uint32_t gen,
+			int legacy)
+{
+	int n = atomic_inc_return(&mxfs_ring_gen_flip_open);
+
+	if (n <= 64)
+		pr_warn("mxfs: P-RING-GEN-FLIP ino=%llu incore_gen=%u freed_gen=%u incore_mode=0%o opens=%d legacy=%d total=%d -- an open shell of another incarnation the old ring order flags\n",
+			(unsigned long long)ip->i_ino, igen, gen,
+			VFS_I(ip)->i_mode, atomic_read(&ip->i_mxfs_open_n),
+			legacy, n);
+}
+
+/*
  * FIX: getattr inode-DLM refresh.  xfs_vn_getattr reads the cached
  * in-core inode attributes (di_size etc.) with no coordination.  In multi-
  * node a peer can update an inode we hold no DLM grant on (readdir/readahead
@@ -46,6 +101,9 @@ MODULE_PARM_DESC(dir_persig_flush,
  * fail cleanly; an unbounded wait here was measured (s581c) as a stat
  * through a held fd blocked past 495 s behind a live master.
  */
+static bool mxfs_reload_refused(struct xfs_inode *ip);
+static int mxfs_reload_refused_eio(struct xfs_inode *ip, const char *site);
+
 int
 mxfs_getattr_dlm_lock(struct xfs_inode *ip)
 {
@@ -71,6 +129,20 @@ mxfs_getattr_dlm_lock(struct xfs_inode *ip)
 		    "mxfs: P958-GETATTR-REFUSED ino=%llu rc=%d comm=%s -- stat refused: the cluster acquire was abandoned; failing the syscall instead of waiting on it\n",
 			(unsigned long long)ip->i_ino, ret, current->comm);
 		return ret;
+	}
+	/* the acquire's reload could not read the dinode: the size here is the
+	 * image of before the grant.  Drop the lock, take it once more (its
+	 * ilock_begin reloads the refused inode first), and fail the stat with EIO
+	 * if the platter still cannot be read. */
+	if (mxfs_reload_refused(ip)) {
+		xfs_iunlock(ip, XFS_ILOCK_SHARED);
+		ret = mxfs_ilock_fallible(ip, XFS_ILOCK_SHARED);
+		if (ret)
+			return ret;
+		if (mxfs_reload_refused(ip)) {
+			xfs_iunlock(ip, XFS_ILOCK_SHARED);
+			return mxfs_reload_refused_eio(ip, "getattr");
+		}
 	}
 	return 1;
 }
@@ -104,26 +176,73 @@ mxfs_getattr_dlm_unlock(struct xfs_inode *ip)
  * abandoned (the master never acknowledged the request past the budget, or
  * this task was killed).  The read is a fallible boundary — it is called
  * before any VFS lock, nothing is dirty, no transaction is open — and the
- * caller fails the read.  Only the PR the envelope itself asks for may give
+ * caller fails the read.  Only the acquire the envelope itself makes may give
  * up; ilock_begin/end are balanced either way.
  */
+/*
+ * D-A-RELOAD-THAT-CANNOT-READ-THE-DINODE-SERVES-THE-PRE-GRANT-IMAGE: the acquire's
+ * reload could not read this regular file's dinode, so its size and extent map
+ * are the image of before the grant (reload_readfail_refuse, xfs_mxfs_reload.c).
+ */
+static bool
+mxfs_reload_refused(struct xfs_inode *ip)
+{
+	extern int mxfs_reload_readfail_refuse;
+
+	return READ_ONCE(mxfs_reload_readfail_refuse) &&
+	       S_ISREG(VFS_I(ip)->i_mode) &&
+	       unlikely(READ_ONCE(ip->i_mxfs_fork_rejected));
+}
+
+static int
+mxfs_reload_refused_eio(struct xfs_inode *ip, const char *site)
+{
+	pr_warn_ratelimited("mxfs: P-RELOAD-REFUSED-EIO site=%s ino=%llu size=%lld comm=%s -- the inode's platter image could not be read after a retry; failing the call with EIO rather than serving the image of before the grant\n",
+		site, (unsigned long long)ip->i_ino,
+		(long long)i_size_read(VFS_I(ip)), current->comm);
+	return -EIO;
+}
+
+/*
+ * mode is MXFS_LOCK_PR, or MXFS_LOCK_EX for a read that carries this node's
+ * POSIX write intent (XFS_IOLOCK_MXFS_WRINT, decided once by the caller:
+ * pal/linux/xfs_file.c mxfs_read_iolock).  Such a read's own I/O lock asks EX,
+ * so an envelope asking PR in front of it made every hand-off of the file cost
+ * the lock master two serial commits: the release granting this node PR, then
+ * the I/O lock's conversion to EX.  Measured on the integrity soak's counter
+ * file with the I/O lock already asking EX: every PR request for the file came
+ * from this envelope (854 and 837 on the two nodes), each followed by that
+ * conversion.  Asking EX here lets the one grant cover the read and the write.
+ */
 int
-mxfs_read_coherency_envelope(struct xfs_inode *ip)
+mxfs_read_coherency_envelope(struct xfs_inode *ip, uint8_t mode)
 {
 	struct mxfs_acqfallible	acqfall;
 	int			ret = 0;
+	int			pass;
 
 	if (!ip || !ip->i_mount->m_mxfs_dlm ||
 	    mxfs_v5_dlm_is_single_node(ip->i_mount->m_mxfs_dlm))
 		return 0;
 	if (!S_ISREG(VFS_I(ip)->i_mode))
 		return 0;
-	mxfs_acqfall_enter(&acqfall, ip->i_ino);
-	mxfs_dlm_ilock_begin(ip, MXFS_LOCK_PR);
-	if (mxfs_acqfall_taken(&acqfall, &ret))
-		ret = fatal_signal_pending(current) ? -EINTR : ret;
-	mxfs_dlm_ilock_end(ip, MXFS_LOCK_PR);
-	mxfs_acqfall_exit(&acqfall);
+	if (mode != MXFS_LOCK_EX)
+		mode = MXFS_LOCK_PR;
+	/* a second pass only when the first acquire's reload could not read the
+	 * dinode: its ilock_begin reloads a refused inode under the cached grant
+	 * first (mxfs_dlm_ilock_begin), with no VFS lock held here */
+	for (pass = 0; pass < 2; pass++) {
+		mxfs_acqfall_enter(&acqfall, ip->i_ino);
+		mxfs_dlm_ilock_begin(ip, mode);
+		if (mxfs_acqfall_taken(&acqfall, &ret))
+			ret = fatal_signal_pending(current) ? -EINTR : ret;
+		mxfs_dlm_ilock_end(ip, mode);
+		mxfs_acqfall_exit(&acqfall);
+		if (ret || !mxfs_reload_refused(ip))
+			break;
+	}
+	if (!ret && mxfs_reload_refused(ip))
+		return mxfs_reload_refused_eio(ip, "read");
 	if (ret)
 		pr_warn_ratelimited(
 		    "mxfs: P958-READ-REFUSED ino=%llu rc=%d comm=%s -- read refused: the cluster acquire was abandoned; failing the read instead of waiting on it\n",
@@ -398,6 +517,13 @@ mxfs_dlm_dir_durable_signal(struct xfs_inode *dp)
 		}
 		xfs_log_force(mp, XFS_LOG_SYNC);
 		mxfs_dir_flush_data_blocks(dp);
+		atomic_inc(&mxfs_dsig_flush);
+	} else if (dp->i_dlm_dir_gen == 0 &&
+		   (dp->i_df.if_format == XFS_DINODE_FMT_EXTENTS ||
+		    dp->i_df.if_format == XFS_DINODE_FMT_BTREE)) {
+		/* the flush's format, held off only by gen 0: an arm with
+		 * no flushes still shows its creates reached this signal */
+		atomic_inc(&mxfs_dsig_gen0);
 	}
 	}
 
@@ -439,6 +565,12 @@ mxfs_dlm_evict_inode_cb(void *data, uint64_t ino, uint32_t gen, uint32_t type)
 
 	if (!mp || ino == 0)
 		return;
+	if (unlikely(type != MXFS_EVICT_TYPE_DIR_MODIFY &&
+		     READ_ONCE(mxfs_dbg_evict_ring_skip_ino) == ino)) {
+		mxfs_probe("mxfs: P-DBG-EVICT-RING-SKIP ino=%llu gen=%u -- INJECTED: a peer's free of this inode is not applied here (dbg_evict_ring_skip_ino)\n",
+			   (unsigned long long)ino, gen);
+		return;
+	}
 
 	agno = XFS_INO_TO_AGNO(mp, ino);
 	if (agno >= mp->m_sb.sb_agcount)
@@ -542,8 +674,22 @@ mxfs_dlm_evict_inode_cb(void *data, uint64_t ino, uint32_t gen, uint32_t type)
 					(XFS_IRECLAIM | XFS_IRECLAIMABLE |
 					 XFS_INEW | XFS_ISTALE)) &&
 					VFS_I(ip)->i_mode != 0;
+			bool		other = live && igen != gen && igen + 1 != gen;
+			int		legacy = READ_ONCE(mxfs_dbg_evict_ring_gen_le);
+			bool		old_flags = other && igen <= gen;
 
-			if (live && igen != gen && igen + 1 != gen) {
+			/*
+			 * Counted in every setting: an open other-incarnation
+			 * shell the pre-0.89.76 order would have poisoned.
+			 */
+			if (old_flags && mxfs_inode_exposed(ip))
+				mxfs_ring_gen_flip_note(ip, igen, gen, legacy);
+			/*
+			 * With dbg_evict_ring_gen_le 0 (default) 'other' alone
+			 * decides, which is today's rule unchanged; with it set,
+			 * a shell the old order flagged takes the flag branch.
+			 */
+			if (other && !(legacy && old_flags)) {
 				mxfs_probe_ratelimited(
 					"mxfs: EVICT-RING-OTHER-INCARN ino=%llu incore_gen=%u freed_gen=%u opens=%d mapped=%d -- the cached shell is another incarnation of the number, not the freed one; left alone\n",
 					(unsigned long long)ino, igen, gen,
@@ -571,7 +717,13 @@ mxfs_dlm_evict_inode_cb(void *data, uint64_t ino, uint32_t gen, uint32_t type)
 				 * the gates contain the shell without the
 				 * revocation worker.
 				 */
-				if (prot)
+				/*
+				 * dbg_evict_ring_gen_le=2 is the order as the
+				 * 2026-09-04 build had it: the ring poison is
+				 * 0.89.0's, so a shell only the old order
+				 * reaches is flagged and not poisoned.
+				 */
+				if (prot && !(legacy == 2 && other))
 					ip->i_flags |= MXFS_IF_INCARN_STALE;
 				mxfs_probe_ratelimited(
 					"mxfs: EVICT-RING-FLAG ino=%llu incore_gen=%u freed_gen=%u opens=%d mapped=%d poisoned=%d\n",

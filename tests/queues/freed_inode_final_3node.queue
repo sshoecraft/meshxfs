@@ -42,7 +42,7 @@
 # reach is the vacuity gate in place of H-F10's; laps 1 and 3 keep H-F10's.
 #
 # The run on build 311877C431E1BB444562804 (labels fw3f1..fw3f4, log
-# tests/evidence/lapq_fw3.log) was 3 of 4 PASS: fw3f2 FAILED on pc_ok=0, an AG
+# /mxfs/evidence/lapq_fw3.log) was 3 of 4 PASS: fw3f2 FAILED on pc_ok=0, an AG
 # release's publish drain running out its window with a claim in flight, the
 # chase H-F12 and H-F13 of this record address (the instrument run fds on
 # F09C3FED2DB371E0D9A8BC5 caught it again in fds3).  This run (labels fv3f*,

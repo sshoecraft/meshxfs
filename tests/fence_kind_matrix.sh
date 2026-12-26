@@ -115,7 +115,7 @@ MNT=/mnt/shared
 SLOT=${3:-${SLOT:-40}}
 MOUNT_BUDGET=${MOUNT_BUDGET:-140}
 FORGE=$PWD/tools/recov_forge
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_fkm_${LABEL}_$ARM
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_fkm_${LABEL}_$ARM
 mkdir -p "$OUT"
 fails=0
 . "$(dirname "$0")/lib/rig.sh"

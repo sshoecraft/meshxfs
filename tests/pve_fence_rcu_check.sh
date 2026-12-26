@@ -17,8 +17,8 @@
 # Usage: tests/pve_fence_rcu_check.sh
 # Env:   PVE_PAIR (default the nested pair "192.168.120.137 192.168.120.192");
 #        participant 0 is the lower address.
-# Evidence: tests/evidence/pve_fence_rcu_check/<UTC stamp>-<participant 0>/,
-# and the p1-crash run's own under tests/evidence/pve_pair_failover/.
+# Evidence: /mxfs/evidence/pve_fence_rcu_check/<UTC stamp>-<participant 0>/,
+# and the p1-crash run's own under /mxfs/evidence/pve_pair_failover/.
 set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 SSHP="$REPO/tools/mxfs_sshpass.sh"
@@ -37,7 +37,7 @@ if python3 -I -c 'import ipaddress, sys; sys.exit(0 if ipaddress.ip_address(sys.
 else
     P0=${PAIR[1]}
 fi
-EVID="$REPO/tests/evidence/pve_fence_rcu_check/$STAMP-$P0"
+EVID="/mxfs/evidence/pve_fence_rcu_check/$STAMP-$P0"
 mkdir -p "$EVID" || exit 1
 say() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$EVID/log"; }
 die() { say "FAIL: $*"; exit 1; }

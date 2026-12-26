@@ -56,7 +56,7 @@ B=${MXFS_NODE_LIST##*,}
 SSH=tools/mxfs_sshpass.sh
 MNT=${MNT:-/mnt/shared}
 D=$MNT/dvis_$LABEL
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_dvis_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_dvis_$LABEL
 mkdir -p "$OUT"
 fails=0
 rounds_run=0

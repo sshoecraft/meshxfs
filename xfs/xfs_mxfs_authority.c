@@ -204,6 +204,33 @@ mxfs_inode_authority_begin_release_locked(struct xfs_inode *ip, u32 line)
 }
 
 /*
+ * The release's NL store has just been made.  When the mode fell,
+ * mxfs_dlmtr_rec has dropped the certificate.  A release that entered holding
+ * no mode stores NL over NL: nothing falls, and the certificate stayed
+ * RELEASING after the release had finished, so the inode's next grant was
+ * refused its certificate (MXFS_AUTH_TRY_RELEASING, P-ACQ-UNCERTIFIED) and
+ * every image that tenure logged was one a replayer must refuse.  A deferred
+ * free's grant has that shape: a certificate and no in-core mode.  Nine such
+ * refusals stand in the logs of 62 integrity runs; the three whose earlier
+ * certificate was logged too show a newer grant refused.  End it here
+ * (mxfs_rel_late_run bit 32).
+ */
+static atomic_t mxfs_rel_cert_ended_n = ATOMIC_INIT(0);
+module_param_named(rel_cert_ended_n, mxfs_rel_cert_ended_n.counter, int, 0444);
+MODULE_PARM_DESC(rel_cert_ended_n,
+		 "releases that entered holding no mode and ended a certificate the mode store had left releasing (rel_late_run bit 32), since load");
+
+void
+mxfs_inode_authority_end_release_locked(struct xfs_inode *ip, u32 line)
+{
+	if (likely(ip->i_mxfs_auth_state != MXFS_AUTH_RELEASING) ||
+	    !(READ_ONCE(mxfs_rel_late_run) & MXFS_RLR_CERT))
+		return;
+	atomic_inc(&mxfs_rel_cert_ended_n);
+	mxfs_inode_authority_revoke_locked(ip, line);
+}
+
+/*
  * publication-point tripwire (ruling item 3).
  *
  * Called at the release call sites immediately before this node's slot
@@ -287,8 +314,8 @@ atomic64_t mxfs_relmark_inact_owed = ATOMIC64_INIT(0);
 /* certificates a re-arm ended in core whose identity was kept for the
  * release of the grant they were installed from */
 atomic64_t mxfs_relmark_rearm_kept = ATOMIC64_INIT(0);
-/* releases a peer's request drove that found such an identity owed a marker
- * and published none (instrument, the release pipeline's capture) */
+/* releases a peer's request drove that found such an identity owed a marker;
+ * they write it with rel_late_run bit 32, and only count it here without */
 atomic64_t mxfs_relmark_bast_rearm_owed = ATOMIC64_INIT(0);
 static atomic64_t mxfs_relmark_ino_marked = ATOMIC64_INIT(0);
 static atomic64_t mxfs_relmark_ino_failed = ATOMIC64_INIT(0);
@@ -566,6 +593,39 @@ mxfs_inode_authority_install_durable_ex_locked(struct xfs_inode *ip,
 				(unsigned int)gres->mode, (unsigned int)gres->kind,
 				(unsigned int)ip->i_mxfs_auth_state,
 				MXFS_SITE_ARGS(line));
+		/*
+		 * Instrument, no behaviour (H-PHANTOM-REGRANT): which route brought
+		 * an acquire to the DLM while this node's release of the same tenure
+		 * had not yet unlocked it.  The acquire path waits while the inode
+		 * is DEMOTING/ACQUIRING/BAST unless the task holds a demoter claim,
+		 * so the line names the claims, the state and release state seen
+		 * here, and the first few print the acquirer's stack.
+		 */
+		{
+			static atomic_t p_phr_n = ATOMIC_INIT(0);
+			int n = atomic_inc_return(&p_phr_n);
+
+			if (n <= 200)
+				pr_warn("mxfs: P-PHR-ROUTE ino=%llu gepoch=%llu pid=%d comm=%s demoter1=%d demoter2=%d is_demoter=%d state=%u mode=%u rel_state=%u acq_inflight=%u acq_pid=%d ex=%u pr=%u pin=%u L%u:%u -- an acquire answered with the tenure this node's release has marked released\n",
+					(unsigned long long)ip->i_ino,
+					(unsigned long long)gres->grant_epoch,
+					current->pid, current->comm,
+					READ_ONCE(ip->i_dlm_demoter) ?
+						READ_ONCE(ip->i_dlm_demoter)->pid : 0,
+					READ_ONCE(ip->i_dlm_demoter2) ?
+						READ_ONCE(ip->i_dlm_demoter2)->pid : 0,
+					mxfs_is_demoter(ip) ? 1 : 0,
+					(unsigned int)ip->i_dlm_state,
+					(unsigned int)ip->i_dlm_mode,
+					(unsigned int)READ_ONCE(ip->i_mxfs_rel_state),
+					(unsigned int)ip->i_dlm_acq_inflight,
+					ip->i_dlm_acq_pid,
+					ip->i_dlm_ex_holders, ip->i_dlm_pr_holders,
+					ip->i_dlm_pin_count,
+					MXFS_SITE_ARGS(line));
+			if (n <= 20)
+				dump_stack();
+		}
 		return false;
 	}
 
@@ -804,15 +864,29 @@ mxfs_dlm_inactive_authority_revoke(struct xfs_inode *ip,
  * epoch this node's raw grant carries), so a certificate that was lost or
  * replaced while the grant was cached is loud rather than silent.  Called
  * under i_dlm_lock immediately before begin_release.
+ *
+ * noino: a no-inode release unlocked the grant this inode caches
+ * (MXFS_IF_NOINO_RELEASED) before this reclaim reached it.  honor: the
+ * eviction ends that tenure in core instead of acting on it
+ * (evict_noino_honor).  The tenure then ended at that release's unlock, which
+ * is "given up first", class 1, as for a lowering; the certificate still names
+ * the freed incarnation, and a reuse reload may have adopted another
+ * incarnation's dinode into this inode since (P-REUSE-RELOAD-UNGRANTED), so its
+ * incarnation is not compared with the generation.  A proving certificate with
+ * no epoch is malformed whatever ended the tenure, and stays class 2.
+ * D-CAW-SOAK-INACT-CERT-EVICT-CLS2-SHUTS-DOWN-BOTH-NODES-AFTER-NOINO-RELEASE-REUSE.
  */
 static atomic64_t mxfs_inact_cert_evict_n[4];	/* ok / gone / foreign-shaped / still-active */
+/* of the gone: those a no-inode release gave up first (honor) */
+static atomic64_t mxfs_inact_cert_evict_noino;
 void
-mxfs_inact_cert_evict_check_locked(struct xfs_inode *ip, u32 line)
+mxfs_inact_cert_evict_check_locked(struct xfs_inode *ip, bool noino, bool honor,
+				   u32 line)
 {
 	extern int mxfs_inact_cert_inject;
 	uint8_t st = ip->i_mxfs_auth_state;
 	uint8_t was = ip->i_mxfs_auth_inact;
-	int cls;
+	int cls, orig;
 
 	if (was == MXFS_INACT_CERT_NONE)
 		return;
@@ -853,18 +927,39 @@ mxfs_inact_cert_evict_check_locked(struct xfs_inode *ip, u32 line)
 	else
 		cls = 1;	/* already RELEASING/NONE: the BAST durable loop or
 				 * a lowering gave the deferred tenure up first */
+	orig = cls;
+	if (honor && cls != 3 &&
+	    !(st == MXFS_AUTH_DURABLE_EX && !ip->i_mxfs_auth_epoch)) {
+		extern atomic_t mxfs_evict_noino_cls2;
+
+		/* a no-inode release gave the tenure up first */
+		if (cls == 2)
+			atomic_inc(&mxfs_evict_noino_cls2);
+		cls = 1;
+	}
 	atomic64_inc(&mxfs_inact_cert_evict_n[cls]);
+	if (honor && cls == 1)
+		atomic64_inc(&mxfs_inact_cert_evict_noino);
+	/*
+	 * Printed at every setting since the D-CAW-SOAK record: the fail-closed
+	 * arm below was the only line a stock build gave (this one was a debug
+	 * probe), so the four soak shutdowns named no incarnation, generation or
+	 * release that preceded them.
+	 */
 	if (cls) {
 		static atomic_t n = ATOMIC_INIT(0);
 
 		if (atomic_inc_return(&n) <= 200)
-			mxfs_probe("mxfs: P-INACT-CERT-EVICT ino=%llu cls=%d was=%u auth_state=%u auth_epoch=%llu incarn=%u gen=%u dlm_mode=%u free_committed=%d L%u:%u -- deferred inactivation certificate is not the held tenure at evict\n",
-				(unsigned long long)ip->i_ino, cls, (unsigned)was,
+			pr_warn("mxfs: P-INACT-CERT-EVICT ino=%llu cls=%d orig=%d was=%u auth_state=%u auth_epoch=%llu incarn=%u gen=%u dlm_mode=%u free_committed=%d noino=%d honor=%d stale=%d stale_src=%u comm=%s L%u:%u -- deferred inactivation certificate is not the held tenure at evict\n",
+				(unsigned long long)ip->i_ino, cls, orig, (unsigned)was,
 				(unsigned)st,
 				(unsigned long long)ip->i_mxfs_auth_epoch,
 				ip->i_mxfs_auth_incarn, VFS_I(ip)->i_generation,
 				(unsigned)ip->i_dlm_mode,
 				xfs_iflags_test(ip, MXFS_IF_FREE_COMMITTED) ? 1 : 0,
+				noino ? 1 : 0, honor ? 1 : 0,
+				ip->i_dlm_stale ? 1 : 0,
+				(unsigned)ip->i_dlm_stale_src, current->comm,
 				MXFS_SITE_ARGS(line));
 	}
 	/* design-consult ruling: a malformed certificate (or one an
@@ -881,7 +976,7 @@ mxfs_inact_cert_evict_check_locked(struct xfs_inode *ip, u32 line)
 void
 mxfs_inact_cert_report(void)
 {
-	mxfs_probe("mxfs: P-INACT-CERT-TOTAL revoked=%lld gone=%lld foreign=%lld lost=%lld evict_ok=%lld evict_gone=%lld evict_foreign=%lld evict_active=%lld\n",
+	mxfs_probe("mxfs: P-INACT-CERT-TOTAL revoked=%lld gone=%lld foreign=%lld lost=%lld evict_ok=%lld evict_gone=%lld evict_foreign=%lld evict_active=%lld evict_noino=%lld\n",
 		(long long)atomic64_read(&mxfs_inact_cert_revoke_n[0]),
 		(long long)atomic64_read(&mxfs_inact_cert_revoke_n[1]),
 		(long long)atomic64_read(&mxfs_inact_cert_revoke_n[2]),
@@ -889,5 +984,6 @@ mxfs_inact_cert_report(void)
 		(long long)atomic64_read(&mxfs_inact_cert_evict_n[0]),
 		(long long)atomic64_read(&mxfs_inact_cert_evict_n[1]),
 		(long long)atomic64_read(&mxfs_inact_cert_evict_n[2]),
-		(long long)atomic64_read(&mxfs_inact_cert_evict_n[3]));
+		(long long)atomic64_read(&mxfs_inact_cert_evict_n[3]),
+		(long long)atomic64_read(&mxfs_inact_cert_evict_noino));
 }

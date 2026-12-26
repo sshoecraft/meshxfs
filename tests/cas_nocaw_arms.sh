@@ -64,7 +64,7 @@ MNT=/mnt/shared
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 SSH=$REPO/tools/mxfs_sshpass.sh
 CHK=/src/mxfs/tools/chk_mxfs
-OUT=$REPO/tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_casnocaw_$ARM
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_casnocaw_$ARM
 mkdir -p "$OUT"
 say() { echo "[casnocaw/$ARM] $*"; }
 fails=0

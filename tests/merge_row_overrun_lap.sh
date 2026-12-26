@@ -37,8 +37,7 @@
 # Exit 0 PASS, 1 FAIL, 2 ABORT, 3 VACUOUS.
 set -u
 LABEL=${1:?label}; DEV=${2:?device}; N1=${3:?node1}; N2=${4:?node2}
-# the tree root holds run.sh and tools/mxfs_lab.sh both: a draft of run.sh alone beside the lap
-# is not a root
+# the tree root is the directory above this lap that holds run.sh and tools/mxfs_lab.sh
 HERE="$(cd "$(dirname "$0")" && while { [ ! -f run.sh ] || [ ! -f tools/mxfs_lab.sh ]; } && [ "$(pwd)" != / ]; do cd ..; done; pwd)"
 [ -f "$HERE/run.sh" ] || { echo "ABORT: no tree root above $0"; exit 2; }
 . "$HERE/tools/mxfs_lab.sh"
@@ -46,7 +45,7 @@ SSH="$HERE/tools/mxfs_sshpass.sh"
 MNT=${MNT:-/mnt/shared}
 OVER_ROUNDS=${OVER_ROUNDS:-200}
 SETTLE_S=${SETTLE_S:-8}
-OUT=$HERE/tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_mergerowoverrun_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_mergerowoverrun_$LABEL
 mkdir -p "$OUT"
 on() { timeout "$3" "$SSH" "$(lab_addr "$1")" "$2" </dev/null 2>&1 | grep -avE '^Warning:|^Unauthorized|^If you|^$'; }
 echo "LAP merge_row_overrun start $(date -u +%FT%TZ) label=$LABEL dev=$DEV nodes=$N1,$N2 mnt=$MNT rounds=$OVER_ROUNDS settle_s=$SETTLE_S FOURKN_MERGE_NODE_BOUND=${FOURKN_MERGE_NODE_BOUND:-(unset)} out=$OUT"

@@ -16,8 +16,8 @@
 # (bound 420), test20 restart 45 s.
 cd /src/mxfs || exit 1
 LABEL=${1:-s440a}
-LOG=tests/evidence/sess440_chain23_0451_dm_rollback_key_retention_$LABEL.log
-EV=tests/evidence/sess440_chain23_0451_dm_rollback_key_retention_$LABEL
+LOG=/mxfs/evidence/sess440_chain23_0451_dm_rollback_key_retention_$LABEL.log
+EV=/mxfs/evidence/sess440_chain23_0451_dm_rollback_key_retention_$LABEL
 VIRSH="sudo virsh -c qemu:///system"
 SSH="tools/mxfs_sshpass.sh"
 mkdir -p "$EV"

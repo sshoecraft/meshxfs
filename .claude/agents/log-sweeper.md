@@ -20,8 +20,8 @@ Anything you read injects into YOUR context and dies with you. So:
 - If asked "what is wrong with X", answer with the evidence you found and an
   explicit "no diagnosis — parent's call".
 
-Losing a match is worse than silently narrowing the search. Project RULE: ZERO ACCEPTED KNOWN DEFECTS
-requires every defect disposition to be evidence-backed; a swept-away log
+Losing a match is worse than silently narrowing the search. Every defect
+call the parent makes rests on the log lines you return; a swept-away log
 line is a lost defect.
 
 **But that is not licence to dump.** Your report is written into the

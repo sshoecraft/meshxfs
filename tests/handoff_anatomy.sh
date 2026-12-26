@@ -32,7 +32,7 @@
 #      counters, then disarm; analysis by tests/handoff_anatomy.py
 #
 # Usage: tests/handoff_anatomy.sh <label> [participants=32] [creates_per_node=100] [mht_ms=keep] [locktotal_ms=50]
-# Output: tests/evidence/<UTC>_handoff_<label>/  (test*.log, counters, report.txt)
+# Output: /mxfs/evidence/<UTC>_handoff_<label>/  (test*.log, counters, report.txt)
 #
 # budget: a measurement harness, not a criterion; the burst's own budget is the
 # crash_consistency create phase (90 s at 32x100).  Bound the call at 300 s.
@@ -62,7 +62,7 @@ COUNTERS="caw_watch_reads caw_watch_read_totms caw_watch_read_maxms \
 caw_watch_spans caw_watch_caws caw_watch_caw_totms caw_watch_caw_maxms \
 caw_watch_miscmp caw_watch_err"
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-OUT=tests/evidence/${STAMP}_handoff_$LABEL
+OUT=/mxfs/evidence/${STAMP}_handoff_$LABEL
 mkdir -p "$OUT"
 DIR="$MNT/.handoff_$LABEL"
 MARK="HANDOFF-$LABEL-$(date -u +%H%M%S)"

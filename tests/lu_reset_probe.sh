@@ -94,7 +94,7 @@ A=${MXFS_NODE_LIST%%,*}          # where the reset is issued
 B=${MXFS_NODE_LIST##*,}          # the peer; mounted and writing on the live arm
 SSH=tools/mxfs_sshpass.sh
 MNT=/mnt/shared
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_lurst_${LABEL}_$ARM
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_lurst_${LABEL}_$ARM
 mkdir -p "$OUT"
 fails=0
 . "$(dirname "$0")/lib/rig.sh"

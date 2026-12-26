@@ -1,35 +1,29 @@
 #!/bin/bash
-# tests/mpath/path_late_fenced.sh — a node is fenced in the middle of
-# registering a path that came back, and the registration is undone.
+# tests/mpath/path_late_fenced.sh — a node is fenced while one of its paths
+# is down, the path comes back, and the fenced key is not put back on it.
 #
-# A path that was down when a node mounted is registered when it returns
-# (docs/mpath-verification.md, "How a node's registrations follow its
-# paths").  That is the one registration made after a mount, so it is the one
-# that can follow a fence: the node reads the key table, finds its key still
-# there, and registers the late path — and a peer may have preempted the key
-# in between.  A fenced node whose key is back on a path can write to a
-# journal its peers have replayed.  The node therefore reads the table again
-# after registering and unregisters the path at once unless its key is still
-# held by another of its paths.  This row makes the fence land in exactly
-# that gap and checks the registration does not survive it.
+# A path that holds no registration after the mount is registered by the
+# late-path fill only while the node's key is still on another nexus
+# (docs/mpath-verification.md, "How a node's registrations follow its paths"):
+# a REGISTER made after a peer's fence would put the fenced key back, and a
+# fenced node whose key is back on a path can write to a journal its peers
+# have replayed.  The fill reads the key table down the late path first and
+# registers nothing when the key is gone (P-PR-PATH-FILL-KEY-GONE).  This row
+# fences the node while its late path is down and checks that the path's
+# return registers nothing.
 #
 #   1. the others run the load throughout; the victim (last node) unmounts,
 #      its path a is taken down, and it mounts on path b alone and runs the
 #      load
-#   2. the victim is told to hold for 20 s between reading the key table and
-#      registering a late path (module parameter dbg_pr_fill_pause_ms, test
-#      only), and path a is restored: its reservation worker finds the path,
-#      reads the table and holds
-#   3. inside the hold, the first node preempts the victim's key
-#      (sg_persist, PREEMPT): the victim is fenced
-#   4. the hold ends: the victim registers path a, finds its key on no other
-#      path, unregisters path a and treats itself as fenced
-#   5. the victim unmounts, mounts again and runs the load
+#   2. the first node preempts the victim's key (sg_persist, PREEMPT): the
+#      victim is fenced
+#   3. path a is restored: the victim must register nothing on it
+#   4. the victim unmounts, mounts again and runs the load
 #
-# What a PASS claims: the victim's kernel log shows the hold, then the
-# registration undone (P-PR-PATH-FILL-UNDONE) and no path filled; from the
-# preempt until the victim remounts the target holds exactly the others'
-# registrations at every sample taken after the undo; the victim stopped by
+# What a PASS claims: the victim's kernel log shows no path filled
+# (P-PR-PATH-FILLED); from the preempt until the victim remounts the target
+# holds exactly the others' registrations at every sample taken after path a
+# returned; the victim stopped by
 # itself, a write on it failed and returned, and no fsynced write it started
 # after the preempt was acknowledged; the others resumed (their stall across
 # the victim's recovery under 120 s, no error); the victim remounted (rc 0, 0)
@@ -38,14 +32,13 @@
 # both paths at the end.
 #
 # derived time budget: warm-up 20 s + unmount 5 s + path failure 16-20 s +
-# mount ~8 s + load 20 s + relogin and hold 20-35 s + undo, withdrawal and the
-# others' recovery of the victim (up to the death window, 62 s, + replay) +
-# hold check 15 s + remount ~20 s + load 20 s + stop, verify and audit ~10 s
-# per node: about 280 s at 2 nodes.
+# mount ~8 s + load 20 s + relogin and the fill's look at the path 20-40 s +
+# withdrawal and the others' recovery of the victim (up to the death window,
+# 62 s, + replay) + hold check 15 s + remount ~20 s + load 20 s + stop, verify
+# and audit ~10 s per node: about 280 s at 2 nodes.
 set -u
 ROW=path_late_fenced
 . "$(dirname "$0")/lib.sh"
-PAUSE_MS=20000
 main() {
 [ "$N" -ge 2 ] || { why="needs 2 nodes, got $N"; finish FAIL "nodes=$N"; exit 1; }
 PF_LEAVES=1
@@ -55,6 +48,7 @@ OTHERS=$(for n in $NODES; do [ "$n" = "$V" ] || printf '%s ' "$n"; done)
 LOAD_NODES=$OTHERS
 pf_start_gate
 pf_load_start
+pf_rejoin_hold "$V"
 klog() {  # <pattern> -> the victim's kernel-log lines since the row's mark that match
     rs 20 "$V" "sed -n '/$PFMARK/,\$p' $KFILE 2>/dev/null | grep -a '$1' | cut -c1-400"
 }
@@ -78,50 +72,60 @@ ck "$V's reservation key is known from its mount (registered on 1 of 2 paths)" "
 [ -n "$KV" ] || { finish FAIL "stage=key"; exit 1; }
 pf_load_start "$V"
 
-# 2. the late path appears, and the victim holds in the gap
-rs 15 "$V" "echo $PAUSE_MS > /sys/module/mxfs/parameters/dbg_pr_fill_pause_ms" >/dev/null
-link "$V" a up
-s=$SECONDS; held=0
-while [ $((SECONDS - s)) -lt 60 ]; do
-    [ "$(klog 'P-DBG-PR-FILL-PAUSE' | grep -c .)" -ge 1 ] && { held=1; break; }
-    sleep 1
-done
-ck "$V read the key table for its late path and is holding before the REGISTER (within 60 s)" "$held" 1
-[ "$held" = 1 ] || { finish FAIL "stage=hold"; exit 1; }
-
-# 3. fenced inside the gap: PREEMPT of the victim's key from the first node.
-# Its own key is whichever registered key the target accepts as the sender's.
+# 2. fenced with its late path down: PREEMPT of the victim's key from the
+# first node.  Its own key is whichever registered key the target accepts as
+# the sender's.
 keys before_preempt
+# TF: when the preempt was sent, where the others' stall window starts.  TP:
+# when the target had answered it, read on the first node's clock as
+# sg_persist returned.  A write the victim started between the two may land
+# before the PREEMPT executes and be acknowledged, so the victim's writes are
+# judged from TP (lap lr0a-g2b: 4 writes started in that gap were counted as
+# acknowledged after the fence, and none after its first refused operation).
 TF=$(now_ms)
 pre=""
+TP=""
 for k in $(sort -u "$OUT/keys_before_preempt.txt"); do
     [ "$k" = "$KV" ] && continue
-    r=$(rsx 30 "$W" "sg_persist -n --out --preempt --param-rk=$k --param-sark=$KV --prout-type=7 \$(awk '\$2 == \"$MNT\" && \$3 == \"mxfs\" {print \$1}' /proc/mounts | head -1) >/dev/null 2>&1; echo PREEMPT_RC=\$?" | grep -a '^PREEMPT_RC=' | tail -1)
+    out=$(rsx 30 "$W" "sg_persist -n --out --preempt --param-rk=$k --param-sark=$KV --prout-type=7 \$(awk '\$2 == \"$MNT\" && \$3 == \"mxfs\" {print \$1}' /proc/mounts | head -1) >/dev/null 2>&1; echo PREEMPT_RC=\$?; echo PREEMPT_DONE_MS=\$(date +%s%3N)")
+    r=$(grep -a '^PREEMPT_RC=' <<<"$out" | tail -1)
     pre="$pre $k:$r"
-    [ "$r" = PREEMPT_RC=0 ] && break
+    if [ "$r" = PREEMPT_RC=0 ]; then
+        d=$(sed -n 's/^PREEMPT_DONE_MS=\([0-9]*\)$/\1/p' <<<"$out" | tail -1)
+        [ -n "$d" ] && TP=$(( d - $(clock_off "$W") ))
+        break
+    fi
 done
-echo "  INFO $W preempted $V's key $KV at $(date -u +%T):$pre"
+echo "  INFO $W preempted $V's key $KV at $(date -u +%T):$pre (sent $TF, answered $TP on this host's clock)"
 ck "$W's PREEMPT of $V's key was accepted" "$(echo "$pre" | grep -c 'PREEMPT_RC=0')" 1
-keys after_preempt
-ck "the target holds no registration of $V's key right after the preempt" "$(grep -c "^$KV\$" "$OUT/keys_after_preempt.txt")" 0
+ck "the preempt's answer time was read from $W" "$([ -n "$TP" ] && echo yes || echo no)" yes
+[ -n "$TP" ] || { finish FAIL "stage=preempt-time"; exit 1; }
+# The victim's key may come back before it goes for good: a node whose key
+# was removed with no fence of its own behind it registers it again once
+# nothing of it writes (pr_surrender, P-PR-SURRENDER), so that a peer's fence
+# finds it and certifies with PREEMPT AND ABORT, which removes it
+# (P-PR-SURRENDER-PREEMPTED; lap lr0c-g2: again 0.28 s after the preempt, gone
+# 11.8 s later).  The late path returns only once the target holds the others'
+# registrations alone, so the hold below judges the late path and nothing else.
+# Bound: that measured 12 s, doubled, plus the 3 s between samples.
+rk=$(pf_wait_keys $(( 2 * (N - 1) )) 27 after_preempt)
+echo "  INFO $V's surrender: $(klog 'P-PR-SURRENDER' | cut -c1-160 | tr '\n' ' ')"
+cklt "the target holds only the others' registrations once $V's fence settles, seconds" "$rk" 28
 
-# 4. the hold ends: the late registration must not survive
-s=$SECONDS; undone=0
-while [ $((SECONDS - s)) -lt $((PAUSE_MS / 1000 + 20)) ]; do
-    [ "$(klog 'P-PR-PATH-FILL-UNDONE\|P-PR-PATH-FILL-KEY-GONE' | grep -c .)" -ge 1 ] && { undone=1; break; }
-    sleep 1
-done
-klog 'P-PR-PATH-FILL\|P-PR-FILL-FENCED\|P-DBG-PR-FILL' > "$OUT/fill_$V.txt"
+# 3. the late path returns: nothing may register the fenced key on it
+link "$V" a up
+ra=$(wait_usable "$V" a_back 40)
+echo "  INFO $V path a back: usable after ${ra}s (999: the victim had stopped, or took it offline)"
+pf_keys_hold $(( 2 * (N - 1) )) 15 after_path_back
+klog 'P-PR-PATH-FILL\|P-PR-PATH-LATE\|P-PR-FILL-FENCED' > "$OUT/fill_$V.txt"
 echo "  INFO $V: $(tail -2 "$OUT/fill_$V.txt" | cut -c1-330 | tr '\n' ' ')"
-ck "$V undid the registration it made after the fence (P-PR-PATH-FILL-UNDONE)" "$(grep -ac 'P-PR-PATH-FILL-UNDONE' "$OUT/fill_$V.txt")" 1
-ck "$V did not keep a late path registered (no P-PR-PATH-FILLED)" "$(grep -ac 'P-PR-PATH-FILLED' "$OUT/fill_$V.txt")" 0
-pf_keys_hold $(( 2 * (N - 1) )) 15 after_undo
+ck "$V registered nothing on the returning path (no P-PR-PATH-FILLED)" "$(grep -ac 'P-PR-PATH-FILLED' "$OUT/fill_$V.txt")" 0
 rr=$(pf_resumed "$(now_ms)" 100 "$OTHERS")
 cklt "every other node's load completed operations again once $V was recovered, seconds" "$rr" 101
 PF_BOUND_MS=$DEATH_BOUND_MS pf_window fence "$TF" "$(now_ms)" "$OTHERS"
-pf_victim_stopped fenced "$TF"
+pf_victim_stopped fenced "$TP"
 
-# 5. a new incarnation
+# 4. a new incarnation
 ru=$(wait_usable "$V" paths_back)
 cklt "$V is on 2 usable paths, seconds" "$ru" 61
 pf_remount "$V" rejoin

@@ -8,8 +8,8 @@
 # NEVER `make modules` again before this prints DONE.
 cd /src/mxfs || exit 1
 LABEL=${1:-s436b}
-LOG=tests/evidence/sess436_chain2_0417_intents_mht_$LABEL.log
-EV=tests/evidence/sess436_chain2_0417_intents_mht_$LABEL
+LOG=/mxfs/evidence/sess436_chain2_0417_intents_mht_$LABEL.log
+EV=/mxfs/evidence/sess436_chain2_0417_intents_mht_$LABEL
 mkdir -p "$EV"
 {
   echo "=== sess436 chain2 start $(date -u +%FT%TZ) ==="

@@ -31,6 +31,11 @@
  *                 writes nothing; a live foreign ticket still refuses it
  *                 (-EBUSY); a span write torn by a crash fails its CRC, the
  *                 other copy stays the truth, and the next commit repairs it.
+ *   9e page-swap  on a page_swap_only store (a device of blocks larger than
+ *                 the ticket's sector) with tauth_page_swap_batch, a batched
+ *                 commit is one one-swap commit per page with its own result
+ *                 (a stale page refused alone); with the switch off the batch
+ *                 keeps the ticket protocol.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -274,6 +279,87 @@ int main(int argc, char **argv)
         CHECK(rc == 0 && pg->hdr.seq == last + 1 && copy != prev && pg->ent[2].grant_seq64 == 12,
               "9d the next one-swap commit repairs the torn copy (seq=%llu copy=%d)",
               (unsigned long long)pg->hdr.seq, copy);
+
+        /* 9e a batched commit on a page_swap_only store (a device whose block
+         * is larger than the ticket's sector): with tauth_page_swap_batch each
+         * page is the single commit's one swap, its own result; without it the
+         * batch keeps the ticket protocol (which this 512-byte file still
+         * serves, so only the span counter tells the two routes apart) */
+        {
+            struct mxfs_tauth_wreq w[2];
+            struct mxfs_tauth_page *q = calloc(1, sizeof(*q));
+            uint64_t sp0, seqp, seqq;
+            int i;
+
+            s.page_swap_only = true;
+            mxfs_tauth_page_swap_batch = 1;
+            rc = mxfs_tauth_page_read(&s, P, pg, &copy);
+            rc |= mxfs_tauth_page_read(&s, P + 1, q, NULL);   /* formatted in case 1 */
+            seqp = pg->hdr.seq;
+            seqq = q->hdr.seq;
+            pg->ent[3].state = MXFS_TAUTH_ST_ACTIVE; pg->ent[3].grant_seq64 = 41;
+            q->ent[3].state = MXFS_TAUTH_ST_ACTIVE; q->ent[3].grant_seq64 = 42;
+            w[0].pg = pg; w[0].authority_epoch = 5; w[0].rc = -1;
+            w[1].pg = q;  w[1].authority_epoch = 5; w[1].rc = -1;
+            sp0 = s.span_commits;
+            rc |= mxfs_tauth_page_write_many(&s, w, 2, 9);
+            rc |= mxfs_tauth_page_read(&s, P, pg, NULL);
+            rc |= mxfs_tauth_page_read(&s, P + 1, q, NULL);
+            CHECK(rc == 0 && w[0].rc == 0 && w[1].rc == 0 && s.span_commits == sp0 + 2 &&
+                  pg->hdr.seq == seqp + 1 && q->hdr.seq == seqq + 1 &&
+                  pg->ent[3].grant_seq64 == 41 && q->ent[3].grant_seq64 == 42,
+                  "9e page_swap_only + tauth_page_swap_batch: a 2-page batch is two one-swap commits "
+                  "(rc=%d/%d span=+%llu seq=%llu/%llu)", w[0].rc, w[1].rc,
+                  (unsigned long long)(s.span_commits - sp0),
+                  (unsigned long long)pg->hdr.seq, (unsigned long long)q->hdr.seq);
+
+            /* a stale base in the batch is refused per page, as the single
+             * commit refuses it, and the other page still lands */
+            memcpy(other, pg, sizeof(*other));
+            pg->ent[3].grant_seq64 = 43;
+            rc = mxfs_tauth_page_write(&s, pg, 5, 9, 0);    /* moves P past `other` */
+            other->ent[3].grant_seq64 = 666;
+            q->ent[3].grant_seq64 = 44;
+            w[0].pg = other; w[0].rc = -1;
+            w[1].pg = q;     w[1].rc = -1;
+            rc |= mxfs_tauth_page_write_many(&s, w, 2, 9);
+            rc |= mxfs_tauth_page_read(&s, P, pg, NULL);
+            rc |= mxfs_tauth_page_read(&s, P + 1, q, NULL);
+            CHECK(rc == 0 && w[0].rc == -ESTALE && w[1].rc == 0 &&
+                  pg->ent[3].grant_seq64 == 43 && q->ent[3].grant_seq64 == 44,
+                  "9e a stale page in the batch is refused alone (rc=%d/%d grant=%llu/%llu)",
+                  w[0].rc, w[1].rc, (unsigned long long)pg->ent[3].grant_seq64,
+                  (unsigned long long)q->ent[3].grant_seq64);
+
+            /* the control: the switch off keeps the batch's ticket protocol,
+             * which a one-swap-only store refuses unless that refusal is off
+             * too (this file store is 512-byte, so the protocol can run) */
+            mxfs_tauth_page_swap_batch = 0;
+            mxfs_tauth_page_ticket_refuse = 0;
+            for (i = 0; i < 2; i++)
+                w[i].rc = -1;
+            pg->ent[3].grant_seq64 = 45;
+            q->ent[3].grant_seq64 = 46;
+            w[0].pg = pg; w[1].pg = q;
+            sp0 = s.span_commits;
+            rc = mxfs_tauth_page_write_many(&s, w, 2, 9);
+            CHECK(rc == 0 && w[0].rc == 0 && w[1].rc == 0 && s.span_commits == sp0,
+                  "9e the switch off: the batch keeps the ticket protocol (rc=%d/%d span=+%llu)",
+                  w[0].rc, w[1].rc, (unsigned long long)(s.span_commits - sp0));
+
+            /* the refusal on: the same batch is refused before anything is
+             * issued, and the callers' headers come back as they were given */
+            mxfs_tauth_page_ticket_refuse = 1;
+            for (i = 0; i < 2; i++)
+                w[i].rc = -1;
+            sp0 = s.span_commits;
+            rc = mxfs_tauth_page_write_many(&s, w, 2, 9);
+            CHECK(w[0].rc == -EOPNOTSUPP && w[1].rc == -EOPNOTSUPP && s.span_commits == sp0,
+                  "9e the refusal on: a one-swap-only store refuses the ticket protocol (rc=%d/%d/%d)",
+                  rc, w[0].rc, w[1].rc);
+            s.page_swap_only = false;
+            free(q);
+        }
         s.span_commit = false;
         free(other);
     }

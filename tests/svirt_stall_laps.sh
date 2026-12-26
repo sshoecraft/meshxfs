@@ -24,7 +24,7 @@
 #
 # Usage: tests/svirt_stall_laps.sh VERSION LAPS
 #   VERSION is a build in dist/<VERSION>/ (A/B against an older release by
-#   passing its version).  Log: tests/evidence/svirt_stall_laps_<VERSION>_<stamp>.log
+#   passing its version).  Log: /mxfs/evidence/svirt_stall_laps_<VERSION>_<stamp>.log
 #   CONFIG defaults to the TCP configuration at the rhel9 set's size (N is the
 #   lab file's node count); both harnesses refuse any other size.
 #   Exit 0 when every lap passed, 1 at the first failing lap.
@@ -41,7 +41,7 @@ A=$(tools/mxfs_lab.sh addr alma9-1)
 B=$(tools/mxfs_lab.sh addr alma9-2)
 CONFIG=${CONFIG:-$(tools/mxfs_lab.sh nodes rhel9 | wc -w)/net/mesh/direct}
 export CONFIG
-L="$HERE/tests/evidence/svirt_stall_laps_${VERSION}_$(date +%Y%m%dT%H%M%S).log"
+L="/mxfs/evidence/svirt_stall_laps_${VERSION}_$(date +%Y%m%dT%H%M%S).log"
 say() { echo "[$(date +%T)] $*" | tee -a "$L"; }
 
 unmount_both() {
@@ -60,19 +60,19 @@ for i in $(seq 1 "$LAPS"); do
     # Each lap's evidence directories, compared before and after: an unchanged
     # newest directory is a previous lap's, and its contents are not this lap's.
     # harness-lint: ok - taken only to be compared with the newest directory after the freeze test
-    F0=$(ls -td tests/evidence/tcp_peer_freeze_death/* 2>/dev/null | head -1)
+    F0=$(ls -td /mxfs/evidence/tcp_peer_freeze_death/* 2>/dev/null | head -1)
     PREP=rhel9 tests/tcp_peer_freeze_death.sh >> "$L" 2>&1
     rc=$?; say "lap $i freeze_rc=$rc"
     [ $rc = 0 ] || { say "STOP: tcp_peer_freeze_death failed on lap $i"; exit 1; }
     s=$(date +%s)
     # harness-lint: ok - taken only to be compared with the newest directory after the svirt test
-    D0=$(ls -td tests/evidence/selinux_svirt/* 2>/dev/null | head -1)
+    D0=$(ls -td /mxfs/evidence/selinux_svirt/* 2>/dev/null | head -1)
     tests/selinux_svirt_mxfs.sh "$A" >> "$L" 2>&1
     rc=$?
     # harness-lint: ok - replaced below when it is the directory that was newest before this lap
-    D=$(ls -td tests/evidence/selinux_svirt/* 2>/dev/null | head -1)
+    D=$(ls -td /mxfs/evidence/selinux_svirt/* 2>/dev/null | head -1)
     # harness-lint: ok - replaced below when it is the directory that was newest before this lap
-    F=$(ls -td tests/evidence/tcp_peer_freeze_death/* 2>/dev/null | head -1)
+    F=$(ls -td /mxfs/evidence/tcp_peer_freeze_death/* 2>/dev/null | head -1)
     [ "$F" != "$F0" ] || F="none this lap"
     if [ "$D" = "$D0" ]; then
         D="${L%.*}_lap$i"; mkdir -p "$D"

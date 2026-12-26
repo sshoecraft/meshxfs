@@ -15,7 +15,7 @@ fixed inside the same window.
 evidence (board lap logs, dmesg harvests) written to the session scratchpad dies with
 a clyde reboot mid-run (happened at 18:05 CDT, ~15 min into a 6-lap d385 board — clean
 reboot, not a crash, but the board and its agent both died). Rule: point `D385_OUT`,
-`AGIFC_OUT`, `TMPC_OUT`, `FTR_OUT` at `tests/evidence/<sessNNN_topic>/` (NFS) at launch
+`AGIFC_OUT`, `TMPC_OUT`, `FTR_OUT` at `/mxfs/evidence/<sessNNN_topic>/` (NFS) at launch
 time, never copy-after-the-fact from `/tmp`.
 
 `docs/history/docs/history/docs/history/compiled-foreign-replay-relmark-deadwaiter-sess401-404.md`: the 6-lap d385

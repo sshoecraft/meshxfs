@@ -25,10 +25,11 @@
 # Exit 0 all laps clean, 1 a lap failed or a probe fired, 2 ABORT.
 set -u
 cd /src/mxfs || exit 2
+. tests/lib/oops_count.sh
 LABEL=${1:?label}
 LAPS=${2:-10}
-NC=tests/evidence/netconsole.log
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_ddloop_$LABEL
+NC=/mxfs/evidence/netconsole.log
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_ddloop_$LABEL
 mkdir -p "$OUT"
 SSH=tools/mxfs_sshpass.sh
 nc_mark=$(wc -l < "$NC" 2>/dev/null || echo 0)
@@ -47,7 +48,9 @@ for l in $(seq 1 "$LAPS"); do
     T0=$(date +%s)
     ./run.sh 2/net/mesh/direct dirent_durability > "$OUT/lap$l.log" 2>&1
     v=$(grep -a '^  \(PASS\|FAIL\)  dirent_durability' "$OUT/lap$l.log" | tail -1 | cut -c1-200)
-    panics=$(tail -n +"$((nc_mark + 1))" "$NC" | grep -ac 'invalid opcode\|Kernel panic')
+    # oopses per event, from any of their lines: a netconsole capture can lose the header
+    tail -n +"$((nc_mark + 1))" "$NC" > "$OUT/netconsole_lap$l.txt"
+    panics=$(oops_events "$OUT/netconsole_lap$l.txt")
     mounted=0; probes=0; poison=0; unins=0
     for n in test1 test2; do
         o=$(timeout 40 "$SSH" "$n" "grep -c ' /mnt/shared mxfs ' /proc/mounts; dmesg | grep -ac 'P-REVOKE-EVICT-EARLY\|P-REVOKE-REF-LOST\|P-REVOKE-DIRECT-FREE'; dmesg | grep -ac P566-POISON-N; dmesg | grep -ac P-POISON-UNINSERTED" 2>/dev/null | tail -4 | tr '\n' ' ')

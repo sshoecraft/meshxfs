@@ -89,6 +89,24 @@
  */
 #define MXFS_LEASE_SUSPECT_MISSES        150
 
+/*
+ * The gaps between lease beacons, measured (log-only).  A node sends one every
+ * renew_interval_ms (500 ms) from its renew thread, and the TCP lock manager's
+ * partition timers (the 40 s reconnect grace and the 19-25 s it takes TCP to
+ * drop a connection) can only be shortened against the longest gap a LIVE
+ * peer's network liveness shows under load: the ruling of 2026-11-05 on a
+ * lock-network partition (docs/rulings/silent-peer-death-under-the-stall-limit.md)
+ * makes that distribution the input, and nothing measured it.  The receiver
+ * keeps, per peer, the largest gap between two received beacons and a
+ * histogram; the sender keeps the same for its own sends, which separates a
+ * late sender from a lost or late packet.  A gap of MXFS_LEASE_GAP_LOG_MS or
+ * more prints (P-LEASE-RX-GAP, P-LEASE-TX-GAP, capped), and the counts print
+ * when a peer is unregistered and when the lease stops.
+ * Buckets: [0,1) [1,2) [2,4) [4,8) [8,16) [16,inf) seconds.
+ */
+#define MXFS_LEASE_GAP_BUCKETS           6
+#define MXFS_LEASE_GAP_LOG_MS            1500
+
 /* UDP lease heartbeat packet — multicast wire format.
  * v0.11.78 (D7): grew view_count/view_hash — the sender's DLM membership
  * view signature (0 = sender has no TCP DLM / no view yet).  RX treats a
@@ -145,6 +163,13 @@ struct mxfs_node_lease {
 	int                     missed_renewals;
 	uint64_t                incarnation;    /* 0.89.68: taken from the first renewal that names one; 0 = none yet */
 	uint16_t                sender_state;   /* 0.89.68: MXFS_LEASE_STATE_* from the last renewal read */
+	/* The gaps between this peer's beacons as received (log-only, see
+	 * MXFS_LEASE_GAP_LOG_MS): stamped by received renewals alone, never by
+	 * registration, so the first gap is between two beacons. */
+	uint64_t                rx_last_ms;
+	uint64_t                rx_n;
+	uint64_t                rx_gap_max_ms;
+	uint32_t                rx_gap_hist[MXFS_LEASE_GAP_BUCKETS];
 };
 
 /* Callback fired when a node's lease expires (node declared dead) */
@@ -184,16 +209,22 @@ struct mxfs_lease_ctx {
 	/* v0.11.78 (D7): view-signature piggyback.  view_sig_cb supplies the
 	 * local DLM's {count,hash} for each outgoing beacon; view_report_cb
 	 * delivers a peer's received signature (only called when the packet
-	 * actually carried one). */
+	 * actually carried one), and whether that packet renewed WITHDRAWN. */
 	uint64_t (*view_sig_cb)(void *data, uint32_t *count);
 	void     *view_sig_cb_data;
 	void     (*view_report_cb)(void *data, mxfs_node_id_t node,
-				   uint32_t count, uint64_t hash);
+				   uint32_t count, uint64_t hash, bool withdrawn);
 	void     *view_report_cb_data;
 	/* 0.89.68: what this node IS, for each outgoing beacon — its authority
 	 * state (MXFS_LEASE_STATE_*) and its incarnation.  Unset: unstated, 0. */
 	uint16_t (*member_state_cb)(void *data, uint64_t *incarnation);
 	void     *member_state_cb_data;
+
+	/* the gaps between this node's own beacon sends (renew thread only) */
+	uint64_t                tx_last_ms;
+	uint64_t                tx_n;
+	uint64_t                tx_gap_max_ms;
+	uint32_t                tx_gap_hist[MXFS_LEASE_GAP_BUCKETS];
 };
 
 /* Lifecycle */
@@ -221,6 +252,8 @@ int  mxfs_lease_process_renewal(struct mxfs_lease_ctx *ctx,
 /* Query */
 bool mxfs_lease_is_valid(struct mxfs_lease_ctx *ctx, mxfs_node_id_t node_id);
 bool mxfs_lease_has_node(struct mxfs_lease_ctx *ctx, mxfs_node_id_t node_id);
+/* the node would be listed by mxfs_lease_get_active_nodes (ACTIVE or JOINING) */
+bool mxfs_lease_is_active(struct mxfs_lease_ctx *ctx, mxfs_node_id_t node_id);
 int  mxfs_lease_get_active_nodes(struct mxfs_lease_ctx *ctx,
 				  mxfs_node_id_t *out, int max_count);
 /* every registered node, whatever its lease state: a member that stopped
@@ -241,7 +274,8 @@ void mxfs_lease_set_member_state_provider(struct mxfs_lease_ctx *ctx,
 					  void *data);
 void mxfs_lease_set_view_report_cb(struct mxfs_lease_ctx *ctx,
 				   void (*cb)(void *data, mxfs_node_id_t node,
-					      uint32_t count, uint64_t hash),
+					      uint32_t count, uint64_t hash,
+					      bool withdrawn),
 								   void *data);
 
 #endif /* MXFS_LIBMXFS_LEASE_H */

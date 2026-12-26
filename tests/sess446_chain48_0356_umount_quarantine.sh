@@ -5,9 +5,9 @@
 # (no 'DLM inode lock unrecoverable', no shutdown/withdraw, no P302/P301).
 # budget: prep (300); umount_under_quarantine ~520 s (600); prep2 (300).
 cd /src/mxfs || exit 1
-while ! grep -q "^DONE" tests/evidence/sess446_chain47_0512_Aprime_arms3_s446d.log 2>/dev/null; do sleep 30; done
+while ! grep -q "^DONE" /mxfs/evidence/sess446_chain47_0512_Aprime_arms3_s446d.log 2>/dev/null; do sleep 30; done
 LABEL=${1:-s446e}
-LOG=tests/evidence/sess446_chain48_0356_umount_quarantine_$LABEL.log
+LOG=/mxfs/evidence/sess446_chain48_0356_umount_quarantine_$LABEL.log
 {
   echo "=== sess446 chain48 start $(date -u +%FT%TZ) sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') VERSION=$(cat VERSION) ==="
   timeout 300 ./run.sh 32/disk/caw/mpath prep_cluster; prc=$?; echo "STAGE prep rc=$prc"

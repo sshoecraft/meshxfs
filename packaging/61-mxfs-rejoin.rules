@@ -1,0 +1,9 @@
+# The cluster fenced this node from a mounted MeshXFS filesystem.  mxfs.ko sends a change uevent
+# on the mount's kobject, /sys/fs/mxfs/<dev>, carrying MXFS_EVENT=fenced (pal/linux/xfs_super.c):
+# that incarnation of the mount is shut down for good and will never write again.  The service
+# unmounts it once nothing holds it and mounts it again, as a new incarnation (tools/mxfs_rejoin.sh;
+# /etc/mxfs/rejoin.conf MXFS_REJOIN=0 turns it off; a DRBD device that an mxfs-drbd@ unit manages
+# is left to that program's guard, which steps DRBD down first, unless MXFS_REJOIN_LEAVE_DRBD=0
+# there).  A service, not RUN's own program: udev kills
+# what RUN starts after its event timeout, and the unmount waits as long as something holds it.
+ACTION=="change", SUBSYSTEM=="mxfs", ENV{MXFS_EVENT}=="fenced", RUN+="/bin/systemctl --no-block start mxfs-rejoin@%k.service"

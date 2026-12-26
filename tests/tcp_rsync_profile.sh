@@ -15,7 +15,7 @@
 # Env: FNS overrides the profiled functions.  CAW_SPAN=0|1 writes caw_span on
 #   both nodes and zeroes caw_span_n, reading both back first (ABORT when they
 #   do not read back), and prints each node's caw_span_n after the bench.
-# Output: tests/evidence/tcp_rsync_profile/<stamp>-<label>/ (summary.txt per
+# Output: /mxfs/evidence/tcp_rsync_profile/<stamp>-<label>/ (summary.txt per
 # host, the bench's RESULT line in bench.txt).  It grades nothing.
 # derived bound, from each step's own timeout: profiler setup 2 x 60, the wait
 # for it to arm 60 + 5, the bench 180, the closing snapshot 2 x 60 and slow-call
@@ -24,7 +24,7 @@
 set -u
 LABEL=${1:?label}; A=${2:-test1}; B=${3:-test2}
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd); cd "$REPO" || exit 2
-EVID=tests/evidence/tcp_rsync_profile/$(date -u +%Y%m%dT%H%M%SZ)-$LABEL
+EVID=/mxfs/evidence/tcp_rsync_profile/$(date -u +%Y%m%dT%H%M%SZ)-$LABEL
 mkdir -p "$EVID"
 CS=${CAW_SPAN:-}
 P=/sys/module/mxfs/parameters

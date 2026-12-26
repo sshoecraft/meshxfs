@@ -11,7 +11,7 @@
 #        available_filter_functions without the " [mxfs]")
 # Output: per function, calls and calls per second; then the top callers (comm)
 #         per function; the raw trace is kept in $EVID/<host>.trace.
-# Env:    EVID  default tests/evidence/pve_trace_calls/<UTC stamp>
+# Env:    EVID  default /mxfs/evidence/pve_trace_calls/<UTC stamp>
 #         STACK=1  also record each call's kernel stack (func_stack_trace) and
 #                  print the distinct stacks, most frequent first: which path
 #                  reaches a function, not only its immediate caller
@@ -23,7 +23,7 @@ SECS=${2:?seconds}
 shift 2
 [ $# -ge 1 ] || { echo "pve_trace_calls: name at least one function"; exit 2; }
 FNS="$*"
-EVID=${EVID:-$REPO/tests/evidence/pve_trace_calls/$(date -u +%Y%m%dT%H%M%SZ)}
+EVID=${EVID:-/mxfs/evidence/pve_trace_calls/$(date -u +%Y%m%dT%H%M%SZ)}
 mkdir -p "$EVID" || exit 1
 
 # Run on the host with the function names and seconds as $1 and $2.  Functions

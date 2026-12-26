@@ -19,7 +19,7 @@
 #        sparse file holding only the guest's data; local-lvm is the thin pool
 #        that also holds DRBD's backing volume, and a copy that wrote a disk's
 #        full size into it could fill the pool under DRBD), STATE (default
-#        tests/evidence/pve_pair_guests/state), SHUTDOWN_S (a guest's clean
+#        /mxfs/evidence/pve_pair_guests/state), SHUTDOWN_S (a guest's clean
 #        shutdown bound, default 180), MOVE_S (one disk's move, default 1200:
 #        16 GiB through DRBD at the ~35-60 MB/s this pair writes, twice that)
 set -u
@@ -28,7 +28,7 @@ SSHP="$REPO/tools/mxfs_sshpass.sh"
 read -r -a PAIR <<<"${PVE_PAIR:-192.168.1.80 192.168.1.81}"
 SHARED=${SHARED:-shared}
 LOCAL=${LOCAL:-local}
-STATE=${STATE:-$REPO/tests/evidence/pve_pair_guests/state}
+STATE=${STATE:-/mxfs/evidence/pve_pair_guests/state}
 SHUTDOWN_S=${SHUTDOWN_S:-180}
 MOVE_S=${MOVE_S:-1200}
 mkdir -p "$(dirname "$STATE")" || exit 1

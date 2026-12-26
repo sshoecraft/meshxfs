@@ -17,7 +17,7 @@
 set -u
 cd /src/mxfs || exit 2
 LABEL=${1:-s425}
-E=tests/evidence
+E=/mxfs/evidence
 D="$E/sess425_${LABEL}_dmesg"
 mkdir -p "$E" "$D"
 MXFS_DEV=${MXFS_DEV:?this chain ran net/mesh/mpath, TCP over the multipath LUN: name that LUN with MXFS_DEV (never assumed from a rig path)}

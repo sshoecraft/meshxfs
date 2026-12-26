@@ -82,7 +82,7 @@ set -u
 CFG=${1:?configuration}; GROUP=${2:?rig group}; NODE=${3:?node}; PEER=${4:?peer}; TAG=${5:?tag}
 cd "$(dirname "$0")/.." || exit 2
 LABEL=$TAG
-OUT=tests/evidence/reap_inactive_mount_ab/$TAG
+OUT=/mxfs/evidence/reap_inactive_mount_ab/$TAG
 mkdir -p "$OUT" || exit 2
 HOLD_MS=${HOLD_MS:-30000}
 MODE=${MODE:-refuse}

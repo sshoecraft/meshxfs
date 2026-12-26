@@ -15,8 +15,8 @@
 # probehang 200, untokened 160).
 cd /src/mxfs || exit 1
 LABEL=${1:-s459c}
-GATE=${GATE:-tests/evidence/sess459_chain82_d0517_fixverify_s459b.log}
-LOG=tests/evidence/sess459_chain83_untokened_gate_$LABEL.log
+GATE=${GATE:-/mxfs/evidence/sess459_chain82_d0517_fixverify_s459b.log}
+LOG=/mxfs/evidence/sess459_chain83_untokened_gate_$LABEL.log
 while ! grep -q "^DONE" "$GATE" 2>/dev/null; do sleep 30; done
 OLD_SV=$(modinfo mxfs.ko | awk '/srcversion/{print $2}')
 lap() { # <budget_s> <label> <cmd...>
@@ -27,10 +27,10 @@ lap() { # <budget_s> <label> <cmd...>
 {
   echo "=== sess459 chain83 START $(date -u +%FT%TZ) tree VERSION=$(cat VERSION) old_sv=$OLD_SV ==="
   T0=$(date +%s)
-  timeout 600 make modules > tests/evidence/sess459_chain83_build_$LABEL.log 2>&1; brc=$?
+  timeout 600 make modules > /mxfs/evidence/sess459_chain83_build_$LABEL.log 2>&1; brc=$?
   NEW_SV=$(modinfo mxfs.ko | awk '/srcversion/{print $2}')
   GATE_STR=$(strings -a mxfs.ko | grep -c 'P304-IOCNT-UNTOKENED')
-  echo "STAGE build rc=$brc wall=$(( $(date +%s) - T0 ))s sv=$NEW_SV errors=$(grep -c 'error:' tests/evidence/sess459_chain83_build_$LABEL.log) modinfo_lab=$(modinfo mxfs.ko | grep -c 'mxfs_iclus_relmark_lab') gate_string=$GATE_STR fix_string=$(strings -a mxfs.ko | grep -c 'OVERRIDE-APPLY')"
+  echo "STAGE build rc=$brc wall=$(( $(date +%s) - T0 ))s sv=$NEW_SV errors=$(grep -c 'error:' /mxfs/evidence/sess459_chain83_build_$LABEL.log) modinfo_lab=$(modinfo mxfs.ko | grep -c 'mxfs_iclus_relmark_lab') gate_string=$GATE_STR fix_string=$(strings -a mxfs.ko | grep -c 'OVERRIDE-APPLY')"
   if [ "$brc" != 0 ] || [ "$NEW_SV" = "$OLD_SV" ] || [ "$GATE_STR" = 0 ]; then
     echo "ABORT: build rc=$brc sv=$NEW_SV (old $OLD_SV) gate_string=$GATE_STR"
     echo "DONE $(date -u +%FT%TZ)"; exit 1
@@ -47,7 +47,7 @@ lap() { # <budget_s> <label> <cmd...>
   echo "=== settle arms done $(date -u +%FT%TZ); full board 32/disk/caw/mpath ==="
   lap 300 prep_board ./run.sh 32/disk/caw/mpath prep_cluster
   T0=$(date +%s)
-  ./run.sh 32/disk/caw/mpath > tests/evidence/sess459_chain83_board_$LABEL.log 2>&1; echo "STAGE board rc=$? wall=$(( $(date +%s) - T0 ))s"
+  ./run.sh 32/disk/caw/mpath > /mxfs/evidence/sess459_chain83_board_$LABEL.log 2>&1; echo "STAGE board rc=$? wall=$(( $(date +%s) - T0 ))s"
   tools/criteria.py 32/disk/caw/mpath 2>&1 | tail -40
   echo "DONE $(date -u +%FT%TZ)"
 } >> "$LOG" 2>&1

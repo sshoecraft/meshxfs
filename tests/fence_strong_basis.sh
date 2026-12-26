@@ -98,7 +98,7 @@ NFILES=${NFILES:-32}
 PAUSE_MS=${PAUSE_MS:-180000}
 FENCE_BOUND=${FENCE_BOUND:-170}
 PARM=/sys/module/mxfs/parameters
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_fsb_${LABEL}_$ARM
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_fsb_${LABEL}_$ARM
 mkdir -p "$OUT"
 fails=0
 . "$(dirname "$0")/lib/rig.sh"

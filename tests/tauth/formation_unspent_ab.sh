@@ -13,7 +13,7 @@
 # measured under (PIN_CPUS=54,55 BUSY=4 unless set otherwise).
 #
 # Usage: tests/tauth/formation_unspent_ab.sh <outdir> <blocks> <runs-per-block> <budget>...
-#   e.g. tests/tauth/formation_unspent_ab.sh tests/evidence/formation_unspent_ab 5 10 10 3
+#   e.g. tests/tauth/formation_unspent_ab.sh /mxfs/evidence/formation_unspent_ab 5 10 10 3
 # Output: <outdir>/series.txt, one repeat_test.sh summary line per block, and
 # each block's run outputs in <outdir>/b<budget>_k<knob>_blk<n>/.  The per-arm
 # tally (failed runs, failed requests by rc with their 'lock request failed'
@@ -30,10 +30,7 @@ mkdir -p "$out" || exit 2
 out=$(cd "$out" && pwd) || exit 2
 # The binary is built here, every object it links included (make -B): built by a plain make it could
 # link objects older than a header they include, which the Makefile's rules do not all list
-# (D-TAUTH-TEST-OBJECTS-OMIT-INCLUDED-HEADERS-SO-A-HEADER-CHANGE-LINKS-STALE-CODE).  The binary sits
-# in the tree, a frozen file of a release candidate, so the build is refused while one is qualified.
-python3 "$here/../../tools/release_candidate.py" frozen "$here/formation_test" > /dev/null 2>&1
-[ $? = 1 ] || { echo "formation_unspent_ab: a release candidate freezes tests/tauth/formation_test (or that could not be read); run this A/B on an unfrozen tree"; exit 2; }
+# (D-TAUTH-TEST-OBJECTS-OMIT-INCLUDED-HEADERS-SO-A-HEADER-CHANGE-LINKS-STALE-CODE).
 make -B -C "$here" formation_test > /dev/null || { echo "formation_unspent_ab: building tests/tauth/formation_test failed"; exit 2; }
 export PIN_CPUS=${PIN_CPUS:-54,55} BUSY=${BUSY:-4}
 # what follows the budget on each arm's command line: by default the

@@ -90,7 +90,7 @@ INJECT_N=${INJECT_N:-4}
 JOIN_BOUND=${JOIN_BOUND:-130}
 COUNT=${COUNT:-60}
 PARAM=/sys/module/mxfs/parameters/dl_inject_import_unresolvable
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0940_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0940_$LABEL
 mkdir -p "$OUT"
 fails=0
 # ck: tests/lib/rig.sh (sourced above) provides it, and its version ABORTs on an EMPTY value instead of printing a FAIL about MXFS

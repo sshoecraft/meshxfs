@@ -60,6 +60,9 @@ struct mxfs_forcerel_attest;
 
 struct mxfs_authority;
 
+/* the most AGs whose ledger pages dl_takeover_hot_first moves first */
+#define MXFS_V5_TAKEOVER_HOT_AGS	64
+
 struct mxfs_v5_dlm_opts {
 	/*
 	 * This incarnation's authority object, allocated by the mount BEFORE the
@@ -106,6 +109,14 @@ struct mxfs_v5_dlm_opts {
 	uint64_t        slife_size;
 	uint64_t        disklock_offset;    /* from MXFS on-disk super */
 	/*
+	 * The primary XFS superblock's byte offset on the device and its size,
+	 * for re-reading an offline run's mark (sb_inprogress) at the run's
+	 * reservation (v5_tool_reservation_refuses).  0 = not known: that check
+	 * refuses as before.
+	 */
+	uint64_t        sb_offset;
+	uint32_t        sb_sectsize;
+	/*
 	 * The device's logical block size as the volume records it (0 or 512:
 	 * a 512-byte layout), and the journal's and disklock region's sizes in
 	 * 512-byte units' bytes.  Above 512 the journal, disklock, PR ledger,
@@ -113,9 +124,20 @@ struct mxfs_v5_dlm_opts {
 	 * (docs/4kn-support.md); every *_size above is then in units too.
 	 */
 	uint32_t        lbs;
+	/* the volume keeps CAW probe bounds (MXFS_FORMAT_F_PROBEBOUND) */
+	bool            probe_bound;
 	uint64_t        journal_size;
 	uint64_t        disklock_size;
 	uint32_t        max_nodes;          /* from MXFS on-disk super */
+	/*
+	 * dl_takeover_hot_first (dlm/dlm.c): the resources whose ledger pages a
+	 * takeover pass moves first, from the superblock read before the DLM
+	 * exists: the SB summary key, the root inode, and AGs 0..hot_agcount-1
+	 * (at most MXFS_V5_TAKEOVER_HOT_AGS).  0 = none of that kind.
+	 */
+	uint64_t        hot_summary_ino;
+	uint64_t        hot_root_ino;
+	uint32_t        hot_agcount;
 	void            *bdev;              /* struct block_device * (kernel) */
 	uint8_t         volume_uuid[16];    /* XFS superblock UUID */
 	/*
@@ -294,9 +316,11 @@ uint64_t mxfs_v5_dlm_detach_pr_key(struct mxfs_v5_dlm *ctx, bool *quarantined);
  * ( a864): owning FS force-shut-down (still mounted) — leave the
  * cluster: fence all new acquires (inode + AG return -ESHUTDOWN) and stop the
  * disklock heartbeat so peers' dead-node purge reclaims our slots.  Sleeps
- * (<=5s thread join); process context only.  Idempotent.
+ * (<=5s thread join); process context only.  Idempotent.  Returns true only
+ * to the one caller whose call ran the withdrawal (the WITHDRAWN stamp
+ * included); every later or concurrent call returns false at once.
  */
-void mxfs_v5_dlm_shutdown_withdraw(struct mxfs_v5_dlm *ctx);
+bool mxfs_v5_dlm_shutdown_withdraw(struct mxfs_v5_dlm *ctx);
 /*
  * (D-TCP-WEDGE-PIN-NOOP-REPORTS-SUCCESS-0286): the NON-SLEEPING
  * half of withdrawal — poison the session's departure state (terminal)
@@ -306,6 +330,9 @@ void mxfs_v5_dlm_shutdown_withdraw(struct mxfs_v5_dlm *ctx);
  */
 bool mxfs_v5_dlm_poison(struct mxfs_v5_dlm *ctx, const char *why);
 bool mxfs_v5_dlm_is_poisoned(struct mxfs_v5_dlm *ctx);
+/* put_super's entry: start counting the unmount's ledger commits
+ * (P-TAUTH-UNMOUNT-STATS at the ledger close) */
+void mxfs_v5_dlm_mark_unmount(struct mxfs_v5_dlm *ctx);
 /* D2: called by the elected replayer after the
  * dead node's slice is durably replayed — shared purges + zeroing the
  * dead HB slot (the cluster-wide "replay done" signal). */
@@ -359,6 +386,11 @@ mxfs_epoch_t mxfs_v5_dlm_recovery_exclusion_durable(struct mxfs_v5_dlm *ctx,
 						    uint32_t dead_slot);
 mxfs_epoch_t mxfs_v5_dlm_recovery_pending_epoch(struct mxfs_v5_dlm *ctx,
 						uint32_t dead_slot);
+/* The fence kind of @dead_slot's certificate, read only through
+ * mxfs_disklock_recovery_replay_authorized under the execution lease this
+ * mount holds for the slot (so never a successor's); MXFS_FENCE_KIND_NONE when
+ * this mount holds no lease for it or the gate refuses. */
+uint16_t mxfs_v5_dlm_recovery_cert_kind(struct mxfs_v5_dlm *ctx, uint32_t dead_slot);
 /* After a refused acquire: how long to wait before the next one — short while
  * a live peer is still finishing the fence, `idle_ms` otherwise. */
 uint32_t mxfs_v5_dlm_recovery_wait_ms(struct mxfs_v5_dlm *ctx, uint32_t dead_slot,
@@ -589,6 +621,15 @@ int  mxfs_v5_dlm_inode_held_by_blocked(struct mxfs_v5_dlm *ctx, uint64_t ino);
 int  mxfs_v5_dlm_acq_degraded_iter(struct mxfs_v5_dlm *ctx, int prev,
 				   struct mxfs_dlm_acq_state *out);
 int  mxfs_v5_dlm_inode_wait_is_live(struct mxfs_v5_dlm *ctx, uint64_t ino);
+/* 1 when the party this inode's wait is held up by is a node declared dead
+ * whose recovery has not run (TCP; its grants frozen until its slice is
+ * replayed).  0 on CAW. */
+int  mxfs_v5_dlm_inode_wait_is_frozen(struct mxfs_v5_dlm *ctx, uint64_t ino);
+/* 1 when this node sees a strict majority of the lease's registered members
+ * (retired-but-unrecovered ones included) as live and not retired, itself
+ * included; the counts go to *live_out and *reg_out when given. */
+int  mxfs_v5_dlm_sees_live_majority(struct mxfs_v5_dlm *ctx, int *live_out,
+				    int *reg_out);
 void mxfs_v5_dlm_inode_acq_abandon(struct mxfs_v5_dlm *ctx, uint64_t ino,
 				   uint8_t mode);
 int  mxfs_v5_dlm_inode_wait_is_receipted(struct mxfs_v5_dlm *ctx, uint64_t ino,
@@ -688,6 +729,32 @@ uint64_t mxfs_v5_dlm_mount_take_late_deaths(struct mxfs_v5_dlm *ctx);
 uint64_t mxfs_v5_dlm_mount_peek_late_deaths(struct mxfs_v5_dlm *ctx);	/* */
 int  mxfs_v5_dlm_mount_pending_recovery(struct mxfs_v5_dlm *ctx,
 					uint64_t *out_mask);
+/*
+ * True once the admission sweep above found, on the shared attachment, a
+ * legacy slot whose PR key every settle has read REGISTERED for
+ * shared_registered_refuse_ms: nothing this mount does can remove the key,
+ * so the barrier refuses the mount at its next poll rather than at its bound.
+ * Fills the slot, the key and how long it has read REGISTERED.
+ */
+bool mxfs_v5_dlm_mount_shared_refused(struct mxfs_v5_dlm *ctx, uint32_t *slot,
+				      uint64_t *key, uint64_t *for_ms);
+/*
+ * True once the admission sweep above has read, for barrier_final_block_refuse_ms,
+ * a pending slice whose recovery its prover refused for good: FENCING with
+ * MXFS_RECOV_F_FENCE_BLOCKED beside the current term's FENCE_CMD_MAY_HAVE_RUN,
+ * the prover a foreign incarnation whose record still stands.  Nothing re-drives
+ * that attempt and no takeover is possible while the prover stands, so the
+ * barrier refuses the mount at its next poll rather than at its bound.  With
+ * barrier_final_block_taken_over, also an attempt that standing prover took over
+ * (FENCE_PRIOR_TERM_MAY_HAVE_RUN), once this mount's own reading shows the
+ * victim's key absent: its re-drives can certify nothing while this mount waits
+ * (*taken_over true).  Fills the slot, the victim, the prover, the attempt's
+ * term and how long it has read so.
+ */
+bool mxfs_v5_dlm_mount_final_block_refused(struct mxfs_v5_dlm *ctx, uint32_t *slot,
+					   mxfs_node_id_t *victim,
+					   mxfs_node_id_t *prover, uint32_t *term,
+					   bool *taken_over, uint64_t *for_ms);
 void mxfs_v5_dlm_mount_defer_late_deaths(struct mxfs_v5_dlm *ctx,
 					 uint64_t slots);
 /* subset of `mask` a survivor recovered while this mount waited
@@ -695,8 +762,13 @@ void mxfs_v5_dlm_mount_defer_late_deaths(struct mxfs_v5_dlm *ctx,
  * retires those bits from its cut without publishing them. */
 uint64_t mxfs_v5_dlm_mount_resolved_elsewhere(struct mxfs_v5_dlm *ctx,
 					      uint64_t mask);
+/* the admission barrier's hold (dlm/disklock.h mxfs_disklock_obl_admit_held):
+ * held=true at the barrier's entry, false before the sweep that may admit
+ * the mount and whenever the barrier returns */
+void mxfs_v5_dlm_obl_admit_held(struct mxfs_v5_dlm *ctx, bool held);
 
 bool mxfs_v5_dlm_is_withdrawn(struct mxfs_v5_dlm *ctx);
+bool mxfs_v5_dlm_authority_lost(struct mxfs_v5_dlm *ctx);
 
 /* ─── Inode lock interface ─── */
 
@@ -713,6 +785,72 @@ int  mxfs_v5_dlm_inode_lock_retries(struct mxfs_v5_dlm *ctx, uint64_t ino,
 			     uint8_t mode, int retries,
 			     struct mxfs_grant_result *gres);
 void mxfs_v5_dlm_inode_unlock(struct mxfs_v5_dlm *ctx, uint64_t ino);
+/* flock(2) across the cluster: one no-queue attempt at the inode's FLOCK
+ * resource in MXFS_LOCK_PR or MXFS_LOCK_EX (0 granted, -EAGAIN busy,
+ * -ESHUTDOWN withdrawn), and its release (see dlm/v5_mount.c) */
+int  mxfs_v5_dlm_flock_try(struct mxfs_v5_dlm *ctx, uint64_t ino, uint8_t mode);
+int  mxfs_v5_dlm_flock_release(struct mxfs_v5_dlm *ctx, uint64_t ino);
+/* the switches that take flock(2) and POSIX/OFD locks across the cluster
+ * (pal/linux/xfs_file.c, read-only once loaded); every heartbeat record of a
+ * tenure names them (MXFS_HB_FEAT_FLOCK, MXFS_HB_FEAT_PLOCK), so nodes whose
+ * switches differ never mount together */
+extern int mxfs_cluster_flock;
+extern int mxfs_cluster_plock;
+
+/*
+ * POSIX and OFD locks across the cluster (docs/cluster-posix-locks.md): each
+ * node's lock records, by bucket.  The caller runs one thread of this node per
+ * bucket at a time and holds the bucket's mutex (mxfs_v5_dlm_plock_try: EX to
+ * reserve and publish, PR or EX to find) across the other calls.
+ */
+#define MXFS_PLOCK_BUCKETS	1024
+#define MXFS_PLOCK_RD		1
+#define MXFS_PLOCK_WR		2
+struct mxfs_plock_rec {
+	uint64_t	ino;
+	int64_t		start;
+	int64_t		end;		/* inclusive; INT64_MAX = to the end of any file */
+	uint32_t	igen;		/* the inode's generation */
+	int32_t		pid;
+	uint8_t		type;		/* MXFS_PLOCK_RD or MXFS_PLOCK_WR */
+	uint8_t		ofd;		/* an OFD lock (owned by the open file) */
+};
+/* the bucket an inode's records live in */
+uint32_t mxfs_v5_dlm_plock_bucket(uint64_t ino);
+/* whether this mount keeps lock records (its slot has a journal slot) */
+bool mxfs_v5_dlm_plock_ready(struct mxfs_v5_dlm *ctx);
+/* one no-queue attempt at the bucket's mutex (0, -EAGAIN busy, -ESHUTDOWN),
+ * and its release */
+int  mxfs_v5_dlm_plock_try(struct mxfs_v5_dlm *ctx, uint32_t b, bool ex);
+/* the same attempt with DEMAND: a peer caching the grant is BASTed */
+int  mxfs_v5_dlm_plock_try_demand(struct mxfs_v5_dlm *ctx, uint32_t b, bool ex);
+/* cplock_queued: a queued ask bounded by `retries` attempts, for a caller that
+ * holds nothing but its busy bit and loops with its own signal checks */
+int  mxfs_v5_dlm_plock_wait(struct mxfs_v5_dlm *ctx, uint32_t b, bool ex,
+			    int retries);
+/* ... and its abandonment: the master is told, the wait's record retired */
+void mxfs_v5_dlm_plock_abandon(struct mxfs_v5_dlm *ctx, uint32_t b, bool ex);
+int  mxfs_v5_dlm_plock_release(struct mxfs_v5_dlm *ctx, uint32_t b);
+/* another node's record in force that conflicts with *want: 1 (*found
+ * filled), 0 none, -errno (-EUCLEAN: a record chain that does not hold) */
+int  mxfs_v5_dlm_plock_find(struct mxfs_v5_dlm *ctx, uint32_t b,
+			    const struct mxfs_plock_rec *want,
+			    struct mxfs_plock_rec *found);
+/* room for this node's records of `ino` to become n (0, or -ENOLCK when the
+ * slot's spares cannot hold the bucket; -ENOMEM), and its return unused */
+int  mxfs_v5_dlm_plock_reserve(struct mxfs_v5_dlm *ctx, uint32_t b,
+			       uint64_t ino, uint32_t n);
+void mxfs_v5_dlm_plock_unreserve(struct mxfs_v5_dlm *ctx, uint32_t b);
+/* this node's records of `ino` become recs[0..n), written with FUA inside a
+ * reservation of at least n: 0, or -EIO (the disk does not hold them) */
+int  mxfs_v5_dlm_plock_publish(struct mxfs_v5_dlm *ctx, uint32_t b,
+			       uint64_t ino, const struct mxfs_plock_rec *recs,
+			       uint32_t n);
+/* a close's smaller set of this node's records of `ino`, kept in memory only
+ * when no room could be reserved to publish it; the bucket's next publish
+ * writes it (until then the disk shows more locks than this node holds) */
+void mxfs_v5_dlm_plock_forget(struct mxfs_v5_dlm *ctx, uint32_t b, uint64_t ino,
+			      const struct mxfs_plock_rec *recs, uint32_t n);
 /* (D-EX-GRANT-EPOCH verification vehicle, design-consult approved):
  * drive the real CAW lock/convert/unlock paths on a geometry-reserved
  * unallocatable inode key and assert the tenure-token contract (mint /
@@ -721,6 +859,8 @@ void mxfs_v5_dlm_inode_unlock(struct mxfs_v5_dlm *ctx, uint64_t ino);
  * 0 = PASS; -EREMOTEIO = assertion failed; other -errno = infra refusal.
  * Verdict + per-step evidence on the P274-PWTEST log lines. */
 int  mxfs_v5_dlm_caw_pw_selftest(struct mxfs_v5_dlm *ctx, uint64_t ino);
+int  mxfs_v5_dlm_caw_upgrade_probe(struct mxfs_v5_dlm *ctx, int cmd,
+				   uint64_t ino);
 /* same-node reconcile exerciser (D-SAMENODE-WAITER-CANCEL-COLLISION
  * closure vehicle).  mode 1 = hold EX 14 s (peer), 2 = collide (two local
  * attempts, one forced give-up), 3 = negative control (one attempt).  Same
@@ -751,6 +891,19 @@ int  mxfs_v5_dlm_inode_unlock_open(struct mxfs_v5_dlm *ctx, uint64_t ino,
 				   uint32_t expected_gen, int open_op);
 int  mxfs_v5_dlm_inode_unlock_gen(struct mxfs_v5_dlm *ctx, uint64_t ino,
 				  uint32_t expected_gen);
+/* dl_reclaim_page_batch: inode reclaim's releases staged and committed one
+ * ledger page at a time (TCP; NULL from begin = the single way everywhere).
+ * unlock_batched is unlock_open with no tenure named; flush commits what is
+ * staged before a step that can sleep, gang_end when a reclaim gang ends,
+ * end at the walk's end (flush + free). */
+struct mxfs_dlm_relbatch;
+struct mxfs_dlm_relbatch *mxfs_v5_dlm_relbatch_begin(struct mxfs_v5_dlm *ctx);
+int  mxfs_v5_dlm_inode_unlock_batched(struct mxfs_v5_dlm *ctx,
+				      struct mxfs_dlm_relbatch *rb, uint64_t ino,
+				      int open_op);
+void mxfs_v5_dlm_relbatch_flush(struct mxfs_v5_dlm *ctx, struct mxfs_dlm_relbatch *rb);
+void mxfs_v5_dlm_relbatch_gang_end(struct mxfs_v5_dlm *ctx, struct mxfs_dlm_relbatch *rb);
+void mxfs_v5_dlm_relbatch_end(struct mxfs_v5_dlm *ctx, struct mxfs_dlm_relbatch *rb);
 /* the release of a caller whose tenure capture found nothing of ours (gen 0):
  * on TCP never a generation-bearing grant (-ESTALE when one is held, see
  * mxfs_dlm_unlock_unanchored); on CAW the unconditional release. */
@@ -841,7 +994,8 @@ int mxfs_v5_dlm_recovery_publish_refusal_obl(struct mxfs_v5_dlm *ctx,
 int mxfs_v5_dlm_recovery_read_obl(struct mxfs_v5_dlm *ctx, int dead_slot,
 				  struct mxfs_recov_obl *rec_out,
 				  struct mxfs_recov_obl_ext *ext_out,
-				  uint32_t *count_out);
+				  uint32_t *count_out,
+				  uint64_t *victim_epoch_out);
 /*
  * 0.85.0 (D-FOREIGN-SLICE-INTENTS-ABANDONED, completion on the TCP transport;
  * docs/dlm-protocol.md "Item 5"):
@@ -857,13 +1011,33 @@ int mxfs_v5_dlm_recovery_read_obl(struct mxfs_v5_dlm *ctx, int dead_slot,
  * by the disklock monitor for every readable sector every pass, once
  * synchronously at registration, and by the ladder itself the moment it
  * publishes an OPEN case or reaches OBLIGATIONS_DONE (the publisher must not
- * wait a monitor pass for its own freeze).
+ * wait a monitor pass for its own freeze).  It returns whether the reported
+ * state now holds on this node; a monitor pass with any "no" earns no
+ * freeze-acknowledgment credit.
+ *
+ * obl_freeze_proof — before the custodian's first free of a run: every other
+ * writer that could allocate has installed the case's freeze or is fenced,
+ * departed or absent (mxfs_disklock_obl_freeze_proof).  Needs the lease.
  *
  * obl_done_write / advance_obl_done — the custodian's completion proof and
  * the OBLIGATIONS_DONE milestone (contracts in disklock.h); both need the
  * execution lease.
+ *
+ * obl_prog_read / obl_prog_write — the per-extent completion progress record
+ * (recov_obl_done.h; contracts in disklock.h).  The write needs the execution
+ * lease; the read does not (it validates against the platter's case).
+ *
+ * obl_claim_scan — the scan before a case's claim (contract in disklock.h).
+ * Needs the execution lease of dead_slot, the case it is made for.
  */
 struct mxfs_rman_obl_done;
+struct mxfs_rman_obl_prog;
+int mxfs_v5_dlm_recovery_obl_prog_read(struct mxfs_v5_dlm *ctx, int dead_slot,
+				       struct mxfs_rman_obl_prog *prog);
+int mxfs_v5_dlm_recovery_obl_prog_write(struct mxfs_v5_dlm *ctx, int dead_slot,
+					struct mxfs_rman_obl_prog *prog);
+int mxfs_v5_dlm_recovery_obl_claim_scan(struct mxfs_v5_dlm *ctx, int dead_slot,
+					uint64_t mask, int *blocker);
 int mxfs_v5_dlm_recovery_set_obligations(struct mxfs_v5_dlm *ctx, int dead_slot,
 					 const struct mxfs_recov_obl_ext *ext,
 					 uint32_t count,
@@ -872,11 +1046,14 @@ int mxfs_v5_dlm_recovery_set_obligations(struct mxfs_v5_dlm *ctx, int dead_slot,
 void mxfs_v5_dlm_recovery_set_census_zero(struct mxfs_v5_dlm *ctx,
 					  int dead_slot);
 void mxfs_v5_dlm_set_obl_cb(struct mxfs_v5_dlm *ctx,
-			    void (*cb)(void *data, int slot, int state,
+			    bool (*cb)(void *data, int slot, int state,
 				       uint32_t victim_node,
 				       uint64_t victim_epoch, uint32_t pub_seq,
-				       uint64_t ag_mask, bool fswide),
-							void *data);
+				       uint64_t ag_mask, bool fswide,
+				       uint64_t obs_ms),
+			    void *data);
+int mxfs_v5_dlm_obl_freeze_proof(struct mxfs_v5_dlm *ctx, int dead_slot,
+				 unsigned int budget_ms, uint64_t *unproven_out);
 int mxfs_v5_dlm_recovery_obl_done_write(struct mxfs_v5_dlm *ctx, int dead_slot,
 					struct mxfs_rman_obl_done *proof);
 int mxfs_v5_dlm_recovery_platter_stage(struct mxfs_v5_dlm *ctx,
@@ -889,6 +1066,10 @@ int mxfs_v5_dlm_recovery_advance_obl_done(struct mxfs_v5_dlm *ctx,
  * already-terminal verdicts into quar_cb before ops are exposed. */
 int mxfs_v5_dlm_recovery_read_outcome(struct mxfs_v5_dlm *ctx, int dead_slot,
 				      struct mxfs_recov_outcome *oc_out);
+/* every slot's outcome from one table read (contract in disklock.h,
+ * mxfs_disklock_recovery_read_outcomes); rc_out and oc_out hold 64 entries */
+int mxfs_v5_dlm_recovery_read_outcomes(struct mxfs_v5_dlm *ctx, int *rc_out,
+				       struct mxfs_recov_outcome *oc_out);
 /*
  * (design-consult ruling, D-REFUSAL-GRANT-FREEZE-OUT-OF-CLOSURE-356):
  * after publish_refusal lands and BEFORE the caller releases the recovery
@@ -972,6 +1153,19 @@ void mxfs_v5_dlm_recovery_scan_outcomes(struct mxfs_v5_dlm *ctx);
 int  mxfs_v5_dlm_ag_lock(struct mxfs_v5_dlm *ctx, uint32_t agno,
 			 uint64_t local_epoch,
 			 struct mxfs_grant_result *gres);
+/* The same acquire with request flags for the TCP master (MXFS_LKF_HOLDSNONE:
+ * the requester holds no other cluster lock while it waits). */
+int  mxfs_v5_dlm_ag_lock_flags(struct mxfs_v5_dlm *ctx, uint32_t agno,
+			       uint64_t local_epoch,
+			       struct mxfs_grant_result *gres,
+			       uint32_t flags);
+/* The same acquire as a queued wait bounded by an ABSOLUTE mxfs_pal_time_ms
+ * deadline: -ETIMEDOUT at the deadline with the waiter cancelled.  See the
+ * definition. */
+int  mxfs_v5_dlm_ag_lock_deadline(struct mxfs_v5_dlm *ctx, uint32_t agno,
+				  uint64_t local_epoch,
+				  struct mxfs_grant_result *gres,
+				  uint64_t deadline_ms);
 /* demand=true: leave a sticky on-disk revoke behind on conflict instead of
  * failing silently (D-AGLOCK-...-LIVELOCK-488).  See the definition. */
 int  mxfs_v5_dlm_ag_lock_nb(struct mxfs_v5_dlm *ctx, uint32_t agno,
@@ -1059,6 +1253,12 @@ struct mxfs_victim_live {
  * caller judges them in order.  Returns -EINVAL on bad arguments, else 0. */
 struct mxfs_rman_entry;
 extern int mxfs_rman_verify_par;
+/* recovery_ioprio bit 1: raise the calling thread to the real-time block I/O
+ * class for a dead node's recovery; returns the token restore takes (-1: the
+ * switch is off or the raise failed, restore does nothing) */
+extern int mxfs_recovery_ioprio;
+int  mxfs_v5_recov_io_raise(void);
+void mxfs_v5_recov_io_restore(int token);
 int  mxfs_v5_dlm_victim_live_read_many(struct mxfs_v5_dlm *ctx,
 				       const struct mxfs_rman_entry *ents,
 				       uint32_t n, uint32_t victim_slot,
@@ -1123,6 +1323,8 @@ int  mxfs_v5_dlm_inode_held(struct mxfs_v5_dlm *ctx, uint64_t ino);
 uint8_t mxfs_v5_dlm_inode_held_rawmode(struct mxfs_v5_dlm *ctx, uint64_t ino);
 /* 1=this node masters the inode resource, 0=no, -1=no TCP dlm. */
 int mxfs_v5_dlm_inode_master_self(struct mxfs_v5_dlm *ctx, uint64_t ino);
+/* the node id the TCP DLM routes the inode resource to (0: no TCP dlm) */
+mxfs_node_id_t mxfs_v5_dlm_inode_master_node(struct mxfs_v5_dlm *ctx, uint64_t ino);
 /* (plan): reliable per-grant generation token this node holds for
  * `ino` on TCP (0 if not held / CAW).  Dir-EX fast-path tenure-change signal. */
 uint32_t mxfs_v5_dlm_inode_grant_gen(struct mxfs_v5_dlm *ctx, uint64_t ino);
@@ -1157,11 +1359,19 @@ uint64_t mxfs_v5_dlm_node_bit(struct mxfs_v5_dlm *ctx);
  * v0.6.0: served on BOTH transports (TCP master mirror / CAW slot dir_epoch). */
 bool mxfs_v5_dlm_inode_grant_handoff(struct mxfs_v5_dlm *ctx, uint64_t ino,
 				     uint32_t *gen_out);
+/* is this node's grant on `ino` a read-only grant it made for itself on a
+ * blocked dead master's inode (dlm.c, rblk_shadow_read)?  Nothing vouches for
+ * the age of what is cached under it.  TCP only. */
+bool mxfs_v5_dlm_inode_grant_shadow(struct mxfs_v5_dlm *ctx, uint64_t ino);
 /* (design review): cross-node handoff epoch for `ino`'s held grant
  * (0 if not held).  Level-triggered staleness signal for the XFS layer.
  * TCP: monotonic (compare >).  CAW (v0.6.0): slot-carried, can restart on
  * slot reclamation (compare !=; see mxfs_v5_dlm_transport_caw). */
 uint32_t mxfs_v5_dlm_inode_dir_epoch(struct mxfs_v5_dlm *ctx, uint64_t ino);
+/* The durable id {authority_epoch, grant_seq} of the settled EXCLUSIVE grant
+ * this node holds on `ino`; false (0s) on CAW and when not held EX. */
+bool mxfs_v5_dlm_inode_ex_grant_id(struct mxfs_v5_dlm *ctx, uint64_t ino,
+				   uint64_t *auth_epoch, uint64_t *grant_seq);
 /* (3e02e7dd) canonical dir logical-block0 record, write-once per
  * incarnation `gen` (dp->i_generation) — see docs/canonical_block0_fix_plan.md
  * and the dir_block0_fsb comment in struct mxfs_caw_lock_slot.  CAW-only
@@ -1239,6 +1449,17 @@ int  mxfs_v5_dlm_inode_lock_try(struct mxfs_v5_dlm *ctx, uint64_t ino,
 int  mxfs_v5_dlm_inode_reserve_try(struct mxfs_v5_dlm *ctx, uint64_t ino,
 				    int demand,
 				    struct mxfs_grant_result *gres);
+/* the same reserve; *unanswered_master (TCP) names a master that left it
+ * unanswered within its one attempt, so a caller can tell no answer from a
+ * refusal.  Untouched on any other outcome and on CAW. */
+int  mxfs_v5_dlm_inode_reserve_try_ua(struct mxfs_v5_dlm *ctx, uint64_t ino,
+				       int demand,
+				       struct mxfs_grant_result *gres,
+				       uint32_t *unanswered_master);
+/* the reserve-ahead form: on TCP the request carries MXFS_LKF_PAGEREADY, so a
+ * number whose ledger page is not ready on its master answers -EAGAIN without
+ * setting off the page's bootstrap; on CAW the plain reserve. */
+int  mxfs_v5_dlm_inode_reserve_ahead_try(struct mxfs_v5_dlm *ctx, uint64_t ino);
 
 /* ─── BAST notification callback ─── */
 
@@ -1283,6 +1504,10 @@ typedef void (*mxfs_v5_ag_bast_notify_fn)(void *data, uint32_t agno,
 void mxfs_v5_dlm_set_ag_bast_notify(struct mxfs_v5_dlm *ctx,
 				      mxfs_v5_ag_bast_notify_fn fn,
 				      void *data);
+/* cplock_cache: a peer wants a POSIX-lock record bucket's mutex this node
+ * holds; `ino` is the bucket number.  NULL uninstalls. */
+void mxfs_v5_dlm_set_plock_bast_notify(struct mxfs_v5_dlm *ctx,
+				       mxfs_v5_bast_notify_fn fn, void *data);
 
 /*
  * Called once when the DLM transitions from single-node to multi-node
@@ -1326,6 +1551,22 @@ typedef void (*mxfs_v5_fence_notify_fn)(void *data, int reason);
 void mxfs_v5_dlm_set_fence_notify(struct mxfs_v5_dlm *ctx,
 				  mxfs_v5_fence_notify_fn fn,
 				  void *data);
+
+/*
+ * dl_auth_suspend_readstop (dlm/disklock.c): the authority suspended under
+ * dl_auth_deep_suspend and loads through the mount's file mappings must end
+ * before any peer may declare this node.  Called from the withdraw thread,
+ * which may sleep and takes no lock the fault path holds.  Returns > 0 when a
+ * fault was still carrying a folio to a mapping when the bounded stop gave up:
+ * the stop is owed again (mxfs_authority_readstop_incomplete); 0 when it ran to
+ * its end (mxfs_authority_readstop_done: the suspension may go deep); < 0 when
+ * it did not run, which leaves the suspension unable to go deep.
+ */
+typedef int (*mxfs_v5_readstop_notify_fn)(void *data);
+
+void mxfs_v5_dlm_set_readstop_notify(struct mxfs_v5_dlm *ctx,
+				     mxfs_v5_readstop_notify_fn fn,
+				     void *data);
 
 /*
  * (ruling, part A): record one data-path SCSI RESERVATION
@@ -1373,6 +1614,25 @@ typedef void (*mxfs_v5_dead_node_notify_fn)(void *data, uint32_t dead_slot);
 void mxfs_v5_dlm_set_dead_node_notify(struct mxfs_v5_dlm *ctx,
 				      mxfs_v5_dead_node_notify_fn fn,
 				      void *data);
+
+/*
+ * fr_stab_cert_arm: fired on the PR worker the moment a victim's exclusion is
+ * proved and durable (its descriptor certified at SNAPSHOTTING), before the
+ * fence-time manifest is collected and sealed, and ONLY on the survivor that
+ * will be elected to replay the slice (the lowest live heartbeat slot).  The
+ * XFS body starts the slice's stability proof on a worker, tagged with the
+ * victim's incarnation, so the proof overlaps the manifest scan instead of
+ * following the seal.  Must not block: queue work and return.
+ */
+typedef void (*mxfs_v5_excl_proven_notify_fn)(void *data, uint32_t dead_slot,
+					      uint64_t victim_epoch);
+/* the switch (dlm/v5_mount.c); the XFS claim path reads it too, for the
+ * elected node that is not the prover */
+extern int mxfs_fr_stab_cert_arm;
+
+void mxfs_v5_dlm_set_excl_proven_notify(struct mxfs_v5_dlm *ctx,
+					mxfs_v5_excl_proven_notify_fn fn,
+					void *data);
 
 /*
  * (#92 clean departure): fired from the disklock heartbeat thread
@@ -1457,10 +1717,115 @@ mxfs_node_id_t mxfs_v5_dlm_mds_node_id(struct mxfs_v5_dlm *ctx);
 
 /* ─── Query ─── */
 
+/* May a step be skipped because the mount is single-node?  True only for a
+ * mount that is alone now and (sole_survivor_multi, default 1) has never had a
+ * peer: a sole survivor stays on the multi-node arms for the rest of its
+ * mount.  dlm/v5_mount.c has the reasoning. */
 bool mxfs_v5_dlm_is_single_node(struct mxfs_v5_dlm *ctx);
+/* The membership as it is NOW: true when no other node is a member, whatever
+ * the mount's history.  For the steps whose question is who is there to
+ * signal, wait for or share with -- never for skipping a step that guards
+ * against what a peer committed. */
+bool mxfs_v5_dlm_alone_now(struct mxfs_v5_dlm *ctx);
 /* single-node NOW after having been multi-node in this mount: the caches
  * still carry the departed peers' pending invalidations (0.72.2). */
 bool mxfs_v5_dlm_sole_survivor(struct mxfs_v5_dlm *ctx);
+
+/*
+ * MAY THIS MOUNT SKIP A PEER-COHERENCY STEP BECAUSE IT IS ALONE?
+ *
+ * A step that guards against what a peer committed (a re-read, a refusal to
+ * write a stale image, a heal of a peer's residue) used to be skipped whenever
+ * the mount was single-node NOW.  That is right for a mount that never had a
+ * peer and wrong for a sole survivor: what it cached, queued in its AIL or
+ * kept as a shell while it had a peer is still there after the peer left, and
+ * no further BAST will arrive to make it look again.
+ *
+ * mxfs_v5_dlm_is_single_node() now answers that for every step at once (a
+ * sole survivor stays on the multi-node arms).  mxfs_v5_dlm_alone_skips(ctx,
+ * site) is the same answer for a NAMED step, counted: true for a mount that
+ * never had a peer, unless the site's bit is set in never_multi_sites (the
+ * in-flight acquire count and the inode-cluster write count run on every
+ * mount by default, so work in flight across a peer's join is counted); for a
+ * sole survivor, false (run the step, as a multi-node
+ * mount does) unless sole_survivor_multi is 0 or the site's bit is clear in
+ * sole_survivor_sites.  False whenever the mount is multi-node.
+ *
+ * The ids are grouped by the defect record they belong to; a new site takes a
+ * free id, never a reused one.  With sole_survivor_count set,
+ * sole_survivor_ran_n[site] counts a sole survivor's calls that ran the step
+ * and sole_survivor_skipped_n[site] those that skipped it, so a lap can show
+ * that its control reached a step and skipped it where its fix arm ran it.
+ */
+enum mxfs_alone_site {
+	/* AG metadata and its reads */
+	MXFS_SS_AG_COLDREAD_DISCARD     = 0,  /* mxfs_ag_meta_coldread_discard */
+	MXFS_SS_XFSAILD_AGMETA_WRITE    = 1,  /* mxfs_buf_xfsaild_skip_agmeta_write */
+	MXFS_SS_DIR_BMBT_INVAL          = 2,  /* mxfs_dir_bmbt_invalidate_stale */
+	MXFS_SS_DIR_BMBT_REFRESH        = 3,  /* xfs_iread_bmbt_block's consume-time refresh */
+	MXFS_SS_FUA_READ                = 4,  /* the FUA read gate, its time-travel fences and read-over-logged interlocks */
+	MXFS_SS_AG_CACHED_PHANTOM       = 5,  /* mxfs_ag_cached_phantom_drop's grant-table check of a cached AG hint */
+	/* directory modify and read backstops */
+	MXFS_SS_DIR_MODIFY_REFRESH      = 8,  /* mxfs_dlm_dir_modify_refresh */
+	MXFS_SS_DIR_MODIFY_PRELOCK      = 9,  /* mxfs_dlm_dir_modify_reload_prelock */
+	MXFS_SS_REMOVE_REVALIDATE       = 10, /* xfs_remove's pre-dirty dirent revalidation */
+	MXFS_SS_RENAME_PREFLIGHT        = 11, /* xfs_rename's source/target preflight */
+	MXFS_SS_CREATE_SF_ADOPT         = 12, /* xfs_create's shortform adopt */
+	MXFS_SS_LEAF_ADDNAME_REFRESH    = 13, /* xfs_dir2_leaf_addname's epoch refresh */
+	MXFS_SS_NODE_ADDNAME_REFRESH    = 14, /* xfs_dir2_node_addname_int's epoch refresh */
+	MXFS_SS_READDIR_RELOAD          = 15, /* xfs_readdir's pre-lock reload */
+	MXFS_SS_DA_DIRGEN_ENGAGE        = 16, /* xfs_da_btree.c dir-gen engage */
+	MXFS_SS_DA_COLDREAD_SALVAGE     = 17, /* xfs_da_btree.c undestaged cold-read salvage */
+	MXFS_SS_DIR_EVICT_TENURE        = 18, /* mxfs_dir_evict_data_blocks' tenure discriminators */
+	MXFS_SS_ILOCK_TENURE_CHECK      = 19, /* mxfs_ilock_tenure_change_check */
+	MXFS_SS_RELOAD_DIR_HANDOFF      = 20, /* mxfs_reload_dir_handoff_signal */
+	MXFS_SS_DIR_EX_WRITE_GUARD      = 21, /* xfs_buf_submit_bio's dir EX-guard */
+	MXFS_SS_DIR_SUBEX_WRITE         = 22, /* xfs_buf_submit_ex's sub-EX dir write suppression */
+	MXFS_SS_NODE_LOOKUP_HEAL        = 23, /* node lookup datascan heal */
+	MXFS_SS_NODE_REMOVE_EXPUNGE     = 24, /* node removename leafless expunge */
+	MXFS_SS_LEAF_LOOKUP_HEAL        = 25, /* leaf lookup heal */
+	MXFS_SS_QUAR_GATE_ACQ_REFUSED   = 26, /* mxfs_quar_gate_locked's refusal after a DLM denial (xfs_inode.h) */
+	MXFS_SS_LOOKUP_IGET_ESTALE      = 27, /* xfs_lookup's relookup ladder after an iget -ESTALE */
+	/* xfs_iflush's refusals to write a ghost image */
+	MXFS_SS_IFLUSH_NONEX_DISCARD    = 28, /* P119 */
+	MXFS_SS_IFLUSH_EPOCH_GHOST      = 29, /* P17B */
+	MXFS_SS_IFLUSH_RESURRECT        = 30, /* P25 */
+	MXFS_SS_IFLUSH_DEAD_INCARN      = 31, /* P32D */
+	MXFS_SS_IFLUSH_DIR_EPOCH_FENCE  = 32, /* P32E */
+	MXFS_SS_IFLUSH_SF_DESYNC        = 33, /* the shortform size-desync tripwire */
+	MXFS_SS_IFLUSH_FORK_PUBLISH     = 34, /* mxfs_iflush_fork_publish */
+	MXFS_SS_CLUSTER_DURABLE_VERIFY  = 35, /* mxfs_inode_cluster_durable's tenure verify */
+	MXFS_SS_EVICT_DRAIN             = 36, /* xfs_mxfs_evict.c drains before a grant leaves */
+	/* a cached shell of a number the peer freed or reused */
+	MXFS_SS_RELOAD_CROSS_INCARN     = 40, /* mxfs_dlm_reload_inode_core's poison */
+	MXFS_SS_INACTIVE_DBLFREE_GUARD  = 41, /* xfs_inactive's double-free guard */
+	MXFS_SS_INACTIVE_STALE_MAP      = 42, /* xfs_inactive's stale-extent-map refusal */
+	MXFS_SS_IGET_RECYCLE_REREAD     = 43, /* xfs_iget_recycle's platter re-read */
+	MXFS_SS_DIRSHARD_IGET_PROBE     = 44, /* mxfs_dirshard_iget_probe */
+	MXFS_SS_DREVAL_RESURRECT        = 45, /* mxfs_drevalidate's resurrect oracle */
+	MXFS_SS_IGET_UNTRUSTED_AGLOCK   = 46, /* xfs_iget_cache_miss's AG lock for an untrusted lookup */
+	MXFS_SS_IGET_MISS_CLUSTER_STALE = 47, /* xfs_iget_cache_miss's stale of a cached cluster */
+	/* the inode allocator */
+	MXFS_SS_DIALLOC_QUARANTINE      = 50, /* mxfs_dialloc_pick_in_rec's DISK-LIVE quarantine */
+	MXFS_SS_DIALLOC_PEER_AG_SWEEP   = 51, /* xfs_dialloc's sweep of a departed peer's AGs */
+	MXFS_SS_DIALLOC_AFFINITY        = 52, /* xfs_dialloc_pick_ag's node affinity */
+	/* residue a peer left that the multi-node path heals or aborts on */
+	MXFS_SS_CREATE_FOSSIL_CLEAR     = 53, /* xfs_inode_init's create-time clear of a fossil unlinked pointer */
+	MXFS_SS_DIFREE_ALREADY_FREE     = 54, /* xfs_difree_inobt's -ESTALE abort */
+	MXFS_SS_IUNLINK_INSERT_HEAL     = 55, /* xfs_iunlink_insert_inode's recycle heal */
+	MXFS_SS_RELOAD_UNLINKED_ZOMBIE  = 56, /* xfs_inode_reload_unlinked_bucket */
+	MXFS_SS_FREE_EXTENT_DBLFREE     = 57, /* xfs_free_ag_extent's double-free tolerance */
+	MXFS_SS_SB_LAZY_CLAMP           = 58, /* xfs_log_sb / xfs_sb_write_verify lazy-counter clamp */
+	MXFS_SS_RECOVER_IUNLINK_BUCKETS = 59, /* xlog_recover_iunlink_ag's bucket sweep */
+	/* lock coordination and in-flight accounting a rejoining peer's release reads */
+	MXFS_SS_ILOCK_ACQ_INFLIGHT      = 60, /* mxfs_dlm_ilock_begin's in-flight acquire count and ACQUIRING state */
+	MXFS_SS_ICWR_SUBMIT             = 61, /* mxfs_icwr_submit's count of an inode-cluster write in flight */
+	MXFS_SS_IFLUSH_BMBT_DURABLE     = 62, /* mxfs_iflush_force_bmbt_durable's leaf-before-dinode destage */
+	MXFS_SS_DIR_WR_COUNT            = 63, /* the dir write's completion-time stamp (xfs_buf_submit_ex) and in-flight count (xfs_buf_submit_bio) */
+	MXFS_SS_NR                      = 64,
+};
+bool mxfs_v5_dlm_alone_skips(struct mxfs_v5_dlm *ctx, unsigned int site);
+
 /* There is no "single-node and never multi-node" predicate: 0.83.3 made it
  * the only state in which an inode could be modified and published without
  * a grant, and 0.87.16 removed that state -- a mount that is alone takes
@@ -1481,6 +1846,10 @@ bool mxfs_v5_dlm_slice_adopted(struct mxfs_v5_dlm *ctx);
  * lifecycle region (legacy format).  _state: the validated state of any
  * slice's record, for the foreign-slice recovery.
  */
+/* preempt resize_mxfs's PR keys left registered (dlm/scsipr.h MXFS_TOOL_KEY_PREFIX):
+ * a mount past its superblock recheck, and the bootstrap.  who names the caller in
+ * the log */
+int mxfs_v5_dlm_retire_tool_keys(struct mxfs_v5_dlm *ctx, const char *who);
 int mxfs_v5_dlm_slice_lifecycle_claim(struct mxfs_v5_dlm *ctx, uint32_t slice,
 				      uint64_t payload_off,
 				      uint64_t payload_len,

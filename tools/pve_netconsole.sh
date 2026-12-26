@@ -30,9 +30,9 @@ REPO=$(cd "$(dirname "$0")/.." && pwd)
 # this for one host (PVE_PAIR=<host>) keeps that host on its own port and log.
 PAIR_ALL="${PVE_PAIR_ALL:-192.168.1.80 192.168.1.81}"
 PAIR="${PVE_PAIR:-$PAIR_ALL}"
-CLYDE_IP="${PVE_NETCONSOLE_TO:-192.168.1.166}"
+CLYDE_IP="${PVE_NETCONSOLE_TO:-192.168.0.26}"
 CLYDE_IF="${PVE_NETCONSOLE_IF:-enp6s0}"
-EVID="${2:-$REPO/tests/evidence/pve_phys_drbd_netconsole}"
+EVID="${2:-/mxfs/evidence/pve_phys_drbd_netconsole}"
 PAIRSH="$REPO/tools/pve_pair.sh"
 LISTEN="$REPO/tools/netconsole_listen.sh"
 

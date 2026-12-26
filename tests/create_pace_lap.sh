@@ -41,7 +41,7 @@ MNT=${MXFS_MNT:-/mnt/shared}
 NFILES=${NFILES:-10000}
 STAGE_S=$(( NFILES * 182 / 10000 * 2 )); [ "$STAGE_S" -ge 60 ] || STAGE_S=60
 . tests/lib/rig.sh
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_createpace_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_createpace_$LABEL
 mkdir -p "$OUT"
 echo "LAP create_pace start $(date -u +%FT%TZ) label=$LABEL at=$CONFIG A=$A B=$B nfiles=$NFILES stage_bound_s=$STAGE_S native=${NATIVE_DEV:-none} out=$OUT"
 prep=$(MXFS_FORCE_PREP=1 ./run.sh "$CONFIG" ${MXFS_GROUP:+--group "$MXFS_GROUP"} prep_cluster < /dev/null 2>&1)

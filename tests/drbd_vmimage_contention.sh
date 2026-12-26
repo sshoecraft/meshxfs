@@ -67,7 +67,7 @@
 #                storm runs only when named)
 #   CAP_MBIT     shape the link between the two nodes to this many Mbit/s
 #
-# Evidence: tests/evidence/drbd_vmimage/<UTC stamp>/ — each node's fio json and
+# Evidence: /mxfs/evidence/drbd_vmimage/<UTC stamp>/ — each node's fio json and
 # probe log, and the kernel-log counts.
 set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
@@ -89,7 +89,7 @@ fi
 [ "${#NODE[@]}" = 2 ] || { echo "need exactly two nodes, got: ${NODE[*]}"; exit 2; }
 A=${NODE[0]}; B=${NODE[1]}
 RUN=$(date -u +%Y%m%dT%H%M%SZ)
-EVID="$REPO/tests/evidence/drbd_vmimage/$RUN"
+EVID="/mxfs/evidence/drbd_vmimage/$RUN"
 mkdir -p "$EVID" || exit 1
 DIR="$MNT/vmimage-$RUN"
 # fio's own setup, the ssh round trip and the tail of a QD16 queue, twice over

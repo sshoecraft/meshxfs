@@ -88,6 +88,22 @@ echo "case3 both-present: rc=$rc3 out=[$out3]"
 if [ "$rc3" = 0 ] && [ -z "$out3" ]; then echo "  PASS case3 clears silently"
 else echo "  FAIL case3 rc=$rc3 out=[$out3] — expected rc=0 and no output"; fails=$((fails + 1)); fi
 
+# ---- Case 3b: a peer's abort while this rank waits reaches the caller as
+# status 2 with the peer's reason.  The watch is one held subscription (it was
+# a reconnect every 0.3 s), so the abort published 2 s into the wait arrives
+# live, not from a retained re-read.
+export COORD_TIMEOUT=6
+( sleep 2; MXFS_RANK=2 coord_signal_abort "SELFTEST rank=2 op=probe" ) &
+out3b=$(coord_barrier_or_abort "selftest_abort"); rc3b=$?
+wait
+echo "case3b peer-abort: rc=$rc3b out=[$out3b]"
+if [ "$rc3b" = 2 ]; then echo "  PASS case3b abort returns status 2"
+else echo "  FAIL case3b rc=$rc3b — expected 2"; fails=$((fails + 1)); fi
+ck "case3b carries the peer's reason" "SELFTEST rank=2 op=probe" "$out3b"
+left_subs=$(ps -o pid=,args= -C mosquitto_sub 2>/dev/null | grep -c "$MXFS_COORD_PREFIX/sig/abort")
+if [ "$left_subs" = 0 ]; then echo "  PASS case3b no abort subscription left running"
+else echo "  FAIL case3b $left_subs abort subscription(s) left running"; fails=$((fails + 1)); fi
+
 # ---- Case 4: no temp files leaked.  The wrapper makes two per call.
 leaked=$(find /tmp -maxdepth 1 -name '.coord_bardiag.*' -newermt '-10 minutes' 2>/dev/null | grep -c .)
 if [ "$leaked" = 0 ]; then echo "  PASS case4 no .coord_bardiag temp files leaked"

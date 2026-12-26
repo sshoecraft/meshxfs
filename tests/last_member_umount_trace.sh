@@ -31,7 +31,7 @@ NFILES=${NFILES:-32000}
 cd "$(dirname "$0")/.." || exit 2
 SSH=tools/mxfs_sshpass.sh
 MNT=${MXFS_MNT:-/mnt/shared}
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_lmutrace_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_lmutrace_$LABEL
 mkdir -p "$OUT"
 . "$(dirname "$0")/lib/rig.sh"
 t0=$(date +%s)

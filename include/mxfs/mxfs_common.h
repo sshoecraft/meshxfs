@@ -190,6 +190,14 @@ enum mxfs_self_fence_reason {
 	 * It closes now and says so, so the peer fences without waiting out the
 	 * death window. */
 	MXFS_SELF_FENCE_SAN_ISOLATED,
+	/* TCP lock network: at three or more registered members, this node's
+	 * death graces have retired so many peers that it no longer counts a
+	 * strict majority of the registered identities as live, and no peer
+	 * recovery is under way that could shrink the count.  Its disk
+	 * heartbeat still lands, so no survivor's monitor would ever see it
+	 * stop: it withdraws itself so the majority can fence it and replay its
+	 * slice (docs/rulings/lock-network-partition-at-three-or-more-nodes.md). */
+	MXFS_SELF_FENCE_LOCKNET_MINORITY,
 };
 
 static inline const char *mxfs_self_fence_reason_name(int reason)
@@ -209,6 +217,8 @@ static inline const char *mxfs_self_fence_reason_name(int reason)
 		return "AUTHORITY_LEASE_EXPIRED";
 	case MXFS_SELF_FENCE_SAN_ISOLATED:
 		return "SAN_ISOLATED";
+	case MXFS_SELF_FENCE_LOCKNET_MINORITY:
+		return "LOCKNET_MINORITY";
 	default:
 		return "UNKNOWN";
 	}
@@ -251,6 +261,12 @@ static inline const char *mxfs_self_fence_reason_desc(int reason)
 		       "still land -- this mount stops writing and tells its "
 		       "peers, so they fence it at once instead of waiting out "
 		       "the death window; the device is intact";
+	case MXFS_SELF_FENCE_LOCKNET_MINORITY:
+		return "this node is cut off the lock network from a strict "
+		       "majority of the cluster's registered members while its "
+		       "disk heartbeat still lands, so nothing else would stop "
+		       "it -- it withdraws so the majority can fence it and "
+		       "replay its journal slice; the device is intact";
 	default:
 		return "unknown self-fence detector";
 	}

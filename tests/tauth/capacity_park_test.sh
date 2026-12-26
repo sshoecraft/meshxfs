@@ -7,9 +7,8 @@
 # (tests/tauth/shared_objs.sh): built with `make` they kept the code of a
 # header the Makefile's rules do not list, after that header changed.  The
 # test itself is compiled with the same flags, and the binary is linked into
-# the scratch directory and run from there, not into the tree, where it is a
-# frozen file of a release candidate.  The log goes to
-# tests/evidence/capacity_park/run_<UTC>.log.
+# the scratch directory and run from there, not into the tree.  The log goes to
+# /mxfs/evidence/capacity_park/run_<UTC>.log.
 #
 # Budget: the run is about 10 s (five laps of a few hundred ms each, one of
 # them waiting out the 2 s park lifetime and a 1 s re-send); 60 s bound.
@@ -25,10 +24,10 @@ cc -I"$TOP" -I"$TOP/include" -I"$TOP/pal" -O2 -g -std=gnu11 -Wall -c \
 # shellcheck disable=SC2086
 cc -O2 -g -std=gnu11 -Wall -Wextra -Werror -o "$BIN/capacity_park_test" "$BIN/capacity_park_test.o" \
    $objs -lpthread || { echo "RESULT ABORT: link"; exit 2; }
-mkdir -p ../evidence/capacity_park
-log=../evidence/capacity_park/run_$(date -u +%Y%m%dT%H%M%SZ).log
+mkdir -p /mxfs/evidence/capacity_park
+log=/mxfs/evidence/capacity_park/run_$(date -u +%Y%m%dT%H%M%SZ).log
 timeout 60 "$BIN/capacity_park_test" > "$log" 2>&1
 rc=$?
 grep -E 'INFO|FAIL|RESULT' "$log"
-echo "rc=$rc log=tests/evidence/capacity_park/$(basename "$log")"
+echo "rc=$rc log=/mxfs/evidence/capacity_park/$(basename "$log")"
 exit $rc

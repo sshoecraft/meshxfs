@@ -65,6 +65,7 @@
 
 #include "../pal.h"
 #include "mxfs_ioq.h"
+#include "mxfs_kcompat.h"
 
 int mxfs_pal_bio_write_fua_bdev(struct block_device *bdev, uint64_t lba_512,
 				const void *buf, uint32_t len);
@@ -1674,6 +1675,25 @@ static void mxfs_drbd_cas_serve(struct mxfs_drbd_cas *e)
 				continue;
 			if (memcmp(e->crit_rbuf[k - i], r->compare_buf, e->lbs)) {
 				e->miscompares++;
+				/*
+				 * (D-2NETMESH-DRBD-NODE-SYNC-WEDGED-AFTER-FIO-PERF-
+				 * OVERRAN-RECORDED-AS-INFRA) INSTRUMENT, log only: at
+				 * +100 ms backing latency 19-37% of swaps miscompared
+				 * (0% unshaped, lapq_dsil9).  Which blocks: a ledger
+				 * page copy or an on-disk lock record (the leading
+				 * bytes carry each structure's magic), and how the
+				 * platter differs from what the caller compared.
+				 */
+				{
+					static atomic_t mis_n = ATOMIC_INIT(0);
+					int mn = atomic_inc_return(&mis_n);
+
+					if (mn <= 120)
+						pr_warn("mxfs: P-DRBD-CAS-MISCOMPARE minor=%u lba=%llu wlen=%u n=%d want=%16phN got=%16phN\n",
+							MINOR(e->devt),
+							(unsigned long long)r->lba, r->wlen, mn,
+							r->compare_buf, e->crit_rbuf[k - i]);
+				}
 				r->rc = -EAGAIN;
 				continue;
 			}
@@ -2365,6 +2385,45 @@ module_param_named(drbd_inflight_target_ms, mxfs_drbd_inflight_target_ms, uint, 
 MODULE_PARM_DESC(drbd_inflight_target_ms,
 		 "completion time of an admitted write above which the in-flight window halves (0 = a fixed bound)");
 
+/*
+ * THE SAME BOUND ON A SHARED LUN (D-16NODE-SUSTAINED-IO-AUTHORITY-LEASES-RUN-
+ * OUT-UNDER-FULL-DATA-LOAD).  On a SCSI LUN the heartbeat's compare-and-swap
+ * goes to the head of this node's queue, but at the target it waits behind
+ * every node's data already in flight on the one device: at 16 nodes x QD32 x
+ * 1 MiB (~512 MiB) on a SATA SSD each beat took ~2 s, and the authority lease
+ * (8 s, anchored at the beat's issue; one cycle is beat + monitor read + a
+ * 2 s sleep) survives only while beat + monitor + 2 s + the next beat < 8 s,
+ * i.e. beats under ~2 s with no margin.  The device is saturated with far less
+ * in flight, so a window that keeps each node's data near a completion-time
+ * target keeps the target's queue -- and the beat's wait in it -- near that
+ * target without costing throughput.  lun_inflight_gate=1 arms it for a mount
+ * on any device that is not a DRBD attachment (read at mount); it bounds data
+ * writes and, unlike DRBD, direct reads, which wait at the target behind the
+ * same queue, and leaves metadata writes unbounded (mxfs_pal_ioq_admit says
+ * why).  0, the default, is the control: no bound.
+ * Its window has its own floor, ceiling, request bound and target.
+ */
+static int mxfs_lun_inflight_gate;
+module_param_named(lun_inflight_gate, mxfs_lun_inflight_gate, int, 0644);
+MODULE_PARM_DESC(lun_inflight_gate,
+		 "a mount on a shared LUN (not DRBD) bounds its data writes and direct reads in flight with an adaptive window (1); 0 = no bound (default, the control); read at mount");
+static unsigned int mxfs_lun_inflight_kb = 4096;
+module_param_named(lun_inflight_kb, mxfs_lun_inflight_kb, uint, 0644);
+MODULE_PARM_DESC(lun_inflight_kb,
+		 "with lun_inflight_gate: the window's floor, KiB in flight one mount always may have on the LUN (0 = no byte bound)");
+static unsigned int mxfs_lun_inflight_reqs = 64;
+module_param_named(lun_inflight_reqs, mxfs_lun_inflight_reqs, uint, 0644);
+MODULE_PARM_DESC(lun_inflight_reqs,
+		 "with lun_inflight_gate: requests in flight at the floor (scaled with the window; 0 = no count bound)");
+static unsigned int mxfs_lun_inflight_max_kb = 32768;
+module_param_named(lun_inflight_max_kb, mxfs_lun_inflight_max_kb, uint, 0644);
+MODULE_PARM_DESC(lun_inflight_max_kb,
+		 "with lun_inflight_gate: most KiB the window grows to while I/Os complete within lun_inflight_target_ms");
+static unsigned int mxfs_lun_inflight_target_ms = 500;
+module_param_named(lun_inflight_target_ms, mxfs_lun_inflight_target_ms, uint, 0644);
+MODULE_PARM_DESC(lun_inflight_target_ms,
+		 "with lun_inflight_gate: completion time of an admitted I/O above which the window halves (0 = a fixed bound at lun_inflight_kb)");
+
 #define MXFS_IOQ_DEPTH_BUCKETS	4	/* <=4, <=8, <=16, >16 MiB in flight */
 #define MXFS_IOQ_LAT_BUCKETS	6	/* <100, <250, <500, <1000, <2000, >=2000 ms */
 
@@ -2373,6 +2432,7 @@ struct mxfs_ioq {
 	unsigned long		bytes;		/* admitted and not yet completed */
 	unsigned int		reqs;
 	bool			dead;		/* the mount is gone */
+	bool			lun;		/* a shared LUN's bound (lun_inflight_*), not DRBD's */
 	struct list_head	wait[MXFS_IOQ_NCLASS];	/* each first come, first served */
 	mempool_t		*pool;		/* completion hooks */
 	dev_t			devt;
@@ -2408,6 +2468,35 @@ struct mxfs_ioq {
 	 */
 	u64			lat_hist[MXFS_IOQ_NCLASS][MXFS_IOQ_DEPTH_BUCKETS][MXFS_IOQ_LAT_BUCKETS];
 };
+
+/* The window's tunables for this bound: a shared LUN's or DRBD's. */
+static unsigned long mxfs_ioq_floor(const struct mxfs_ioq *q)
+{
+	return (unsigned long)(q->lun ? READ_ONCE(mxfs_lun_inflight_kb) :
+				       READ_ONCE(mxfs_drbd_inflight_kb)) << 10;
+}
+
+static unsigned long mxfs_ioq_ceil(const struct mxfs_ioq *q)
+{
+	return (unsigned long)(q->lun ? READ_ONCE(mxfs_lun_inflight_max_kb) :
+				       READ_ONCE(mxfs_drbd_inflight_max_kb)) << 10;
+}
+
+static unsigned int mxfs_ioq_reqs_floor(const struct mxfs_ioq *q)
+{
+	return q->lun ? READ_ONCE(mxfs_lun_inflight_reqs) : READ_ONCE(mxfs_drbd_inflight_reqs);
+}
+
+static unsigned int mxfs_ioq_target_ms(const struct mxfs_ioq *q)
+{
+	return q->lun ? READ_ONCE(mxfs_lun_inflight_target_ms) :
+			READ_ONCE(mxfs_drbd_inflight_target_ms);
+}
+
+static const char *mxfs_ioq_kind(const struct mxfs_ioq *q)
+{
+	return q->lun ? "LUN" : "DRBD";
+}
 
 static unsigned int mxfs_ioq_depth_bucket(unsigned long depth)
 {
@@ -2461,21 +2550,22 @@ struct mxfs_ioq_hook {
 #define MXFS_IOQ_STATS_EVERY	1024	/* waits between P-DRBD-IOQ-STATS lines */
 
 /* Under q->lock: whether the window may move past the floor at all. */
-static bool mxfs_ioq_adaptive(unsigned long floor, unsigned long ceil)
+static bool mxfs_ioq_adaptive(const struct mxfs_ioq *q, unsigned long floor,
+			      unsigned long ceil)
 {
-	return floor && ceil > floor && READ_ONCE(mxfs_drbd_inflight_target_ms);
+	return floor && ceil > floor && mxfs_ioq_target_ms(q);
 }
 
 static bool mxfs_ioq_fits(struct mxfs_ioq *q, unsigned int bytes)
 {
-	unsigned long floor = (unsigned long)READ_ONCE(mxfs_drbd_inflight_kb) << 10;
-	unsigned long ceil = (unsigned long)READ_ONCE(mxfs_drbd_inflight_max_kb) << 10;
+	unsigned long floor = mxfs_ioq_floor(q);
+	unsigned long ceil = mxfs_ioq_ceil(q);
 	unsigned long max_bytes = floor;
-	unsigned int max_reqs = READ_ONCE(mxfs_drbd_inflight_reqs);
+	unsigned int max_reqs = mxfs_ioq_reqs_floor(q);
 
 	/* the request bound scales with the window, so small writes keep
 	 * their share of it */
-	if (mxfs_ioq_adaptive(floor, ceil) && q->win > floor) {
+	if (mxfs_ioq_adaptive(q, floor, ceil) && q->win > floor) {
 		max_bytes = min(q->win, ceil);
 		if (max_reqs)
 			max_reqs = (unsigned int)min_t(u64,
@@ -2531,8 +2621,8 @@ static void mxfs_ioq_free(struct mxfs_ioq *q)
 {
 	int c;
 
-	pr_info("mxfs: P-DRBD-IOQ-DONE minor=%u admitted=%llu split=%llu waited=%llu refused=%llu wait_avg_ms=%llu wait_max_ms=%llu peak_kib=%lu peak_reqs=%u unbounded_spans=%llu unbounded_kib=%llu unbounded_max_kib=%u win_kib=%lu win_peak_kib=%lu cuts=%llu lat_max_ms=%llu\n",
-		MINOR(q->devt), q->n_admit, q->n_split, q->n_wait, q->n_refused,
+	pr_info("mxfs: P-%s-IOQ-DONE minor=%u admitted=%llu split=%llu waited=%llu refused=%llu wait_avg_ms=%llu wait_max_ms=%llu peak_kib=%lu peak_reqs=%u unbounded_spans=%llu unbounded_kib=%llu unbounded_max_kib=%u win_kib=%lu win_peak_kib=%lu cuts=%llu lat_max_ms=%llu\n",
+		mxfs_ioq_kind(q), MINOR(q->devt), q->n_admit, q->n_split, q->n_wait, q->n_refused,
 		q->n_wait ? q->wait_ns / q->n_wait / NSEC_PER_MSEC : 0,
 		q->wait_ns_max / NSEC_PER_MSEC, q->bytes_peak >> 10, q->reqs_peak,
 		q->n_ahead, q->ahead_bytes >> 10, q->ahead_max >> 10,
@@ -2542,8 +2632,8 @@ static void mxfs_ioq_free(struct mxfs_ioq *q)
 		u64 (*hd)[MXFS_IOQ_LAT_BUCKETS] = q->lat_hist[c];
 
 		/* one line per class; each depth's counts <100/<250/<500/<1000/<2000/>=2000 ms */
-		pr_info("mxfs: P-DRBD-IOQ-LAT minor=%u class=%s depth<=4M=%llu/%llu/%llu/%llu/%llu/%llu depth<=8M=%llu/%llu/%llu/%llu/%llu/%llu depth<=16M=%llu/%llu/%llu/%llu/%llu/%llu depth>16M=%llu/%llu/%llu/%llu/%llu/%llu\n",
-			MINOR(q->devt), c == MXFS_IOQ_META ? "meta" : "data",
+		pr_info("mxfs: P-%s-IOQ-LAT minor=%u class=%s depth<=4M=%llu/%llu/%llu/%llu/%llu/%llu depth<=8M=%llu/%llu/%llu/%llu/%llu/%llu depth<=16M=%llu/%llu/%llu/%llu/%llu/%llu depth>16M=%llu/%llu/%llu/%llu/%llu/%llu\n",
+			mxfs_ioq_kind(q), MINOR(q->devt), c == MXFS_IOQ_META ? "meta" : "data",
 			hd[0][0], hd[0][1], hd[0][2], hd[0][3], hd[0][4], hd[0][5],
 			hd[1][0], hd[1][1], hd[1][2], hd[1][3], hd[1][4], hd[1][5],
 			hd[2][0], hd[2][1], hd[2][2], hd[2][3], hd[2][4], hd[2][5],
@@ -2559,16 +2649,16 @@ static void mxfs_ioq_free(struct mxfs_ioq *q)
  */
 static void mxfs_ioq_adapt(struct mxfs_ioq *q, unsigned int bytes, u64 lat_ns)
 {
-	unsigned long floor = (unsigned long)READ_ONCE(mxfs_drbd_inflight_kb) << 10;
-	unsigned long ceil = (unsigned long)READ_ONCE(mxfs_drbd_inflight_max_kb) << 10;
-	u64 target = (u64)READ_ONCE(mxfs_drbd_inflight_target_ms) * NSEC_PER_MSEC;
+	unsigned long floor = mxfs_ioq_floor(q);
+	unsigned long ceil = mxfs_ioq_ceil(q);
+	u64 target = (u64)mxfs_ioq_target_ms(q) * NSEC_PER_MSEC;
 	u64 now;
 
 	if (!lat_ns)
 		return;
 	if (lat_ns > q->lat_max_ns)
 		q->lat_max_ns = lat_ns;
-	if (!mxfs_ioq_adaptive(floor, ceil)) {
+	if (!mxfs_ioq_adaptive(q, floor, ceil)) {
 		q->win = floor;
 		return;
 	}
@@ -2623,9 +2713,24 @@ static void mxfs_ioq_end_io(struct bio *bio)
 	unsigned int cls = h->cls;
 	unsigned long depth = h->depth;
 	u64 lat_ns = ktime_get_ns() - h->t_ns;
+	bool lun = q->lun;
 
 	bio->bi_end_io = h->end_io;
 	bio->bi_private = h->private;
+	/*
+	 * A shared LUN is a request-based device, whose bio_endio pass just ran
+	 * rq_qos_done_bio without clearing the flags that select it; the second
+	 * pass below would account the bio's completion to the queue's QoS
+	 * policies twice.  DRBD's bio-based device carries neither flag.
+	 */
+#ifdef MXFS_HAVE_BIO_QOS_FLAGS
+	if (lun) {
+		bio_clear_flag(bio, BIO_QOS_THROTTLED);
+		bio_clear_flag(bio, BIO_QOS_MERGED);
+	}
+#else
+	(void)lun;	/* a kernel without the flags has no flag to clear */
+#endif
 	/* the hook goes back first: q is alive while this share is held */
 	mempool_free(h, q->pool);
 	/* a failed write's time says nothing about the queues */
@@ -2715,8 +2820,8 @@ static int mxfs_ioq_admit_one(struct mxfs_ioq *q, struct bio *bio,
 	if (!waited)
 		return 0;
 	if (!(n_wait % MXFS_IOQ_STATS_EVERY))
-		mxfs_probe("mxfs: P-DRBD-IOQ-STATS minor=%u admitted=%llu waited=%llu wait_avg_us=%llu wait_max_ms=%llu peak_kib=%lu peak_reqs=%u last_wait_us=%llu win_kib=%lu cuts=%llu\n",
-			   MINOR(q->devt), q->n_admit, q->n_wait,
+		mxfs_probe("mxfs: P-%s-IOQ-STATS minor=%u admitted=%llu waited=%llu wait_avg_us=%llu wait_max_ms=%llu peak_kib=%lu peak_reqs=%u last_wait_us=%llu win_kib=%lu cuts=%llu\n",
+			   mxfs_ioq_kind(q), MINOR(q->devt), q->n_admit, q->n_wait,
 			   q->wait_ns / q->n_wait / NSEC_PER_USEC,
 			   q->wait_ns_max / NSEC_PER_MSEC, q->bytes_peak >> 10,
 			   q->reqs_peak, ns / NSEC_PER_USEC, q->win >> 10,
@@ -2726,12 +2831,13 @@ static int mxfs_ioq_admit_one(struct mxfs_ioq *q, struct bio *bio,
 	 * the wait must not carry its write past the answer.  Hooked already:
 	 * the caller completes the bio with an error, which returns its share.
 	 */
-	if (q->admitted && !q->admitted(q->ctx)) {
+	/* a read changes nothing on the device: its own gate already answered */
+	if (bio_op(bio) == REQ_OP_WRITE && q->admitted && !q->admitted(q->ctx)) {
 		spin_lock_irq(&q->lock);
 		q->n_refused++;
 		spin_unlock_irq(&q->lock);
-		pr_err_ratelimited("mxfs: P-DRBD-IOQ-REFUSED minor=%u class=%s bytes=%u waited_ms=%llu comm=%s -- this node's authority closed while the write waited for room on the DRBD device; it is failed (-EIO), never submitted\n",
-				   MINOR(q->devt), cls == MXFS_IOQ_META ? "meta" : "data",
+		pr_err_ratelimited("mxfs: P-%s-IOQ-REFUSED minor=%u class=%s bytes=%u waited_ms=%llu comm=%s -- this node's authority closed while the write waited for room on the device; it is failed (-EIO), never submitted\n",
+				   mxfs_ioq_kind(q), MINOR(q->devt), cls == MXFS_IOQ_META ? "meta" : "data",
 				   bytes, ns / NSEC_PER_MSEC, current->comm);
 		return -EIO;
 	}
@@ -2753,9 +2859,9 @@ static int mxfs_ioq_admit_one(struct mxfs_ioq *q, struct bio *bio,
  * admitted on its own: a quarter of the byte bound, a multiple of 64 KiB (any
  * logical block size divides it), at most 1 MiB, DRBD 8.4's own largest bio.
  */
-static unsigned int mxfs_ioq_chunk_sectors(void)
+static unsigned int mxfs_ioq_chunk_sectors(const struct mxfs_ioq *q)
 {
-	unsigned int kb = READ_ONCE(mxfs_drbd_inflight_kb);
+	unsigned int kb = (unsigned int)(mxfs_ioq_floor(q) >> 10);
 	unsigned int chunk_kb = kb ? max(64U, (kb / 4) & ~63U) : 1024U;
 
 	return min(chunk_kb, 1024U) << 1;
@@ -2768,9 +2874,18 @@ int mxfs_pal_ioq_admit(struct mxfs_ioq *q, struct bio *bio,
 	struct bio *split;
 	int rc;
 
-	if (!q || bio_op(bio) != REQ_OP_WRITE || !bio->bi_bdev ||
-	    bio->bi_bdev->bd_dev != q->devt ||
-	    (!READ_ONCE(mxfs_drbd_inflight_kb) && !READ_ONCE(mxfs_drbd_inflight_reqs)))
+	/*
+	 * DRBD bounds data and metadata writes.  A shared LUN's bound takes data
+	 * writes and direct reads, and leaves metadata alone: those writes are
+	 * few beside the data flood, and the release drains the lock layer waits
+	 * on are made of them, so holding them behind a data window would slow
+	 * coordination to spare a queue they barely deepen.
+	 */
+	if (q && q->lun && cls == MXFS_IOQ_META)
+		return 0;
+	if (!q || !(bio_op(bio) == REQ_OP_WRITE || (q->lun && bio_op(bio) == REQ_OP_READ)) ||
+	    !bio->bi_bdev || bio->bi_bdev->bd_dev != q->devt ||
+	    (!mxfs_ioq_floor(q) && !mxfs_ioq_reqs_floor(q)))
 		return 0;
 	/*
 	 * A bio with no completion yet would have its submitter's default
@@ -2805,7 +2920,7 @@ int mxfs_pal_ioq_admit(struct mxfs_ioq *q, struct bio *bio,
 	 * out could not be retried whole) and neither is an atomic one; a
 	 * direct write's bio is at most BIO_MAX_VECS pages anyway.
 	 */
-	chunk = mxfs_ioq_chunk_sectors();
+	chunk = mxfs_ioq_chunk_sectors(q);
 	while (bio_sectors(bio) > chunk && !(bio->bi_opf & MXFS_IOQ_NOSPLIT)) {
 		split = bio_split(bio, chunk, GFP_NOIO, &fs_bio_set);
 		if (IS_ERR_OR_NULL(split))
@@ -2830,6 +2945,12 @@ int mxfs_pal_ioq_admit(struct mxfs_ioq *q, struct bio *bio,
 				  min_t(u64, (u64)bio->bi_iter.bi_size + ahead, UINT_MAX));
 }
 EXPORT_SYMBOL_GPL(mxfs_pal_ioq_admit);
+
+bool mxfs_pal_ioq_bounds_reads(const struct mxfs_ioq *q)
+{
+	return q && q->lun;
+}
+EXPORT_SYMBOL_GPL(mxfs_pal_ioq_bounds_reads);
 
 void mxfs_pal_ioq_submit(struct mxfs_ioq *q, struct bio *bio,
 			 enum mxfs_ioq_class cls)
@@ -2857,7 +2978,7 @@ struct mxfs_ioq *mxfs_pal_ioq_create(struct block_device *bdev,
 	mutex_lock(&mxfs_drbd_cas_list_lock);
 	drbd = mxfs_drbd_cas_find(bdev->bd_dev) != NULL;
 	mutex_unlock(&mxfs_drbd_cas_list_lock);
-	if (!drbd)
+	if (!drbd && !READ_ONCE(mxfs_lun_inflight_gate))
 		return NULL;
 
 	q = kzalloc(sizeof(*q), GFP_KERNEL);
@@ -2866,8 +2987,8 @@ struct mxfs_ioq *mxfs_pal_ioq_create(struct block_device *bdev,
 						      sizeof(struct mxfs_ioq_hook));
 	if (!q || !q->pool) {
 		kfree(q);
-		pr_err("mxfs: P-DRBD-IOQ-NOMEM minor=%u -- this mount's writes on the DRBD device are not bounded, so under heavy writes its coordination writes can queue behind them\n",
-		       MINOR(bdev->bd_dev));
+		pr_err("mxfs: P-%s-IOQ-NOMEM minor=%u -- this mount's writes on the device are not bounded, so under heavy writes its coordination writes can queue behind them\n",
+		       drbd ? "DRBD" : "LUN", MINOR(bdev->bd_dev));
 		return NULL;
 	}
 	spin_lock_init(&q->lock);
@@ -2876,7 +2997,16 @@ struct mxfs_ioq *mxfs_pal_ioq_create(struct block_device *bdev,
 	q->devt = bdev->bd_dev;
 	q->admitted = admitted;
 	q->ctx = ctx;
-	q->win = (unsigned long)READ_ONCE(mxfs_drbd_inflight_kb) << 10;
+	q->lun = !drbd;
+	q->win = mxfs_ioq_floor(q);
+	if (q->lun) {
+		pr_info("mxfs: P-LUN-IOQ-ARMED minor=%u inflight_kib=%u inflight_reqs=%u max_kib=%u target_ms=%u -- lun_inflight_gate: this mount's data writes and direct reads on the shared LUN are held to that much in flight, the window growing toward max_kib while they complete within target_ms, so the heartbeat's I/O at the target never waits behind more\n",
+			MINOR(q->devt), READ_ONCE(mxfs_lun_inflight_kb),
+			READ_ONCE(mxfs_lun_inflight_reqs),
+			READ_ONCE(mxfs_lun_inflight_max_kb),
+			READ_ONCE(mxfs_lun_inflight_target_ms));
+		return q;
+	}
 	pr_info("mxfs: P-DRBD-IOQ-ARMED minor=%u inflight_kib=%u inflight_reqs=%u max_kib=%u target_ms=%u -- this mount's data and metadata writes on the DRBD device are held to that much in flight, the window growing toward max_kib while they complete within target_ms, so its coordination writes never queue behind more\n",
 		MINOR(q->devt), READ_ONCE(mxfs_drbd_inflight_kb),
 		READ_ONCE(mxfs_drbd_inflight_reqs),
@@ -3151,6 +3281,8 @@ static const char *mxfs_fenceh_mode_name(int mode)
 	case MXFS_PAL_FENCEH_ARM:	return "arm";
 	case MXFS_PAL_FENCEH_CHECK:	return "check";
 	case MXFS_PAL_FENCEH_FENCE:	return "fence";
+	case MXFS_PAL_FENCEH_CHECK_RESET:	return "check-reset";
+	case MXFS_PAL_FENCEH_FENCE_RESET:	return "fence-reset";
 	}
 	return NULL;
 }
@@ -3310,10 +3442,16 @@ int mxfs_pal_fence_req_post(const struct mxfs_pal_fence_req *r)
 		return -EINVAL;
 	mutex_lock(&mxfs_fencec_lock);
 	for (i = 0; i < MXFS_FENCEC_MAX; i++) {
+		/* one request per BOOT: a confirmation is of a boot
+		 * (mxfs_pal_fence_req_boot_confirmed matches host and boot only),
+		 * and a boot's own later mount asks about its earlier boot with
+		 * no node or incarnation of that boot in hand, so the same boot
+		 * asked from the fence leg (node, inc) and from the own-boot
+		 * check finds one request, not two */
 		if (mxfs_fencec[i].id &&
 		    !memcmp(mxfs_fencec[i].req.fs_uuid, r->fs_uuid, 16) &&
-		    mxfs_fencec[i].req.node == r->node &&
-		    mxfs_fencec[i].req.epoch == r->epoch) {
+		    !memcmp(mxfs_fencec[i].req.host, r->host, 16) &&
+		    !memcmp(mxfs_fencec[i].req.boot, r->boot, 16)) {
 			rc = mxfs_fencec[i].confirmed ? 1 : 0;
 			mutex_unlock(&mxfs_fencec_lock);
 			return rc;
@@ -3359,11 +3497,29 @@ int mxfs_pal_fence_req_boot_confirmed(const uint8_t fs_uuid[16],
 }
 EXPORT_SYMBOL_GPL(mxfs_pal_fence_req_boot_confirmed);
 
+uint64_t mxfs_pal_fence_req_id_for_boot(const uint8_t fs_uuid[16],
+					const uint8_t host[16], const uint8_t boot[16])
+{
+	uint64_t id = 0;
+	int i;
+
+	mutex_lock(&mxfs_fencec_lock);
+	for (i = 0; i < MXFS_FENCEC_MAX && !id; i++)
+		if (mxfs_fencec[i].id &&
+		    !memcmp(mxfs_fencec[i].req.fs_uuid, fs_uuid, 16) &&
+		    !memcmp(mxfs_fencec[i].req.host, host, 16) &&
+		    !memcmp(mxfs_fencec[i].req.boot, boot, 16))
+			id = mxfs_fencec[i].id;
+	mutex_unlock(&mxfs_fencec_lock);
+	return id;
+}
+EXPORT_SYMBOL_GPL(mxfs_pal_fence_req_id_for_boot);
+
 static ssize_t mxfs_fencec_read(struct file *file, char __user *ubuf,
 				size_t count, loff_t *ppos)
 {
 	char *buf;
-	size_t len = 0, cap = MXFS_FENCEC_MAX * 200 + 128;
+	size_t len = 0, cap = MXFS_FENCEC_MAX * 200 + 512;	/* + the two header lines */
 	ssize_t rc;
 	int i;
 
@@ -3371,7 +3527,8 @@ static ssize_t mxfs_fencec_read(struct file *file, char __user *ubuf,
 	if (!buf)
 		return -ENOMEM;
 	len += scnprintf(buf + len, cap - len,
-			 "# id state slot node incarnation host boot peer\n");
+			 "# confirm a request only once its boot cannot write the disk again (powered off, reset, or cut off; a warm reboot -- kexec, kdump -- is NOT enough): echo 'confirm <id>' > /proc/" MXFS_FENCEC_PROC_NAME "\n"
+			 "# id state slot node incarnation host boot peer (node 0 incarnation 0 peer this-host-earlier-boot: this host's own earlier boot)\n");
 	mutex_lock(&mxfs_fencec_lock);
 	for (i = 0; i < MXFS_FENCEC_MAX; i++) {
 		if (!mxfs_fencec[i].id)

@@ -33,7 +33,7 @@ NODES=${MXFS_NODE_LIST:?MXFS_NODE_LIST}
 NODES=${NODES//,/ }
 MNT=${MXFS_MNT:-/mnt/shared}
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-OUT=tests/evidence/mkdir_mutex_storm_$STAMP
+OUT=/mxfs/evidence/mkdir_mutex_storm_$STAMP
 mkdir -p "$OUT"
 DIR=$MNT/mutex_storm_$STAMP
 K=/run/mutex_storm_$STAMP

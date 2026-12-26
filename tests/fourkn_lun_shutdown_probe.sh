@@ -49,7 +49,7 @@ SYSRQ_S=45
 SYSRQ2_S=75
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 MARK="FOURKN-SHUTDOWN-$ARM-$STAMP"
-OUT=$HERE/tests/evidence/${STAMP}_fourkn_shutdown_$ARM
+OUT=/mxfs/evidence/${STAMP}_fourkn_shutdown_$ARM
 mkdir -p "$OUT"
 exec > >(tee -a "$OUT/probe.log") 2>&1
 on() { timeout "$3" "$SSH" "$(lab_addr "$1")" "$2" </dev/null 2>&1 | grep -avE '^Warning:|^Unauthorized|^If you|^$'; }

@@ -524,7 +524,16 @@ xfs_do_force_shutdown(
 	 * and whether or not an earlier error already shut the filesystem
 	 * down (pal/linux/kern.c, queued: this context must not sleep).
 	 */
+	/*
+	 * A voluntary withdrawal (mxfs_dlm_fence_notify, LOCKNET_MINORITY under
+	 * fpr_after_withdraw_stamp) has not been preempted, so nothing is held
+	 * yet, and it still has to CAW its own WITHDRAWN stamp through these
+	 * paths: dropping them here killed that stamp (rc=-5, lapq_rrc4w1 lap
+	 * 5) and the survivors waited out the heartbeat expiry instead.  Its
+	 * reset runs right after the stamp (mxfs_fenced_paths_reset_after_stamp).
+	 */
 	if ((flags & SHUTDOWN_CLUSTER_FENCED) &&
+	    !test_bit(XFS_OPSTATE_MXFS_FENCED_PATHS_DEFER, &mp->m_opstate) &&
 	    !test_and_set_bit(XFS_OPSTATE_MXFS_FENCED_PATHS_RESET,
 			      &mp->m_opstate)) {
 		extern void mxfs_pal_scsi_fenced_path_reset_bdev(
@@ -533,6 +542,15 @@ xfs_do_force_shutdown(
 		mxfs_pal_scsi_fenced_path_reset_bdev(
 				mp->m_ddev_targp->bt_bdev);
 	}
+	/*
+	 * MXFS: and tell userspace, once per mount, that this incarnation was
+	 * fenced and will never write again, so the node can rejoin under a new
+	 * one (pal/linux/xfs_super.c, the fenced-mount notice; queued).  Here,
+	 * ahead of the already-shut-down return below, for the same reason as
+	 * the reset: an earlier error may have shut the filesystem down first.
+	 */
+	if (flags & SHUTDOWN_CLUSTER_FENCED)
+		mxfs_fenced_uevent_queue(mp);
 
 	if (xfs_set_shutdown(mp)) {
 		xlog_shutdown_wait(mp->m_log);
@@ -598,6 +616,85 @@ xfs_do_force_shutdown(
 }
 
 /*
+ * A mount's per-AG metadata reservations read every AG's AGI, finobt root and
+ * AGF one AG after another: under the host write storm on the 2-node TCP rig
+ * that was 8.5 s of a 68.6 s remount (lapq_rmv2 rmv2_s1, 7223.57-7232.08,
+ * D-2TCP-REMOUNT-ROOT-INODE-EIO-AT-25S-DEADLINE).  1 = on a cluster mount each
+ * AG's xfs_ag_resv_init runs as its own work item on the unbound workqueue,
+ * all at once, and the first error in AG order is the result, as before.
+ * Each item touches only its own AG's buffers and reservation; the free-space
+ * counter it charges is a per-cpu counter.  0 = one AG after another, as
+ * before (the same-build control).  Default 1 since lapq_mnt3 (storm: the pass
+ * 168-539 ms against 4.5-13.5 s for the control on the same build, with the
+ * other mount-path read cuts).  P-MOUNT-RESV names the pass's wall in both
+ * settings.
+ */
+static int mxfs_mount_resv_parallel = 1;
+module_param_named(mount_resv_parallel, mxfs_mount_resv_parallel, int, 0644);
+MODULE_PARM_DESC(mount_resv_parallel,
+	"a cluster mount's per-AG metadata reservations are set up for every AG at once (1, default); 0 = one AG after another (the control)");
+
+struct mxfs_resv_init_item {
+	struct work_struct	work;
+	struct xfs_mount	*mp;
+	xfs_agnumber_t		agno;
+	atomic_t		*left;
+	struct completion	*done;
+	int			error;
+};
+
+static void
+mxfs_resv_init_fn(
+	struct work_struct	*work)
+{
+	struct mxfs_resv_init_item *it = container_of(work,
+					struct mxfs_resv_init_item, work);
+	struct xfs_perag	*pag = xfs_perag_get(it->mp, it->agno);
+	unsigned int		nofs = memalloc_nofs_save();
+
+	it->error = xfs_ag_resv_init(pag, NULL);
+	memalloc_nofs_restore(nofs);
+	xfs_perag_put(pag);
+	if (atomic_dec_and_test(it->left))
+		complete(it->done);
+}
+
+/* 1 = every AG's reservation set up at once, first error in AG order in
+ * *errorp; 0 = not done (switch off, not a cluster mount, no memory) */
+static int
+mxfs_resv_init_all(
+	struct xfs_mount	*mp,
+	int			*errorp)
+{
+	struct mxfs_resv_init_item *it;
+	DECLARE_COMPLETION_ONSTACK(done);
+	xfs_agnumber_t		agcount = mp->m_sb.sb_agcount, i;
+	atomic_t		left;
+
+	if (!READ_ONCE(mxfs_mount_resv_parallel) || !mp->m_mxfs_dlm || !agcount)
+		return 0;
+	it = kcalloc(agcount, sizeof(*it), GFP_NOFS);
+	if (!it)
+		return 0;
+	atomic_set(&left, agcount);
+	for (i = 0; i < agcount; i++) {
+		INIT_WORK(&it[i].work, mxfs_resv_init_fn);
+		it[i].mp = mp;
+		it[i].agno = i;
+		it[i].left = &left;
+		it[i].done = &done;
+		queue_work(system_unbound_wq, &it[i].work);
+	}
+	wait_for_completion(&done);
+	*errorp = 0;
+	for (i = 0; i < agcount; i++)
+		if (it[i].error && !*errorp)
+			*errorp = it[i].error;
+	kfree(it);
+	return 1;
+}
+
+/*
  * Reserve free space for per-AG metadata.
  */
 int
@@ -607,13 +704,23 @@ xfs_fs_reserve_ag_blocks(
 	struct xfs_perag	*pag = NULL;
 	int			error = 0;
 	int			err2;
+	unsigned long		t_resv = jiffies;
+	int			par;
 
 	mp->m_finobt_nores = false;
-	while ((pag = xfs_perag_next(mp, pag))) {
-		err2 = xfs_ag_resv_init(pag, NULL);
-		if (err2 && !error)
-			error = err2;
+	par = mxfs_resv_init_all(mp, &error);
+	if (!par) {
+		while ((pag = xfs_perag_next(mp, pag))) {
+			err2 = xfs_ag_resv_init(pag, NULL);
+			if (err2 && !error)
+				error = err2;
+		}
 	}
+	if (mp->m_mxfs_dlm)
+		xfs_notice(mp,
+	"P-MOUNT-RESV agcount=%u parallel=%d ms=%u error=%d -- the per-AG metadata reservations (mount_resv_parallel)",
+			   mp->m_sb.sb_agcount, par,
+			   jiffies_to_msecs(jiffies - t_resv), error);
 
 	if (error && error != -ENOSPC) {
 		xfs_warn(mp,

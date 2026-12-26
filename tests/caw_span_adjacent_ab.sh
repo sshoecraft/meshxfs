@@ -54,7 +54,7 @@ LABEL=${1:?label}; ADJ=${2:?adjacent count (0 = natural pages)}; A=${3:?node A}
 ROUNDS=${4:-3}; FILES=${5:-100}
 case $ADJ$ROUNDS$FILES in *[!0-9]*) echo "RESULT: ABORT label=$LABEL -- adjacent, rounds and files are counts: [$ADJ] [$ROUNDS] [$FILES]"; exit 2 ;; esac
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd); cd "$REPO"
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_caw_span_adjacent_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_caw_span_adjacent_$LABEL
 mkdir -p "$OUT"
 . "$REPO/tests/lib/rig.sh"
 . "$REPO/tests/lib/runlock.sh"

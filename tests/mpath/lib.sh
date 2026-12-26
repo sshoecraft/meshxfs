@@ -20,7 +20,9 @@ NODES_CSV=${MXFS_NODE_LIST:-$(seq -f 'test%g' 1 "$N" | paste -sd,)}
 NODES=${NODES_CSV//,/ }
 V=${NODES_CSV##*,}
 W=${NODES_CSV%%,*}
-OUT=tests/evidence/board_${RUN}_$ROW
+OUT=/mxfs/evidence/board_${RUN}_$ROW
+# the nodes mount /mxfs/evidence at the same path (tools/node_evidence_mount.sh), so a path under
+# OUT names the same file on clyde and on every node; never prefix it with the tree
 LABEL="${ROW}_$RUN"
 mkdir -p "$OUT"
 # shellcheck source=tests/lib/rig.sh
@@ -33,11 +35,20 @@ DEV=${MXFS_DEV:-/dev/mapper/mpatha}
 # volume is mounted with transport=caw); empty on the rig
 MOPT=${MXFS_MOUNT_OPTS:+-o $MXFS_MOUNT_OPTS}
 VIRSH="virsh -c qemu:///system"
-# A row in which a node dies: what the others may wait for it.  Peers declare
-# a silent node dead after the death window (62 s) and then fence it and
-# replay its journal (measured 15-25 s); an operation that needs a lock the
-# dead node held waits for all of that.
-DEATH_BOUND_MS=120000
+# The release stall limit (data/release_policy.json stall_limit_s): no file operation may stall
+# longer, death or not.  A stall past it also keeps the row's kernel logs (pf_window, and the end
+# of the row), so the run can be attributed.
+STALL_LIMIT_MS=$(python3 -c 'import json; print(int(json.load(open("data/release_policy.json"))["stall_limit_s"]) * 1000)' 2>/dev/null)
+case "$STALL_LIMIT_MS" in
+    ''|*[!0-9]*) echo "RESULT: ABORT label=$LABEL stage=setup (data/release_policy.json stall_limit_s unreadable) evidence=$OUT"; exit 2 ;;
+esac
+over_limit=""
+# A row in which a node dies: what the others may wait for it, which is the release stall limit.
+# It was 120 s, sized for a 62 s silent-death window; detection now takes 12-15 s (threshold 6), and
+# a death row that passed an operation stalled past 30 s contradicted the release bar: lapq_spm6
+# lap 15 passed one at 33331 ms that the board failed
+# (D-MPATH-DEATH-ROWS-PASS-A-STALL-OVER-30S-UNDER-A-120S-BOUND-AND-DROPPED-ITS-LOGS).
+DEATH_BOUND_MS=$STALL_LIMIT_MS
 # The stop file is LOCAL to each node: a file made on the shared tree reaches a
 # node's NFS client only when its cached negative lookup expires, up to a
 # minute later, and the load ran on past the row that had stopped it.
@@ -133,6 +144,47 @@ wait_usable_all() {  # <tag> [<bound_s>] [<nodes>] -> seconds until every node h
     echo 999
 }
 
+# pf_param_readback <tag>: PF_PARAM_READBACK="name ..." names module parameters
+# whose value every node of the row is asked for, all at once.  Each node's
+# answer is $OUT/params_<tag>_<node>.txt; $OUT/params_<tag>.txt is the row's
+# record of them: one MODARGS line (MXFS_EXTRA_MODARGS and the knob variables
+# as this row's shell holds them) and one PARAM line a node (the loaded
+# module's srcversion, then name=value for each name; a parameter the module
+# does not have reads UNREADABLE).  Called at the end of pf_start_gate (tag
+# start, after any knob was written) and after a victim's rejoin (pf_remount
+# and pf_boot_rejoin, tag after_<their tag>), and only when the variable is
+# set: a row without it asks nothing and writes nothing.
+# WHY: a switch handed to the prep as a module argument left no trace in a
+# passing row.  lapq_rxk3's four rows with
+# MXFS_EXTRA_MODARGS=excl_recheck_victim_key=1 could not be shown to have run
+# with it: the name is in none of the 16 kept kernel logs and none of the 8
+# consoles (the module prints nothing for an argument it accepts, and a
+# recovery's exclusion recheck that passes prints nothing in either setting),
+# so by their own READ the rows were invalid.
+# A node that does not answer aborts the row (capture_require), as for every
+# measurement a verdict rests on; so does a name that is not a parameter name.
+pf_param_readback() {
+    local tag=$1 n p names="" pids=()
+    for p in ${PF_PARAM_READBACK:-}; do
+        case $p in
+            *[!a-z0-9_]*) echo "RESULT: ABORT label=$LABEL stage=param-readback (PF_PARAM_READBACK names '$p', which is no module parameter name) evidence=$OUT"; exit 2 ;;
+        esac
+        names="$names $p"
+    done
+    [ -n "$names" ] || return 0
+    for n in $NODES; do
+        rsx 15 "$n" "printf 'PARAM srcversion=%s' \"\$(cat /sys/module/mxfs/srcversion 2>/dev/null)\"; for p in$names; do printf ' %s=%s' \$p \"\$(cat /sys/module/mxfs/parameters/\$p 2>/dev/null || echo UNREADABLE)\"; done; echo" > "$OUT/params_${tag}_$n.txt" &
+        pids+=($!)
+    done
+    wait "${pids[@]}"
+    echo "MODARGS tag=$tag row=$ROW config=${MXFS_CONFIG:-?} MXFS_EXTRA_MODARGS=[${MXFS_EXTRA_MODARGS:-}] PF_KNOBS=[${PF_KNOBS:-}] PF_NODE_KNOBS=[${PF_NODE_KNOBS:-}] PF_FREEZE_KNOBS=[${PF_FREEZE_KNOBS:-}] at=$(date -u +%FT%TZ)" > "$OUT/params_$tag.txt"
+    for n in $NODES; do
+        capture_require "$OUT/params_${tag}_$n.txt" '^PARAM srcversion=[0-9A-F]+ ' "the module parameters of $n ($tag)"
+        grep -a '^PARAM ' "$OUT/params_${tag}_$n.txt" | head -1 | sed "s/^PARAM /PARAM tag=$tag node=$n /" >> "$OUT/params_$tag.txt"
+    done
+    sed 's/^/  INFO params: /' "$OUT/params_$tag.txt"
+}
+
 # The gate every row starts at: 2 usable paths on 2 different bound NICs on
 # every node, and the target holding each node's key on both paths.
 pf_start_gate() {
@@ -148,8 +200,18 @@ pf_start_gate() {
     # A node restarted outside the rig's own prep (a Proxmox host, whose /src
     # is no fstab entry) comes back without /src, and everything a row runs
     # there lives on it: mount it first, as the rejoin does after a reboot.
+    # Every node at once, each answer in a file of its own: one node after another this took ~4 s a node
+    # (a 60 s-bounded ssh, the /src check, a 1 s settle), 128 s of path_answer_lost's 300 s at 32 nodes, which
+    # the row then overran with its own work done in 181 s and every check passed (lapq_cng8,
+    # board_20261119T043941Z-pool32-3479985841_path_answer_lost).  The verdicts below are the same, node by node.
     for n in $NODES; do
-        stray=$(rs 60 "$n" "mountpoint -q /src || { mkdir -p /src; timeout 40 mount -t nfs 192.168.120.1:/src /src -o rw,vers=4.1,hard,timeo=600,retrans=2,tcp; }; p=\$(/src/mxfs/tools/mxfs_pgrep.sh '^python3 /src/mxfs/tests/mpath/pathload[.]py run '); [ -n \"\$p\" ] && kill \$p 2>/dev/null; sleep 1; echo STRAY killed=\$(echo \$p | wc -w) left=\$(/src/mxfs/tools/mxfs_pgrep.sh '^python3 /src/mxfs/tests/mpath/pathload[.]py run ' | wc -l)" 2>/dev/null | grep -a '^STRAY ' | tail -1)
+        ( rs 60 "$n" "mountpoint -q /src || { mkdir -p /src; timeout 40 mount -t nfs 192.168.120.1:/src /src -o rw,vers=4.1,hard,timeo=600,retrans=2,tcp; }; p=\$(/src/mxfs/tools/mxfs_pgrep.sh '^python3 /src/mxfs/tests/mpath/pathload[.]py run '); [ -n \"\$p\" ] && kill \$p 2>/dev/null; sleep 1; echo STRAY killed=\$(echo \$p | wc -w) left=\$(/src/mxfs/tools/mxfs_pgrep.sh '^python3 /src/mxfs/tests/mpath/pathload[.]py run ' | wc -l)" 2>/dev/null | grep -a '^STRAY ' | tail -1 > "$OUT/stray_$n.txt" ) &
+        pids+=($!)
+    done
+    wait "${pids[@]}"
+    pids=()
+    for n in $NODES; do
+        stray=$(cat "$OUT/stray_$n.txt" 2>/dev/null)
         [ "${stray:-}" = "STRAY killed=0 left=0" ] || echo "  INFO $n: load left running by an earlier run: ${stray:-unread}"
         case "$stray" in
             *" left=0") ;;
@@ -219,10 +281,38 @@ pf_start_gate() {
         ck "every named node took PF_NODE_KNOBS ($PF_NODE_KNOBS)" "$(awk '{w=$3; g=$4; sub(/^want=/,"",w); sub(/^got=/,"",g); if (w != g) bad++} END {print bad+0}' "$OUT/knobs.txt")" 0
         [ "$fails" = 0 ] || { finish FAIL "stage=knobs"; exit 1; }
     fi
+    # PF_PARAM_READBACK: what every node's module holds as the row starts
+    [ -z "${PF_PARAM_READBACK:-}" ] || pf_param_readback start
 }
 PFMARK="PF-MARK-$ROW-$RUN"
 KFILE=/run/mxfs_pf_kmsg.$RUN.$ROW
-kmsg_stop() { local n; for n in $NODES; do ( rs 15 "$n" "kill \$(cat $KFILE.pid 2>/dev/null) 2>/dev/null; rm -f $KFILE.pid" >/dev/null 2>&1 ) & done; wait; }
+kmsg_stop() { local n; for n in $NODES; do ( rs 15 "$n" "kill \$(cat $KFILE.pid 2>/dev/null) 2>/dev/null; rm -f $KFILE.pid" >/dev/null 2>&1 ) & done; wait; pf_rejoin_release; }
+# pf_rejoin_hold <node>: the rejoin service off on the row's fenced victim until the row ends.
+# The fenced-victim rows (path_fenced_return, path_all_lost, path_late_fenced, path_queued_fence)
+# grade the FENCED incarnation (its key gone from the target, no write it started after the fence
+# acknowledged, a probe write refused) and then remount the victim themselves (pf_remount).  Every
+# node also runs mxfs-rejoin (packaging/61-mxfs-rejoin.rules -> tools/mxfs_rejoin.sh), which mounts
+# a NEW incarnation within seconds of the fence: on 0.90.138's Proxmox suite pve9-7 self-fenced at
+# 96.1 s and a new incarnation (another node id) registered the host's key at 98.4 s and mounted at
+# 102.7 s, so the rows counted that mount's registrations and acknowledged writes as the fenced
+# node's (D-PATH-FENCED-ROWS-GRADE-THE-REJOIN-SERVICES-NEW-INCARNATION-AS-THE-FENCED-NODE).  The
+# service's own switch, MXFS_REJOIN=0 in /etc/mxfs/rejoin.conf, gives these rows the victim they
+# were written for; the file is put back by pf_rejoin_release, which kmsg_stop runs on every exit.
+pf_rejoin_hold() {
+    local n=$1
+    rs 15 "$n" "mkdir -p /etc/mxfs && if [ -e /etc/mxfs/rejoin.conf.pfrow ] || [ -e /etc/mxfs/rejoin.conf.pfrow-absent ]; then :; elif [ -f /etc/mxfs/rejoin.conf ]; then cp -p /etc/mxfs/rejoin.conf /etc/mxfs/rejoin.conf.pfrow; else touch /etc/mxfs/rejoin.conf.pfrow-absent; fi && echo MXFS_REJOIN=0 >> /etc/mxfs/rejoin.conf && grep -c '^MXFS_REJOIN=0\$' /etc/mxfs/rejoin.conf" > "$OUT/rejoin_hold_$n.txt" 2>&1
+    PF_REJOIN_HELD=$n
+    ck "the rejoin service is off on $n for this row (MXFS_REJOIN=0 in /etc/mxfs/rejoin.conf)" \
+        "$(grep -aqE '^[1-9][0-9]*$' "$OUT/rejoin_hold_$n.txt" && echo yes || echo no)" yes
+}
+# pf_rejoin_release: /etc/mxfs/rejoin.conf on the held node as it was before pf_rejoin_hold
+pf_rejoin_release() {
+    [ -n "${PF_REJOIN_HELD:-}" ] || return 0
+    rs 15 "$PF_REJOIN_HELD" "if [ -e /etc/mxfs/rejoin.conf.pfrow-absent ]; then rm -f /etc/mxfs/rejoin.conf /etc/mxfs/rejoin.conf.pfrow-absent; elif [ -e /etc/mxfs/rejoin.conf.pfrow ]; then mv -f /etc/mxfs/rejoin.conf.pfrow /etc/mxfs/rejoin.conf; fi; echo REJOIN_RELEASED" > "$OUT/rejoin_release_$PF_REJOIN_HELD.txt" 2>&1
+    grep -aq '^REJOIN_RELEASED$' "$OUT/rejoin_release_$PF_REJOIN_HELD.txt" \
+        || echo "  WARN /etc/mxfs/rejoin.conf on $PF_REJOIN_HELD was not put back (see $OUT/rejoin_release_$PF_REJOIN_HELD.txt)"
+    PF_REJOIN_HELD=""
+}
 # kmsg_keep: a failed row's followed kernel logs into its evidence, once,
 # whichever exit the row takes.  Run by the EXIT trap as well as at the end:
 # a row that failed at a stage (`finish FAIL "stage=rejoin"; exit 1`) used to
@@ -243,7 +333,7 @@ kmsg_keep() {
     if [ "${PF_KEEP_ON_ABORT:-1}" = 0 ]; then [ "${fails:-0}" != 0 ] || return 0; fi
     [ -z "${kmsg_kept:-}" ] || return 0
     kmsg_kept=1
-    for n in $NODES; do ( rs 90 "$n" "gzip -c $KFILE > /src/mxfs/$OUT/kmsg_${n}_fromnode.gz" >/dev/null 2>&1 ) & done; wait
+    for n in $NODES; do ( rs 90 "$n" "gzip -c $KFILE > $OUT/kmsg_${n}_fromnode.gz" >/dev/null 2>&1 ) & done; wait
     for n in $NODES; do
         [ -s "$OUT/kmsg_${n}_fromnode.gz" ] || echo "  WARN the kernel log of $n was not copied into $OUT (it may still be on the node: $KFILE)"
     done
@@ -262,7 +352,7 @@ pf_load_start() {
         # create was handed before it is unlinked.  Without it a name whose
         # inode was freed under it is seen only if it is a row's last churn
         # file, which is how the one 8/net/mesh/mpath case was found.
-        rs 20 "$n" "rm -f $STOP; PATHLOAD_VERIFY=1 nohup setsid python3 /src/mxfs/tests/mpath/pathload.py run $n $MNT /src/mxfs/$OUT/load_$n $STOP > /src/mxfs/$OUT/load_$n/run.out 2>&1 < /dev/null &" >/dev/null &
+        rs 20 "$n" "rm -f $STOP; PATHLOAD_VERIFY=1 nohup setsid python3 /src/mxfs/tests/mpath/pathload.py run $n $MNT $OUT/load_$n $STOP > $OUT/load_$n/run.out 2>&1 < /dev/null &" >/dev/null &
         pids+=($!)
     done
     wait "${pids[@]}"
@@ -275,7 +365,19 @@ pf_load_start() {
     done
     sleep "$warm"
     for n in $on; do
-        ck "$n's load is running before the first fault (completed operations > 0)" "$([ "$(grep -ac ' ok$' "$OUT/load_$n/ops.log" 2>/dev/null)" -gt 0 ] && echo yes || echo no)" yes
+        # A load that has not created its ops.log yet (python not started, or its
+        # first write not visible) is not one whose first operation is in flight:
+        # the bare count read an absent file as an empty string, so the test said
+        # 'integer expression expected' and the check 'no' for both
+        # (D-4CAWMPATH-PATH-FAILOVER-THREE-NODES-COMPLETED-NO-OP-BEFORE-THE-FAULT).
+        # 'absent' and 'no' now say which; the verdict is unchanged.
+        if [ -e "$OUT/load_$n/ops.log" ]; then
+            okn=$(grep -ac ' ok$' "$OUT/load_$n/ops.log" 2>/dev/null)
+            okv=$([ "${okn:-0}" -gt 0 ] && echo yes || echo "no(ops_ok=${okn:-0})")
+        else
+            okv="absent(no ops.log after ${warm}s)"
+        fi
+        ck "$n's load is running before the first fault (completed operations > 0)" "$okv" yes
     done
     [ "$fails" = 0 ] || { finish FAIL "stage=load"; exit 1; }
 }
@@ -299,6 +401,12 @@ pf_window() {
         echo "  INFO $tag: $n $line clock_off_ms=$off"
         echo "$tag $n t0_ms=$T0 $line" >> "$OUT/stalls.txt"
         cklt "$tag: $n's longest stall, ms" "$(sed -n 's/.*max_ms=\([0-9]*\).*/\1/p' <<<"$line")" "${PF_BOUND_MS:-$BOUND_MS}"
+        # A stall past the release stall limit is a stability finding even where the row's own
+        # bound lets it pass: keep every node's kernel log for it (see the end of the row).
+        if [ "$(sed -n 's/.*max_ms=\([0-9]*\).*/\1/p' <<<"$line")" -gt "$STALL_LIMIT_MS" ] 2>/dev/null; then
+            over_limit="${over_limit}${over_limit:+ }$tag:$n"
+            echo "  INFO $tag: $n's longest stall is over the release stall limit (${STALL_LIMIT_MS} ms): every node's kernel log of this row is kept"
+        fi
         ck "$tag: $n's load kept completing operations through the window" "$([ "$(sed -n 's/.*completed_in_window=\([0-9]*\).*/\1/p' <<<"$line")" -gt 0 ] && echo yes || echo no)" yes
         ck "$tag: no operation on $n returned an error" "$(sed -n 's/.*errors_in_window=\([0-9]*\).*/\1/p' <<<"$line")" 0
     done
@@ -327,7 +435,7 @@ pf_carried() {
 pf_stuck_capture() {  # <node>
     local n=$1
     rs 40 "$n" "
-        p=\$(cat /src/mxfs/$OUT/load_$n/pid 2>/dev/null)
+        p=\$(cat $OUT/load_$n/pid 2>/dev/null)
         echo \"== load pid=\$p state=\$(cut -d' ' -f3 /proc/\$p/stat 2>/dev/null) at \$(date -u +%FT%TZ)\"
         cat /proc/\$p/stack 2>/dev/null
         for d in /proc/[0-9]*; do
@@ -371,7 +479,7 @@ pf_verify() {
         # files at 200/s.
         nf=$(grep -ac . "$OUT/load_$n/manifest" 2>/dev/null)
         vt=$(( 60 + ${nf:-0} / 200 ))
-        rsx "$vt" "$prev" "python3 /src/mxfs/tests/mpath/pathload.py verify /src/mxfs/$OUT/load_$n/manifest" > "$OUT/verify_${n}_on_$prev.txt" &
+        rsx "$vt" "$prev" "python3 /src/mxfs/tests/mpath/pathload.py verify $OUT/load_$n/manifest" > "$OUT/verify_${n}_on_$prev.txt" &
         pids+=($!); readers+=("$prev")
         # One reader for every node's files (PF_VERIFY_ON) is one ssh login
         # per node to the same host, all at once.  sshd stops accepting past
@@ -439,6 +547,23 @@ pf_wait_keys() {
     done
     echo 999
 }
+# pf_wait_distinct_keys <count> <bound_s> <tag> [<node>] -> seconds until the
+# target holds registrations of exactly <count> distinct keys, or 999.  For a row
+# that fences a node while the survivors have lost a path: each survivor's
+# abandoned-write fence (mp_abandoned_fence, P-MPF-ROUND verdict=COLLAPSED)
+# preempts its own key off every nexus but the one that proved it, so a survivor
+# holds one registration or two depending on whether a write was in flight on the
+# lost path, and the total says nothing.  Every node registers one key of its
+# own, so the distinct keys falling from N to N - 1 is the victim's key leaving.
+pf_wait_distinct_keys() {
+    local want=$1 b=$2 tag=$3 on=${4:-} s=$SECONDS
+    while [ $((SECONDS - s)) -lt "$b" ]; do
+        keys "$tag" "$on"
+        [ "$(sort -u "$OUT/keys_$tag.txt" | grep -c .)" = "$want" ] && { echo $((SECONDS - s)); return 0; }
+        sleep 3
+    done
+    echo 999
+}
 # pf_keys_hold <count> <seconds> <tag>: the count stays there, sampled every 5 s
 pf_keys_hold() {
     local want=$1 dur=$2 tag=$3 s=$SECONDS i=0 bad=0 c
@@ -497,6 +622,8 @@ pf_remount() {
         "s=\$(date +%s%3N); timeout 40 umount $MNT; u=\$?; timeout 45 mount -t mxfs $MOPT $DEV $MNT; m=\$?; e=\$(date +%s%3N); grep -q ' $MNT mxfs ' /proc/mounts && k=1 || k=0; echo REMOUNT umount_rc=\$u mount_rc=\$m ms=\$((e-s)) mounted=\$k"
     echo "  INFO $tag: $n $(grep -a '^REMOUNT ' "$OUT/remount_${n}_$tag.txt" | head -1)"
     ck "$tag: $n unmounted and mounted again (rc 0, 0)" "$(grep -a '^REMOUNT ' "$OUT/remount_${n}_$tag.txt" | head -1 | sed 's/ ms=[0-9]*//')" "REMOUNT umount_rc=0 mount_rc=0 mounted=1"
+    # PF_PARAM_READBACK: what every node's module holds once the node is back
+    [ -z "${PF_PARAM_READBACK:-}" ] || pf_param_readback "after_$tag"
 }
 # pf_rejoin_modargs <insmod|modprobe>: the arguments a rejoin loads the module
 # with, the ones tests/setup/prep_node.sh loaded it with on every other node:
@@ -522,12 +649,18 @@ pf_rejoin_modargs() {
     if [ "${MXFS_RETIRE_CONTRACT+set}" = set ]; then c=$MXFS_RETIRE_CONTRACT; else c=$(mxfs_rig_retirement_contract); fi
     printf '%s\n' "force_transport=$ft target_cache_protected=1 log_repeat_limit=0 dyndbg=+p${MXFS_EXTRA_MODARGS:+ $MXFS_EXTRA_MODARGS}${c:+ 'target_retire_contract=\"$c\"'}"
 }
-# pf_boot_rejoin <node> <tag>: start a killed node and bring it back into the
-# cluster: it logs in on its paths by itself (node.startup automatic), then
-# the module the prep left on it is loaded, with the prep's arguments
-# (pf_rejoin_modargs), and the filesystem mounted
+# pf_boot_rejoin <node> <tag> [<mount bound s>]: start a killed node and bring
+# it back into the cluster: it logs in on its paths by itself (node.startup
+# automatic), then the module the prep left on it is loaded, with the prep's
+# arguments (pf_rejoin_modargs), and the filesystem mounted.  The mount is
+# bounded at 60 s unless the row derives another bound (a mount into a cluster
+# with no live member runs the total-outage scans first).  A node's boot can
+# load the mxfs package installed on it before the rejoin runs; that module
+# is another build (on 2026-11-09 it spoke cluster protocol 22 to a volume of
+# 23, and the C7 gate refused the mount in 25 ms), so when it is not the prep's
+# file it is unloaded first and the REJOIN_UNLOADED line says so.
 pf_boot_rejoin() {
-    local n=$1 tag=$2 i=0 up=0 args margs
+    local n=$1 tag=$2 mt=${3:-60} i=0 up=0 args margs
     args=$(pf_rejoin_modargs insmod) && margs=$(pf_rejoin_modargs modprobe) \
         || { why="no module arguments for ${MXFS_CONFIG:-?}"; finish FAIL "stage=rejoin"; exit 1; }
     timeout 60 $VIRSH start "$n" >/dev/null 2>&1
@@ -537,17 +670,23 @@ pf_boot_rejoin() {
     done
     ck "$tag: $n booted and answers (within 180 s)" "$up" 1
     [ "$up" = 1 ] || return 1
-    measure "$n" 200 "$OUT/rejoin_${n}_$tag.txt" '^REJOIN dev=[01] insmod_rc=[0-9]+ mount_rc=[0-9]+ ms=[0-9]+ mounted=[01]$' "the rejoin of $n ($tag)" \
+    measure "$n" $((mt + 140)) "$OUT/rejoin_${n}_$tag.txt" '^REJOIN dev=[01] insmod_rc=[0-9]+ mount_rc=[0-9]+ ms=[0-9]+ mounted=[01]$' "the rejoin of $n ($tag)" \
         "mountpoint -q /src || { mkdir -p /src; mount -t nfs 192.168.120.1:/src /src -o rw,vers=4.1,hard,timeo=600,retrans=2,tcp; }
          j=0; while [ \$j -lt 90 ] && ! [ -e $DEV ]; do multipath >/dev/null 2>&1; sleep 3; j=\$((j+3)); done
          [ -e $DEV ] && d=1 || d=0
          j=0; while [ \$j -lt 40 ] && [ \"\$(multipathd show paths format '%t %T' 2>/dev/null | grep -c 'active ready')\" -lt 2 ]; do sleep 2; j=\$((j+2)); done
+         p=/root/mxfs.ko.prep; b=\$(cat /sys/module/mxfs/srcversion 2>/dev/null)
+         if [ -e \$p ] && [ -n \"\$b\" ] && [ \"\$b\" != \"\$(modinfo -F srcversion \$p 2>/dev/null)\" ]; then rmmod mxfs; echo REJOIN_UNLOADED boot_srcversion=\$b rmmod_rc=\$?; fi
          modprobe libcrc32c 2>/dev/null; i=0; if ! lsmod | grep -q '^mxfs '; then if [ -e /root/mxfs.ko.prep ]; then insmod /root/mxfs.ko.prep $args; else modprobe mxfs $margs; fi; i=\$?; fi
-         s=\$(date +%s%3N); timeout 60 mount -t mxfs $MOPT $DEV $MNT; m=\$?; e=\$(date +%s%3N)
+         s=\$(date +%s%3N); timeout $mt mount -t mxfs $MOPT $DEV $MNT; m=\$?; e=\$(date +%s%3N)
          grep -q ' $MNT mxfs ' /proc/mounts && k=1 || k=0
          echo REJOIN dev=\$d insmod_rc=\$i mount_rc=\$m ms=\$((e-s)) mounted=\$k"
     echo "  INFO $tag: $n $(grep -a '^REJOIN ' "$OUT/rejoin_${n}_$tag.txt" | head -1)"
     ck "$tag: $n rejoined (map present, module loaded, mount rc 0)" "$(grep -a '^REJOIN ' "$OUT/rejoin_${n}_$tag.txt" | head -1 | sed 's/ ms=[0-9]*//')" "REJOIN dev=1 insmod_rc=0 mount_rc=0 mounted=1"
+    # PF_PARAM_READBACK: what every node's module holds once the node is back
+    # (this rejoin loaded it again on $n); before the follower, whose status
+    # this function returns
+    [ -z "${PF_PARAM_READBACK:-}" ] || pf_param_readback "after_$tag"
     ( kmsg_follow_start "$n" "$PFMARK" "$KFILE" ) > "$OUT/follow_${n}_$tag.txt" 2>&1
 }
 
@@ -581,9 +720,13 @@ pf_done() {
         # the cold audit at the end of a lap was written rows earlier, in a row
         # that had passed and whose logs were gone (8/net/mesh/mpath, the
         # entry of a file left by the row before the one that tripped on it).
-        if [ -n "${PF_KEEP_KMSG:-}" ]; then
-            for n in $NODES; do ( rs 90 "$n" "gzip -c $KFILE > /src/mxfs/$OUT/kmsg_${n}_fromnode.gz" >/dev/null 2>&1 ) & done; wait
-            echo "  INFO each node's kernel log of this row is in $OUT/kmsg_<node>_fromnode.gz (PF_KEEP_KMSG)"
+        # A passing row with a stall over the release stall limit keeps them too: lapq_spm6 lap 15
+        # (16/disk/caw/mpath path_fence_degraded) passed its 120 s bound with one operation at
+        # 33331 ms, the board failed it on the 30 s limit, and the logs that could say what it
+        # waited for had been deleted here.
+        if [ -n "${PF_KEEP_KMSG:-}" ] || [ -n "${over_limit:-}" ]; then
+            for n in $NODES; do ( rs 90 "$n" "gzip -c $KFILE > $OUT/kmsg_${n}_fromnode.gz" >/dev/null 2>&1 ) & done; wait
+            echo "  INFO each node's kernel log of this row is in $OUT/kmsg_<node>_fromnode.gz (${PF_KEEP_KMSG:+PF_KEEP_KMSG}${over_limit:+ over the stall limit: $over_limit})"
         fi
         for n in $NODES; do ( rs 15 "$n" "rm -f $KFILE" >/dev/null 2>&1 ) & done; wait
         finish PASS "$m"; exit 0

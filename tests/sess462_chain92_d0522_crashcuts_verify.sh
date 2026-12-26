@@ -19,8 +19,8 @@
 # (measured 51 s).
 cd /src/mxfs || exit 1
 LABEL=${1:-s462a}
-GATE=${GATE:-tests/evidence/sess461_chain91_settle_arms_s461c.log}
-LOG=tests/evidence/sess462_chain92_d0522_crashcuts_$LABEL.log
+GATE=${GATE:-/mxfs/evidence/sess461_chain91_settle_arms_s461c.log}
+LOG=/mxfs/evidence/sess462_chain92_d0522_crashcuts_$LABEL.log
 SSH=tools/mxfs_sshpass.sh
 while ! grep -q "^DONE" "$GATE" 2>/dev/null; do sleep 30; done
 lap() { # <budget_s> <label> <cmd...>

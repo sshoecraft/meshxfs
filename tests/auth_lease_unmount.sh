@@ -51,7 +51,7 @@ SSH=tools/mxfs_sshpass.sh
 MNT=/mnt/shared
 PARM=/sys/module/mxfs/parameters
 PARK_MS=${PARK_MS:-40000}
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_authum_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_authum_$LABEL
 mkdir -p "$OUT"
 fails=0
 . "$(dirname "$0")/lib/rig.sh"

@@ -1,0 +1,159 @@
+/*
+ * tests/bpf/scst_cmd_timing.bt -- time every COMPARE AND WRITE of one SCST device
+ * through the target's stages, and the device's other commands per second.
+ *
+ *   sudo TZ=UTC BPFTRACE_MAP_KEYS_MAX=65536 bpftrace tests/bpf/scst_cmd_timing.bt mxfspoolNN
+ *
+ * Run by tests/scst_cmd_timing.sh; read by tests/scst_cmd_timing_grade.py.
+ *
+ * WHY (D-16NODE-SUSTAINED-IO-AUTHORITY-LEASES-RUN-OUT-UNDER-FULL-DATA-LOAD): at 16
+ * nodes the heartbeat's COMPARE AND WRITE waits its full 2 s bound in fleet-wide
+ * clusters, and nothing in the guests' block layer leads them (lapq_lds1).  This
+ * asks where inside the target the CAW's time goes.  SCST's own measure_latency
+ * cannot answer it: it records any single state interval over 1 s as 0
+ * (__scst_update_latency_stats), which erases exactly these waits.
+ *
+ * Every probe is a function the scst module exports or keeps as a real symbol,
+ * keyed by the struct scst_cmd pointer (arg0); nothing reads a struct field, so
+ * the module needs no BTF.  The device is told apart by the executing thread's
+ * name: per-initiator command threads are named "%.10s%d_%d" (scst_main.c,
+ * device name, tgt_dev number, thread number) and the pool devices' names are
+ * exactly ten characters (mxfspool01..15), so the first ten characters of comm
+ * name the device without ambiguity.  Commands execute in those threads because
+ * iscsi-scst restarts them with SCST_CONTEXT_THREAD.
+ *
+ *   scst_cmd_init_done(cmd)          the target has the CDB (iscsi rx)        t0
+ *   scst_do_check_blocked_dev(cmd)   returns true: held (atomicity overlap,
+ *                                    device block, serialized command)        blk
+ *                                    a later false after a true: released     unblk
+ *   scst_cmp_wr_local(cmd)           the CAW starts executing (its own
+ *                                    internal READ(16), compare, WRITE)       x
+ *   scst_do_real_exec(cmd)           any other command starts executing
+ *   scst_cmd_done_local(cmd)         execution finished (cmd->scst_cmd_done;
+ *                                    with fileio async=1 this is the AIO end) d
+ *   scst_tgt_cmd_done(cmd)           the response has been sent (iscsi wr)    end
+ *
+ * Output (stdout, to a file; nothing goes to the kernel log):
+ *   BEGIN <HH:MM:SS UTC> <epoch> dev=<device>
+ *   CAW <HH:MM:SS> <epoch> <thread> t0=<ns> blk=<ns> unblk=<ns> x=<ns> d=<ns> end=<ns>
+ *       one per CAW of the device, at its response; a field is 0 when that stage
+ *       was not seen (t0=0: the CAW arrived before the tracer started)
+ *   SEC <HH:MM:SS> <epoch>  then @dn @pre_avg @pre_max @ex_avg @ex_max
+ *       the device's other commands that finished executing in that second:
+ *       count, wait before execution (t0 -> exec start, us), execution (us)
+ *
+ * Host safety: no trace flag, no kernel log line; kprobes detach when bpftrace
+ * exits (also on SIGKILL); the wrapper bounds it with timeout(1).
+ */
+
+BEGIN
+{
+	printf("BEGIN %s %s dev=%s\n", strftime("%H:%M:%S", nsecs), strftime("%s", nsecs), str($1));
+}
+
+kprobe:scst_cmd_init_done
+{
+	@t0[arg0] = nsecs;
+}
+
+kprobe:scst_do_check_blocked_dev
+{
+	@arg[tid] = arg0;
+}
+
+kretprobe:scst_do_check_blocked_dev
+/@arg[tid] != 0/
+{
+	$c = @arg[tid];
+	if ((retval & 1) != 0) {
+		if (@blk[$c] == 0) {
+			@blk[$c] = nsecs;
+		}
+	} else {
+		if (@blk[$c] != 0 && @unblk[$c] == 0) {
+			@unblk[$c] = nsecs;
+		}
+	}
+	delete(@arg[tid]);
+}
+
+kprobe:scst_cmp_wr_local
+/strncmp(comm, str($1), 10) == 0/
+{
+	@cawx[arg0] = nsecs;
+	@cawc[arg0] = comm;
+}
+
+kprobe:scst_do_real_exec
+/strncmp(comm, str($1), 10) == 0/
+{
+	@rx[arg0] = nsecs;
+}
+
+kprobe:scst_cmd_done_local
+{
+	$c = arg0;
+	if (@cawx[$c] != 0) {
+		@cawd[$c] = nsecs;
+	} else if (@rx[$c] != 0) {
+		$t0 = @t0[$c];
+		if ($t0 != 0) {
+			@dn = count();
+			@pre_avg = avg((@rx[$c] - $t0) / 1000);
+			@pre_max = max((@rx[$c] - $t0) / 1000);
+			@ex_avg = avg((nsecs - @rx[$c]) / 1000);
+			@ex_max = max((nsecs - @rx[$c]) / 1000);
+		} else {
+			/* internal commands (a CAW's READ(16) and WRITE) never reach
+			   scst_tgt_cmd_done, so drop what they left here */
+			delete(@blk[$c]);
+			delete(@unblk[$c]);
+		}
+		delete(@rx[$c]);
+	}
+}
+
+kprobe:scst_tgt_cmd_done
+{
+	$c = arg0;
+	if (@cawx[$c] != 0) {
+		printf("CAW %s %s %s t0=%llu blk=%llu unblk=%llu x=%llu d=%llu end=%llu\n",
+		       strftime("%H:%M:%S", nsecs), strftime("%s", nsecs), @cawc[$c],
+		       @t0[$c], @blk[$c], @unblk[$c], @cawx[$c], @cawd[$c], nsecs);
+		delete(@cawx[$c]);
+		delete(@cawc[$c]);
+		delete(@cawd[$c]);
+	}
+	delete(@t0[$c]);
+	delete(@blk[$c]);
+	delete(@unblk[$c]);
+	delete(@rx[$c]);
+}
+
+interval:s:1
+{
+	printf("SEC %s %s\n", strftime("%H:%M:%S", nsecs), strftime("%s", nsecs));
+	print(@dn);
+	print(@pre_avg);
+	print(@pre_max);
+	print(@ex_avg);
+	print(@ex_max);
+	clear(@dn);
+	clear(@pre_avg);
+	clear(@pre_max);
+	clear(@ex_avg);
+	clear(@ex_max);
+}
+
+END
+{
+	printf("END %s %s\n", strftime("%H:%M:%S", nsecs), strftime("%s", nsecs));
+	clear(@t0);
+	clear(@arg);
+	clear(@blk);
+	clear(@unblk);
+	clear(@cawx);
+	clear(@cawc);
+	clear(@cawd);
+	clear(@rx);
+}

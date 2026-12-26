@@ -13,12 +13,12 @@
 # Env:   PVE_PAIR (default the physical pair), CHURN (8), WORK_S (60),
 #        MKDIR_ON (0), FNS (default below), and anything
 #        tests/pve_churn_fairness.sh takes.
-# Output: tests/evidence/pve_fairness_profile/<UTC stamp>/ with the churn's
+# Output: /mxfs/evidence/pve_fairness_profile/<UTC stamp>/ with the churn's
 #         log (churn.log) and the profile's summary.txt.
 set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-OUT="$REPO/tests/evidence/pve_fairness_profile/$STAMP"
+OUT="/mxfs/evidence/pve_fairness_profile/$STAMP"
 mkdir -p "$OUT" || exit 1
 export FNS=${FNS:-xfs_create xfs_rename xfs_remove xfs_file_write_iter xfs_file_fsync xfs_dialloc xfs_trans_alloc xfs_trans_commit xfs_log_force xfs_log_force_seq mxfs_ilock_fallible mxfs_lock_inodes_fallible mxfs_ilock_wait_for_transition mxfs_dlm_lock_retries mxfs_ag_dlm_lock mxfs_trans_preacquire_inode_ags mxfs_tauth_ledger_commit mxfs_tauth_page_write mxfs_pal_drbd_cas_emulate mxfs_drbd_reg_put mxfs_dlm_bast_work_fn mxfs_dlm_ag_bast_work_fn mxfs_pal_ioq_admit}
 export SLOW_TRACE=${SLOW_TRACE:-0}

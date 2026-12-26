@@ -94,7 +94,7 @@ JOIN_BOUND=${JOIN_BOUND:-300}
 # unmount work.
 UMOUNT_BOUND=${UMOUNT_BOUND:-$(( HOLD_MS / 1000 + 120 ))}
 PARAM=/sys/module/mxfs/parameters/dl_fence_postintent_pause_ms
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0932rp_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0932rp_$LABEL
 mkdir -p "$OUT"
 fails=0
 # ck: tests/lib/rig.sh (sourced above) provides it, and its version ABORTs on an EMPTY value instead of printing a FAIL about MXFS

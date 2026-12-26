@@ -29,6 +29,12 @@
 #       from the pool for each run, so several configurations can run at once
 #       (`run.sh <configuration> --group <name>`).  A group is not a
 #       platform: nothing that walks the platform sets sees it.
+#   role <name>=<vm1>,<vm2>[,...] ...
+#       the VMs fit for one kind of run, which the pool hands out by role
+#       (tools/vm_pool.sh, tests/lib/vmpool.sh vmpool_take --role <name>).
+#       bench: set up as benchmark nodes (root disk off the drive under test,
+#       NUMA-bound memory: harness/vmxml/).  A run asks the pool for a count of
+#       a role, never for VMs by name.
 #   dns domain=<domain>
 #       the DNS domain the lab's DHCP server registers its guests under.  A
 #       node is resolved as <node>.<domain> before its bare name: a bare name

@@ -1,6 +1,6 @@
 import re, glob, statistics as st, sys
 
-D = "/src/mxfs/tests/evidence/sess436_chain2_0417_intents_mht_s436b/mht0"
+D = "/mxfs/evidence/sess436_chain2_0417_intents_mht_s436b/mht0"
 INO = "201326720"
 files = sorted(glob.glob(D + "/test*.log"))
 assert len(files) == 32, f"expected 32 files, got {len(files)}"

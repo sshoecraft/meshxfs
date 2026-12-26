@@ -26,7 +26,7 @@
 #                "seed both" profiles both hosts creating, then both walking
 #                each other's files)
 #   FNS          the functions profiled (default below)
-# Output: tests/evidence/pve_ledger_commit_profile/<stamp>-<label>/: the
+# Output: /mxfs/evidence/pve_ledger_commit_profile/<stamp>-<label>/: the
 # profile's summary.txt and the seed's own per-create timings.  It grades
 # nothing; it is an instrument.
 set -u
@@ -34,7 +34,7 @@ REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 LABEL=${1:-run}
 PAIR=${PVE_PAIR:-192.168.1.80 192.168.1.81}
 read -r -a HOSTS <<<"$PAIR"
-EVID="$REPO/tests/evidence/pve_ledger_commit_profile/$(date -u +%Y%m%dT%H%M%SZ)-$LABEL"
+EVID="/mxfs/evidence/pve_ledger_commit_profile/$(date -u +%Y%m%dT%H%M%SZ)-$LABEL"
 mkdir -p "$EVID" || exit 1
 FNS=${FNS:-mxfs_tauth_ledger_commit mxfs_tauth_page_write mxfs_tauth_page_write_many mxfs_pal_bdev_flush mxfs_pal_bdev_write_fua mxfs_pal_bdev_compare_and_write mxfs_pal_drbd_cas_emulate mxfs_pal_drbd_cas_emulate_many mxfs_pal_drbd_cas_emulate_span mxfs_drbd_reg_put xfs_create xfs_file_fsync mxfs_dlm_lock mxfs_v5_dlm_inode_reserve_try xfs_log_force_seq}
 

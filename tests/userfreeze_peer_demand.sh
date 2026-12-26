@@ -33,7 +33,7 @@ PLAT="${1:?usage: userfreeze_peer_demand.sh <platform> [tree]}"
 MODULE="${2:-}"
 SRCDIR="$(cd "$(dirname "$0")/.." && pwd)"
 SSH="$SRCDIR/tools/mxfs_sshpass.sh"
-EV="$SRCDIR/tests/evidence/userfreeze_peer_demand/${PLAT}_$(date +%Y%m%dT%H%M%S)"
+EV="/mxfs/evidence/userfreeze_peer_demand/${PLAT}_$(date +%Y%m%dT%H%M%S)"
 mkdir -p "$EV"
 exec > >(tee -a "$EV/run.log") 2>&1
 say() { echo "[$(date +%T)] $*"; }

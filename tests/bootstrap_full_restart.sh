@@ -73,7 +73,7 @@ MODARGS=$(mxfs_rig_modargs)
 # tests/criteria/TIMEOUT_BUDGETS.md "Whole-cluster restart" -> 300 s.
 MOUNT_BOUND=${MOUNT_BOUND:-300}
 PEER_BOUND=300
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_bootfull
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_bootfull
 mkdir -p "$OUT"
 TREE_SV=$(modinfo mxfs.ko 2>/dev/null | awk '/srcversion/{print $2}')
 KO_MD5=$(md5sum mxfs.ko | awk '{print $1}')
@@ -117,7 +117,7 @@ done
 # with log covering held off (fs/mxfs/xfssyncd_centisecs to its maximum) —
 # the last file's dinode is then in a chunk this lap ICREATE'd, and every
 # other slice exercises the positive (verify-and-skip) arm too.
-# sess446 (chain 41 lap 3, tests/evidence/20260829T110503Z_bootfull): with
+# sess446 (chain 41 lap 3, /mxfs/evidence/20260829T110503Z_bootfull): with
 # 200 fsync'd files + payload EVERY slice held exactly the node's LAST TWO
 # transactions (P273-SHADOW-EVAL buf=8 txn=2 icreate=0/0/0 on 31/31, same on
 # lap 2) — mxfs_destage_kick pushes the AIL on every create, so the tail

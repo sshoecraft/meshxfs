@@ -18,7 +18,7 @@ is what makes the target a gate.
     tools/platforms.py                         the platforms, one line each
     tools/platforms.py show pve9               one platform in full
     tools/platforms.py build-checks            print each released platform's build_check command
-    tools/platforms.py verify pve9 --version 0.89.79 --evidence tests/evidence/<dir>/
+    tools/platforms.py verify pve9 --version 0.89.79 --evidence /mxfs/evidence/<dir>/
                                                record that this version passed verify_tests there
     tools/platforms.py check --version 0.89.79 exit 1 unless every released platform was
                                                verified at exactly that version

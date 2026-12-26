@@ -69,7 +69,7 @@ read -r A B rest <<< "$(tools/mxfs_lab.sh group "$GROUP")"
 . tests/lib/runlock.sh
 vmhold_take "ilock_eagain_park_ab $LABEL" "$A" "$B" \
     || { echo "RESULT: ABORT label=$LABEL -- could not hold $A $B"; exit 2; }
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_ilock_eagain_park_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_ilock_eagain_park_$LABEL
 mkdir -p "$OUT"
 MARK="ILOCK-EAGAIN-PARK-$LABEL-$$"
 P=/sys/module/mxfs/parameters

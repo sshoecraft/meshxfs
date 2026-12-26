@@ -10,9 +10,9 @@
 # Waits for chain 12's DONE.  NEVER `make modules` before this prints DONE.
 cd /src/mxfs || exit 1
 LABEL=${1:-s435f}
-LOG=tests/evidence/sess435_chain13_0414_$LABEL.log
-EV=tests/evidence/sess435_chain13_0414_$LABEL
-GATE=tests/evidence/sess435_chain12_0413_s435e.log
+LOG=/mxfs/evidence/sess435_chain13_0414_$LABEL.log
+EV=/mxfs/evidence/sess435_chain13_0414_$LABEL
+GATE=/mxfs/evidence/sess435_chain12_0413_s435e.log
 mkdir -p "$EV"
 {
   echo "=== sess435 chain13 start $(date -u +%FT%TZ) ==="
@@ -20,11 +20,11 @@ mkdir -p "$EV"
   grep -q '^DONE' "$GATE" || { echo "ABORT: chain12 not DONE after 6000 s"; echo "DONE $(date -u +%FT%TZ)"; exit 1; }
   echo "gate passed at $(date -u +%FT%TZ) (iter $t)"
   OLD=$(modinfo mxfs.ko | awk '/srcversion/{print $2}')
-  timeout 500 make modules > tests/evidence/sess435_build13_$LABEL.txt 2>&1; brc=$?
-  timeout 120 make tools >> tests/evidence/sess435_build13_$LABEL.txt 2>&1; trc=$?
+  timeout 500 make modules > /mxfs/evidence/sess435_build13_$LABEL.txt 2>&1; brc=$?
+  timeout 120 make tools >> /mxfs/evidence/sess435_build13_$LABEL.txt 2>&1; trc=$?
   NEW=$(modinfo mxfs.ko | awk '/srcversion/{print $2}')
   echo "BUILD_RC=$brc TOOLS_RC=$trc VERSION=$(cat VERSION) sv_old=$OLD sv_new=$NEW"
-  grep -c 'error:' tests/evidence/sess435_build13_$LABEL.txt | sed 's/^/build errors=/'
+  grep -c 'error:' /mxfs/evidence/sess435_build13_$LABEL.txt | sed 's/^/build errors=/'
   if [ "$brc" -ne 0 ] || [ "$NEW" = "$OLD" ]; then echo "ABORT: build failed or srcversion unchanged"; echo "DONE $(date -u +%FT%TZ)"; exit 1; fi
   for arm in concurrent midscan; do
     for t in $(seq 1 20); do timeout 10 tools/mxfs_sshpass.sh test8 "uptime" >/dev/null 2>&1 && break; sleep 10; done

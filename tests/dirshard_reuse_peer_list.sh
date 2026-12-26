@@ -40,7 +40,7 @@ SSH=$REPO/tools/mxfs_sshpass.sh
 PY=/src/mxfs/tests/dirshard_ioctl.py
 PACE_MS=300
 TS=$(date -u +%Y%m%dT%H%M%SZ)
-OUT=$REPO/tests/evidence/${TS}_dirshard_reuse_peer
+OUT=/mxfs/evidence/${TS}_dirshard_reuse_peer
 mkdir -p "$OUT"
 fails=0; vacuous=0
 say() { echo "[dsreuse] $*"; }

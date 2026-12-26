@@ -29,6 +29,14 @@
 set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 cd "$REPO"
+# THE HOST-LOAD LOCK (tests/lib/host_load_lock.sh).  A run started outside tests/lap_queue.sh (a board sweep, a row by
+# hand) holds the host-wide load lock SHARED for its whole run, as every queued lap does, so an injected sda load
+# (tests/with_host_load.sh LOAD=1 and the other loaders) waits for it and it waits for the load: a load beside a row
+# voids the row (D-HOST-LOAD-LAP-RUNS-BESIDE-OTHER-LANES-LAPS-WITH-NO-EXCLUSION).  Under a queued lap or a loader the
+# lock is already held (HOSTLOAD_LOCK_HELD is set) and nothing more is taken.  HOSTLOAD_LOCK=0: the control.
+if [ -z "${HOSTLOAD_LOCK_HELD:-}" ] && [ "$#" -gt 0 ]; then
+    exec "$REPO/tests/lib/host_load_lock.sh" with shared "run.sh $*" "$REPO/run.sh" "$@"
+fi
 # This checkout as the nodes see it: they mount this host's ~/src as /src.  A
 # checkout beside the main tree formats with its own mkfs_mxfs and loads its
 # own module (prep, below), so its audits must read the volume with its own
@@ -37,9 +45,44 @@ cd "$REPO"
 # CORRUPT on a healthy volume (routing version 2 A/B, 2026-10-19: 'authority
 # ledger: no valid region header' from a checker built before the format).
 NODE_REPO="/src/$(basename "$REPO")"
+# The module this run deploys and grades: MXFS_KO, else the tree's own build.  With
+# four workers on one tree, any worker's build replaced the tree's mxfs.ko under every
+# other worker's running queue, and a lap deployed a build its queue never graded
+# (lapq_ssv2 lap 8 loaded the 17:12:25Z rebuild of lapq_sgd3's build step, 2026-11-08).
+# A queue now pins the copy its build step saved (tests/lap_queue.sh), at a path the
+# nodes read alike (/mxfs/evidence/modules/...), and the nodes load that copy.  Unset,
+# the nodes load their checkout's own mxfs.ko, as always: NODE_KO stays empty so a
+# checkout the nodes see at another path still resolves to its own build there.
+NODE_KO="${MXFS_KO:-}"
+MXFS_KO="${MXFS_KO:-$REPO/mxfs.ko}"
+if [ -n "$NODE_KO" ] && [ ! -f "$MXFS_KO" ]; then
+    echo "ERROR: MXFS_KO=$MXFS_KO is not a file"; exit 1
+fi
+[ -n "$NODE_KO" ] && echo "--- module: MXFS_KO=$MXFS_KO (srcversion $(modinfo -F srcversion "$MXFS_KO" 2>/dev/null)) ---"
+# The tools that format and check the volume: MXFS_TOOLS_DIR, else the checkout's tools/.
+# A run of an old release's module (scripts/release_module_build.sh: its .ko and its
+# package's own mkfs_mxfs/chk_mxfs, under /mxfs/evidence/releases/<v>/) must format with
+# that release's mkfs, or the old module is graded on a format it never knew, and audit
+# with its chk, or a healthy old volume reads CORRUPT to a newer checker.  The directory
+# must be on a path the nodes read alike, as MXFS_KO's is.
+NODE_TOOLS="${MXFS_TOOLS_DIR:-$NODE_REPO/tools}"
+if [ -n "${MXFS_TOOLS_DIR:-}" ]; then
+    for b in mkfs_mxfs chk_mxfs; do
+        [ -x "$MXFS_TOOLS_DIR/$b" ] || { echo "ERROR: MXFS_TOOLS_DIR=$MXFS_TOOLS_DIR has no executable $b"; exit 1; }
+    done
+    echo "--- tools: MXFS_TOOLS_DIR=$MXFS_TOOLS_DIR (mkfs_mxfs sha256 $(sha256sum "$MXFS_TOOLS_DIR/mkfs_mxfs" | cut -c1-16)) ---"
+fi
 
-CONFIG_ARG="${1:?usage: run.sh <configuration> [--group <name>] [test ...]   e.g. run.sh 8/net/mesh/direct}"
+CONFIG_ARG="${1:?usage: run.sh <configuration> [--pool | --group <name>] [test ...]   e.g. run.sh 8/net/mesh/direct --pool}"
 shift || true
+# --pool: the run's nodes come from the VM pool (tests/lib/vmpool.sh) instead of
+# a group named here or test1..testN.  A run started by a lap queue that took
+# its VMs for the queue's life (tests/lap_queue.sh '#@pool') is handed them in
+# MXFS_POOL_NODES, with MXFS_POOL_HOLDER naming the queue, and uses them as
+# given; --pool on its own takes N VMs of role MXFS_POOL_ROLE (default rig) for
+# this run's life, waiting at most MXFS_POOL_WAIT_S (default 0) for VMs other
+# runs hold.  Either way the node set becomes the run's group (below).
+POOL=0
 # --group <name>: run on a rig group (a `group` line in the lab file) instead
 # of test1..testN: the group's nodes, a LUN borrowed from the pool for them
 # (tools/lun_pool.sh), and locks that let other groups run at the same time
@@ -53,6 +96,7 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --group) GROUP="${2:?--group needs a group name}"; shift 2 ;;
         --group=*) GROUP="${1#--group=}"; shift ;;
+        --pool) POOL=1; shift ;;
         *) ONLY+=("$1"); shift ;;
     esac
 done
@@ -80,20 +124,89 @@ CONFIG="$CFG_KEY"
 KEEP_LOADED=0; [ "$CFG_ATTACH" = drbd ] && KEEP_LOADED=1
 N="$CFG_NODES"
 BASE_TRANSPORT="$CFG_TRANSPORT"
+# The pool's nodes as the run's group.  A run that names its own nodes cannot
+# know which ones another session's runs hold, so two drivers with lists of
+# their own either collide on a VM or wait on each other's while the rest stand
+# idle; the pool knows both, from the locks every run holds.  The set is named
+# for what it is: a lab group of exactly these nodes keeps its own name, so its
+# marker and LUN stay where its runs left them, and any other set is
+# pool-<node>-<node>...; the marker, summary, run id and LUN of a group run are
+# keyed by that name.  POOL_HELD_BY is the pid holding the nodes' locks: this
+# run, or the queue (or enclosing run) that handed them over.
+POOL_HELD_BY=""
+POOL_NODES=()
+if [ -n "${MXFS_POOL_NODES:-}" ]; then
+    mapfile -t POOL_NODES < <(tr ',' '\n' <<<"$MXFS_POOL_NODES" | sed '/^$/d')
+    case ${MXFS_POOL_HOLDER:-} in
+        ''|*[!0-9]*) echo "ERROR: MXFS_POOL_NODES=[$MXFS_POOL_NODES] names no holder (MXFS_POOL_HOLDER)"; exit 2 ;;
+    esac
+    [ -d "/proc/$MXFS_POOL_HOLDER" ] || {
+        echo "ERROR: the pool holder pid $MXFS_POOL_HOLDER of [$MXFS_POOL_NODES] has exited, and its locks with it"
+        exit 3
+    }
+    POOL_HELD_BY=$MXFS_POOL_HOLDER
+elif [ "$POOL" = 1 ]; then
+    [ -z "$GROUP" ] || { echo "ERROR: --pool and --group $GROUP: the pool chooses the nodes, so a group is not named"; exit 2; }
+    # 1/xfs on the pool: one pool node and a pool LUN of 512-byte blocks, bound as a direct
+    # attachment's is, and native XFS made on that LUN (prep_cluster_xfs) -- the same lent-LUN
+    # shape its old fixed /dev/sda had, through the pool manager like every other run.
+    . "$REPO/tests/lib/vmpool.sh"
+    # in this shell, never a subshell: the locks it takes live as long as this run
+    vmpool_take "run.sh $CONFIG pid=$$" "$N" --role "${MXFS_POOL_ROLE:-rig}" --wait "${MXFS_POOL_WAIT_S:-0}" || exit 3
+    POOL_NODES=("${VMPOOL_NODES[@]}")
+    POOL_HELD_BY=$$
+    MXFS_POOL_HOLDER=$$
+fi
+if [ -n "$POOL_HELD_BY" ]; then
+    [ "${#POOL_NODES[@]}" -eq "$N" ] || {
+        echo "ERROR: the pool holds [${POOL_NODES[*]}], ${#POOL_NODES[@]} node(s); $CONFIG needs exactly $N"
+        exit 2
+    }
+    pool_set=$(printf '%s\n' "${POOL_NODES[@]}" | sort | tr '\n' ' ')
+    GROUP=""
+    for g in $("$REPO/tools/mxfs_lab.sh" groups 2>/dev/null); do
+        gn=$("$REPO/tools/mxfs_lab.sh" group "$g" 2>/dev/null) || continue
+        if [ "$(printf '%s\n' $gn | sort | tr '\n' ' ')" = "$pool_set" ]; then
+            GROUP=$g
+            read -r -a POOL_NODES <<<"$gn"      # the group's own order: its marker's node list
+            break
+        fi
+    done
+    [ -n "$GROUP" ] || GROUP="pool-$(IFS=-; echo "${POOL_NODES[*]}")"
+    # A set no lab group names is named for its nodes, and that name goes into
+    # RUN_ID and the evidence file names built from it (hostdisk_<config>_<what>_
+    # <stamp>_<group>.txt).  A 32-node set's is ~220 characters, which puts those
+    # names past the 255-byte file name limit; past 64 characters a set is named
+    # by its size and a checksum of its sorted node list instead, still one name
+    # per set, so its marker and LUN are found again by the next run on it.
+    if [ "${GROUP#pool-}" != "$GROUP" ] && [ "${#GROUP}" -gt 64 ]; then
+        GROUP="pool${#POOL_NODES[@]}-$(printf '%s' "$pool_set" | cksum | cut -d' ' -f1)"
+    fi
+    MXFS_POOL_NODES=$(IFS=,; echo "${POOL_NODES[*]}")
+    export MXFS_POOL_NODES MXFS_POOL_HOLDER
+    echo "--- pool: [${POOL_NODES[*]}] held by pid $POOL_HELD_BY, run as group $GROUP ---"
+fi
 if [ -n "$GROUP" ]; then
-    [ "$CFG_BASELINE" = 0 ] || { echo "ERROR: 1/xfs is not run on a rig group"; exit 2; }
+    # 1/xfs runs on pool nodes (above) and on no named rig group
+    [ "$CFG_BASELINE" = 0 ] || [ -n "$POOL_HELD_BY" ] || { echo "ERROR: 1/xfs is not run on a named rig group; run it with --pool"; exit 2; }
     # A group borrows a LUN from the pool (tools/lun_pool.sh), which logs
-    # nodes in through one portal (direct) or both (mpath); the passthrough
-    # attachment wires LUNs into the VM definitions and is not a pool's.
+    # nodes in through one portal (direct) or both (mpath), or passes it into
+    # each node's VM through a target of its own that this host logs in to
+    # (pass: tools/lun_pool.sh alloc --paths pass).
     # drbd is the group's two nodes with a pool LUN each, replicated by DRBD,
     # and is built by scripts/drbd_rig.sh before this run: the run is handed
     # /dev/drbd0 in MXFS_DEV and borrows nothing.
-    case "$CFG_RIG_MODE" in
-        direct|mpath) ;;
+    # the baseline has no attachment of its own: on the pool it borrows a LUN as direct does
+    case "${CFG_RIG_MODE:-$([ "$CFG_BASELINE" = 1 ] && echo direct)}" in
+        direct|mpath|pass) ;;
         drbd) [ "${MXFS_DEV:-}" = "$CFG_DEV_DEFAULT" ] || { echo "ERROR: $CONFIG runs on the DRBD device scripts/drbd_rig.sh builds; start it from there (MXFS_DEV=$CFG_DEV_DEFAULT)"; exit 2; } ;;
-        *) echo "ERROR: --group runs the direct, mpath and drbd attachments only (direct4k is direct on a 4K-native LUN); $CONFIG is $CFG_ATTACH"; exit 2 ;;
+        *) echo "ERROR: --group runs the direct, mpath, pass and drbd attachments only (direct4k is direct on a 4K-native LUN); $CONFIG is $CFG_ATTACH"; exit 2 ;;
     esac
-    GROUP_NODES=$("$REPO/tools/mxfs_lab.sh" group "$GROUP") || exit 2
+    if [ -n "$POOL_HELD_BY" ]; then
+        GROUP_NODES="${POOL_NODES[*]}"
+    else
+        GROUP_NODES=$("$REPO/tools/mxfs_lab.sh" group "$GROUP") || exit 2
+    fi
     [ "$(wc -w <<<"$GROUP_NODES")" -eq "$N" ] || {
         echo "ERROR: group $GROUP is [$GROUP_NODES], $(wc -w <<<"$GROUP_NODES") node(s); $CONFIG needs exactly $N"
         exit 2
@@ -131,7 +244,13 @@ config_applies() {  # <applies_to pattern> -> 0 iff it covers $CONFIG
 XFS_APPLICABLE=(precond_readiness posix_single fsx fio_verify integrity_filetypes fio_perf fault_enospc soak
                 mkfs_timing chk_clean online_resize cluster_ops_timing fault_io_error dir_reuse_coherency
                 cache_coherency strong_consistency posix_multi mmap_coherency zero_silent_loss
-                dlm_fairness scaling_curve dlm_scaling rsync_paired crash_consistency)
+                dlm_fairness scaling_curve dlm_scaling rsync_paired crash_consistency
+                node_responsive kernel_health sustained_load sustained_io)
+# node_responsive, kernel_health, sustained_load and sustained_io read nothing of the module: the
+# node's own liveness, its kernel log, and a workload's progress (sustained_io's fault pattern also
+# names MXFS's heartbeat/fence lines, which native XFS never prints, beside the generic BUG/Oops/hung
+# task/I-O error/shutdown ones it still checks).  guard_census audits MXFS's own source and applies
+# to the MXFS configurations only (data/criteria.json applies_to net|disk).
 xfs_applicable() { local t; for t in "${XFS_APPLICABLE[@]}"; do [ "$t" = "$1" ] && return 0; done; return 1; }
 # Explicit SKIP (not silent PENDING) under the 1/xfs baseline: no native-XFS equivalent.
 XFS_NO_EQUIVALENT=(dkms_install single_node_paired fio_vs_xfs_baseline fio_perf_vs_xfs alloc_witness)
@@ -173,7 +292,9 @@ MNT="${MXFS_MOUNT:-/mnt/shared}"
 DEV_DEFAULT="$CFG_DEV_DEFAULT"
 DEV="${MXFS_DEV:-$DEV_DEFAULT}"
 USE_POOL=0
-if [ -z "${MXFS_DEV:-}" ] && [ "$CFG_BASELINE" = 0 ] && { [ -n "$GROUP" ] || [ "$CFG_RIG_MODE" = direct ] || [ "$CFG_RIG_MODE" = mpath ]; }; then
+#: The baseline borrows from the pool only on pool nodes (GROUP is set for it nowhere else); run off
+#: the pool it keeps its fixed /dev/sda.
+if [ -z "${MXFS_DEV:-}" ] && { [ -n "$GROUP" ] || { [ "$CFG_BASELINE" = 0 ] && { [ "$CFG_RIG_MODE" = direct ] || [ "$CFG_RIG_MODE" = mpath ] || [ "$CFG_RIG_MODE" = pass ]; }; }; }; then
     USE_POOL=1
     DEV=""
 fi
@@ -222,7 +343,7 @@ if [ "$CFG_BASELINE" = 1 ]; then
 elif [ -n "${MXFS_WANT_SRCVER:-}" ]; then
     WANT_SRCVER="$MXFS_WANT_SRCVER"
 else
-    WANT_SRCVER=$(modinfo "$REPO/mxfs.ko" 2>/dev/null | awk '/^srcversion:/{print $2}')
+    WANT_SRCVER=$(modinfo "$MXFS_KO" 2>/dev/null | awk '/^srcversion:/{print $2}')
 fi
 marker_read() {  # sets MK_NODES / MK_CONFIG / MK_SRCVER / MK_NODELIST / MK_MODARGS (empty if no marker file)
     MK_NODES=""; MK_CONFIG=""; MK_SRCVER=""; MK_NODELIST=""; MK_MODARGS=""
@@ -233,12 +354,24 @@ marker_read() {  # sets MK_NODES / MK_CONFIG / MK_SRCVER / MK_NODELIST / MK_MODA
     MK_NODELIST=$(jq -r '.node_list // empty' "$MARKER" 2>/dev/null)
     MK_MODARGS=$(jq -r '.modargs // empty' "$MARKER" 2>/dev/null)
 }
-# The module arguments the cluster was prepped with.  A knob applied at insmod
-# stays in force for every later filtered run, so a cluster prepped with one is
-# not the same cluster as one prepped without it, whatever the build says.
-prep_modargs() {
-    printf '%s' "${MXFS_EXTRA_MODARGS:-}${MXFS_RETIRE_CONTRACT:+|retire_contract=$MXFS_RETIRE_CONTRACT}"
-}
+# What makes this run a VARIANT, and the module arguments and format options the
+# cluster is prepped with: one definition of each (run_variant, run_prep_modargs
+# in tests/lib/run_variant.sh), so a volume formatted with MXFS_MKFS_OPTS is
+# recorded as a variant and is not taken for a default-format cluster.
+# A VARIANT is a run that changes what is measured: a module knob, a test
+# environment, a calibration, a rig's own budgets, an inter-test settle, an
+# strace, a path timescale other than the recommended one (MXFS_MPATH_TMO
+# changes what a path fault costs), or a non-default format.  Its results are
+# recorded and its failures stay incidents, but it never grades a release.
+. "$REPO/tests/lib/run_variant.sh"
+VARIANT=$(run_variant)
+# MXFS_PRINT_VARIANT=1 prints what this invocation records as its variant and
+# as its cluster identity, then exits before any lock, node or LUN is touched
+# (tests/mkfs_variant_lap.sh measures run.sh through it).
+if [ "${MXFS_PRINT_VARIANT:-0}" = 1 ]; then
+    printf 'VARIANT=%s\nPREP_MODARGS=%s\n' "$VARIANT" "$(run_prep_modargs)"
+    exit 0
+fi
 marker_write() {  # nodes configuration srcver — node_list records WHICH hosts were prepped
     local nl; nl=$(IFS=,; echo "${NODES[*]}")
     # `dev` records WHICH PHYSICAL RIG this cluster was prepped against.  The
@@ -292,7 +425,7 @@ marker_write() {  # nodes configuration srcver — node_list records WHICH hosts
     local jargs=(--argjson n "$1" --arg d "$2" --arg s "$3" --arg nl "$nl"
                  --arg dev "${DEV:-}" --arg rig "$rig" --arg t "$(date -u +%FT%TZ)"
                  --arg wwid "${wwid:-}" --arg fsid "${fsid:-}" --argjson gen "$gen"
-                 --arg ma "$(prep_modargs)")
+                 --arg ma "$(run_prep_modargs)")
     local shape='{nodes:$n, configuration:$d, srcversion:$s, node_list:$nl, dev:$dev, rig:$rig, wwid:$wwid, fsid:$fsid, gen:$gen, iso:$t, modargs:$ma, params:$params}'
     echo "--- marker params: ${#params} bytes for ${#NODES[@]} node(s) ---"
     if [ "${MXFS_MARKER_STDIN:-1}" = 0 ]; then
@@ -307,16 +440,26 @@ marker_write() {  # nodes configuration srcver — node_list records WHICH hosts
 # ones are triggers with nothing to read.
 MARKER_PARAMS_CMD='cd /sys/module/mxfs/parameters 2>/dev/null && find . -maxdepth 1 -type f -perm -0600 -printf "%f\n" | LC_ALL=C sort | while read -r p; do printf "%s=%s\n" "$p" "$(tr "\n" " " < "$p" 2>/dev/null)"; done'
 # Writable counters are not knobs: a parameter whose variable the module itself
-# increments (var++, var += n, atomic_inc/add(&var)) moves with the workload --
-# most are writable only so a harness can reset them -- so a row that ran
-# anything at all would read as a changed cluster.  Named from this tree's
-# source, which built the module: each module_param / module_param_named /
-# module_param_cb gives a parameter's variable, kept when nothing increments it.
+# increments (var++, var += n, atomic_inc/add(&var)) or moves by compare-and-swap
+# (atomic_cmpxchg(&var, ..): a least/greatest-seen statistic) moves with the
+# workload -- most are writable only so a harness can reset them -- so a row that
+# ran anything at all would read as a changed cluster.  Measured 2026-11-09
+# (lapq_drm1 line 4): inactive_stack_min, kept by atomic_cmpxchg
+# (xfs/xfs_inode.c mxfs_inactive_stack_note), fell from 2147483647 to 14336 in
+# the first dir_reuse_coherency run after a prep, and every later run on that
+# prep was refused as 'marker stale'.  Named from this tree's source, which built
+# the module: each module_param / module_param_named / module_param_cb gives a
+# parameter's variable, kept when nothing increments it.
 MARKER_COUNTERS=" $(cd "$REPO" 2>/dev/null && awk '
     FNR == NR { inc[$1] = 1; next }
     ($2 in inc) { print $1 }' \
-    <(grep -rhoE '\b[A-Za-z_][A-Za-z0-9_]*\s*(\+\+|\+=)|\+\+\s*[A-Za-z_][A-Za-z0-9_]*|atomic(64|_long)?_(inc|add|add_return|inc_return)\s*\(\s*([^,)]*,\s*)?&\s*[A-Za-z_][A-Za-z0-9_]*' \
-          --include='*.c' --include='*.h' xfs pal dlm mxfs_clayer 2>/dev/null \
+    <( { grep -rhoE '\b[A-Za-z_][A-Za-z0-9_]*\s*(\+\+|\+=)|\+\+\s*[A-Za-z_][A-Za-z0-9_]*|atomic(64|_long)?_(inc|add|add_return|inc_return)\s*\(\s*([^,)]*,\s*)?&\s*[A-Za-z_][A-Za-z0-9_]*|atomic(64|_long)?_(try_)?cmpxchg\s*\(\s*&\s*[A-Za-z_][A-Za-z0-9_]*' \
+          --include='*.c' --include='*.h' xfs pal dlm mxfs_clayer 2>/dev/null
+        # WRITE_ONCE(var, var + n) is an increment too: ag_bounded_n
+        # (xfs/xfs_mxfs_ag_lock.c) moved 0 -> 1 on test14 during lapq_e32a lap 4
+        # and every later row on that prep (laps 5-7) was refused 'marker stale'
+        grep -rhoE 'WRITE_ONCE\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*,\s*\1\s*\+' \
+          --include='*.c' --include='*.h' xfs pal dlm mxfs_clayer 2>/dev/null | sed 's/^WRITE_ONCE//'; } \
         | grep -oE '[A-Za-z_][A-Za-z0-9_]*' | sort -u) \
     <(find xfs pal dlm mxfs_clayer -name '*.c' -exec cat {} + 2>/dev/null | tr '\n' ' ' \
         | grep -oE 'module_param_named\(\s*[a-z0-9_]+\s*,\s*[A-Za-z0-9_]+|module_param_cb\(\s*[a-z0-9_]+\s*,\s*&[A-Za-z0-9_]+\s*,\s*&[A-Za-z0-9_]+|module_param\(\s*[A-Za-z0-9_]+' \
@@ -329,6 +472,14 @@ MARKER_COUNTERS=" $(cd "$REPO" 2>/dev/null && awk '
 MARKER_COUNTERS="$MARKER_COUNTERS$(cd "$REPO" 2>/dev/null && find xfs pal dlm mxfs_clayer -name '*.c' -exec cat {} + 2>/dev/null \
     | tr '\n' ' ' | grep -oE 'module_param_cb\(\s*[a-z0-9_]+\s*,\s*&mxfs_(dbg|pal)_atomic_param_ops' \
     | sed -E 's/module_param_cb\(\s*([a-z0-9_]+).*/\1/' | grep -v '^dbg_' | sort -u | tr '\n' ' ')"
+# and one whose module_param_cb ops' .set never reads the value written (a write
+# zeroes a formatted counter set, or triggers a dump), so no row can leave a
+# setting in it: estale_out read 'open=0/0 reval_marks=0' at prep and
+# 'open=1/0 reval_marks=3' after a row met an -ESTALE, and lapq_drc32i laps 6-18
+# were all refused 'marker stale'.  The rule is tools/marker_param_statistics.py's;
+# MXFS_MARKER_STATS=0 leaves it out (the control).
+[ "${MXFS_MARKER_STATS:-1}" = 0 ] \
+    || MARKER_COUNTERS="$MARKER_COUNTERS$(python3 "$REPO/tools/marker_param_statistics.py" "$REPO" 2>/dev/null | tr '\n' ' ')"
 marker_params_knobs() {  # stdin: name=value lines and ssh noise -> the knobs' lines only
     local line
     while IFS= read -r line; do
@@ -351,7 +502,15 @@ marker_live_ok() {
     [ "$CFG_BASELINE" = 1 ] && return 0
     local cn live out want got
     for cn in "${NODES[@]}"; do
-        out=$(ssh_node "$cn" "cat /sys/module/mxfs/srcversion 2>/dev/null; mountpoint -q /mnt/shared && echo MOUNTED; echo '--PARAMS--'; $MARKER_PARAMS_CMD")
+        # A row killed at its budget never reaches finish(), which is what puts
+        # watch_ino back to the sentinel 1 (tests/suite/lib.sh); the round's
+        # armed directory number stays, and every later run on the prep was
+        # refused as stale (lapq_drm1 line 13: test2 'watch_ino=132' after its
+        # dir_reuse_coherency rank ended rc=124).  watch_ino arms the storm-dir
+        # probes (and their platter reads) on one inode for one row; no row
+        # wants another row's arm, so put the sentinel back here, as finish()
+        # would have.
+        out=$(ssh_node "$cn" "[ -w /sys/module/mxfs/parameters/watch_ino ] && echo 1 > /sys/module/mxfs/parameters/watch_ino 2>/dev/null; cat /sys/module/mxfs/srcversion 2>/dev/null; mountpoint -q /mnt/shared && echo MOUNTED; echo '--PARAMS--'; $MARKER_PARAMS_CMD")
         live=$(printf '%s\n' "$out" | sed '/^--PARAMS--$/,$d' | tr '\n' ' ')
         live=$(echo $live)   # squeeze/trim whitespace (ssh banner filtering can pad)
         case "$live" in
@@ -360,7 +519,12 @@ marker_live_ok() {
         esac
         # MXFS_MARKER_PARAMS=0 matches on srcversion and mount alone (control)
         [ "${MXFS_MARKER_PARAMS:-1}" = 0 ] && continue
+        # the recorded side through the same filter: a marker written before a
+        # statistic was recognised as one still lists it (lapq_drm1 line 7:
+        # 'prepped: inactive_stack_min=2147483647' against a live side that no
+        # longer carries it)
         want=$(jq -r --arg n "$cn" '.params[$n] // "<none recorded>"' "$MARKER" 2>/dev/null)
+        [ "$want" = "<none recorded>" ] || want=$(printf '%s\n' "$want" | marker_params_knobs)
         got=$(printf '%s\n' "$out" | sed '1,/^--PARAMS--$/d' | marker_params_knobs)
         if [ "$got" != "$want" ]; then
             echo "    marker stale: $cn runs module parameters other than those prepped:"
@@ -373,9 +537,9 @@ marker_live_ok() {
 marker_matches() {
     [ "$MK_NODES" = "$N" ] && [ "$MK_CONFIG" = "$CONFIG" ] && [ "$MK_SRCVER" = "$WANT_SRCVER" ] \
         && [ "$MK_NODELIST" = "$(IFS=,; echo "${NODES[*]}")" ] \
-        && [ "$MK_MODARGS" = "$(prep_modargs)" ] && marker_live_ok
+        && [ "$MK_MODARGS" = "$(run_prep_modargs)" ] && marker_live_ok
 }
-BROKER="${MXFS_COORD_BROKER:-192.168.1.149}"
+BROKER="${MXFS_COORD_BROKER:-192.168.120.1}"
 # Per-test wall budget for coordinated launches (a timeout IS a FAIL).
 # coord_barrier waits up to COORD_TIMEOUT (120s); give the launch headroom.
 COORD_TIMEOUT="${COORD_TIMEOUT:-120}"
@@ -453,9 +617,22 @@ elif [ -n "$GROUP" ]; then
         echo "ERROR: a whole-rig run holds $RUNLOCK — refusing to run beside it: $(runlock_holder "$RUNLOCK")"
         exit 3
     }
-    runlock_nodes "$what" "${NODES[@]}" || exit 3
-    runlock_config "$CFG_SLUG" "$what" || exit 3
-    echo "--- run lock: group $GROUP [${NODES[*]}] shares the rig; holds its nodes and $CONFIG ---"
+    if [ -n "$POOL_HELD_BY" ]; then
+        # The pool take holds each node's lock already (this run's own, or the
+        # queue's that handed the nodes over): taking it again here would wait
+        # on itself.  Each lock must be held, and by that holder.
+        for v in "${NODES[@]}"; do
+            h=$(head -1 "/tmp/mxfs_node.$v.lock" 2>/dev/null | cut -d' ' -f1)
+            if [ "$h" != "$POOL_HELD_BY" ] || flock -n -x "/tmp/mxfs_node.$v.lock" true 2>/dev/null; then
+                echo "ERROR: $v's node lock is not held by the pool holder pid $POOL_HELD_BY (it records [${h:-nothing}])"
+                exit 3
+            fi
+        done
+    else
+        runlock_nodes "$what" "${NODES[@]}" || exit 3
+    fi
+    runlock_config_run "$CFG_SLUG" "$what" "${ONLY[@]}" || exit 3
+    echo "--- run lock: group $GROUP [${NODES[*]}] shares the rig; holds its nodes$([ "${RUNLOCK_CONFIG_HELD:-1}" = 1 ] && echo " and $CONFIG") ---"
     prep_wall "run lock taken"
     export MXFS_RUNLOCK_OWNER=$$
     # The VM pool (tools/vm_pool.sh): the group's VMs are started if they are
@@ -469,8 +646,21 @@ elif [ -n "$GROUP" ]; then
     # Started from a subshell that exits at once, so the helper is never a
     # child of this shell: it waits for this run to exit, and this run's bare
     # `wait`s (one per parallel step) waited for it in turn, so every run.sh
-    # hung at its first one.  $$ in the subshell is still this run's pid.
-    ( setsid "$REPO/tools/vm_pool.sh" release --after $$ "${NODES[@]}" </dev/null >/dev/null 2>&1 & )
+    # hung at its first one.
+    # Under a lap queue (tests/lap_queue.sh, which names itself in
+    # MXFS_VMHOLD_PID) the release waits for the queue instead: a lap after
+    # this run's prep keeps driving these nodes, and one that holds no VM of
+    # its own had them shut off mid-lap once the grace ran out after this run
+    # exited (D-LAP-QUEUE-LAP-NODES-SHUT-OFF-MID-LAP-BY-ITS-PREPS-DEFERRED-VM-RELEASE).
+    rel_pid=$$ rel_by="this run"
+    case ${MXFS_VMHOLD_PID:-} in
+        ''|*[!0-9]*) ;;
+        *) if [ "$(cat "/proc/$MXFS_VMHOLD_PID/comm" 2>/dev/null)" = lap_queue.sh ]; then
+               rel_pid=$MXFS_VMHOLD_PID rel_by="the lap queue"
+           fi ;;
+    esac
+    echo "--- VM release: [${NODES[*]}] after pid $rel_pid ($rel_by) exits, then tools/vm_pool.sh's grace ---"
+    ( setsid "$REPO/tools/vm_pool.sh" release --after "$rel_pid" "${NODES[@]}" </dev/null >/dev/null 2>&1 & )
 else
 exec 9>"$RUNLOCK"
 if ! flock -n 9; then
@@ -481,8 +671,10 @@ if ! flock -n 9; then
     # (PID 2596127's whole rung burned refusing an orphan-held lock, and the
     # old `fuser | tail -2` truncation hid the true holders behind run.sh's
     # own fuser-pipeline children.)
+    # A comparison-benchmark row holds the lock shared for its whole run
+    # (bench/cmpbench/cmpbench.sh): it is a live holder, never an orphan.
     live=""
-    for p in $(pgrep -x run.sh); do
+    for p in $(pgrep -x run.sh) $(pgrep -x cmpbench.sh); do
         [ "$p" = "$$" ] && continue
         c=$(ps -o comm= -p "$p" 2>/dev/null); [ -z "$c" ] && continue
         live="$live $p"
@@ -532,9 +724,26 @@ if [ "$USE_POOL" = 1 ]; then
         POOL_LINE=$("$REPO/tools/lun_pool.sh" lookup --owner "$MXFS_RUNLOCK_OWNER") \
             || { echo "ERROR: run.sh $MXFS_RUNLOCK_OWNER holds no pool LUN for this nested run to use"; exit 1; }
     else
-        POOL_PATHS=1; [ "$CFG_RIG_MODE" = mpath ] && POOL_PATHS=2
+        POOL_PATHS=1; [ "$CFG_RIG_MODE" = mpath ] && POOL_PATHS=2; [ "$CFG_RIG_MODE" = pass ] && POOL_PATHS=pass
+        # The large LUNs (80G, 144G) exist once each at one block size, and /mxfs
+        # has no room for a second set (lun12 80G and lun15 144G were 512-byte; a
+        # 4096-byte 16- or 32-node run found none and could not start): above 8
+        # nodes the run lets the pool re-register a FREE large LUN of the other
+        # block size at the one it asks for (tools/lun_pool.sh alloc --reblock).
+        # The 8-and-under lanes have 20G LUNs at both sizes and never re-block.
+        # MXFS_POOL_REBLOCK=0: never, as before (the control); =1: at any node
+        # count.  MXFS_POOL_SIZE overrides the size asked for (with
+        # LUN_POOL_ONLY=<id>, read by tools/lun_pool.sh, it puts a small run on one
+        # named large LUN: the re-block's own proof).
+        POOL_SIZE=${MXFS_POOL_SIZE:-$POOL_SIZE}
+        POOL_REBLOCK=()
+        case "${MXFS_POOL_REBLOCK:-auto}" in
+            0) ;;
+            1) POOL_REBLOCK=(--reblock) ;;
+            *) [ "$N" -gt 8 ] && POOL_REBLOCK=(--reblock) ;;
+        esac
         POOL_LINE=$("$REPO/tools/lun_pool.sh" alloc --owner $$ --size "$POOL_SIZE" --paths "$POOL_PATHS" \
-                    --block-size "$CFG_BLOCK_SIZE" \
+                    --block-size "$CFG_BLOCK_SIZE" "${POOL_REBLOCK[@]}" \
                     --what "run.sh $CONFIG${GROUP:+ --group $GROUP} run_id=$RUN_ID" "${NODES[@]}") \
             || { echo "ERROR: no pool LUN of $CFG_BLOCK_SIZE-byte blocks for [${NODES[*]}] (tools/lun_pool.sh status)"; exit 1; }
     fi
@@ -608,7 +817,7 @@ krel_valid() {    # a kernel release starts with a digit and carries a dot
     case "${1:-}" in ''|[!0-9]*) return 1 ;; *.*) return 0 ;; *) return 1 ;; esac
 }
 if [ "$CFG_BASELINE" != 1 ]; then
-    _repo_vermagic=$(modinfo "$REPO/mxfs.ko" 2>/dev/null | awk '/^vermagic:/{print $2}')
+    _repo_vermagic=$(modinfo "$MXFS_KO" 2>/dev/null | awk '/^vermagic:/{print $2}')
     _node_krel=$(ssh_node "$NODE1" "uname -r" 2>/dev/null | tr -d '\r\n ')
     if ! krel_valid "$_node_krel" && [ -n "$_node_krel" ]; then
         echo "--- WARNING: $NODE1 answered 'uname -r' with something that is not a kernel release" \
@@ -644,9 +853,10 @@ if [ "$CFG_BASELINE" != 1 ]; then
     # read that as tools built for the wrong platform.  Mount it first, as
     # scripts/vm_cycle.sh and scripts/mpath_up.sh do.
     _tools_probe=$(ssh_node "$NODE1" "case $_node_repo in /src/*) mountpoint -q /src || { mkdir -p /src; timeout 60 mount -t nfs 192.168.120.1:/src /src -o rw,vers=4.1,hard,timeo=600,retrans=2,tcp; } ;; esac
-        for b in tools/mkfs_mxfs tools/chk_mxfs tests/suite/tools/fsx; do
-            [ -x $_node_repo/\$b ] || { echo \"TOOL_MISSING \$b\"; continue; }
-            e=\$($_node_repo/\$b -h 2>&1 >/dev/null | grep -m1 -E 'GLIBC_|error while loading shared libraries|cannot execute')
+        [ -d $_node_repo/tools ] || echo \"TOOL_MISSING tree: $_node_repo/tools is not there; /src is [\$(findmnt -n -o SOURCE,FSTYPE /src 2>&1)]\"
+        for b in $NODE_TOOLS/mkfs_mxfs $NODE_TOOLS/chk_mxfs $_node_repo/tests/suite/tools/fsx; do
+            [ -x \$b ] || { echo \"TOOL_MISSING \$b\"; continue; }
+            e=\$(\$b -h 2>&1 >/dev/null | grep -m1 -E 'GLIBC_|error while loading shared libraries|cannot execute')
             [ -z \"\$e\" ] || echo \"TOOL_NOSTART \$b: \$e\"
         done; echo TOOLS_PROBED" 2>/dev/null)
     if ! grep -q '^TOOLS_PROBED' <<<"$_tools_probe"; then
@@ -676,111 +886,11 @@ if [ "$CFG_BASELINE" != 1 ] && ! srcver_valid "${WANT_SRCVER:-}"; then
     echo "  Build the module (make modules) or name the nodes' build with MXFS_WANT_SRCVER."
     exit 1
 fi
-# A release candidate (data/candidates/<id>.json) is the frozen tree a release
-# is qualified on; every result of a run started for it carries its id.  Its
-# module must be the one this run loads.
-CANDIDATE="${MXFS_CANDIDATE:-}"
-# The native-XFS yardstick loads no module; it belongs to no candidate.
-[ "$CFG_BASELINE" = 1 ] && CANDIDATE=""
-if [ -n "$CANDIDATE" ]; then
-    cand_srcv=$(jq -r '.srcversion // empty' "$REPO/data/candidates/$CANDIDATE.json" 2>/dev/null)
-    [ -n "$cand_srcv" ] || { echo "ERROR: no release candidate $CANDIDATE (data/candidates/$CANDIDATE.json)"; exit 2; }
-    [ "$cand_srcv" = "$WANT_SRCVER" ] || {
-        echo "ERROR: candidate $CANDIDATE is build $cand_srcv; this run would load $WANT_SRCVER"; exit 2; }
-fi
-# A VARIANT is a run that changes what is measured: a module knob, a test
-# environment, a calibration, a rig's own budgets, an inter-test settle, an
-# strace, a path timescale other than the recommended one (MXFS_MPATH_TMO
-# changes what a path fault costs).  Its results are recorded
-# and its failures stay incidents, but it never grades a release candidate.
-VARIANT=""
-for vn in MXFS_EXTRA_MODARGS MXFS_RETIRE_CONTRACT MXFS_TEST_ENV MXFS_RIG_BUDGETS MXFS_STRACE_RANK MXFS_MPATH_TMO; do
-    [ -n "${!vn:-}" ] && VARIANT="$VARIANT${VARIANT:+;}$vn=${!vn}"
-done
-[ "${RULE0_CALIBRATE:-0}" = 1 ] && VARIANT="$VARIANT${VARIANT:+;}RULE0_CALIBRATE=1"
-[ "${MXFS_SETTLE_MS:-0}" -gt 0 ] 2>/dev/null && VARIANT="$VARIANT${VARIANT:+;}MXFS_SETTLE_MS=$MXFS_SETTLE_MS"
-VARIANT="${VARIANT:0:300}"
-# A VERIFICATION OR CALIBRATION BATCH (tools/defects.py batch / plan-verify)
-# runs one row per invocation, one lap at a time.  The queue says whether this
-# lap may run (the batch is declared and open, this is its row, configuration
-# and candidate, and it has laps left) and which kernel-log pattern shows the
-# lap reached the defect's trigger; the lap is counted only if it did.
-BATCH="${MXFS_BATCH:-}"
-BATCH_ROW=""
-BATCH_LAP_ROWS=""
-LAP_MARKED=""
-BATCH_PROBE=""
-declare -A LAP_UP=()
-if [ -n "$BATCH" ]; then
-    batch_rows=()
-    for x in "${ONLY[@]}"; do
-        case "$x" in prep_cluster) ;; *) batch_rows+=("$x") ;; esac
-    done
-    if [ "${#batch_rows[@]}" -eq 2 ] && [[ " ${batch_rows[*]} " == *" chk_clean "* ]] \
-            && [[ " ${batch_rows[*]} " == *" alloc_witness "* ]]; then
-        batch_rows=(chk_clean)
-    fi
-    # Several rows: the batch's own row and the supporting rows it declared
-    # (defects.py batch --support), which batch-check names and checks.  The
-    # lap's exposure is read from the start of the first of them, since the
-    # trigger is often in the supporting row (path_answer_lost before chk_clean).
-    # MXFS_BATCH_SUPPORT=0 refuses them, as before: the control.
-    if [ "${#batch_rows[@]}" -gt 1 ] && [ "${MXFS_BATCH_SUPPORT:-1}" = 0 ]; then
-        echo "ERROR: MXFS_BATCH=$BATCH runs one lap of one row; name exactly that row (got: ${ONLY[*]:-the whole board})"; exit 2
-    fi
-    [ "${#batch_rows[@]}" -ge 1 ] || {
-        echo "ERROR: MXFS_BATCH=$BATCH runs one lap of one row; name exactly that row (got: ${ONLY[*]:-the whole board})"; exit 2; }
-    BATCH_LAP_ROWS=" ${batch_rows[*]} "
-    batch_row_args=()
-    for x in "${batch_rows[@]}"; do batch_row_args+=(--row "$x"); done
-    # The lap's own variant goes with the question, so a calibration or verification
-    # declared with none refuses a lap that would count nothing, before it runs.
-    batch_out=$(python3 "$REPO/tools/defects.py" batch-check "$BATCH" "${batch_row_args[@]}" --at "$CONFIG" \
-                ${CANDIDATE:+--candidate "$CANDIDATE"} ${VARIANT:+--variant "$VARIANT"}) || { echo "ERROR: batch $BATCH refused this lap (above)"; exit 2; }
-    BATCH_ROW=$(sed -n 's/^ROW=//p' <<<"$batch_out")
-    [ -n "$BATCH_ROW" ] || { echo "ERROR: batch $BATCH: batch-check named no row"; exit 2; }
-    BATCH_PROBE=$(sed -n 's/^PROBE=//p' <<<"$batch_out")
-    batch_variant=$(sed -n 's/^VARIANT=//p' <<<"$batch_out")
-    [ -n "$batch_variant" ] && VARIANT="$VARIANT${VARIANT:+;}batch:$batch_variant"
-    echo "--- batch $BATCH: one lap of $BATCH_ROW at $CONFIG${BATCH_PROBE:+, exposure probe '$BATCH_PROBE'} ---"
-fi
-lap_mark_start() {  # every node's uptime as the batch row starts
-    local n pb
-    for n in "${NODES[@]}"; do
-        LAP_UP[$n]=$(ssh_node "$n" "cut -d' ' -f1 /proc/uptime" 2>/dev/null | tr -dc '0-9.')
-    done
-    # The exposure was read from each node's ring when the batch's row ended, and a supporting
-    # row before it (path_answer_lost: ~30000 kernel lines a node) can rotate the trigger's
-    # lines out of the ring first, so the count read 0 on laps that reached the trigger.  A
-    # follower of /dev/kmsg keeping only the probe's lines runs from here to the count
-    # (tests/lib/exposure_follow.sh), and the lap is graded on it.  MXFS_EXPOSURE_FOLLOW=0
-    # reads the ring alone, as before: the control.
-    if [ -n "$BATCH_PROBE" ] && [ "${MXFS_EXPOSURE_FOLLOW:-1}" != 0 ]; then
-        pb=$(printf '%s' "$BATCH_PROBE" | base64 -w0)
-        for n in "${NODES[@]}"; do
-            ssh_node "$n" "bash $NODE_REPO/tests/lib/exposure_follow.sh start $BATCH $pb" > /dev/null 2>&1
-        done
-    fi
-}
-exposure_count() {  # lines matching the batch's probe, on every node, since lap_mark_start
-    local n total=0 ring=0 c r f pb follow=1
-    pb=$(printf '%s' "$BATCH_PROBE" | base64 -w0)
-    [ "${MXFS_EXPOSURE_FOLLOW:-1}" = 0 ] && follow=0
-    for n in "${NODES[@]}"; do
-        if [ "$follow" = 1 ]; then
-            c=$(ssh_node "$n" "bash $NODE_REPO/tests/lib/exposure_follow.sh count $BATCH '${LAP_UP[$n]:-0}' $pb" 2>/dev/null)
-            r=$(sed -n 's/.*RING=\([0-9]*\).*/\1/p' <<<"$c")
-            f=$(sed -n 's/.*FOLLOW=\([0-9]*\).*/\1/p' <<<"$c")
-            echo "--- exposure on $n: ring=${r:-?} follow=${f:-none} ---" >&2
-            ring=$(( ring + ${r:-0} ))
-            total=$(( total + ${f:-0} ))
-        else
-            c=$(ssh_node "$n" "p=\$(echo $pb | base64 -d); dmesg 2>/dev/null | awk -v t0='${LAP_UP[$n]:-0}' '{ if (match(\$0, /^\[ *[0-9]+\.[0-9]+\]/)) { ts = substr(\$0, 2, RLENGTH - 2) + 0; if (ts >= t0) print } }' | grep -cE -- \"\$p\"" 2>/dev/null | tr -dc '0-9')
-            total=$(( total + ${c:-0} ))
-        fi
-    done
-    echo "$total"
-}
+# The build this run deployed, fixed here at its start, for the rows' own build checks: a row
+# that re-read the tree's mxfs.ko instead met another worker's rebuild between the prep and
+# the row, and crash_audit's death oracle refused a lane whose members ran exactly what this
+# run's prep gave them (D-CRASH-AUDIT-ORACLE-REFUSES-A-LANE-PREPPED-ON-ANOTHER-BUILD-THAN-THE-TREE).
+export MXFS_DEPLOYED_SRCVER="${WANT_SRCVER:-}"
 PREV_ROW=""
 RECORD_EVIDENCE=""
 RECORD_SEED=""
@@ -811,6 +921,8 @@ record() {  # name status measured reason [elapsed] [budget] [outcome]
         status=FAIL
         reason="budget exceeded: elapsed=${elapsed}s > budget=${budget}s (functional checks passed)${reason:+; }$reason"
     fi
+    # the dispatch loop's re-form after a failed row reads these (see REFORMAT_TESTS)
+    LAST_RECORD_NAME="$name"; LAST_RECORD_STATUS="$status"
     # sess23 (ccloop c7ee71c6) — KEEP A FLAKE HISTORY.
     #
     # A cell used to hold ONLY its latest result, so an intermittent criterion
@@ -845,9 +957,6 @@ record() {  # name status measured reason [elapsed] [budget] [outcome]
         status=ABORTED
         reason="the test ABORTed: it could not measure, a harness gap and not a verdict on the filesystem${reason:+; }$reason"
     fi
-    if [ -n "$BATCH" ] && [ "$name" = "$BATCH_ROW" ] && [ -n "$BATCH_PROBE" ]; then
-        measured="$measured exposure=$(exposure_count)"
-    fi
     local args=(update "$name" --at "$CONFIG" -s "$status" -m "$measured" --run-id "$RUN_ID")
     [ -n "$reason" ]  && args+=(--reason "$reason")
     [ -n "$elapsed" ] && args+=(-e "$elapsed")
@@ -857,8 +966,6 @@ record() {  # name status measured reason [elapsed] [budget] [outcome]
     [ -n "$outcome" ] && args+=(--outcome "$outcome")
     [ "${RULE0_CALIBRATE:-0}" = 1 ] && args+=(--calibrate)
     [ -n "${WANT_SRCVER:-}" ] && args+=(--build "$WANT_SRCVER")
-    [ -n "$CANDIDATE" ] && args+=(--candidate "$CANDIDATE")
-    [ -n "$BATCH" ] && [ "$name" = "$BATCH_ROW" ] && args+=(--batch "$BATCH")
     [ -n "$VARIANT" ] && args+=(--variant "$VARIANT")
     [ -n "$RECORD_EVIDENCE" ] && args+=(--evidence "$RECORD_EVIDENCE")
     [ -n "$RECORD_SEED" ] && args+=(--seed "$RECORD_SEED")
@@ -944,6 +1051,15 @@ preassert_record() {  # <name> <budget> -> 1 (and records) when the probe found 
 # overwrite the destructive test's own result with FAIL, and mark everything
 # after it BLOCKED rather than running it against a broken cluster.
 DESTRUCTIVE_TESTS=" crash_consistency fence_during_write fault_netpartition "
+# Rows that format the shared device: mkfs_timing unmounts the volume and makes a new one, and leaves it so.  Every
+# row after it then met no cluster and failed its pre-assert ('mxfs not mounted': lapq_lad1 line 11 at
+# 1/net/mesh/mpath, lapq_ladp1 line 5 at 1/net/mesh/pass, 2026-11-09).  The cluster is formed again after such a row,
+# outside its budget, as the run's own prep formed it.  single_node_paired formats the shared device too (mkfs.xfs then
+# mkfs_mxfs, tests/tooling/single_node_paired.sh) and leaves it on a volume of its own making, not the prep's, so it is
+# re-formed after as well.  dkms_install (a DKMS build/install/remove; it neither unmounts nor formats) and
+# online_resize (a scratch device of its own; the shared volume stays mounted) do not touch the volume when they pass;
+# when they FAIL and leave it unmounted, the failed-row re-form in the dispatch loop forms it again.
+REFORMAT_TESTS=" mkfs_timing single_node_paired "
 
 # sess376 (D-FENCE-RECONVERGE-POSTCONDITION-280S-376): a single boolean at the
 # deadline says nothing about WHY.  These two globals carry the member-count
@@ -1158,7 +1274,8 @@ power_cycle_node() {  # <node>  -> 0 once node is reachable and DEV present
             local rp rportals
             rportals=$("$REPO/tools/mxfs_lab.sh" get storage portal 2>/dev/null); rportals=${rportals%%:*}
             [ "$CFG_ATTACH" = mpath ] && rportals=$("$REPO/tools/mxfs_lab.sh" get storage mpath 2>/dev/null | tr ',' ' ')
-            if [ "$USE_POOL" = 1 ]; then
+            # a pass node has no session of its own: its disk is in its VM's definition
+            if [ "$USE_POOL" = 1 ] && [ "$CFG_ATTACH" != pass ]; then
                 for rp in $rportals; do restore_iscsi="$restore_iscsi
                     iscsiadm -m node -T $RIG_TGT -p $rp:3260 >/dev/null 2>&1 || iscsiadm -m node -o new -T $RIG_TGT -p $rp:3260 >/dev/null 2>&1
                     iscsiadm -m node -T $RIG_TGT -p $rp:3260 --login >/dev/null 2>&1"; done
@@ -1239,7 +1356,7 @@ prep_cluster() {
     # (borrowed from tools/lun_pool.sh).  Tearing it down here does not
     # protect this LUN, it kills that pair's round: a 2/disk/caw/direct prep unmounted
     # test4 in the middle of a platform mount and power-cycled test3
-    # (tests/evidence/unmount_agrelease/20260926T112315_uaw_caw_s6c/prep.log).
+    # (/mxfs/evidence/unmount_agrelease/20260926T112315_uaw_caw_s6c/prep.log).
     # So a pair node is left alone unless it holds MXFS on this rig's target
     # or on a device it cannot name by iSCSI path; any other extra is torn
     # down as before.
@@ -1377,13 +1494,85 @@ prep_cluster() {
     # spare slots — and a terminal refusal quarantine permanently occupies one,
     # after which no node can mount at all (claim_slot -ENOSPC).  Tests that
     # need a node to rejoin after a quarantine prep with MXFS_LOG_SLICES > N.
-    out=$(ssh_node "$NODE1" "MXFS_DEV='$DEV' MXFS_REPO='$NODE_REPO' MXFS_LOG_SLICES='${MXFS_LOG_SLICES:-32}' MXFS_MKFS_OPTS='${MXFS_MKFS_OPTS:-}' bash $NODE_REPO/tests/setup/prep_fs.sh")
+    # On DRBD the format proves no other writer the way every offline tool does (tools/mxfs_offline.h
+    # mxfs_off_drbd_prove): the peer Secondary on the Connected link.  A Primary peer could start a mount
+    # mid-format, and DRBD has no reservation to stop it, so mkfs refuses 'PEER CAN WRITE'.  The peers step
+    # down for the format and back up after it, as scripts/drbd_rig.sh's own format does (step_mxfs); this
+    # prep had not, so every prep_cluster on the DRBD device was refused (lapq_dsil11, 2026-12-03).  The
+    # bound is the rig's own for these commands (30 s each); the peers come back up even when mkfs fails.
+    local drbd_res=${MXFS_DRBD_RES:-mxfs} drbd_peer drbd_out fs_out
+    if [ "$CFG_ATTACH" = drbd ]; then
+        for drbd_peer in "${NODES[@]:1}"; do
+            drbd_out=$(timeout 30 "$SSH" "$drbd_peer" "$PASS" "drbdadm secondary $drbd_res 2>&1 | tail -1; drbdadm role $drbd_res" 2>&1 \
+                       | grep -vE '^Warning:|^Unauthorized|^If you')
+            grep -q '^Secondary/Primary' <<<"$drbd_out" \
+                || { echo "PREP FAIL (drbd): $drbd_peer did not step down to Secondary for the format: $drbd_out"; return 1; }
+        done
+    fi
+    fs_out=$(ssh_node "$NODE1" "MXFS_DEV='$DEV' MXFS_REPO='$NODE_REPO' MXFS_TOOLS_DIR='$NODE_TOOLS' MXFS_LOG_SLICES='${MXFS_LOG_SLICES:-32}' MXFS_MKFS_OPTS='${MXFS_MKFS_OPTS:-}' bash $NODE_REPO/tests/setup/prep_fs.sh")
+    if [ "$CFG_ATTACH" = drbd ]; then
+        for drbd_peer in "${NODES[@]:1}"; do
+            drbd_out=$(timeout 30 "$SSH" "$drbd_peer" "$PASS" "drbdadm primary $drbd_res 2>&1 | tail -1; drbdadm role $drbd_res" 2>&1 \
+                       | grep -vE '^Warning:|^Unauthorized|^If you')
+            grep -q '^Primary/Primary' <<<"$drbd_out" \
+                || { echo "PREP FAIL (drbd): $drbd_peer did not come back Primary after the format: $drbd_out"; return 1; }
+        done
+    fi
+    out=$fs_out
     echo "$out" | grep -q FS_PREP_OK || { echo "PREP FAIL (mkfs): $out"; return 1; }
 
     # sess10 (ccloop c7ee71c6): ship the build host's ko md5 so prep_node.sh
     # can defeat NFS stale-page module images (mixed old/new ko pages after an
     # in-place relink under clock skew — proven frankenstein module on test25).
-    local KO_MD5; KO_MD5=$(md5sum "$REPO/mxfs.ko" 2>/dev/null | awk '{print $1}')
+    local KO_MD5; KO_MD5=$(md5sum "$MXFS_KO" 2>/dev/null | awk '{print $1}')
+
+    # ONE READ OF MXFS_KO.  The tree's mxfs.ko is replaced by any worker's build at any moment, and this prep reads it
+    # three times: run.sh's start (WANT_SRCVER, which the cluster marker records), this push, and the readiness check.
+    # lapq_palv1 lap 2 (2026-11-10): WANT_SRCVER was read at 06:28:19 (3C8439CA...), a build landed during the 279 s
+    # mkfs step, the push and the readiness check both saw CE50C68D..., the nodes ran CE50, and the marker said 3C84,
+    # so the next row refused 'cluster is prepped for 2/disk/caw/mpath (srcver=3C84...), you requested ... (srcver=CE50...)'
+    # against a cluster that was in fact on the build it asked for.  So the push snapshots MXFS_KO once, pushes and
+    # checks those bytes, and that snapshot's srcversion is what the readiness check expects and the marker records
+    # (PREP_KO_SRCVER, which replaces WANT_SRCVER once the push has landed).
+    PREP_KO_SRCVER=""
+    local KO_PUSHED=0
+    if [ "${MXFS_PREP_PUSH_KO:-1}" = 1 ] && [ -n "$KO_MD5" ]; then
+        local pn pfail="" ptmp ppids=() kosnap; ptmp=$(mktemp -d); kosnap="$ptmp/mxfs.ko"
+        cp -- "$MXFS_KO" "$kosnap" 2>/dev/null || { rm -rf -- "$ptmp"; echo "PREP FAIL (module push): cannot snapshot $MXFS_KO"; return 1; }
+        KO_MD5=$(md5sum "$kosnap" 2>/dev/null | awk '{print $1}')
+        local snap_srcv; snap_srcv=$(modinfo -F srcversion "$kosnap" 2>/dev/null)
+
+    # The module is deployed to each node BY CONTENT: this host copies the bytes of MXFS_KO into the node-local path
+    # prep_node.sh loads (/root/mxfs.ko.prep) and checks each node's md5 of it against KO_MD5.  A node used to copy
+    # the file itself through its NFS view of the tree, and a stale NFS page cache handed it an old build six times
+    # running ('mxfs.ko md5 ... != expected ... (stale NFS pages)', NODE_PREP_FAIL, lapq_rcb5 lap 8, 2026-11-09:
+    # D-NODE-PREP-READ-A-STALE-NFS-COPY-OF-MXFS-KO-AND-ABORTED-THE-LAP).  A node whose copy does not match after three
+    # tries fails the prep naming it.  MXFS_PREP_PUSH_KO=0: the node copies through NFS, as before (the control).
+        for pn in "${NODES[@]}"; do
+            ( got=""
+              for t in 1 2 3; do
+                  timeout 120 "$SSH" "$pn" "$PASS" SCP "$kosnap" /root/mxfs.ko.prep > /dev/null 2>&1
+                  got=$(ssh_node "$pn" "md5sum /root/mxfs.ko.prep 2>/dev/null" | awk '/^[0-9a-f]{32} /{print $1}' | tail -1)
+                  [ "$got" = "$KO_MD5" ] && break
+              done
+              echo "$got" > "$ptmp/$pn" ) &
+            ppids+=($!)
+        done
+        for pn in "${ppids[@]}"; do wait "$pn"; done
+        for pn in "${NODES[@]}"; do
+            got=$(cat "$ptmp/$pn" 2>/dev/null)
+            [ "$got" = "$KO_MD5" ] || pfail="$pfail $pn(md5=${got:-none})"
+        done
+        rm -rf -- "$ptmp"
+        [ -z "$pfail" ] || { echo "PREP FAIL (module push): the module's bytes did not land intact on:$pfail (expected md5 $KO_MD5 of $MXFS_KO)"; return 1; }
+        KO_PUSHED=1
+        PREP_KO_SRCVER="$snap_srcv"
+        if srcver_valid "$PREP_KO_SRCVER" && [ "$PREP_KO_SRCVER" != "$WANT_SRCVER" ]; then
+            echo "PREP module: MXFS_KO changed since this run started (srcversion ${WANT_SRCVER:-<none>} then, $PREP_KO_SRCVER pushed); the marker records the pushed build"
+            WANT_SRCVER="$PREP_KO_SRCVER"
+        fi
+        echo "PREP module pushed by content to ${#NODES[@]} node(s): /root/mxfs.ko.prep md5=$KO_MD5 srcversion=${PREP_KO_SRCVER:-<none>}"
+    fi
 
     # 0.89.16: THE DEPLOYMENT'S TARGET-RETIREMENT CONTRACT IS WITHDRAWN.  A
     # fence kind that certifies from a registration's absence proves only that
@@ -1435,7 +1624,10 @@ d=json.load(open(sys.argv[1])); print((d.get(sys.argv[2]) or {}).get("task_retir
 
     # 3. Form the cluster on node1 (load module w/ transport + mount).
     prep_step 3 "form on $NODE1 (module load and mount)"
-    out=$(ssh_node "$NODE1" "MXFS_DEV='$DEV' MXFS_FSID='$LUN_FSID' MXFS_LUN_WWID='$LUN_WWID' MXFS_KO_MD5='$KO_MD5' MXFS_REPO='$NODE_REPO' MXFS_KEEP_LOADED='$KEEP_LOADED' MXFS_EXTRA_MODARGS='${MXFS_EXTRA_MODARGS:-}' MXFS_RETIRE_CONTRACT='$RETIRE_CONTRACT' bash /src/mxfs/tests/setup/prep_node.sh $BASE_TRANSPORT")
+    # MXFS_PREP_KEEP_FOLLOWERS=1 keeps the lap kernel-log followers prep_node.sh otherwise removes
+    # from each node's /root (the control); each node's MXFS_PREP_FOLLOWERS line is printed below.
+    out=$(ssh_node "$NODE1" "MXFS_DEV='$DEV' MXFS_FSID='$LUN_FSID' MXFS_LUN_WWID='$LUN_WWID' MXFS_KO_MD5='$KO_MD5' MXFS_KO_PUSHED='$KO_PUSHED' MXFS_KO='$NODE_KO' MXFS_REPO='$NODE_REPO' MXFS_KEEP_LOADED='$KEEP_LOADED' MXFS_EXTRA_MODARGS='${MXFS_EXTRA_MODARGS:-}' MXFS_RETIRE_CONTRACT='$RETIRE_CONTRACT' MXFS_PREP_KEEP_FOLLOWERS='${MXFS_PREP_KEEP_FOLLOWERS:-0}' bash /src/mxfs/tests/setup/prep_node.sh $BASE_TRANSPORT")
+    echo "$out" | grep -a '^MXFS_PREP_FOLLOWERS ' | sed "s/^/PREP $NODE1 /"
     echo "$out" | grep -q NODE_PREP_OK || { echo "PREP FAIL (form $NODE1): $out"; return 1; }
 
     # 4. Join the remaining nodes in parallel.
@@ -1443,10 +1635,11 @@ d=json.load(open(sys.argv[1])); print((d.get(sys.argv[2]) or {}).get("task_retir
     pids=()
     local tmpd; tmpd=$(mktemp -d)
     for n in "${NODES[@]:1}"; do
-        ( ssh_node "$n" "MXFS_DEV='$DEV' MXFS_FSID='$LUN_FSID' MXFS_LUN_WWID='$LUN_WWID' MXFS_KO_MD5='$KO_MD5' MXFS_REPO='$NODE_REPO' MXFS_KEEP_LOADED='$KEEP_LOADED' MXFS_EXTRA_MODARGS='${MXFS_EXTRA_MODARGS:-}' MXFS_RETIRE_CONTRACT='$RETIRE_CONTRACT' bash /src/mxfs/tests/setup/prep_node.sh $BASE_TRANSPORT" > "$tmpd/$n" 2>&1 ) &
+        ( ssh_node "$n" "MXFS_DEV='$DEV' MXFS_FSID='$LUN_FSID' MXFS_LUN_WWID='$LUN_WWID' MXFS_KO_MD5='$KO_MD5' MXFS_KO_PUSHED='$KO_PUSHED' MXFS_KO='$NODE_KO' MXFS_REPO='$NODE_REPO' MXFS_KEEP_LOADED='$KEEP_LOADED' MXFS_EXTRA_MODARGS='${MXFS_EXTRA_MODARGS:-}' MXFS_RETIRE_CONTRACT='$RETIRE_CONTRACT' MXFS_PREP_KEEP_FOLLOWERS='${MXFS_PREP_KEEP_FOLLOWERS:-0}' bash /src/mxfs/tests/setup/prep_node.sh $BASE_TRANSPORT" > "$tmpd/$n" 2>&1 ) &
         pids+=($!)
     done
     for pid in "${pids[@]}"; do wait "$pid"; done
+    for n in "${NODES[@]:1}"; do grep -a '^MXFS_PREP_FOLLOWERS ' "$tmpd/$n" 2>/dev/null | sed "s/^/PREP $n /"; done
 
     # 5. Verify readiness: every node has mxfs mounted at $MNT AND is running
     #    the EXACT build we just deployed.  A stale/wedged leftover mount from a
@@ -1467,8 +1660,9 @@ d=json.load(open(sys.argv[1])); print((d.get(sys.argv[2]) or {}).get("task_retir
     #    stale-leftover-mount-on-an-old-module case this check exists for).
     prep_step 5 "readiness on every node"
     local want_srcv ko_vermagic node_krel
-    want_srcv=$(modinfo "$REPO/mxfs.ko" 2>/dev/null | awk '/^srcversion:/{print $2}')
-    ko_vermagic=$(modinfo "$REPO/mxfs.ko" 2>/dev/null | awk '/^vermagic:/{print $2}')
+    # the build the push landed (PREP_KO_SRCVER, from its one snapshot of MXFS_KO), else MXFS_KO as it is now
+    want_srcv=${PREP_KO_SRCVER:-$(modinfo "$MXFS_KO" 2>/dev/null | awk '/^srcversion:/{print $2}')}
+    ko_vermagic=$(modinfo "$MXFS_KO" 2>/dev/null | awk '/^vermagic:/{print $2}')
     node_krel=$(ssh_node "$NODE1" "uname -r" 2>/dev/null | tr -d '\r\n ')
     krel_valid "$node_krel" || node_krel=""
     if [ -n "$node_krel" ] && [ "$ko_vermagic" != "$node_krel" ]; then
@@ -1636,7 +1830,14 @@ run_none() {  # name cat budget
     # for a test that should budget at 280s).
     local kill_budget="$real_budget"
     [ "${RULE0_CALIBRATE:-0}" = 1 ] && kill_budget=$(( kill_budget * 20 ))
+    # line starts empty: an attempt the kill ends breaks out before assigning it,
+    # and under set -u the spool fallback's test of an unset line killed the
+    # whole sweep (2/net/mesh/direct run 20261025T190402Z-g2, posix_single:
+    # 'line: unbound variable', 33 rows finalized unrun) instead of recording
+    # the row's timeout.  MXFS_RUN_NONE_LINE_UNSET=1 (test only) declares it with
+    # no value as before: the control of tests/run_none_timeout_lap.sh.
     local out raw line rc t0 t1 elapsed attempt
+    [ "${MXFS_RUN_NONE_LINE_UNSET:-0}" = 1 ] || line=""
     # The same pre-assert the cluster rows make, on the one node this row runs
     # on, before t0 so it never counts against the row's budget.
     preassert_probe "$NODE1"
@@ -1669,7 +1870,7 @@ run_none() {  # name cat budget
         local dl_ms=$(( $(date +%s%3N) + kill_budget * 1000 ))
         raw=$(timeout --kill-after=3 "$kill_budget" "$SSH" "$NODE1" "$PASS" \
             "MXFS_NODES=$N MXFS_RANK=1 MXFS_CONFIG=$CONFIG MXFS_CONFIG_SLUG=$CFG_SLUG MXFS_DEV='$DEV' MXFS_EXPECT_FSTYPE=$fstype MXFS_FS_LABEL=$CFG_SLUG \
-             MXFS_MARKER='$MARKER' CHK_MXFS='$NODE_REPO/tools/chk_mxfs' ${MXFS_TEST_ENV:-} \
+             MXFS_MARKER='$MARKER' CHK_MXFS='$NODE_TOOLS/chk_mxfs' ${MXFS_TEST_ENV:-} \
              MXFS_DEADLINE_MS=$dl_ms MXFS_RESERVE_MS=$reserve_ms MXFS_SPOOL='$spool' bash $script '$MNT'" \
             2>&1)
         rc=$?
@@ -2045,8 +2246,9 @@ run_coord() {  # name cat budget scale
              MXFS_EXPECT_FSTYPE=$fstype MXFS_FS_LABEL=$CFG_SLUG MXFS_MARKER='$MARKER' \
              MXFS_COORD_BROKER=$BROKER MXFS_COORD_PREFIX=$prefix COORD_TIMEOUT=$ct \
              MXFS_DEADLINE_MS=$dl_ms MXFS_RESERVE_MS=$reserve_ms MXFS_SPOOL='$spool' \
-             CHK_MXFS='$NODE_REPO/tools/chk_mxfs' \
+             CHK_MXFS='$NODE_TOOLS/chk_mxfs' \
              ${MXFS_TEST_ENV:-} \
+             MXFS_BOARD_RUN=$([ -z "$VARIANT" ] && echo 1 || echo 0) \
              $runcmd" > "$tmpd/$n.raw" 2>&1 || nrc=$?
           printf '%s\n' "$nrc" > "$tmpd/$n.rc"
           grep -vE '^Warning:|^Unauthorized|^If you' "$tmpd/$n.raw" > "$tmpd/$n" ) &
@@ -2141,7 +2343,8 @@ run_coord() {  # name cat budget scale
                 # would hammer the FS through every later criterion, which is the
                 # exact cascade the sweep was written to stop.
                 case "$status" in
-                    BUDGET_EXHAUSTED|SYSCALL_HANG|BARRIER_TIMEOUT) saw_noresult=1 ;;
+                    # DROPCACHES_HUNG: dir_reuse_coherency's drop_caches overran and may still run
+                    BUDGET_EXHAUSTED|SYSCALL_HANG|BARRIER_TIMEOUT|DROPCACHES_HUNG) saw_noresult=1 ;;
                 esac
                 # sess567 (D-0939 item 4): PRECEDENCE MUST NOT MEAN DELETION.
                 #
@@ -2399,7 +2602,7 @@ mark_row_start() {
 }
 
 # pull_row_artifacts <name> <scratch dir> <node>...: every node's kernel log and
-# the files the row left on the node, into tests/evidence/run_<name>_<run id>/;
+# the files the row left on the node, into /mxfs/evidence/run_<name>_<run id>/;
 # sets RECORD_EVIDENCE to that directory.
 pull_row_artifacts() {
     local name=$1 tmpd=$2 cn art af sel
@@ -2427,7 +2630,9 @@ pull_row_artifacts() {
     # stream from ssh_node's line filter.  A failing fsx check keeps its
     # log as /root/fsx.<seed>.<ops>.log and fsx's own .fsxlog/.fsxops/.fsxgood
     # in /root/fsx.<seed>.<ops>.d/ (tests/suite/fsx.sh), and only this pull
-    # brings them into the run's evidence.
+    # brings them into the run's evidence.  guard_census leaves the census that
+    # names each unclassified guard in /root/guard_census.txt for the same reason
+    # (D-GUARD-CENSUS-ROW-KEEPS-NO-RECORD-OF-WHICH-GUARDS-IT-FOUND).
     # Only what the row wrote: the node's /root keeps every earlier row's and
     # boot's files, and a pull by name alone copied a dmesg_at_fail.txt of
     # August into an October run's evidence, its old-build corruption line
@@ -2442,7 +2647,7 @@ pull_row_artifacts() {
     if [ "${MXFS_PULL_SINCE_ROW:-1}" = 0 ]; then
         sel="{ f=\$(ls -d drc_* fsx.*.log 2>/dev/null); true; }"
     else
-        sel="[ -e .mxfs_row_mark ] && f=\$(find . -maxdepth 3 \\( -path './drc_*' -o -name 'fsx.*.log' -o -path './fsx.*.d/*' \\) -type f -newer .mxfs_row_mark 2>/dev/null | sed 's,^\\./,,')"
+        sel="[ -e .mxfs_row_mark ] && f=\$(find . -maxdepth 3 \\( -path './drc_*' -o -name 'fsx.*.log' -o -path './fsx.*.d/*' -o -name 'guard_census.txt' \\) -type f -newer .mxfs_row_mark 2>/dev/null | sed 's,^\\./,,')"
     fi
     for cn in "$@"; do
         ssh_node "$cn" "cd /root 2>/dev/null && $sel && [ -n \"\$f\" ] && tar -cf - \$f 2>/dev/null | base64" \
@@ -2455,7 +2660,7 @@ pull_row_artifacts() {
     # copy in /tmp (378 MB for one 8-node failure; gone on a host
     # reboot).  Kernel logs are gzipped in parallel — a 32-node pull is
     # ~600 MB raw, ~35 MB compressed; everything else is copied as is.
-    art="$REPO/tests/evidence/run_${name}_${RUN_ID}"
+    art="/mxfs/evidence/run_${name}_${RUN_ID}"
     mkdir -p "$art"
     for cn in "$@"; do
         [ -s "$tmpd/kernlog_$cn" ] && gzip -1 -c "$tmpd/kernlog_$cn" > "$art/kernlog_$cn.gz" &
@@ -2470,13 +2675,20 @@ pull_row_artifacts() {
 
 # Emit one TSV line per matrix test: cat \t transport \t name \t coord \t min \t max \t budget \t scale
 mapfile -t ROWS < <("$CRITPY" rows)
+# A host-coordinated row (coord=host, crash_audit) tears the cluster down by
+# contract and leaves its re-forming to the next run's prep (run_host's header),
+# so it runs after every other row, in the board's order among themselves.  A
+# row added to the board after it ran on the cluster it had left down and
+# measured nothing: sustained_io, INCOMPLETE, run 20261030T045150Z-g2c
+# (D-RUNSH-ROWS-AFTER-CRASH-AUDIT-RUN-ON-THE-CLUSTER-IT-LEFT-DOWN).
+mapfile -t ROWS < <(printf '%s\n' "${ROWS[@]}" | awk -F'\t' 'NF && $4 != "host"'; printf '%s\n' "${ROWS[@]}" | awk -F'\t' 'NF && $4 == "host"')
 
 ran=0; skipped=0; pending=0
 in_only() {
     [ "${#ONLY[@]}" -eq 0 ] && return 0
     local x; for x in "${ONLY[@]}"; do [ "$x" = "$1" ] && return 0; done
     # chk_clean's release verdict needs the coverage witness that alloc_witness
-    # seals under the SAME run id (tests/evidence/alloc_witness/<run>/witness.txt).
+    # seals under the SAME run id (/mxfs/evidence/alloc_witness/<run>/witness.txt).
     # A chk_clean run without it grades its CLEAN audit INDETERMINATE and FAILs
     # ("no sealed witness for run ..."; measured 2026-09-29 on a 4/net/mesh/direct lap of
     # chk_clean alone), and the flake window then counts a clean platter as a
@@ -2490,8 +2702,19 @@ in_only() {
     # for alone it found no marker and FAILed 0/4, a verdict about nothing
     # (D-WINDOW-LAPS-RAN-DIRENT-TYPE-INTEGRITY-WITHOUT-DIRENT-DURABILITY).  So
     # asking for it asks for dirent_durability too; the matrix order runs it first.
-    if [ "$1" = dirent_durability ]; then
-        for x in "${ONLY[@]}"; do [ "$x" = dirent_type_integrity ] && return 0; done
+    # MXFS_ONLY_DIRENT_PAIR=0 leaves dirent_durability out, as before: the
+    # control (a variant, tests/lib/run_variant.sh; tests/dirent_window_pair_lap.sh).
+    # dirent_publish_integrity grades the same window (tests/suite/
+    # dirent_publish_integrity.sh:52-66) and failed the same way, 0/2 'could not
+    # locate this run's dirent window', run after three other rows with no
+    # dirent_durability on that module load
+    # (D-DIRENT-PUBLISH-ROW-FINDS-NO-WINDOW-MARKER-AFTER-OTHER-ROWS); asking for
+    # it asks for dirent_durability too, which the manifest runs first (P6 < P8).
+    if [ "$1" = dirent_durability ] && [ "${MXFS_ONLY_DIRENT_PAIR:-1}" != 0 ]; then
+        for x in "${ONLY[@]}"; do
+            [ "$x" = dirent_type_integrity ] && return 0
+            [ "$x" = dirent_publish_integrity ] && return 0
+        done
     fi
     return 1
 }
@@ -2536,6 +2759,12 @@ applicable() {  # cat tr name coord minn maxn
 #      runs are live beside it, and it holds its configuration's lock, so the
 #      markers in that column are the only ones it knows to be dead.
 fail_stale_pending() {
+    # a run that did not take its configuration's lock (prep_cluster alone, tests/lib/runlock.sh
+    # runlock_config_run) cannot know the column's markers are dead: another run may hold them live
+    if [ -n "$GROUP" ] && [ "${RUNLOCK_CONFIG_HELD:-1}" = 0 ]; then
+        echo "--- stale-marker heal skipped: this run does not hold $CONFIG's lock (prep_cluster alone) ---"
+        return 0
+    fi
     if [ -n "$GROUP" ]; then
         "$CRITPY" finalize --at "$CONFIG"
     else
@@ -2555,7 +2784,6 @@ reset_pending() {
     # "PENDING" so the FLAKY annotation could never fire.
     local marks=(--at "$cond" --run-id "$RUN_ID")
     [ -n "${WANT_SRCVER:-}" ] && marks+=(--build "$WANT_SRCVER")
-    [ -n "$CANDIDATE" ] && marks+=(--candidate "$CANDIDATE")
     [ -n "$VARIANT" ] && marks+=(--variant "$VARIANT")
     "$CRITPY" pending "${names[@]}" "${marks[@]}"
 }
@@ -2630,7 +2858,11 @@ if [ "$USE_POOL" = 1 ] && [ "${PREFLIGHT_POWERUP_FIRST:-1}" != 0 ] && [ "${LAB_P
 fi
 # The gate runs without the descriptor, so nothing it leaves running can keep
 # the hold after this shell drops it.
-if [ -n "$PUFD" ]; then "${PREFLIGHT[@]}" {PUFD}>&-; else "${PREFLIGHT[@]}"; fi
+# preflight_gate (tests/lib/preflight_gate.sh): the gate, unchanged; with MXFS_PREFLIGHT_BUSY_WAIT=1 (a lap queue's
+# laps) a refusal that is ONLY a busy host (the D-state count, the log rate) is tried again until it passes or the
+# power-up bound (scripts/lab_power.sh BOOT_S) runs out, recorded as a lap wait; every other refusal ends here at once
+. "$REPO/tests/lib/preflight_gate.sh"
+if [ -n "$PUFD" ]; then preflight_gate "${PREFLIGHT[@]}" {PUFD}>&-; else preflight_gate "${PREFLIGHT[@]}"; fi
 prc=$?
 [ -n "$PUFD" ] && exec {PUFD}>&-
 if [ "$prc" != 0 ]; then
@@ -2665,7 +2897,15 @@ pc_budget=$(printf '%s\n' "${ROWS[@]}" | awk -F'\t' '$3=="prep_cluster"{print $7
 # of which is prep (manifest 300 s) or dir_reuse_coherency (140 s per node on
 # CAW, its own formula below) at the largest rig group; a shared request waits
 # behind every other group's throughput row: their drain plus their budget.
-PERF_ROWS=" fio_perf scaling_curve dlm_scaling rsync_paired "
+# sustained_io holds every node's queue full for two minutes and FAILs on any task
+# blocked over 30 s in the guest's log, so a second lane's load on the host's disks
+# fails it through the guests' own root filesystems: three lanes' sustained_io and
+# preps side by side on 2026-11-08 (lapq_brr2/brr8/brr4, hostload 25-75) left
+# 'jbd2/dm-0-8 blocked for more than 30 seconds' on the guests' root disks and
+# FAILed it at 2/disk/caw/mpath and 8/disk/caw/direct, while the host's own
+# preflight counted 62-86 tasks in uninterruptible sleep.  It gets the host to
+# itself like the throughput rows.
+PERF_ROWS=" fio_perf scaling_curve dlm_scaling rsync_paired sustained_io "
 PERF_LOCK=/tmp/mxfs_perf.lock
 PERF_TURNSTILE=/tmp/mxfs_perf.turnstile
 perf_budget_max=$(awk -v rows="$PERF_ROWS" '$1 !~ /^#/ && index(rows, " " $2 " ") && $5 > m { m = $5 } END { print m + 0 }' "$REPO/tests/suite/manifest")
@@ -2757,7 +2997,7 @@ host_quiesce() {  # wait for the host's writeback and its pool device to go quie
 # A throughput row also samples the pool device once a second for as long as it
 # runs (tests/mpath/path_io_sampler.sh), and its result carries the device's
 # time per write and peak rate (host_disk[...]), the raw capture kept in
-# tests/evidence.  The quiet check above shows the device idle when the row
+# /mxfs/evidence.  The quiet check above shows the device idle when the row
 # STARTS; a slow run with nothing beside it said nothing about the device
 # during the row, while this host also carries other work: one
 # 8/disk/caw/mpath fio_perf read seqW 665 MiB/s (62%) among nine runs at
@@ -2767,7 +3007,7 @@ HOST_SAMPLE_OUT=""; HOST_SAMPLE_STOP=""; HOST_SAMPLE_PID=""
 host_sample_start() {  # <row> <budget s>
     local dev
     dev=$(pool_disk) || { echo "    pool device not found: this row's host disk is not sampled"; return 0; }
-    HOST_SAMPLE_OUT="$REPO/tests/evidence/hostdisk_${CONFIG//\//-}_$1_$(date -u +%Y%m%dT%H%M%SZ)${GROUP:+_$GROUP}.txt"
+    HOST_SAMPLE_OUT="/mxfs/evidence/hostdisk_${CONFIG//\//-}_$1_$(date -u +%Y%m%dT%H%M%SZ)${GROUP:+_$GROUP}.txt"
     HOST_SAMPLE_STOP="$HOST_SAMPLE_OUT.stop"
     # The row's result is recorded long after its own elapsed time: a 4-node
     # fio_perf of 36 s recorded 222 s after this call (launch and barrier
@@ -2818,21 +3058,36 @@ host_release() {
 }
 [ -n "$pc_budget" ] || pc_budget=300
 
+# The prep's clock starts once the host lock is held.  The wait for another
+# lane's throughput row is not the prep's work: graded against the prep's own
+# budget, it recorded an 8-node prep whose steps took 98 s as FAIL at 340 s
+# (D-PREP-CLUSTER-ELAPSED-COUNTS-THE-HOST-LOCK-WAIT-BEFORE-THE-PREP).  The wait
+# is recorded beside the prep's time (host_lock_waited=).
+# MXFS_PREP_T0_INCLUDES_HOST_LOCK=1 times the prep from before the wait, as
+# before: the control.
+prep_t0() {  # <seconds before host_share> -> sets t0 and pc_hw
+    local tw=$1
+    t0=$(date +%s); pc_hw=$(( t0 - tw ))
+    [ "${MXFS_PREP_T0_INCLUDES_HOST_LOCK:-0}" = 1 ] && t0=$tw
+    echo "--- prep_cluster: host lock held after ${pc_hw}s; the prep's clock starts at +$(( t0 - tw ))s ---"
+}
+
 # `./run.sh N dlm prep_cluster` — explicit forced prep: always (re)forms
 # regardless of marker state, records it, updates the marker, exits without
 # running any other tests.
 if [ "${#ONLY[@]}" -eq 1 ] && [ "${ONLY[0]}" = "prep_cluster" ]; then
-    t0=$(date +%s)
+    tw=$(date +%s)
     host_share || { echo "ERROR: the host lock ($PERF_LOCK) was not obtained in ${PERF_WAIT_S}s"; exit 1; }
+    prep_t0 "$tw"
     if [ "$CFG_BASELINE" = 1 ]; then prep_cluster_xfs; else prep_cluster; fi; rc=$?
     host_release
     t1=$(date +%s); elapsed=$(( t1 - t0 ))
     if [ "$rc" -eq 0 ]; then
         marker_write "$N" "$CONFIG" "$WANT_SRCVER"
-        record "prep_cluster" PASS "elapsed=${elapsed}s (fresh prep)" "" "$elapsed" "$pc_budget"
+        record "prep_cluster" PASS "elapsed=${elapsed}s host_lock_waited=${pc_hw}s (fresh prep)" "" "$elapsed" "$pc_budget"
         echo "=== prep_cluster OK @ ${CONFIG} (${elapsed}s) — marker updated ==="
     else
-        record "prep_cluster" FAIL "elapsed=${elapsed}s" "prep failed" "$elapsed" "$pc_budget"
+        record "prep_cluster" FAIL "elapsed=${elapsed}s host_lock_waited=${pc_hw}s" "prep failed" "$elapsed" "$pc_budget"
         echo "ABORT: cluster prep failed"
     fi
     exit "$rc"
@@ -2856,8 +3111,9 @@ if [ "${#ONLY[@]}" -gt 0 ]; then
 else
     # Unfiltered (no test names given): always fully (re)validate this
     # condition -- the deliberate "make it so" invocation.
-    t0=$(date +%s)
+    tw=$(date +%s)
     host_share || { echo "ERROR: the host lock ($PERF_LOCK) was not obtained in ${PERF_WAIT_S}s"; exit 1; }
+    prep_t0 "$tw"
     if [ "$CFG_BASELINE" = 1 ]; then prep_cluster_xfs; else prep_cluster; fi
     pc_rc=$?
     host_release
@@ -2865,11 +3121,11 @@ else
     rc=$?
     t1=$(date +%s); elapsed=$(( t1 - t0 ))
     if [ "$rc" -ne 0 ]; then
-        record "prep_cluster" FAIL "elapsed=${elapsed}s" "prep failed" "$elapsed" "$pc_budget"
+        record "prep_cluster" FAIL "elapsed=${elapsed}s host_lock_waited=${pc_hw}s" "prep failed" "$elapsed" "$pc_budget"
         echo "ABORT: cluster prep failed"; exit 1
     fi
     marker_write "$N" "$CONFIG" "$WANT_SRCVER"
-    record "prep_cluster" PASS "elapsed=${elapsed}s (fresh prep)" "" "$elapsed" "$pc_budget"
+    record "prep_cluster" PASS "elapsed=${elapsed}s host_lock_waited=${pc_hw}s (fresh prep)" "" "$elapsed" "$pc_budget"
 fi
 
 # ---------------------------------------------------------------------------
@@ -2994,6 +3250,16 @@ trap 'exit 143' TERM INT
 
 echo "=== run @ ${CONFIG} (run_id=$RUN_ID) ==="
 
+# THE HOST-LOAD START MARK.  Under 'LOAD=1 tests/with_host_load.sh <label> ./run.sh <config> --pool <rows...>' the
+# wrapper exports HOSTLOAD_START_MARK and starts its sda load only when that file appears, so the preflight above
+# (which refuses a saturated host) and the prep or marker check run unloaded.  Both have passed by here and no row has
+# started, so this run touches the marker now, once (tests/lib/host_load_lock.sh hll_start_mark, the same function
+# tests/host_load_lock_selftest.sh T10 drives), and prints 'HOSTLOAD mark touched <utc>' into this log.  The load then
+# covers EVERY row this run.sh call runs, start to end, including each row's own unmounts and remounts and any
+# reconvergence wait between rows; it stops when the wrapped command ends.  A forced prep alone ('./run.sh <config>
+# prep_cluster') exits above and never touches it.  With HOSTLOAD_START_MARK unset (no wrapper) nothing happens.
+. "$REPO/tests/lib/host_load_lock.sh"
+hll_start_mark "run.sh $CONFIG run_id=$RUN_ID"
 
 for row in "${ROWS[@]}"; do
     IFS=$'\t' read -r cat tr name coord minn maxn budget scale <<<"$row"
@@ -3043,9 +3309,6 @@ for row in "${ROWS[@]}"; do
     fi
     [ $(( SECONDS - pw0 )) -gt 0 ] && echo "    (waited $(( SECONDS - pw0 ))s for $hlw)"
     [ "$hl" = host_exclusive ] && { host_quiesce; host_sample_start "$name" "$budget"; }
-    if [ -n "$BATCH" ] && [ -z "$LAP_MARKED" ] && [[ "$BATCH_LAP_ROWS" == *" $name "* ]]; then
-        lap_mark_start; LAP_MARKED=1
-    fi
     mark_executing "$name"
     case "$coord" in
         none) run_none "$name" "$cat" "$budget" ;;
@@ -3066,6 +3329,35 @@ for row in "${ROWS[@]}"; do
                 record "$name" FAIL "recovery_postcondition=FAILED traj=[${rc_tail% }] dissent=[${RECONV_LAST# }]" \
                        "the cluster did not reconverge to $N members within $(( 120 + 5 * N ))s after this destructive test; every later criterion is BLOCKED rather than measured on a half-formed cluster"
                 BLOCK_REST=1
+            fi ;;
+    esac
+    case "$REFORMAT_TESTS" in
+        *" $name "*)
+            echo "    (re-forming the cluster: $name formats the device)"
+            if [ "$CFG_BASELINE" = 1 ]; then prep_cluster_xfs; else prep_cluster; fi
+            if [ $? -ne 0 ]; then
+                echo "    RE-PREP FAILED after $name — every later criterion is BLOCKED rather than measured on no cluster"
+                BLOCK_REST=1
+            fi ;;
+        *)
+            # A row that FAILED and left the volume unmounted (lapq_lad1 line 15 at
+            # 1/disk/caw/direct4k: online_resize, dkms_install and single_node_paired
+            # failed, and every row after them met no cluster and measured nothing).
+            # Its own FAIL is recorded already; the cluster is formed again so the rows
+            # after it measure.  A row that PASSED and still left the volume unmounted
+            # is not re-formed after: the next row's pre-assert names it, as before,
+            # since that is a finding about the row.
+            if [ "${BLOCK_REST:-0}" != 1 ] && [ "${LAST_RECORD_NAME:-}" = "$name" ] \
+               && [ "${LAST_RECORD_STATUS:-}" = FAIL ]; then
+                preassert_probe "${NODES[@]}"
+                if [ -n "$PA_GONE" ] && [ -z "$PA_STUCK" ]; then
+                    echo "    (re-forming the cluster: $name FAILED and left the volume unmounted on$PA_GONE)"
+                    if [ "$CFG_BASELINE" = 1 ]; then prep_cluster_xfs; else prep_cluster; fi
+                    if [ $? -ne 0 ]; then
+                        echo "    RE-PREP FAILED after $name — every later criterion is BLOCKED rather than measured on no cluster"
+                        BLOCK_REST=1
+                    fi
+                fi
             fi ;;
     esac
     host_release

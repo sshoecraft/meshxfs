@@ -20,7 +20,7 @@
 # same-build control.
 #
 # Bound: up measured 5.5 min, of which 2.5 min is the fio of the backing LUNs that this lap skips
-# (DRBD_RIG_NO_BASELINE=1) and 140 s the 20 GiB sync (tests/evidence/drbd_rig/20261010T111148Z-up),
+# (DRBD_RIG_NO_BASELINE=1) and 140 s the 20 GiB sync (/mxfs/evidence/drbd_rig/20261010T111148Z-up),
 # mxfs ~25 s, the test: arm 1 two mount attempts and a remount (~1 min), arm 0 two mounts, the
 # death and 74 s of watching (~2 min), down ~15 s.  About 6 min a lap; each drbd_rig.sh step
 # carries its own bounds, and a caller bounds the lap at twice what the precheck measures.

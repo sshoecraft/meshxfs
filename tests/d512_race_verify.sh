@@ -36,7 +36,7 @@ LABEL=${1:?label}; NODE=${2:-test5}
 cd "$(dirname "$0")/.." || exit 2
 SSH=tools/mxfs_sshpass.sh
 MNT=${MXFS_MNT:-/mnt/shared}
-OUT=${D512_OUT:-tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d512race}
+OUT=${D512_OUT:-/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d512race}
 mkdir -p "$OUT"
 # rs/rsx/measure/capture_require/value_now_into/window_into (tests/lib/rig.sh):
 # every capture a verdict is taken from crosses the boundary in the parent

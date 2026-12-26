@@ -101,6 +101,11 @@
 #        iteration and put back at the end; 0 is the control (each attempt
 #        waits out the gate's 60 s backstop twice).  Written at run time so the
 #        module is loaded as frozen.
+#        JDT_MOUNT_ROOT_DEADLINE_MS (unset: B's value is left as loaded): B's
+#        mount_root_deadline_ms (H-JMB2: past it every wait of the mount's
+#        root lookup ends and the mount is refused) is written at run time
+#        before the iteration and put back at the end; 0 is the control (no
+#        deadline: the lookup's bounds count from its own start).
 #        JDT_STALL_VACUOUS=0 (stall arm): a lap in which B met no transition is
 #        graded by the arm's checks instead of VACUOUS, as before (a control).
 #        JDT_PASS_PACE_MS (default 0, none; clean only): A's takeover pass
@@ -134,8 +139,8 @@ cd "$(dirname "$0")/.." || exit 2
 SSH=tools/mxfs_sshpass.sh
 MNT=${MXFS_MNT:-/mnt/shared}
 P=/sys/module/mxfs/parameters
-NCLOG=tests/evidence/netconsole.log
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_jointk_$LABEL
+NCLOG=/mxfs/evidence/netconsole.log
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_jointk_$LABEL
 mkdir -p "$OUT"
 # rs/rsx/measure/capture_require/value_now_into/window_into (tests/lib/rig.sh):
 # every capture a verdict is taken from crosses the boundary in the parent
@@ -186,9 +191,15 @@ fi
 # lap only when JDT_SETTLE_FALLIBLE_WAIT_MS asks; put back on every exit below
 SFW_KNOB=$P/dl_settle_fallible_wait_ms
 SFW_LOADED=$(rs 15 "$B" "cat $SFW_KNOB 2>/dev/null" | grep -ao '^[0-9-]*$' | head -1)
+# and B's root-lookup deadline (JDT_MOUNT_ROOT_DEADLINE_MS), the same way; both
+# are put back by the one EXIT trap (a second trap would replace the first)
+MRD_KNOB=$P/mount_root_deadline_ms
+MRD_LOADED=$(rs 15 "$B" "cat $MRD_KNOB 2>/dev/null" | grep -ao '^[0-9-]*$' | head -1)
 sfw_restore() {
     [ -n "${JDT_SETTLE_FALLIBLE_WAIT_MS:-}" ] && [ -n "$SFW_LOADED" ] && \
         rs 15 "$B" "echo $SFW_LOADED > $SFW_KNOB" >/dev/null
+    [ -n "${JDT_MOUNT_ROOT_DEADLINE_MS:-}" ] && [ -n "$MRD_LOADED" ] && \
+        rs 15 "$B" "echo $MRD_LOADED > $MRD_KNOB" >/dev/null
 }
 trap sfw_restore EXIT
 if [ -n "${JDT_SETTLE_FALLIBLE_WAIT_MS:-}" ]; then
@@ -197,6 +208,12 @@ if [ -n "${JDT_SETTLE_FALLIBLE_WAIT_MS:-}" ]; then
     [ "$sfw" = "$JDT_SETTLE_FALLIBLE_WAIT_MS" ] || { echo "ABORT: $B did not take dl_settle_fallible_wait_ms=$JDT_SETTLE_FALLIBLE_WAIT_MS ($sfw)"; exit 2; }
 fi
 echo "  INFO B dl_settle_fallible_wait_ms: loaded=${SFW_LOADED:-absent} lap=$(rs 15 "$B" "cat $SFW_KNOB 2>/dev/null")"
+if [ -n "${JDT_MOUNT_ROOT_DEADLINE_MS:-}" ]; then
+    [ -n "$MRD_LOADED" ] || { echo "ABORT: $B does not expose $MRD_KNOB"; exit 2; }
+    mrd=$(rs 15 "$B" "echo $JDT_MOUNT_ROOT_DEADLINE_MS > $MRD_KNOB; cat $MRD_KNOB")
+    [ "$mrd" = "$JDT_MOUNT_ROOT_DEADLINE_MS" ] || { echo "ABORT: $B did not take mount_root_deadline_ms=$JDT_MOUNT_ROOT_DEADLINE_MS ($mrd)"; exit 2; }
+fi
+echo "  INFO B mount_root_deadline_ms: loaded=${MRD_LOADED:-absent} lap=$(rs 15 "$B" "cat $MRD_KNOB 2>/dev/null")"
 abort_reform() {
     echo "ABORT: $1"
     knobs 0 0 >/dev/null
@@ -498,6 +515,9 @@ iteration() {
     rootfail=$(cnt "$FB" 'Failed to read root inode.*refused')
     noqueue=$(cnt "$FB" 'P960-AUTH-TRANSITION-NOQUEUE')
     nocover=$(cnt "$FB" 'P960-REFUSED-MOUNT-NOCOVER')
+    # H-JMB2: with B's mount_root_deadline_ms set, the mount's root lookup is
+    # refused at that deadline, ahead of the 30 s watchdog when it is shorter
+    root_deadline=$(cnt "$FB" 'P-MOUNT-ROOT-DEADLINE')
     sumlock_q=$(cnt "$FB" 'P-SB-SUMMARY-LOCK .*at=quiesce')
     ondemand=$(cnt "$FA" 'P-TAUTH-TAKEOVER-ONDEMAND')
     # The mount's first cluster acquires are AG 0's lock (the untrusted
@@ -559,7 +579,9 @@ done
 echo "  INFO iterations=$iters matched=$matched locality=$locality"
 
 tail -n +$(( NC_BEFORE + 1 )) "$NCLOG" > "$OUT/netconsole_new.txt"
-bug=$(grep -ac 'BUG: unable to handle\|Oops:\|Kernel panic' "$OUT/netconsole_new.txt")
+# oopses per event, from any of their lines: a netconsole capture can lose the header
+. "$(dirname "$0")/lib/oops_count.sh"
+bug=$(oops_events "$OUT/netconsole_new.txt")
 echo "  INFO netconsole new lines=$(wc -l < "$OUT/netconsole_new.txt") crash_lines=$bug"
 
 # 9. Death arm: B is shut down and withdrawn; the fleet is re-formed in place
@@ -652,8 +674,14 @@ clean)
         # 0.84.8: the joiner never reaches the stalled transition — the gate
         # holds it while the incumbent (whose own install waits on the
         # paused pass) beacons no two-node view — so the refusal comes from
-        # the gate's backstop; the watchdog fires on the incumbent's worker
-        ck "the refusal came from the settle gate's backstop or the no-progress watchdog (REFUSED >= 1 or STALLED >= 1)" "$([ $(( gate_refused + trans_stalled )) -ge 1 ] && echo 1 || echo 0)" "1"
+        # the gate's backstop; the watchdog fires on the incumbent's worker.
+        # A joiner whose root request does meet the transition is refused by
+        # the no-progress watchdog at 30 s, or by its own mount's root-lookup
+        # deadline (mount_root_deadline_ms) when that is shorter: lap jm4f1
+        # (2026-11-05, deadline 25000) met the transition by name (rx=40),
+        # was refused by P-MOUNT-ROOT-DEADLINE at 25059 ms, and failed this
+        # check for naming only the first two sources.
+        ck "the refusal came from the settle gate's backstop, the no-progress watchdog or the mount's root deadline (REFUSED, STALLED or P-MOUNT-ROOT-DEADLINE >= 1)" "$([ $(( gate_refused + trans_stalled + root_deadline )) -ge 1 ] && echo 1 || echo 0)" "1"
         # A's worker reaches its 30 s watchdog only while the pass is still
         # held, and the knobs are cleared once B's refused mount returns: a
         # refusal inside 30 s can end the hold first

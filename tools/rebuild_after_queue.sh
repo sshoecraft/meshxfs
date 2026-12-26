@@ -19,7 +19,7 @@
 # Usage:
 #   tools/rebuild_after_queue.sh <queue-log> [probe ...]
 #
-#   tools/rebuild_after_queue.sh tests/evidence/lapq_s133.log \
+#   tools/rebuild_after_queue.sh /mxfs/evidence/lapq_s133.log \
 #       P290-AUTH-REFUSED-DATA P312-IOMAP-REVALIDATED
 #
 # Exit: 0 the queue finished, the build succeeded and every named probe is in
@@ -29,18 +29,27 @@ set -u
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT" || exit 2
-QLOG=${1:?queue log, e.g. tests/evidence/lapq_s133.log}
+QLOG=${1:?queue log, e.g. /mxfs/evidence/lapq_s133.log}
 shift
 PROBES=("$@")
 
 # The bound is the queue's OWN remaining work plus a margin for the last lap's
 # cleanup, read from the queue file rather than chosen: every unfinished lap's
 # bound is in it.  A queue that overruns that is a queue that is stuck, and
-# waiting longer is not the answer — it exits 3 and says so.
+# waiting longer is not the answer — it exits 3 and says so.  A lap may run past
+# its bound by the time it waited on other lanes' locks, up to tests/lap_queue.sh's
+# ceiling for it: its bound + the line's MXFS_CONFIG_LOCK_WAIT_S + 300 s (a
+# power-up's hold and the pool lock), so the sum is of those ceilings.
 QFILE=${QLOG%.log}.queue
 if [ -r "$QFILE" ]; then
     done_n=$(grep -ac '^QUEUE lap=[0-9]* rc=' "$QLOG" 2>/dev/null); done_n=${done_n:-0}
-    REMAIN=$(grep -vE '^\s*#|^\s*$' "$QFILE" | awk -v d="$done_n" 'NR>d {s+=$1} END {print s+0}')
+    REMAIN=$(grep -vE '^\s*#|^\s*$' "$QFILE" | awk -v d="$done_n" -v envlw="${MXFS_CONFIG_LOCK_WAIT_S:-0}" '
+        NR > d {
+            lw = envlw; t = " " $0
+            if (match(t, /[ \t]MXFS_CONFIG_LOCK_WAIT_S=[0-9]+/)) { v = substr(t, RSTART, RLENGTH); sub(/.*=/, "", v); lw = v }
+            s += $1 + lw + 300
+        }
+        END { print s + 0 }')
     BOUND=$((REMAIN + 300))
 else
     echo "no queue file beside $QLOG; cannot derive a bound from the queue's own laps" >&2
@@ -73,7 +82,7 @@ if [ "${WAIT_ONLY:-0}" = 1 ]; then
 fi
 
 echo "=== make modules $(date -u +%FT%TZ)"
-BLOG=tests/evidence/build_$(date -u +%Y%m%dT%H%M%SZ).log
+BLOG=/mxfs/evidence/build_$(date -u +%Y%m%dT%H%M%SZ).log
 make modules > "$BLOG" 2>&1
 brc=$?
 echo "=== build rc=$brc log=$BLOG"

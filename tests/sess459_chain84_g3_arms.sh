@@ -11,8 +11,8 @@
 # budget: per-arm budget 160 (harness header); prep 300.
 cd /src/mxfs || exit 1
 LABEL=${1:-s459d}
-GATE=${GATE:-tests/evidence/sess459_chain83_untokened_gate_s459c.log}
-LOG=tests/evidence/sess459_chain84_g3_arms_$LABEL.log
+GATE=${GATE:-/mxfs/evidence/sess459_chain83_untokened_gate_s459c.log}
+LOG=/mxfs/evidence/sess459_chain84_g3_arms_$LABEL.log
 while ! grep -q "^DONE" "$GATE" 2>/dev/null; do sleep 30; done
 lap() { # <budget_s> <label> <cmd...>
   local b="$1" l="$2"; shift 2

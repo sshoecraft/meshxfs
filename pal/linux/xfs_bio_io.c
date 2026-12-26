@@ -3,6 +3,7 @@
  * Copyright (c) 2019 Christoph Hellwig.
  */
 #include "xfs_platform.h"
+#include "../pal.h"	/* mxfs_pal_mp_sync_wait (mp_abandoned_fence) */
 
 static inline unsigned int bio_max_vecs(unsigned int count)
 {
@@ -23,8 +24,19 @@ xfs_rw_bdev(
 	struct bio		*bio;
 
 	op |= REQ_META | REQ_SYNC;
-	if (!is_vmalloc_addr(data))
-		return bdev_rw_virt(bdev, sector, data, count, op);
+	if (!is_vmalloc_addr(data)) {
+		error = bdev_rw_virt(bdev, sector, data, count, op);
+		/* a write here (log recovery, including a survivor replaying a dead
+		 * peer's log) waits out the abandoned-write fence like the module's
+		 * other synchronous writes (mp_abandoned_fence, pal/linux/kern.c) */
+		if (op_is_write(op)) {
+			int fw = mxfs_pal_mp_sync_wait(bdev);
+
+			if (!error)
+				error = fw;
+		}
+		return error;
+	}
 
 	bio = bio_alloc(bdev, bio_max_vecs(count), op, GFP_KERNEL);
 	bio->bi_iter.bi_sector = sector;
@@ -46,6 +58,12 @@ xfs_rw_bdev(
 
 	error = submit_bio_wait(bio);
 	bio_put(bio);
+	if (op_is_write(op)) {
+		int fw = mxfs_pal_mp_sync_wait(bdev);	/* (as above) */
+
+		if (!error)
+			error = fw;
+	}
 
 	if (op == REQ_OP_READ)
 		invalidate_kernel_vmap_range(data, count);

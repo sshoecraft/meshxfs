@@ -54,7 +54,7 @@ SURVIVE_S=${SURVIVE_S:-20}
 JOIN_BUDGET=${JOIN_BUDGET:-300}
 RECOVER_BUDGET=${RECOVER_BUDGET:-120}
 RESTART_BUDGET=${RESTART_BUDGET:-400}
-EVID="$REPO/tests/evidence/pve_outage_lone_survivor/$(date -u +%Y%m%dT%H%M%SZ)"
+EVID="/mxfs/evidence/pve_outage_lone_survivor/$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$EVID" || exit 1
 
 on() {  # <host> <cmd> [timeout]

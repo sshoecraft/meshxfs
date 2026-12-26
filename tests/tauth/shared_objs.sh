@@ -10,6 +10,9 @@
 # clean into the caller's scratch directory, every header a source includes is the tree's as it is
 # now.  A clean compile of the five takes about 9 s.
 #
+# TAUTH_DLM_C=<file> compiles that file in the place of <top>/dlm/dlm.c: the control of a correction that has no
+# switch, with a copy of the source in which it is taken out.
+#
 # TAUTH_SHARED_FROM_CLEAN=0 builds them as before the fix, with `make` in <top>/tests/tauth, and
 # prints the paths in its obj/: the same-build control of that record (tests/tauth_shared_objs_lap.sh).
 tauth_shared_objs() {
@@ -24,7 +27,8 @@ tauth_shared_objs() {
         return 0
     fi
     mkdir -p "$out" || return 1
-    cc $cpp -I"$top/pal" -O2 -g -std=gnu11 -Wall -c -o "$out/dlm.o" "$top/dlm/dlm.c" || return 1
+    cc $cpp -I"$top/pal" -I"$top/dlm" -O2 -g -std=gnu11 -Wall -c -o "$out/dlm.o" "${TAUTH_DLM_C:-$top/dlm/dlm.c}" \
+        || return 1
     cc $cpp -I"$top/pal" -O2 -g -std=gnu11 -Wall -c -o "$out/dlm_shared.o" "$top/dlm/dlm_shared.c" \
         || return 1
     cc $cpp $cflags -c -o "$out/tauth_ledger.o" "$top/dlm/tauth_ledger.c" || return 1

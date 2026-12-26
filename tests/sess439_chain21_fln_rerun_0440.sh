@@ -7,9 +7,9 @@
 # prep 66-95 s (bound 300), fln_churn 88 s measured (bound 420), V restart 45 s.
 cd /src/mxfs || exit 1
 LABEL=${1:-s439c}
-LOG=tests/evidence/sess439_chain21_fln_rerun_0440_$LABEL.log
-EV=tests/evidence/sess439_chain21_fln_rerun_0440_$LABEL
-GATE=tests/evidence/sess439_chain20_0440_bootstrap_prkey_verify_s439b.log
+LOG=/mxfs/evidence/sess439_chain21_fln_rerun_0440_$LABEL.log
+EV=/mxfs/evidence/sess439_chain21_fln_rerun_0440_$LABEL
+GATE=/mxfs/evidence/sess439_chain20_0440_bootstrap_prkey_verify_s439b.log
 VIRSH="sudo virsh -c qemu:///system"
 SSH="tools/mxfs_sshpass.sh"
 mkdir -p "$EV"

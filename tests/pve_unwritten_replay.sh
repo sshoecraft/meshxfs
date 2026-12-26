@@ -25,7 +25,7 @@
 # Env:   PVE_PAIR (default the nested pair "192.168.120.137 192.168.120.192";
 #        participant 0 is the lower address), COUNT (64), BLOCK (65536),
 #        STRIDE (65536: back to back)
-# Evidence: tests/evidence/pve_unwritten_replay/<UTC stamp>-<participant 0>/
+# Evidence: /mxfs/evidence/pve_unwritten_replay/<UTC stamp>-<participant 0>/
 set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 SSHP="$REPO/tools/mxfs_sshpass.sh"
@@ -51,7 +51,7 @@ if python3 -I -c 'import ipaddress, sys; sys.exit(0 if ipaddress.ip_address(sys.
 else
     P0=${PAIR[1]}; P1=${PAIR[0]}
 fi
-EVID="$REPO/tests/evidence/pve_unwritten_replay/$STAMP-$P0"
+EVID="/mxfs/evidence/pve_unwritten_replay/$STAMP-$P0"
 mkdir -p "$EVID" || exit 1
 say() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$EVID/log"; }
 die() { say "FAIL: $*"; on "$P0" "echo 'format P77-FRINODE -p' > /proc/dynamic_debug/control" 15 >/dev/null; exit 1; }

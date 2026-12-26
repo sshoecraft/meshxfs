@@ -54,9 +54,9 @@
 set -u
 cd /src/mxfs || exit 1
 LABEL=${1:-s487f}
-GATE=${GATE:-tests/evidence/sess487_chain139_persig_ab_s487e.log}
-LOG=tests/evidence/sess487_chain140_handoff_coldread_$LABEL.log
-O=tests/evidence/sess487_handoff_coldread_$LABEL
+GATE=${GATE:-/mxfs/evidence/sess487_chain139_persig_ab_s487e.log}
+LOG=/mxfs/evidence/sess487_chain140_handoff_coldread_$LABEL.log
+O=/mxfs/evidence/sess487_handoff_coldread_$LABEL
 SSH=tools/mxfs_sshpass.sh
 MNT=/mnt/shared
 N=${N:-200}

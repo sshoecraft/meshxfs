@@ -1,6 +1,6 @@
 #!/bin/bash
 # sess419_master_chain.sh — the whole sess419 rig sequence, relay-proof
-# (setsid+nohup, everything logged under tests/evidence/).  Replaces the
+# (setsid+nohup, everything logged under /mxfs/evidence/).  Replaces the
 # chained rig_after waiters after the post-chain sequence died at 05:28Z.
 #
 #  0. build VERSION (make modules + make tools), then PROVE the build is
@@ -24,10 +24,10 @@
 # Usage: setsid nohup tests/sess419_master_chain.sh <label>
 LABEL=${1:?label}
 cd "$(dirname "$0")/.." || exit 2
-LOG=tests/evidence/sess419_master_${LABEL}.log
+LOG=/mxfs/evidence/sess419_master_${LABEL}.log
 MXFS_DEV=${MXFS_DEV:?this chain ran net/mesh/mpath, TCP over the multipath LUN: name that LUN with MXFS_DEV (never assumed from a rig path)}
 TCPENV="MXFS_DEV=$MXFS_DEV MXFS_CRIT=/src/mxfs/criteria.net-mesh-mpath.json"
-E=tests/evidence
+E=/mxfs/evidence
 prep_caw() { timeout 300 ./run.sh 32/disk/caw/mpath prep_cluster > "$E/sess419_master_${LABEL}_prep_$1.log" 2>&1; echo "STAGE prep caw $1 rc=$?"; }
 prep_tcp() { env $TCPENV timeout 300 ./run.sh 32/net/mesh/direct prep_cluster > "$E/sess419_master_${LABEL}_prep_$1.log" 2>&1; echo "STAGE prep tcp $1 rc=$?"; }
 {

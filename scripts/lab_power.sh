@@ -20,9 +20,10 @@
 #   up     start every domain of the sets that is not running, all at once,
 #          then wait for each to answer ssh with its boot finished.  Exit 0
 #          iff every node is up.
-#   down   on every running domain of the sets: unmount its MXFS mounts, then
-#          an ACPI shutdown, and a destroy for a guest still up past the
-#          bound.  Exit 0 iff every domain is shut off.
+#   down   on every running domain of the sets: unmount its MXFS mounts, take
+#          its DRBD resources down (LAB_POWER_DRBD_DOWN=0 leaves them, the
+#          control), then an ACPI shutdown, and a destroy for a guest still up
+#          past the bound.  Exit 0 iff every domain is shut off.
 #   state  one line per domain: its state and, when running, its memory.
 #
 # Budgets (derived): a lab guest boots to ssh in 20-120 s (scripts/vm_cycle.sh
@@ -82,15 +83,30 @@ expand() {  # <set> -> its domains, one per line
 }
 
 wait_ssh() {  # <domain>: 0 once it answers ssh with its boot finished
-    local d=$1 a dl
-    a=$(lab_addr "$d")
+    local d=$1 a first lasta="" dl out last="" n=0
+    first=$(lab_addr "$d")
+    a=$first
     dl=$(( SECONDS + BOOT_S ))
     while [ "$SECONDS" -lt "$dl" ]; do
         # sshd answers before the boot is over; /run/nologin is there until
         # it is, and a command run before then carries pam's banner
-        timeout 10 "$SSH" "$a" "test ! -e /run/nologin && echo SSH_UP" </dev/null 2>/dev/null | grep -q SSH_UP && return 0
+        out=$(timeout 10 "$SSH" "$a" "test ! -e /run/nologin && echo SSH_UP" </dev/null 2>&1)
+        case "$out" in *SSH_UP*) WAIT_NOTE="attempt $((n + 1)) answered at $a; the first lookup gave $first"; return 0 ;; esac
+        last=$out lasta=$a n=$((n + 1))
         sleep 3
+        # The address again before every attempt: a guest started a moment ago
+        # has no DHCP lease yet, and lab_addr then answers with its last resort,
+        # the bare lab-domain name, which the resolver does not know.  Looked up
+        # once, that name went to every attempt, and the nested Proxmox guests'
+        # power-up went its whole budget unanswered after they had addresses
+        # (D-LAB-POWER-SSH-PROBE-NEVER-REACHES-A-BOOTED-GUEST-AND-DISCARDS-WHY).
+        a=$(lab_addr "$d")
     done
+    # Why no attempt answered: the first and the last attempt's addresses, and
+    # the last attempt's own words (connect refused, no route, a name that does
+    # not resolve).  A guest that had finished booting once went its whole
+    # budget unanswered with none of this kept.
+    say "$d: $n ssh attempts unanswered (the first to $first, the last to $lasta); the last said: $(printf '%s\n' "$last" | grep -v -e '^Warning: Permanently added' -e '^Unauthorized' -e '^If you' -e '^[[:space:]]*$' | tail -2 | tr '\n' ' ')"
     return 1
 }
 
@@ -107,8 +123,9 @@ up_one() {
     if [ "$(state "$d")" != running ]; then
         timeout 60 $VIRSH start "$d" >/dev/null 2>&1 || { say "$d: did not start"; return 1; }
     fi
+    WAIT_NOTE=""
     if wait_ssh "$d"; then
-        say "$d: up after $(( SECONDS - t0 )) s"
+        say "$d: up after $(( SECONDS - t0 )) s ($WAIT_NOTE)"
     else
         say "$d: NOT UP within $BOOT_S s"
         return 1
@@ -123,6 +140,34 @@ down_one() {
     [ "$(state "$d")" = "shut off" ] && { say "$d: already off"; return 0; }
     a=$(lab_addr "$d")
     timeout 75 "$SSH" "$a" 'for m in $(grep " mxfs " /proc/mounts | cut -d" " -f2); do timeout 60 umount $m; done' </dev/null >/dev/null 2>&1
+    # DRBD down before the guest's own shutdown.  The rig brings DRBD up by
+    # hand (drbdadm up), so the guest's systemd orders nothing about it: at the
+    # ACPI shutdown open-iscsi.service logs out the pool LUN under it while it is
+    # still attached, and lvm2's shutdown scan then reads /dev/drbd0 with its
+    # backing disk gone, which DRBD 8.4 answers with a NULL dereference in
+    # __drbd_change_sync and a panic
+    # (D-DRBD-RIG-NODE-OOPS-IN-DRBD-CHANGE-SYNC-ON-AN-LVM-READ-WHOSE-BACKING-BIO-FAILED:
+    # on 2026-10-21 test1's initiator logged out of pool-04, DRBD's backing
+    # target, at 04:23:47Z in the same second as its NFS client detached, and it
+    # oopsed in lvm and was destroyed here at this script's 90 s bound).  So each
+    # configured resource is demoted and taken down first, the MXFS on it already
+    # unmounted above.  LAB_POWER_DRBD_DOWN=0 shuts down with DRBD attached, as
+    # before: the control.
+    if [ "${LAB_POWER_DRBD_DOWN:-1}" != 0 ]; then
+        local dr
+        dr=$(timeout 40 "$SSH" "$a" 'att() { grep -E "^ *[0-9]+: cs:" /proc/drbd 2>/dev/null | grep -v "cs:Unconfigured"; }
+            if [ -n "$(att)" ]; then
+                drbdadm secondary all >/dev/null 2>&1
+                drbdadm down all >/dev/null 2>&1
+                if [ -n "$(att)" ]; then echo "DRBD_DOWN_FAIL $(att | tr -s " " | tr "\n" ";")"; else echo DRBD_DOWN_OK; fi
+            else
+                echo DRBD_NONE
+            fi' </dev/null 2>/dev/null | grep -a -E '^DRBD_(DOWN_OK|DOWN_FAIL|NONE)' | tail -1)
+        case "$dr" in
+            DRBD_DOWN_OK) say "$d: DRBD taken down before its shutdown" ;;
+            DRBD_DOWN_FAIL*) say "$d: DRBD still attached before its shutdown: ${dr#DRBD_DOWN_FAIL }" ;;
+        esac
+    fi
     timeout 30 $VIRSH shutdown "$d" >/dev/null 2>&1
     while [ "$(state "$d")" != "shut off" ]; do
         if [ $(( SECONDS - t0 )) -ge $SHUTDOWN_S ]; then
@@ -166,12 +211,20 @@ fi
 if [ "${LAB_POWER_LOCK:-1}" != 0 ] && { [ "$verb" = up ] || [ "${LAB_POWER_DOWN_LOCK:-1}" != 0 ]; }; then
     exec 9>>"$POWER_LOCK"
     t0=$SECONDS
+    # The wait is another lane's power-up or down, not this one's work: it goes to
+    # MXFS_LAP_WAIT_FILE when a caller bounding this run set one
+    # (tests/lib/lap_wait_bound.sh), as the preflight's wait on the same lock does.
+    # Unrecorded, a lap's `timeout 102 lab_power.sh up` counted it: lap bskf3 of
+    # lapq_bsk1 (2026-11-05) was killed at 102 s with an empty log while other
+    # lanes' laps powered their own nodes up.
+    [ -n "${MXFS_LAP_WAIT_FILE:-}" ] && echo "begin $$ $(date +%s.%N) $BOOT_S host power lock ($verb)" >> "$MXFS_LAP_WAIT_FILE"
     # a down waits out at most one power-up (BOOT_S), as a power-up does
     if flock -x -w "$BOOT_S" 9; then
         say "host power lock held for $verb (waited $(( SECONDS - t0 )) s)"
     else
         say "host power lock not taken in $BOOT_S s; powering $verb without it"
     fi
+    [ -n "${MXFS_LAP_WAIT_FILE:-}" ] && echo "end $$ $(date +%s.%N)" >> "$MXFS_LAP_WAIT_FILE"
 fi
 
 # every domain at once, each with its own exit code

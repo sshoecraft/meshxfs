@@ -1753,7 +1753,8 @@ int mxfs_mount(const struct mxfs_mount_opts *opts,
 							      ondisk, MXFS_SUPER_SIZE);
 				if (det_ret == 0 &&
 				    ondisk->magic == MXFS_FORMAT_MAGIC &&
-				    ondisk->version == MXFS_FORMAT_VERSION) {
+				    ondisk->version >= MXFS_FORMAT_VERSION_MIN &&
+				    ondisk->version <= MXFS_FORMAT_VERSION) {
 					uint32_t stored_crc = ondisk->crc;
 					ondisk->crc = 0;
 					uint32_t computed_crc = mxfs_pal_crc32c(

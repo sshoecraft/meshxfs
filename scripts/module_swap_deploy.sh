@@ -49,9 +49,12 @@ MXFS_DEV=$DEV; mxfs_dev_resolve test1; DEV=$MXFS_DEV_RESOLVED
 MNT=/mnt/shared
 
 MODINFO=$(command -v modinfo || echo /usr/sbin/modinfo)
-WANT_SV=$("$MODINFO" "$REPO/mxfs.ko" 2>/dev/null | awk '/^srcversion/{print $2}')
-[ -n "$WANT_SV" ] || { echo "SWAP_FAIL: no srcversion in $REPO/mxfs.ko"; exit 1; }
-KO_MD5=$(md5sum "$REPO/mxfs.ko" | awk '{print $1}')
+# MXFS_KO: a pinned build on a path host and nodes read alike (a lap queue's saved copy,
+# /mxfs/evidence/modules/...); else the tree's, which another worker's build can replace
+KO=${MXFS_KO:-$REPO/mxfs.ko}
+WANT_SV=$("$MODINFO" "$KO" 2>/dev/null | awk '/^srcversion/{print $2}')
+[ -n "$WANT_SV" ] || { echo "SWAP_FAIL: no srcversion in $KO"; exit 1; }
+KO_MD5=$(md5sum "$KO" | awk '{print $1}')
 echo "=== module swap deploy: $CONFIG (transport=$TRANSPORT), sv=$WANT_SV ==="
 
 # 1. Clean slate everywhere, in parallel.  fs stays formatted.
@@ -87,7 +90,7 @@ echo "--- all $N nodes down (fs preserved) ---"
 #     2026-09-12).  Mount it the way scripts/rig.sh and rig_recover.sh do.
 for n in $(seq 1 "$N"); do
   (
-    timeout 60 "$SSH" "test$n" "mountpoint -q /src || { mkdir -p /src; mount -t nfs 192.168.120.1:/src /src -o rw,vers=4.1,hard,timeo=600,retrans=2,tcp 2>/dev/null; }; test -f /src/mxfs/mxfs.ko && echo SRC_OK || echo SRC_FAIL" 2>/dev/null \
+    timeout 60 "$SSH" "test$n" "mountpoint -q /src || { mkdir -p /src; mount -t nfs 192.168.120.1:/src /src -o rw,vers=4.1,hard,timeo=600,retrans=2,tcp 2>/dev/null; }; test -f $KO && echo SRC_OK || echo SRC_FAIL" 2>/dev/null \
       | grep -E 'SRC_OK|SRC_FAIL' > "$tmpd/src.$n"
   ) &
 done
@@ -96,13 +99,13 @@ bad=""
 for n in $(seq 1 "$N"); do
   grep -q SRC_OK "$tmpd/src.$n" 2>/dev/null || bad="$bad test$n"
 done
-[ -z "$bad" ] || { echo "SWAP_FAIL: /src/mxfs/mxfs.ko not reachable on:$bad"; exit 1; }
+[ -z "$bad" ] || { echo "SWAP_FAIL: $KO not reachable on:$bad"; exit 1; }
 
 # 2. Form on node1.  The marker scopes the optional join wait below to this
 #    form's kernel lines.
 FORM_MARK="SWAPFORM-$$-$(date +%s)"
 timeout 15 "$SSH" test1 "echo '$FORM_MARK' > /dev/kmsg" >/dev/null 2>&1
-out=$(timeout 180 "$SSH" test1 "MXFS_DEV='$DEV' MXFS_KO_MD5='$KO_MD5' bash /src/mxfs/tests/setup/prep_node.sh $TRANSPORT" 2>&1)
+out=$(timeout 180 "$SSH" test1 "MXFS_DEV='$DEV' MXFS_KO_MD5='$KO_MD5' MXFS_KO='$KO' bash /src/mxfs/tests/setup/prep_node.sh $TRANSPORT" 2>&1)
 echo "$out" | grep -q NODE_PREP_OK || { echo "SWAP_FAIL (form test1): $out"; exit 1; }
 echo "--- test1 formed on existing fs ---"
 
@@ -138,7 +141,7 @@ for n in $(seq 2 "$N"); do
   (
     # The whole prep output is kept: a join that fails with only "join
     # failed" to show for it (s588b, cause never established) costs a lap.
-    timeout 180 "$SSH" "test$n" "MXFS_DEV='$DEV' MXFS_KO_MD5='$KO_MD5' bash /src/mxfs/tests/setup/prep_node.sh $TRANSPORT" > "$tmpd/join_full.$n" 2>&1
+    timeout 180 "$SSH" "test$n" "MXFS_DEV='$DEV' MXFS_KO_MD5='$KO_MD5' MXFS_KO='$KO' bash /src/mxfs/tests/setup/prep_node.sh $TRANSPORT" > "$tmpd/join_full.$n" 2>&1
     echo "ssh_rc=$?" >> "$tmpd/join_full.$n"
     grep -E 'NODE_PREP_OK|NODE_PREP_FAIL' "$tmpd/join_full.$n" > "$tmpd/join.$n"
   ) &

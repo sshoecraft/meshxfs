@@ -68,7 +68,9 @@ no longer write, and can no longer serve cached reads under the grants it held.*
    because a late beat finally lands), never force an XFS shutdown: shortening a lease whose closure
    shuts the filesystem down only turns path failovers on live nodes into shut-down nodes. Suspension
    has to cover buffered and direct reads, directory and metadata operations, operations that wake after
-   the closure, mappings already installed, and asynchronous completions.
+   the closure, mappings already installed, and asynchronous completions. *Amended 2026-11-28: a late
+   beat may readmit a deep suspension under the conditions in "Amendment: riding a storage stall the
+   whole cluster shares" below.*
 
 4. **The window K is an availability number, not a safety one.** It sets how often a live node is
    wrongly suspected and appears nowhere in the safety argument. No finite K separates an
@@ -349,11 +351,175 @@ session carries I/O again only once multipathd's checker reinstates the path.
 So the fast path timescale ships only on a target without the gap: the lab's SCST needs its
 handoff fixed before the silent-death compound case can be qualified with 2 s path settings.
 
+## A lock-network partition with both disk heartbeats live (gpt-6-astra, 2026-11-05)
+
+The case: two nodes, the lock network cut both ways, the LUN reachable from both, both heartbeats
+landing. Measured on a 2-node TCP pair (integrity suite, integ-partition): TCP keepalive drops the
+connection 19.2 s after the cut (idle 10 s + 3 probes x 3 s); each node marks the peer SUSPECT,
+freezes local EX grants for the 20 s membership settle and starts the 40 s transient-flap grace; both
+graces expire within 0.45 s; each issues a bare PREEMPT AND ABORT of the other's key, the target
+serialises them and the first wins; the loser finds its own key gone and shuts down about 2.5 s
+later; the winner then waits for the loser's heartbeat to stop changing for the window (about 12 s),
+because no acknowledged read-stop can come over a cut network, then certifies, prefetches the slice
+(4.5 s) and replays. A survivor operation needing the loser's lock resumed at about 76.6 s after the
+cut. The grace was raised from 15 s to 40 s after an immediate death on disconnect lost a directory
+update when TCP send timeouts dropped connections to live peers under load.
+
+Three shapes were put to the consult: A, timers only (keepalive about 5 s; declare a peer whose disk
+heartbeat is still fresh after about 5 s of failed reconnect attempts; keep the PR race and the
+lease-expiry wait); B, a disk-confirmed partition with a deterministic yield (each heartbeat record
+carries which peers it reaches over TCP; when both show the symmetric loss for T_p, a fixed rule picks
+the loser, which suspends everything and publishes a YIELD stamp in its own record; the winner
+preempts and, holding that acknowledgment, skips the lease wait); C, B plus learning of the cut from
+the disk (each record publishes a per-peer last-TCP-message-received sequence).
+
+**The ruling.** Failure detection, write exclusion, read-authority termination and recovery are four
+separate steps; a wrong decision in the first is safe, though disruptive, when the other three are
+correct, and no grace period substitutes for any of them.
+
+- **A is not unsafe by itself.** Shortening the timers changes only when an eviction is attempted;
+  there is no safety minimum on how long a live but unreachable node is given before it is fenced.
+  A is unsafe if the 40 s grace is masking any of: ownership state dropped on disconnect (the old
+  lost directory update is the warning: if immediate death merely forgot the peer's EX, the grace hid
+  a correctness bug instead of fixing it); conflicting grants released when the 20 s freeze ends;
+  a reconnect into stale grants without state reconciliation; a PR fence treated as read revocation;
+  journal quiet inferred from elapsed time; a delayed old-generation message or a re-registration
+  restoring authority; a lease renewed from a delayed beat completion; an asynchronous mount
+  suspension taken as proof that cached access stopped. **Audit those before changing a timer.**
+  Hazards of A itself: false fences under load (failed reconnects are better evidence than a closed
+  socket, not proof: CPU starvation, accept-queue pressure, a stalled lock-manager worker look the
+  same); a TCP connect is not reconciliation, only a completed incarnation-bound protocol handshake
+  is; a reconnect must never reset an operation's progress deadline, or flaps extend it without end;
+  keepalive bounds only an idle connection, not retransmission, send timeouts, retries or worker
+  scheduling; an asymmetric partition is safe only because the side that still trusts the connection
+  is fenced and its read authority ends, not because the two agreed; aggressive eviction can storm.
+- **B is sound as a fast path only.** A YIELD in the victim's own record is as good a read-stop
+  acknowledgment as a TCP one if, and only if, it certifies quiescence: (1) an irreversible stop for
+  that authority generation published only after it completed (admission closed to reads, writes,
+  faults and lock-manager actions; queued and background work unable to reacquire; existing accesses
+  drained or aborted; delayed messages unable to resurrect grants; a freeze that stops writes is not
+  enough); (2) cached access covered: page-cache hits, existing mmap mappings (closing syscall
+  admission revokes no PTE), fault handlers, background work; (3) the write contract stated: either
+  YIELD certifies read-stop and the PR fence the write-stop, or YIELD certifies both and no deferred
+  write may land after it; (4) the record atomic or torn-write detected, read coherently from the
+  other initiator, durable for the reset model, serialised so a late ordinary beat cannot overwrite
+  it, and an ambiguous YIELD write leaves the victim stopped; (5) bound to the victim's identity,
+  incarnation, PR key, the authority generation and a monotonic record generation; irrevocable for
+  the incarnation (a reconnect never undoes it; resuming is a validated rejoin into a new
+  generation). The winner skips the lease wait only after reading a valid YIELD through a coherent
+  path, matching it to the exact incarnation and generation being removed, holding the completed
+  fence certificate for it, knowing no successor incarnation holds conflicting authority, and
+  finishing recovery before releasing grants. The symmetric-loss predicate never fires in an
+  asymmetric partition (A hears B, B does not hear A), so reachability must mean a recent bidirectional
+  application-level exchange; "higher slot yields" is unambiguous for two nodes with one
+  configuration, "fewer reachable members" is not. The victim may be unable to yield (heartbeat alive,
+  filesystem worker stuck; draining may need a lock RPC or journal space the partition denies), so B
+  is "cooperative YIELD within a bounded budget, else the write fence and the read-lease expiry", and
+  the fallback must still fit the remaining budget. Older nodes must not mount a record they would
+  misread, and the hint ring it would be carved from must hold only dispensable state.
+- **C improves the detector, not the proof.** An unchanged receive sequence may mean nothing was
+  sent, a message is in flight, the worker has not run, or the publisher has not copied it yet; it
+  needs guaranteed expected traffic, incarnation-bound sequences and a measured publish-plus-observe
+  latency (two independent 2 s loops already approach two beats). It inherits all of B's hazards and
+  grows with the node count.
+- **More than two nodes** need one coherent configuration and epoch, and exclusion or an acknowledged
+  stop of every omitted node; storage arbitration can stand in for a network quorum, but comparing
+  locally read reachability counts is not a vote (reachability is not transitive, snapshots differ,
+  two pairwise fences are not one membership, Write Exclusive Registrants Only lets every remaining
+  registrant write). An even split needs a witness, a storage arbiter or a deterministic tie-break over
+  compatible views.
+- **T_p and the flap tolerance are availability numbers.** With correct fencing, read-stop and
+  recovery they have no safety minimum; anything an interval really protects (old grants, pending
+  transitions, recovery) is replaced by a proved condition. Derive them from measured application-level
+  lock progress, worker scheduling gaps, reconnect-to-reconciliation time, heartbeat publish and
+  observe latency, PR completion, quiescence (mmap and blocked operations included), the largest
+  supported replay and the grant-to-wakeup time, summed against the 30 s limit with any fallback's
+  cost included.
+- **The bar itself** is achievable only under stated bounds (survivor scheduling, storage command
+  completion and abort, recovery work) and a stated meaning for an operation that completes with an
+  error or stays blocked while suspended; percentiles measured are not worst-case guarantees.
+
+## Amendment: riding a storage stall the whole cluster shares (2026-11-28)
+
+**Provenance.** No advisor answered this one. The consult was attempted on 2026-11-28 at about 05:05,
+13:30, 14:15, 16:10, 18:35 and 20:35 UTC; gpt-6-astra (HTTP 429), claude-fable-5 (HTTP 400) and gpt-5.6-sol
+(HTTP 429) refused every time for exhausted credit. What follows is the project's own decision, made from
+three fresh-context adversarial reviews (the design review of the shapes,
+`/mxfs/evidence/design_review_lease_close_1128.txt`, and two reviews of the built code) and from the
+measurements named below. It should be put to an advisor when one is available; until then the
+measurements are its authority.
+
+**The case.** A host write storm held both nodes' heartbeat I/O for 10-11 s on a 2-node pair. Each node's
+authority ran past `revalidate_by` on its own beats not landing, and both closed and shut down within
+1.2 s, with no fault injected and no peer declared dead
+(`D-2TCP-BOTH-NODES-SELF-FENCE-ON-LEASE-EXPIRY-WHEN-HB-IO-HELD-11S-UNDER-STORM`). Item 3 as written
+forces that: a suspension that cannot reopen on a late beat must close at the point where a peer may
+declare. The node cannot tell locally that its peers were stalled too. Four shapes were weighed: leave
+it, which is a whole-cluster outage on every shared stall of about 10 s and is rejected; longer windows,
+which push silent-death detection over the stall limit and ride no arbitrary outage, rejected; network
+attestation, which is TCP-only while the defect also occurs on the CAW transport, rejected; and the shape
+below.
+
+**Item 3 is amended.** On a SCSI attachment, a suspension that reaches `revalidate_by` may stay suspended
+instead of closing (deep suspension), and a beat that lands after that point may readmit the same
+incarnation, only when all of the following hold. If any does not, the suspension closes as item 3 says.
+
+1. *One linearization point.* The readmitting beat is a successful COMPARE AND WRITE of the node's own
+   heartbeat record expecting its own last image. Every death a peer's disk monitor declares commits by
+   a COMPARE AND WRITE of that same record, expecting the exact bytes its deciding confirm read returned,
+   on the first attempt and on every re-drive. The target then orders the two: either the beat lands
+   first and the peer's intent miscompares, or the intent lands first and the beat miscompares and the
+   node fences itself before admitting anything. A read ("is my key still registered", "is there a
+   descriptor") is never the test; only the beat's own compare-and-write is.
+2. *A declaration is latched when its intent commits, not when the monitor fires.* This replaces "a
+   declaration latched before the certified anchor is never erased by a beat that lands later" for
+   monitor-declared deaths. When the intent misses and the record shows the same incarnation with a moved
+   stamp, the death is abandoned locally: nothing irreversible (no PR command, no grant change, no purge,
+   no membership retirement) happens before the intent, so nothing needs undoing. An intent whose outcome
+   cannot be read back is undecided and decided again later; the victim stays a member meanwhile.
+3. *Read authority stops before any peer may declare.* The suspension's read stop (file mappings zapped,
+   faults and reads held at the authority gate, bytes that arrived past `revalidate_by` kept only on a
+   readmission) completes before `revalidate_by`, or the suspension closes instead of going deep. Item 2's
+   read-stop condition is therefore met by the expired read-authority lease, exactly as before; deep
+   suspension adds no read authority, it only declines to destroy state.
+4. *Every peer that could declare plays by rule 1.* A node rides only while every peer it tracks
+   advertises that it commits deaths by the confirm image, does not count a failed read as a sample, does
+   not declare while its own beats are not landing, and holds a fresh-read fence's seal to the victim's
+   read-trust horizon. The readmission waits for a monitor pass begun after the landing that reads every
+   slot and finds that advertisement on all of them.
+5. *A riding node neither declares nor fences.* A node whose own authority is not admitted refuses to
+   fence (it never waits: the fence path runs on the heartbeat monitor), and its death decisions are
+   re-driven after its readmission.
+6. *Fresh-read deaths keep their read and wait.* The TCP death path fences a node that is still beating,
+   on purpose, and keeps its fresh read; so do bare PREEMPT AND ABORT paths. Their seal, the step that
+   authorises replay, waits until the victim's read trust has run out by the prover's clock.
+
+Losing data a riding node accepted with `write()` but never made durable remains item 5's failure, which
+the application must see; deep suspension makes that loss rarer, not different. A cap on how long a
+suspension may ride is availability, not safety (item 4).
+
+**The premises, measured on the default build.** Target atomicity of COMPARE AND WRITE across hosts and
+multipath paths of one LU, and its serialization with PREEMPT AND ABORT, on the lab's SCST target
+(lapq_cawrace1-3: no two successes replacing one record, no torn block, nothing of a preempted nexus's CAWs
+landing after the preempt). The forced race in both orders (lapq_deep3; lapq_dp10 lose/win). Whole-cluster
+outages of 10-27 s by session reject and by pure drop, both nodes riding with no closure, no shutdown and
+clean volumes (lapq_dv1 6/6, lapq_dp10). Resident-mapping reads stopped before a peer's seal with the
+withdraw thread starved for 40 s (lapq_wth3). The natural storm trigger ridden on the default build
+(lapq_pfa1 lap 5). Those ran on 2/net/mesh/direct; the CAW transport's sweep is lapq_dvc1.
+
 ## Open
 
 - The read-stop acknowledgment protocol over the TCP mesh, and what CAW, which has no network between
   nodes, uses instead (a small control channel, a witness, or the conservative lease proof alone).
-- How a suspended mount revalidates when a closed authority lease never reopens (a beat that lands
-  after the closure is not a grant): resuming the same incarnation needs proof that no peer has fenced
-  it and none can be part way through doing so.
+- How a suspended mount revalidates when no peer advertises the rules of the amendment above: it still
+  closes at `revalidate_by`, so a mixed-version cluster loses the ride-through.
+- The bare-fence path's own read-stop for a victim that resumed just before the preempt (the design
+  review's M7), and what bounds a ride on a stall of a minute or more (`dl_auth_deep_cap_ms` is 0, no cap;
+  M8).
 - Revoking installed mappings within a bounded time, and clock behaviour across a VM pause.
+- For the lock-network partition, the shape-A audit is `docs/tcp-partition-grace-audit.md`. On the
+  code it read, at two nodes neither the 40 s grace nor the 20 s freeze protects a correctness
+  condition. Still open there: what ends the state of a node falsely declared dead at three or more
+  nodes while its disk heartbeat lands (retired, refused, not fenced by the TCP path); a false death
+  being a fence, so the grace is chosen from measured progress gaps under load; and a disconnect
+  restarting the grace, so a flapping peer is never declared dead.

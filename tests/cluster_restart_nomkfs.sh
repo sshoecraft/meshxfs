@@ -36,7 +36,7 @@ SSH=tools/mxfs_sshpass.sh
 MNT=/mnt/shared
 KO=/root/mxfs.ko.prep
 JOIN_BOUND=20
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_restart_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_restart_$LABEL
 mkdir -p "$OUT"
 fails=0
 ck() { if [ "$2" = "$3" ]; then echo "  PASS $1 ($2)"; else echo "  FAIL $1 got=$2 want=$3"; fails=$((fails+1)); fi; }

@@ -1,0 +1,24 @@
+# chk_clean_16_tcp_direct.queue — the whole-cluster unmount at 16 nodes over TCP, repeated on the tree's module.
+#
+# WHY.  D-16NETMESH-WHOLE-CLUSTER-UNMOUNT-LEAVES-VOLUME-REFUSED: an ordinary unmount of all 16 nodes left departures
+# unclean and the volume refused.  One board gives the row one lap; whether a departure strands depends on the order the
+# nodes leave in, so the fix is judged on repeated laps, each from a fresh mkfs and mount.  Run it with nothing else
+# loading the pool disk: a saturated disk strands releases for a cause of its own
+# (D-16NETMESH-UNMOUNT-ON-A-SATURATED-DISK-STRANDS-RELEASES-AND-LOSES-THE-REPLAY).
+#
+# EXPECTED: every chk_clean PASS; tools/chk_clean_departures.sh on each run directory: 0 unclean, 0 dirty.
+#
+# Bounds as in lapq_jhr16c (16 nodes, measured prep 172-204 s, row 198-218 s).
+#@pool 16
+630 MXFS_CONFIG_LOCK_WAIT_S=600 MXFS_FORCE_PREP=1 MXFS_KEEP_ARTIFACTS=1 tests/lib/preflight_wait.sh 300 ./run.sh 16/net/mesh/direct --pool prep_cluster < /dev/null
+480 MXFS_CONFIG_LOCK_WAIT_S=120 MXFS_KEEP_ARTIFACTS=1 ./run.sh 16/net/mesh/direct --pool chk_clean < /dev/null
+630 MXFS_CONFIG_LOCK_WAIT_S=600 MXFS_FORCE_PREP=1 MXFS_KEEP_ARTIFACTS=1 tests/lib/preflight_wait.sh 300 ./run.sh 16/net/mesh/direct --pool prep_cluster < /dev/null
+480 MXFS_CONFIG_LOCK_WAIT_S=120 MXFS_KEEP_ARTIFACTS=1 ./run.sh 16/net/mesh/direct --pool chk_clean < /dev/null
+630 MXFS_CONFIG_LOCK_WAIT_S=600 MXFS_FORCE_PREP=1 MXFS_KEEP_ARTIFACTS=1 tests/lib/preflight_wait.sh 300 ./run.sh 16/net/mesh/direct --pool prep_cluster < /dev/null
+480 MXFS_CONFIG_LOCK_WAIT_S=120 MXFS_KEEP_ARTIFACTS=1 ./run.sh 16/net/mesh/direct --pool chk_clean < /dev/null
+630 MXFS_CONFIG_LOCK_WAIT_S=600 MXFS_FORCE_PREP=1 MXFS_KEEP_ARTIFACTS=1 tests/lib/preflight_wait.sh 300 ./run.sh 16/net/mesh/direct --pool prep_cluster < /dev/null
+480 MXFS_CONFIG_LOCK_WAIT_S=120 MXFS_KEEP_ARTIFACTS=1 ./run.sh 16/net/mesh/direct --pool chk_clean < /dev/null
+630 MXFS_CONFIG_LOCK_WAIT_S=600 MXFS_FORCE_PREP=1 MXFS_KEEP_ARTIFACTS=1 tests/lib/preflight_wait.sh 300 ./run.sh 16/net/mesh/direct --pool prep_cluster < /dev/null
+480 MXFS_CONFIG_LOCK_WAIT_S=120 MXFS_KEEP_ARTIFACTS=1 ./run.sh 16/net/mesh/direct --pool chk_clean < /dev/null
+630 MXFS_CONFIG_LOCK_WAIT_S=600 MXFS_FORCE_PREP=1 MXFS_KEEP_ARTIFACTS=1 tests/lib/preflight_wait.sh 300 ./run.sh 16/net/mesh/direct --pool prep_cluster < /dev/null
+480 MXFS_CONFIG_LOCK_WAIT_S=120 MXFS_KEEP_ARTIFACTS=1 ./run.sh 16/net/mesh/direct --pool chk_clean < /dev/null

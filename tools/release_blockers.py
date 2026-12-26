@@ -51,7 +51,9 @@ def main() -> int:
     rank = {s: i for i, s in enumerate(defects.SEVERITIES)}
     blocking.sort(key=lambda i: (rank.get(byid[i].get("severity"), 9), i))
 
-    props = defects.load_proposals().get("proposals", {})
+    # The queue tool dropped its proposals store; without one there are no proposals to show.
+    load_proposals = getattr(defects, "load_proposals", None)
+    props = load_proposals().get("proposals", {}) if load_proposals else []
     props = list(props.values()) if isinstance(props, dict) else props
     by_record: dict = {}
     for p in props:

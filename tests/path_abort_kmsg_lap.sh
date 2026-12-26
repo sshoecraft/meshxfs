@@ -49,7 +49,7 @@ label=${1:?usage: tests/path_abort_kmsg_lap.sh <label>}
 # a few MB) and its follower stop (rs 15).  2 nodes: ~12 s measured, 4 x that.
 BOUND_S=$(( 20 + 12 * MXFS_NODES ))
 run_id="${label}_$(date -u +%Y%m%dT%H%M%SZ)"
-out=tests/evidence/board_${run_id}_path_abort_kmsg
+out=/mxfs/evidence/board_${run_id}_path_abort_kmsg
 row_log=$(mktemp)
 MXFS_RUN_ID=$run_id timeout "$BOUND_S" "$0" --row > "$row_log" 2>&1
 rc=$?

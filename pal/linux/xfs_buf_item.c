@@ -77,13 +77,82 @@ xfs_buf_item_free_format(
 static void mxfs_bli_refuse_clear(struct xfs_buf_log_item *bip,
 				  struct xfs_buf *bp);
 
+/*
+ * D-UNLOCKED-B-LOG-ITEM-DEREFS-IN-MXFS-BUFFER-WALKS-READ-FREEABLE-BLI.  MXFS's
+ * buffer-cache walks (the AG release census and drain prefilter, the attr and
+ * owner scans, the publish settle poll, ...) read a buffer's log item flags
+ * holding only RCU or a b_hold, while the lock holder can free the item here.
+ * bli_rcu_free=1 (default): the formats and the shadow vector are freed at once,
+ * the struct one RCU grace period later (call_rcu), so a reader that loads
+ * b_log_item and reads the item's scalar fields inside one rcu_read_lock
+ * section (mxfs_buf_bli_peek) reads memory that is still this item's, showing
+ * its final flags.  No pointer out of the item may be followed that way.  0 = the
+ * struct is freed at once, as before (the same-build control, under which those
+ * reads can touch freed memory).  Load-time only (0444): writable at run time,
+ * a 0 written on a live node would bring the lock-free readers' use after free
+ * back under every item in flight (switch_review_1115bli O3).
+ */
+static int mxfs_bli_rcu_free = 1;
+module_param_named(bli_rcu_free, mxfs_bli_rcu_free, int, 0444);
+MODULE_PARM_DESC(bli_rcu_free,
+	"buf log items are freed one RCU grace period late, so lock-free readers of their flags never read freed memory (1, default); 0 = freed at once, as before (same-build control)");
+
+static void
+mxfs_bli_free_rcu(
+	struct rcu_head		*head)
+{
+	kmem_cache_free(xfs_buf_item_cache,
+			container_of(head, struct xfs_buf_log_item, bli_mxfs_rcu));
+}
+
 static void
 xfs_buf_item_free(
 	struct xfs_buf_log_item	*bip)
 {
 	xfs_buf_item_free_format(bip);
 	kvfree(bip->bli_item.li_lv_shadow);
-	kmem_cache_free(xfs_buf_item_cache, bip);
+	bip->bli_item.li_lv_shadow = NULL;
+	if (READ_ONCE(mxfs_bli_rcu_free))
+		call_rcu(&bip->bli_mxfs_rcu, mxfs_bli_free_rcu);
+	else
+		kmem_cache_free(xfs_buf_item_cache, bip);
+}
+
+/*
+ * A lock-free look at bp's log item: whether one is attached and, if so, its
+ * li_flags and (when li_lsn is not NULL) li_lsn, read inside one RCU section.
+ * With bli_rcu_free=1 the item cannot be freed before the section ends, so the
+ * values are that item's (its final ones if it is being released).  A snapshot
+ * only: a caller that acts on it must re-check under the buffer lock, and must
+ * not keep the item pointer past this call.  li_lsn is 64-bit; MXFS builds for
+ * 64-bit kernels only, where the load does not tear.
+ */
+bool
+mxfs_buf_bli_peek(
+	struct xfs_buf		*bp,
+	unsigned long		*li_flags,
+	xfs_lsn_t		*li_lsn)
+{
+	struct xfs_buf_log_item	*bip;
+	bool			found = false;
+
+	rcu_read_lock();
+	bip = READ_ONCE(bp->b_log_item);
+	if (bip) {
+		found = true;
+		if (li_flags)
+			*li_flags = READ_ONCE(bip->bli_item.li_flags);
+		if (li_lsn)
+			*li_lsn = READ_ONCE(bip->bli_item.li_lsn);
+	}
+	rcu_read_unlock();
+	if (!found) {
+		if (li_flags)
+			*li_flags = 0;
+		if (li_lsn)
+			*li_lsn = 0;
+	}
+	return found;
 }
 
 /*
@@ -233,7 +302,7 @@ xfs_buf_item_relse(
 	if (bip->bli_mxfs_refuse_first)
 		mxfs_bli_refuse_clear(bip, bp);
 
-	bp->b_log_item = NULL;
+	WRITE_ONCE(bp->b_log_item, NULL);	/* lock-free readers: mxfs_buf_bli_peek */
 	xfs_buf_rele(bp);
 	xfs_buf_item_free(bip);
 }
@@ -806,6 +875,57 @@ MODULE_PARM_DESC(authcap_inject,
 		 "2 = skip the re-proof so the token is voided at commit");
 
 /*
+ * The type of a btree block freed without being logged in the freeing
+ * transaction (mxfs_binval_type_freed_block).  1, the default: the freeing
+ * path types the block BTREE_BUF before xfs_trans_binval captures its CANCEL
+ * record's proof.  0 is the measurement control: the block is freed untyped,
+ * its capture fails closed, and a survivor's replay refuses the transaction.
+ * free_typed counts the blocks the freeing path had to type; free_untyped_ctl
+ * counts the ones the control left untyped (both in the P240-AUTHCAP line).
+ */
+static int mxfs_binval_type_freed = 1;
+module_param_named(binval_type_freed, mxfs_binval_type_freed, int, 0644);
+MODULE_PARM_DESC(binval_type_freed,
+		 "1 (default): a btree block freed without being logged in the "
+		 "freeing transaction is typed before its CANCEL proof is "
+		 "captured; 0: measurement control only");
+static atomic64_t	mxfs_authcap_free_typed;
+static atomic64_t	mxfs_authcap_free_untyped_ctl;
+
+/*
+ * The operation-bound CANCEL authority of a block its freeing path took with
+ * xfs_trans_get_buf (mxfs_trans_binval_bound; docs/rulings/getbuf-binval-
+ * operation-bound-cancel-authority.md).  1, the default: the binding the
+ * freeing operation names is re-checked at the invalidation and, when it holds,
+ * the CANCEL record's proof is the owner's certificate (or the AG's grant for
+ * an AGFL pop).  0 is the measurement control: a plain xfs_trans_binval, whose
+ * capture of the untyped item fails closed (class NONE, INCOMPLETE).
+ *
+ * dbg_binval_bind_forge (TEST ONLY, the ruling's negative arms): 1 names the
+ * next file offset for an INODE_FORK binding (a block of the right inode's
+ * fork, but not this one), 2 names the next AG block for an AGFL_POP binding
+ * (the correct AGF still held): each must be refused at the capture and the
+ * survivor's replay must refuse the transaction.
+ */
+static int mxfs_binval_bind = 1;
+module_param_named(binval_bind, mxfs_binval_bind, int, 0644);
+MODULE_PARM_DESC(binval_bind,
+		 "1 (default): a block freed through xfs_trans_get_buf carries the "
+		 "freeing operation's re-checked binding as its CANCEL proof; 0: "
+		 "measurement control only");
+static int mxfs_dbg_binval_bind_forge;
+module_param_named(dbg_binval_bind_forge, mxfs_dbg_binval_bind_forge, int, 0644);
+MODULE_PARM_DESC(dbg_binval_bind_forge,
+		 "TEST ONLY: 1 = an INODE_FORK binding names the next file offset, "
+		 "2 = an AGFL_POP binding names the next AG block (both must be "
+		 "refused)");
+static atomic64_t	mxfs_authcap_bound;		/* proving binding */
+static atomic64_t	mxfs_authcap_bound_np;		/* binding held, no proving tenure */
+static atomic64_t	mxfs_authcap_bound_refused;	/* binding did not hold */
+static atomic64_t	mxfs_authcap_bound_kept;	/* an earlier capture stood */
+static atomic64_t	mxfs_authcap_bound_ctl;		/* binval_bind=0 */
+
+/*
  * P241-AUTHTRY — the decisive instrument the design-consult ruling asked for.
  *
  * The cross-tab established that every NONE image was dirtied while
@@ -975,6 +1095,9 @@ mxfs_buf_owner_authority(
 	return out;
 }
 
+static void mxfs_ownauth_set(int oc, const struct mxfs_ownauth_snap *sn,
+			     uint64_t ino, struct mxfs_bli_auth *out);
+
 /*
  * Resolve the INODE arm of the ladder for one image and record it in the
  * P239-OWNAUTH histogram.  Called only from the capture point: the
@@ -1101,8 +1224,66 @@ mxfs_ownauth_measure(
 		}
 	}
 
-	out->mba_owner_ino = own.valid ? own.ino : 0;
-	out->mba_dlm_mode = mode;
+	/*
+	 * D-SURVIVOR-REFUSES-A-VICTIM-TXN-WITH-CLASSLESS-DIR-IMAGES-AND-
+	 * QUARANTINES-AGS: an image of an inode taken OFF the unpublished list
+	 * whose authority still reads UNPUBLISHED_EX.  Nothing will install a
+	 * tenure for it on the fast path, so every image of its own blocks is
+	 * classless until it is released, and a survivor refuses any slice that
+	 * holds one.  The owner line above cannot show it once its budget is
+	 * spent on interleaved owners; this names each such inode once (the last
+	 * 64 are remembered), with the sites that made its state.
+	 */
+	if (oc == MXFS_OWNAUTH_UNPUB && own.valid && !sn.unpublished) {
+		static atomic64_t	offl_ring[64];
+		static atomic_t		offl_idx = ATOMIC_INIT(0);
+		static atomic_t		offl_n = ATOMIC_INIT(0);
+		static atomic64_t	offl_caps;
+		long long		caps = atomic64_inc_return(&offl_caps);
+		bool			seen = false;
+		int			i;
+
+		for (i = 0; i < 64 && !seen; i++)
+			seen = atomic64_read(&offl_ring[i]) == (s64)own.ino;
+		if (!seen) {
+			atomic64_set(&offl_ring[(unsigned)atomic_inc_return(&offl_idx) % 64],
+				     (s64)own.ino);
+			if (atomic_inc_return(&offl_n) <= 2000)
+				mxfs_probe("mxfs: P239-UNPUB-OFFLIST blkno=%lld blft=%u ino=%llu mode=%u reused=%u selfc=%u gen=%llu try=%u try_mode=%u try_gen=%llu try_line=%u:%u line=%u:%u clr=%u:%u caps=%lld comm=%s -- an image of an inode off the unpublished list whose authority is still UNPUBLISHED_EX: captured classless\n",
+					(long long)xfs_buf_daddr(bp),
+					(unsigned)xfs_blft_from_flags(blfp),
+					(unsigned long long)own.ino,
+					(unsigned)mode, (unsigned)sn.reused,
+					(unsigned)sn.self_created,
+					(unsigned long long)sn.gen,
+					(unsigned)sn.try, (unsigned)sn.try_mode,
+					(unsigned long long)sn.try_gen,
+					MXFS_SITE_ARGS(sn.try_line),
+					MXFS_SITE_ARGS(sn.auth_line),
+					MXFS_SITE_ARGS(sn.unpub_clr_line),
+					caps, current->comm);
+		}
+	}
+
+	mxfs_ownauth_set(oc, &sn, own.valid ? own.ino : 0, out);
+	return oc;
+}
+
+/*
+ * The token fields for an inode-arm outcome `oc` of owner `ino`, from the
+ * snapshot mxfs_buf_owner_authority took.  Shared by the header-derived arm
+ * (mxfs_ownauth_measure) and the operation-bound one (mxfs_auth_classify_bound),
+ * so a certificate proves the same thing whichever way its owner was named.
+ */
+static void
+mxfs_ownauth_set(
+	int				oc,
+	const struct mxfs_ownauth_snap	*sn,
+	uint64_t			ino,
+	struct mxfs_bli_auth		*out)
+{
+	out->mba_owner_ino = ino;
+	out->mba_dlm_mode = sn->dlm_mode;
 	out->mba_outcome = (uint8_t)oc;
 
 	/*
@@ -1114,10 +1295,10 @@ mxfs_ownauth_measure(
 	switch (oc) {
 	case MXFS_OWNAUTH_DURABLE:
 		out->mba_class = MXFS_AUTH_CLASS_INODE;
-		out->mba_resource = sn.res;
-		out->mba_epoch = sn.epoch;
-		out->mba_lineage = sn.lineage;
-		out->mba_auth_gen = sn.gen;
+		out->mba_resource = sn->res;
+		out->mba_epoch = sn->epoch;
+		out->mba_lineage = sn->lineage;
+		out->mba_auth_gen = sn->gen;
 		out->mba_status = MXFS_AUTH_ST_VALID;
 		break;
 	case MXFS_OWNAUTH_NOOWNER:
@@ -1143,7 +1324,6 @@ mxfs_ownauth_measure(
 		out->mba_status = MXFS_AUTH_ST_UNPROVEN;
 		break;
 	}
-	return oc;
 }
 
 /*
@@ -1272,6 +1452,29 @@ mxfs_tokcls_report(void)
 		len ? buf : " none");
 	mxfs_ownauth_report();
 	mxfs_authcap_report();
+}
+
+/*
+ * The capture's identity rule: a record that cannot be bound to an emitting
+ * incarnation is not evidence about any victim, so an identity failure
+ * dominates whatever class was resolved before it.
+ */
+static void
+mxfs_auth_identity(
+	struct xfs_mount		*mp,
+	struct mxfs_bli_auth		*out)
+{
+	uint32_t oslot = 0, onode = 0;
+	uint64_t oepoch = 0;
+
+	if (!mxfs_v5_dlm_mount_identity(mp->m_mxfs_dlm, &oslot, &onode,
+					&oepoch)) {
+		out->mba_class = MXFS_AUTH_CLASS_NONE;
+		out->mba_resource = 0;
+		out->mba_epoch = 0;
+		out->mba_status = MXFS_AUTH_ST_INCOMPLETE;
+		atomic64_inc(&mxfs_tokcls_incomplete);
+	}
 }
 
 /*
@@ -1438,7 +1641,7 @@ mxfs_auth_classify(
 			 * slice was refused over 'P227-TOKEN blft=13 class=0
 			 * st=4' and 'blft=11 class=0 st=4' with the victim's
 			 * journal already gone with its VM
-			 * (tests/evidence/20260909T153444Z_ghost_s571a), so the
+			 * (/mxfs/evidence/20260909T153444Z_ghost_s571a), so the
 			 * whole AG was quarantined on a reason nobody could
 			 * name.  MISLABELLED now means what it says: the inode
 			 * arm had nothing more specific to add.
@@ -1463,18 +1666,214 @@ mxfs_auth_classify(
 	}
 
 identity:
-	{
-		uint32_t oslot = 0, onode = 0;
-		uint64_t oepoch = 0;
+	mxfs_auth_identity(mp, out);
+}
 
-		if (!mxfs_v5_dlm_mount_identity(mp->m_mxfs_dlm, &oslot, &onode,
-						&oepoch)) {
-			out->mba_class = MXFS_AUTH_CLASS_NONE;
-			out->mba_resource = 0;
-			out->mba_epoch = 0;
-			out->mba_status = MXFS_AUTH_ST_INCOMPLETE;
-			atomic64_inc(&mxfs_tokcls_incomplete);
+/*
+ * Re-make, at the invalidation, the check an operation-bound CANCEL proof rests
+ * on (docs/rulings/getbuf-binval-operation-bound-cancel-authority.md): the
+ * exact range this buffer covers is the one the freeing operation established.
+ * A held certificate proves a tenure, never which blocks it covers, so the
+ * binding is checked against the live state that makes it true: the fork
+ * mapping under the inode's ILOCK_EXCL, or the AGF joined to this transaction
+ * and the block the pop returned.  Returns NULL when it holds, else the reason.
+ */
+static const char *
+mxfs_bind_check(
+	struct xfs_trans		*tp,
+	struct xfs_buf			*bp,
+	struct mxfs_binval_bind		*bind)
+{
+	struct xfs_mount		*mp = bp->b_mount;
+
+	if (bp->b_map_count != 1)
+		return "discontiguous";
+	if (bind->kind == MXFS_BIND_INODE_FORK) {
+		struct xfs_inode	*ip = bind->fork_ip;
+		struct xfs_ifork	*ifp;
+		struct xfs_iext_cursor	icur;
+		struct xfs_bmbt_irec	got;
+		xfs_filblks_t		want = XFS_BB_TO_FSBT(mp, bp->b_length);
+
+		if (!ip || !bind->owner)
+			return "no-inode";
+		/*
+		 * Every binding caller holds the fork's ILOCK_EXCL; the mapping
+		 * read below is only stable under it.  (This fork has no ILOCK
+		 * predicate, only xfs_assert_ilocked, so the rwsem is asked
+		 * whether it is held at all.)
+		 */
+		if (!rwsem_is_locked(&ip->i_lock))
+			return "fork-unlocked";
+		ifp = xfs_ifork_ptr(ip, bind->whichfork);
+		if (!ifp)
+			return "no-fork";
+		if (ifp->if_format != XFS_DINODE_FMT_EXTENTS &&
+		    ifp->if_format != XFS_DINODE_FMT_BTREE)
+			return "fork-format";
+		if (xfs_need_iread_extents(ifp))
+			return "fork-unloaded";
+		if (!want || BBTOB(bp->b_length) != XFS_FSB_TO_B(mp, want))
+			return "length";
+		if (!xfs_iext_lookup_extent(ip, ifp, bind->fileoff, &icur, &got) ||
+		    got.br_startoff > bind->fileoff ||
+		    isnullstartblock(got.br_startblock))
+			return "unmapped";
+		if (got.br_startoff + got.br_blockcount < bind->fileoff + want)
+			return "short-extent";
+		if (XFS_FSB_TO_DADDR(mp, got.br_startblock +
+				     (bind->fileoff - got.br_startoff)) !=
+		    xfs_buf_daddr(bp))
+			return "other-block";
+		return NULL;
+	}
+	if (bind->kind == MXFS_BIND_AGFL_POP) {
+		struct xfs_buf		*agbp = bind->agbp;
+		struct xfs_perag	*pag = bind->pag;
+		struct xfs_agf		*agf;
+
+		if (!pag || !agbp)
+			return "no-ag";
+		if (agbp->b_transp != tp)
+			return "agf-not-joined";
+		if (agbp->b_ops != &xfs_agf_buf_ops)
+			return "agf-ops";
+		if (xfs_buf_daddr(agbp) !=
+		    XFS_AG_DADDR(mp, pag_agno(pag), XFS_AGF_DADDR(mp)))
+			return "agf-other-ag";
+		agf = agbp->b_addr;
+		if (bind->agbno >= be32_to_cpu(agf->agf_length))
+			return "beyond-ag";
+		if (bp->b_length != XFS_FSB_TO_BB(mp, 1))
+			return "length";
+		if (xfs_buf_daddr(bp) != xfs_agbno_to_daddr(pag, bind->agbno))
+			return "other-block";
+		return NULL;
+	}
+	return "kind";
+}
+
+/*
+ * A verified header of the binding's family, still cached, must name the
+ * binding's owner.  1: it does.  0: no verified header is available (an unread
+ * buffer, or bytes that do not verify as that family, which are no evidence
+ * either way).  -1: it names another owner, and the proof fails closed rather
+ * than fall back to the owner the operation named.
+ */
+static int
+mxfs_bind_corroborate(
+	struct xfs_buf_log_item		*bip,
+	struct mxfs_binval_bind		*bind,
+	uint64_t			*hdr_ino)
+{
+	struct xfs_buf			*bp = bip->bli_buf;
+	struct xfs_buf_log_format	blf = bip->__bli_format;
+	struct mxfs_buf_owner		own;
+
+	*hdr_ino = 0;
+	if (!bind->ops || bp->b_ops != bind->ops ||
+	    !(bp->b_flags & XBF_DONE) || (bp->b_flags & XBF_STALE))
+		return 0;
+	xfs_blft_to_flags(&blf, bind->blft);
+	mxfs_buf_derive_owner(bp, &blf, &own);
+	if (!own.valid)
+		return 0;
+	*hdr_ino = own.ino;
+	return own.ino == bind->owner->i_ino ? 1 : -1;
+}
+
+/*
+ * The proof of a CANCEL record whose block the freeing operation bound
+ * (mxfs_trans_binval_bound), taken as the item's FIRST capture in this window
+ * only.  The binding must still hold (mxfs_bind_check) and a cached verified
+ * header must agree with it (mxfs_bind_corroborate); then the owner's
+ * certificate is read exactly as the inode arm reads a header-derived owner's,
+ * or, for an AGFL pop, the AG's durable grant is named as the AG arm names it.
+ * A binding that does not hold leaves the proof non-proving, as an untyped
+ * capture was before: nothing here can make a CANCEL admissible that the
+ * certificate or the grant would not.
+ */
+static void
+mxfs_auth_classify_bound(
+	struct xfs_trans		*tp,
+	struct xfs_buf_log_item		*bip,
+	struct xfs_mount		*mp,
+	struct mxfs_binval_bind		*bind,
+	struct mxfs_bli_auth		*out)
+{
+	struct xfs_buf			*bp = bip->bli_buf;
+	const char			*why;
+	uint64_t			hdr_ino = 0;
+	int				corr = 0;
+
+	memset(out, 0, sizeof(*out));
+	out->mba_class = MXFS_AUTH_CLASS_NONE;
+	out->mba_status = MXFS_AUTH_ST_OWNER_UNKNOWN;
+	out->mba_blft = bind->blft;
+	out->mba_outcome = MXFS_OWNAUTH_MAX;
+
+	why = mxfs_bind_check(tp, bp, bind);
+	if (!why && bind->kind == MXFS_BIND_INODE_FORK) {
+		corr = mxfs_bind_corroborate(bip, bind, &hdr_ino);
+		if (corr < 0) {
+			why = "header-owner";
+			out->mba_status = MXFS_AUTH_ST_MIXED;
 		}
+	}
+	if (why) {
+		static atomic_t	ref_n = ATOMIC_INIT(0);
+
+		atomic64_inc(&mxfs_authcap_bound_refused);
+		if (atomic_inc_return(&ref_n) <= 64)
+			mxfs_probe("mxfs: P-BINVAL-BIND-REFUSED site=%s why=%s kind=%d blkno=%lld len=%u owner=%llu hdr_owner=%llu fileoff=%llu agbno=%u comm=%s -- the freeing operation's binding does not hold at the invalidation; the CANCEL proof stays non-proving\n",
+				bind->site, why, (int)bind->kind,
+				(long long)xfs_buf_daddr(bp), (unsigned)bp->b_length,
+				(unsigned long long)(bind->owner ?
+						     bind->owner->i_ino : 0),
+				(unsigned long long)hdr_ino,
+				(unsigned long long)bind->fileoff,
+				(unsigned)bind->agbno, current->comm);
+		mxfs_auth_identity(mp, out);
+		return;
+	}
+	if (bind->kind == MXFS_BIND_INODE_FORK) {
+		struct mxfs_ownauth_snap	sn;
+		int				oc;
+
+		oc = mxfs_buf_owner_authority(mp, bind->owner->i_ino, &sn);
+		mxfs_ownauth_set(oc, &sn, bind->owner->i_ino, out);
+	} else {
+		struct xfs_perag	*pag = bind->pag;
+		uint64_t		ge = READ_ONCE(pag->pag_mxfs_grant_epoch);
+
+		if (ge) {
+			out->mba_class = MXFS_AUTH_CLASS_AG;
+			out->mba_resource = pag_agno(pag);
+			out->mba_epoch = ge;
+			out->mba_lineage = READ_ONCE(pag->pag_mxfs_grant_lineage);
+			out->mba_status = MXFS_AUTH_ST_VALID;
+		} else {
+			out->mba_status = MXFS_AUTH_ST_UNPROVEN;
+		}
+	}
+	mxfs_auth_identity(mp, out);
+	if (out->mba_status == MXFS_AUTH_ST_VALID)
+		atomic64_inc(&mxfs_authcap_bound);
+	else
+		atomic64_inc(&mxfs_authcap_bound_np);
+	{
+		static atomic_t	ok_n = ATOMIC_INIT(0);
+
+		if (atomic_inc_return(&ok_n) <= 512)
+			mxfs_probe("mxfs: P-BINVAL-BOUND site=%s kind=%d blkno=%lld len=%u class=%u st=%u res=%llu epoch=%llu owner=%llu hdr=%d comm=%s -- a block freed through get_buf carries its freeing operation's binding as its CANCEL proof\n",
+				bind->site, (int)bind->kind,
+				(long long)xfs_buf_daddr(bp), (unsigned)bp->b_length,
+				(unsigned)out->mba_class, (unsigned)out->mba_status,
+				(unsigned long long)out->mba_resource,
+				(unsigned long long)out->mba_epoch,
+				(unsigned long long)(bind->owner ?
+						     bind->owner->i_ino : 0),
+				corr, current->comm);
 	}
 }
 
@@ -1558,6 +1957,7 @@ mxfs_bli_auth_capture(
 {
 	struct xfs_buf_log_item	*bip = bp->b_log_item;
 	struct mxfs_bli_auth	*cap;
+	struct mxfs_binval_bind	*bind;
 	struct xfs_mount	*mp;
 	uint64_t		seq;
 
@@ -1590,6 +1990,17 @@ mxfs_bli_auth_capture(
 	}
 
 	cap = &bip->bli_mxfs_auth;
+	/*
+	 * The binding a freeing operation set around its xfs_trans_binval of
+	 * THIS buffer (mxfs_trans_binval_bound).  It applies to the item's first
+	 * capture in the window only: a capture already taken stands, unchanged,
+	 * and an INCOMPLETE one is never upgraded by it.
+	 */
+	bind = tp->t_mxfs_bind;
+	if (bind && bind->bp != bp)
+		bind = NULL;
+	if (bind && cap->mba_capseq == seq)
+		bind->used = 2;
 	if (cap->mba_capseq == seq && cap->mba_retype_pending) {
 		struct mxfs_bli_auth	now;
 
@@ -1683,7 +2094,12 @@ mxfs_bli_auth_capture(
 	{
 		long long w = atomic64_inc_return(&mxfs_authcap_win);
 
-		mxfs_auth_classify(tp, bip, mp, cap);
+		if (bind) {
+			mxfs_auth_classify_bound(tp, bip, mp, bind, cap);
+			bind->used = 1;
+		} else {
+			mxfs_auth_classify(tp, bip, mp, cap);
+		}
 		cap->mba_capseq = seq;
 		cap->mba_retype_pending = 0;
 		/*
@@ -1724,6 +2140,145 @@ mxfs_bli_auth_note_retype(
 	cap->mba_retype_pending = (new_blft != cap->mba_blft) ? 1 : 0;
 }
 
+/*
+ * Type a block the caller is about to free with xfs_trans_binval when the
+ * freeing transaction never logged it.
+ *
+ * xfs_trans_binval captures the CANCEL record's authority proof from the
+ * buffer's BLFT and the block's own header (mxfs_auth_classify), and the BLFT
+ * is set only by the paths that LOG a buffer: the btree log helpers, the typed
+ * directory and attribute reads.  A btree block this transaction read and
+ * frees unlogged has no type whenever its previous buf log item was retired by
+ * writeback before the read, because the read then created a fresh item:
+ *   - the right sibling a join absorbs (xfs_btree_delrec reads it, copies its
+ *     records into the left block, logs only the left block, frees it);
+ *   - the child an inode root absorbs (xfs_btree_kill_iroot,
+ *     xfs_bmap_btree_to_extents).
+ * The capture then fails closed (no BLFT: class NONE, MXFS_AUTH_ST_INCOMPLETE),
+ * the CANCEL rides its transaction with no proving class, and a survivor's
+ * foreign replay refuses the whole transaction and then the slice.  Measured:
+ * bnobt block 2332776 (AG 1 block 33431) written back at 65.927868, freed by a
+ * btree free at 65.929385, the victim's noblft counter 0 -> 1, the survivor's
+ * replay refused it 'blft=0 flags=0x22 class=0 st=6 why=classless'
+ * (/mxfs/evidence/20261103T212240Z_intents2tcp_ksctlA).
+ *
+ * The freeing path knows what it frees, exactly as the log helpers know what
+ * they log, so it supplies the type here.  An item that already carries a type
+ * keeps it, so a capture already taken in this window is never marked re-type
+ * pending by this call (mxfs_bli_auth_note_retype returns before any capture,
+ * and a typed item is not touched).
+ */
+void
+mxfs_binval_type_freed_block(
+	struct xfs_trans	*tp,
+	struct xfs_buf		*bp,
+	enum xfs_blft		type)
+{
+	struct xfs_buf_log_item	*bip = bp->b_log_item;
+
+	if (!tp || !bip || !mxfs_buf_item_wants_authority(bip))
+		return;
+	/*
+	 * An item already invalidated keeps no type: xfs_trans_binval returns
+	 * at once for it and asserts the BLFT is clear.
+	 */
+	if (bip->bli_flags & XFS_BLI_STALE)
+		return;
+	if (xfs_blft_from_flags(&bip->__bli_format) != XFS_BLFT_UNKNOWN_BUF)
+		return;
+	if (!READ_ONCE(mxfs_binval_type_freed)) {
+		static atomic_t ctl_n = ATOMIC_INIT(0);
+
+		atomic64_inc(&mxfs_authcap_free_untyped_ctl);
+		if (atomic_inc_return(&ctl_n) <= 64)
+			mxfs_probe("mxfs: P-BINVAL-UNTYPED-CTL blkno=%lld len=%u ops=%s comm=%s -- control (binval_type_freed=0): a block freed unlogged keeps no type, so its CANCEL proof is captured INCOMPLETE\n",
+				(long long)bip->bli_formats[0].blf_blkno,
+				(unsigned)bp->b_length,
+				bp->b_ops && bp->b_ops->name ?
+					bp->b_ops->name : "?",
+				current->comm);
+		return;
+	}
+	{
+		static atomic_t typed_n = ATOMIC_INIT(0);
+
+		atomic64_inc(&mxfs_authcap_free_typed);
+		if (atomic_inc_return(&typed_n) <= 64)
+			mxfs_probe("mxfs: P-BINVAL-TYPED blkno=%lld len=%u ops=%s type=%u comm=%s -- a block freed unlogged is typed by its freeing path before the CANCEL proof is captured\n",
+				(long long)bip->bli_formats[0].blf_blkno,
+				(unsigned)bp->b_length,
+				bp->b_ops && bp->b_ops->name ?
+					bp->b_ops->name : "?",
+				(unsigned)type, current->comm);
+	}
+	xfs_trans_buf_set_type(tp, bp, type);
+}
+
+/*
+ * xfs_trans_binval for a block its freeing path took with xfs_trans_get_buf
+ * (docs/rulings/getbuf-binval-operation-bound-cancel-authority.md).  Such an
+ * item is fresh and untyped, and the buffer is unread when it is not cached, so
+ * neither the type the capture's ladder needs nor a header to derive the owner
+ * from can be relied on, and the plain capture fails closed (class NONE,
+ * MXFS_AUTH_ST_INCOMPLETE): a survivor's foreign replay then refuses the whole
+ * transaction and the victim's slice.  The freeing operation knows what it
+ * retires, so it names that here (struct mxfs_binval_bind), and the capture
+ * inside xfs_trans_binval re-checks it and takes the proof from it
+ * (mxfs_auth_classify_bound).  The binding exists only for the duration of
+ * this one call.
+ */
+void
+mxfs_trans_binval_bound(
+	struct xfs_trans	*tp,
+	struct xfs_buf		*bp,
+	struct mxfs_binval_bind	*bind)
+{
+	int			forge = READ_ONCE(mxfs_dbg_binval_bind_forge);
+
+	if (!READ_ONCE(mxfs_binval_bind)) {
+		static atomic_t	ctl_n = ATOMIC_INIT(0);
+
+		atomic64_inc(&mxfs_authcap_bound_ctl);
+		if (atomic_inc_return(&ctl_n) <= 512)
+			mxfs_probe("mxfs: P-BINVAL-UNBOUND-CTL site=%s blkno=%lld len=%u blft=%u comm=%s -- control (binval_bind=0): a block freed through get_buf keeps no type, so its CANCEL proof is captured INCOMPLETE\n",
+				bind->site, (long long)xfs_buf_daddr(bp),
+				(unsigned)bp->b_length, (unsigned)bind->blft,
+				current->comm);
+		xfs_trans_binval(tp, bp);
+		return;
+	}
+	if ((forge == 1 && bind->kind == MXFS_BIND_INODE_FORK) ||
+	    (forge == 2 && bind->kind == MXFS_BIND_AGFL_POP)) {
+		static atomic_t	forge_n = ATOMIC_INIT(0);
+
+		if (forge == 1)
+			bind->fileoff++;
+		else
+			bind->agbno++;
+		if (atomic_inc_return(&forge_n) <= 64)
+			mxfs_probe("mxfs: P-DBG-BINVAL-BIND-FORGE mode=%d site=%s blkno=%lld -- INJECTED: the binding names a neighbouring block\n",
+				forge, bind->site, (long long)xfs_buf_daddr(bp));
+	}
+	bind->bp = bp;
+	bind->used = 0;
+	tp->t_mxfs_bind = bind;
+	xfs_trans_binval(tp, bp);
+	tp->t_mxfs_bind = NULL;
+	if (bind->used != 1) {
+		static atomic_t	unused_n = ATOMIC_INIT(0);
+
+		if (bind->used == 2)
+			atomic64_inc(&mxfs_authcap_bound_kept);
+		if (atomic_inc_return(&unused_n) <= 64)
+			mxfs_probe("mxfs: P-BINVAL-BIND-UNUSED site=%s blkno=%lld used=%d comm=%s -- %s\n",
+				bind->site, (long long)xfs_buf_daddr(bp),
+				bind->used, current->comm,
+				bind->used == 2 ?
+				"a capture taken earlier in this transaction stands" :
+				"no capture ran (the item was already invalidated, or does not carry authority)");
+	}
+}
+
 static void
 mxfs_authcap_report(void)
 {
@@ -1740,7 +2295,7 @@ mxfs_authcap_report(void)
 				 mxfs_ownauth_name[i], v);
 	}
 	buf[len] = '\0';
-	mxfs_probe("mxfs: P240-AUTHCAP win=%lld relog=%lld mismatch=%lld noblft=%lld blftchg=%lld nocap=%lld retype_ok=%lld retype_mixed=%lld retype_unproven=%lld retype_nodirty=%lld pw_by_outcome:%s\n",
+	mxfs_probe("mxfs: P240-AUTHCAP win=%lld relog=%lld mismatch=%lld noblft=%lld blftchg=%lld nocap=%lld retype_ok=%lld retype_mixed=%lld retype_unproven=%lld retype_nodirty=%lld free_typed=%lld free_untyped_ctl=%lld bound=%lld bound_np=%lld bound_refused=%lld bound_kept=%lld bound_ctl=%lld pw_by_outcome:%s\n",
 		(long long)atomic64_read(&mxfs_authcap_win),
 		(long long)atomic64_read(&mxfs_authcap_relog),
 		(long long)atomic64_read(&mxfs_authcap_mismatch),
@@ -1751,6 +2306,13 @@ mxfs_authcap_report(void)
 		(long long)atomic64_read(&mxfs_authcap_retype_mixed),
 		(long long)atomic64_read(&mxfs_authcap_retype_unproven),
 		(long long)atomic64_read(&mxfs_authcap_retype_nodirty),
+		(long long)atomic64_read(&mxfs_authcap_free_typed),
+		(long long)atomic64_read(&mxfs_authcap_free_untyped_ctl),
+		(long long)atomic64_read(&mxfs_authcap_bound),
+		(long long)atomic64_read(&mxfs_authcap_bound_np),
+		(long long)atomic64_read(&mxfs_authcap_bound_refused),
+		(long long)atomic64_read(&mxfs_authcap_bound_kept),
+		(long long)atomic64_read(&mxfs_authcap_bound_ctl),
 		len ? buf : " none");
 
 	/*
@@ -2844,6 +3406,18 @@ xfs_buf_item_push(
 
 	if (xfs_buf_ispinned(bp))
 		return XFS_ITEM_PINNED;
+	/* TEST ONLY (dbg_symlink_aildefer, default 0, 60 s per arming): hold a
+	 * symlink target / attr buffer in the AIL, as a trylock skip would, for
+	 * 5 s from the first refused push of this item.  Unbounded holding piled
+	 * refused items past xfsaild's stuck limit (> 100 per pass), so it never
+	 * reached the inode items behind them and every release's inode drain
+	 * wedged (lapq_slk3, P113-DRAIN-WEDGE). */
+	if (unlikely(mxfs_symlink_aildefer(bp))) {
+		if (!bip->bli_mxfs_aildefer_first)
+			bip->bli_mxfs_aildefer_first = jiffies | 1;
+		if (time_before(jiffies, bip->bli_mxfs_aildefer_first + 5 * HZ))
+			return XFS_ITEM_LOCKED;
+	}
 	if (!xfs_buf_trylock(bp)) {
 		/*
 		 * If we have just raced with a buffer being pinned and it has
@@ -3355,7 +3929,9 @@ xfs_buf_item_init(
 		bip->bli_formats[i].blf_map_size = map_size;
 	}
 
-	bp->b_log_item = bip;
+	/* published with release: a lock-free reader that sees bip sees it
+	 * initialised (mxfs_buf_bli_peek) */
+	smp_store_release(&bp->b_log_item, bip);
 	xfs_buf_hold(bp);
 	return 0;
 }

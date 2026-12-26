@@ -33,6 +33,7 @@
 #include "xfs_mxfs_icensus.h"	/* intent/done census -> INTENTS_UNDISCHARGED */
 #include "../dlm/v5_mount.h"	/* mxfs_v5_dlm_is_single_node (iunlink recovery scoping) */
 #include "../dlm/disklock.h"	/* MXFS_RECOV_STAGE_* (shadow evaluator capability check) */
+#include "../dlm/scsipr.h"	/* MXFS_FENCE_KIND_PREEMPT_ABORT_RETIRE_PROVEN_V2 (fr_stab_trust_pa) */
 #include <linux/hash.h>		/* hash_64 (shadow evaluator manifest cache) */
 
 /* D-FOREIGN-REPLAY-UNGATED-IMAGES containment knob (xfs_mxfs_dlm.c) */
@@ -190,10 +191,25 @@ xlog_do_io(
 		memcpy(log->l_mxfs_slice_snap + off, data, len);
 	}
 
-	error = xfs_rw_bdev(log->l_targ->bt_bdev,
-			log->l_targ->bt_sector_offset +
-			log->l_logBBstart + blk_no,
-			BBTOB(nbblks), data, op);
+	{
+		/* the head/tail discovery's read census (xfs_log_priv.h
+		 * l_mxfs_rd_n): measurement only */
+		unsigned long rd_t0 = jiffies;
+
+		error = xfs_rw_bdev(log->l_targ->bt_bdev,
+				log->l_targ->bt_sector_offset +
+				log->l_logBBstart + blk_no,
+				BBTOB(nbblks), data, op);
+		if (op == REQ_OP_READ) {
+			uint32_t ms = jiffies_to_msecs(jiffies - rd_t0);
+
+			log->l_mxfs_rd_n++;
+			log->l_mxfs_rd_ms += ms;
+			if (ms > log->l_mxfs_rd_max_ms)
+				log->l_mxfs_rd_max_ms = ms;
+			log->l_mxfs_rd_bytes += BBTOB(nbblks);
+		}
+	}
 	if (error && !xlog_is_shutdown(log)) {
 		xfs_alert(log->l_mp,
 			  "log recovery %s I/O error at daddr 0x%llx len %d error %d",
@@ -262,6 +278,19 @@ xlog_bwrite(
  * election retries) — never a terminal verdict from an unproven image.
  */
 int mxfs_fr_stab_interval_ms = 2000;
+/*
+ * fr_skip_clear_stale: a FOREIGN replay keeps xlog_clear_stale_blocks' head/
+ * tail consistency checks and skips its writes, the only writes a foreign
+ * replay makes to the victim's slice.  The replay reads from the immutable
+ * snapshot and logs into its own slice, so nothing in it depends on them; the
+ * slice is left exactly as the victim's crash left it, and its next tenant's
+ * mount runs the normal head/tail discovery and the clearing itself before it
+ * appends (consult, docs/rulings/replayer-recovery-under-slow-storage.md).
+ * Under a busy drive the writes cost 1.2-4.3 s on the survivors' path
+ * (lapq_rrc5b4 laps 9, 10: P309-LOGTAIL -> 'Starting recovery').  0 (default):
+ * the writes, as before.
+ */
+int mxfs_fr_skip_clear_stale;
 int mxfs_fr_stab_passes = 2;
 int mxfs_fr_stab_deadline_ms = 45000;
 /*
@@ -318,6 +347,68 @@ int mxfs_fr_stab_early;
 int mxfs_fr_stab_at_claim = 1;
 
 /*
+ * fr_stab_trust_pa (docs/rulings/replayer-recovery-under-slow-storage.md, A1):
+ * the equality passes above only show the slice was quiet while they read; what
+ * keeps a fenced victim's earlier-admitted writes from landing later is the
+ * fence.  When the victim's certificate is PREEMPT_ABORT_PROVEN, and the target
+ * has been qualified to close the write epoch on such a fence
+ * (tests/mpath/preempt_abort_landing.sh: no write lands after the PREEMPT AND
+ * ABORT returns, on every path), the first full read is the snapshot, as on DRBD
+ * below.  On slow storage the passes were most of the replay's wall: 16 s of
+ * the 60 s survivor stall at the calibrated worst-case delay (lapq_cal1w1,
+ * STORAGE_DELAY_MS=14), for a replay that applied one transaction.  Every other
+ * fence kind keeps the passes.  The kind is recorded at the replayer's claim,
+ * read through the execution lease (mxfs_v5_dlm_recovery_cert_kind), and is
+ * consumed only for that victim incarnation.  0 (default): passes for every
+ * victim, as before.
+ */
+int mxfs_fr_stab_trust_pa;
+#define MXFS_FR_TRUST_SLOTS	64
+static struct {
+	struct xfs_mount	*mp;
+	uint64_t		tag;
+	uint16_t		kind;
+} mxfs_fr_trust[MXFS_FR_TRUST_SLOTS];
+static DEFINE_SPINLOCK(mxfs_fr_trust_lock);
+
+/* the replayer's claim records the certificate kind of @slot's victim @tag */
+void
+mxfs_xlog_snap_trust(
+	struct xfs_mount	*mp,
+	uint32_t		slot,
+	uint64_t		victim_tag,
+	uint16_t		fence_kind)
+{
+	if (slot >= MXFS_FR_TRUST_SLOTS)
+		return;
+	spin_lock(&mxfs_fr_trust_lock);
+	mxfs_fr_trust[slot].mp = mp;
+	mxfs_fr_trust[slot].tag = victim_tag;
+	mxfs_fr_trust[slot].kind = fence_kind;
+	spin_unlock(&mxfs_fr_trust_lock);
+}
+
+/* @slot's victim @tag may be snapshotted from one read (fr_stab_trust_pa) */
+static bool
+mxfs_fr_trusted(
+	struct xfs_mount	*mp,
+	uint32_t		slot,
+	uint64_t		victim_tag)
+{
+	bool			t = false;
+
+	if (!READ_ONCE(mxfs_fr_stab_trust_pa) || !victim_tag ||
+	    slot >= MXFS_FR_TRUST_SLOTS)
+		return false;
+	spin_lock(&mxfs_fr_trust_lock);
+	t = mxfs_fr_trust[slot].mp == mp && mxfs_fr_trust[slot].tag == victim_tag &&
+	    (mxfs_fr_trust[slot].kind == MXFS_FENCE_KIND_PREEMPT_ABORT_RETIRE_PROVEN_V2 ||
+	     mxfs_fr_trust[slot].kind == MXFS_FENCE_KIND_PREEMPT_ABORT_STANDARD_SCOPE_V1);
+	spin_unlock(&mxfs_fr_trust_lock);
+	return t;
+}
+
+/*
  * The stability proof itself, on a raw {targ, log-relative start, bytes}
  * so a worker can run it without a shadow xlog.  Returns 0 with *snap_out
  * (kvmalloc'd, caller frees); -EBUSY not quiesced; -ENOMEM; read errno.
@@ -329,6 +420,7 @@ mxfs_slice_stabilize(
 	xfs_daddr_t		logBBstart,
 	unsigned int		bytes,
 	uint32_t		slot,
+	bool			trust,
 	char			**snap_out,
 	bool			*unstable_seen,
 	int			*passes_out,
@@ -363,6 +455,10 @@ mxfs_slice_stabilize(
 	 * began, on the path a guest's I/O on that peer's image waits for.
 	 */
 	if (MAJOR(targ->bt_bdev->bd_dev) == DRBD_MAJOR)
+		need = 0;
+	/* a qualified PREEMPT_ABORT_PROVEN fence closed the victim's write epoch
+	 * (fr_stab_trust_pa): the first read is the snapshot */
+	if (trust)
 		need = 0;
 
 	snap = kvzalloc(bytes, GFP_KERNEL | __GFP_RETRY_MAYFAIL);
@@ -459,6 +555,7 @@ struct mxfs_snap_pf {
 	int			rc;
 	unsigned long		t_start;
 	uint64_t		victim_tag;	/* incarnation, 0 = untagged */
+	bool			trust;		/* fr_stab_trust_pa applied at arm time */
 	struct completion	done;
 };
 static struct mxfs_snap_pf	*mxfs_snap_pf[MXFS_SNAP_PF_MAX];
@@ -469,11 +566,15 @@ mxfs_snap_pf_fn(
 	struct work_struct	*work)
 {
 	struct mxfs_snap_pf	*pf = container_of(work, struct mxfs_snap_pf, work);
+	/* recovery_ioprio: the proof's reads at the real-time I/O class, the
+	 * worker's own priority put back before it serves other work */
+	int			iotok = mxfs_v5_recov_io_raise();
 
 	pf->rc = mxfs_slice_stabilize(pf->mp, pf->targ, pf->logBBstart,
-				      pf->bytes, pf->slot, &pf->snap,
+				      pf->bytes, pf->slot, pf->trust, &pf->snap,
 				      &pf->unstable_seen, &pf->passes,
 				      &pf->wall_ms);
+	mxfs_v5_recov_io_restore(iotok);
 	complete(&pf->done);
 }
 
@@ -565,15 +666,16 @@ mxfs_xlog_snap_prefetch_tagged(
 	pf->bytes = BBTOB(mp->m_mxfs_log_slice_bblks);
 	pf->t_start = jiffies;
 	pf->victim_tag = victim_tag;
+	pf->trust = mxfs_fr_trusted(mp, slot, victim_tag);
 	init_completion(&pf->done);
 	INIT_WORK(&pf->work, mxfs_snap_pf_fn);
 	mxfs_snap_pf[free] = pf;
 	queue_work(system_unbound_wq, &pf->work);
 	mutex_unlock(&mxfs_snap_pf_lock);
 	xfs_notice(mp,
-	"MXFS: P-FRSTAB-PREFETCH slot=%u bytes=%u inflight=%d depth=%d victim_tag=%llu -- stability proof of a coming victim's slice started on a worker",
+	"MXFS: P-FRSTAB-PREFETCH slot=%u bytes=%u inflight=%d depth=%d victim_tag=%llu trusted=%d -- stability proof of a coming victim's slice started on a worker",
 		   slot, pf->bytes, inflight + 1, depth,
-		   (unsigned long long)victim_tag);
+		   (unsigned long long)victim_tag, pf->trust ? 1 : 0);
 }
 
 /*
@@ -630,7 +732,7 @@ mxfs_xlog_slice_snapshot(
 	unsigned int		bytes = BBTOB(log->l_logBBsize);
 	struct mxfs_snap_pf	*pf = NULL;
 	char			*snap;
-	bool			unstable;
+	bool			unstable, trust;
 	int			passes;
 	unsigned int		wall_ms;
 	int			error;
@@ -665,11 +767,11 @@ mxfs_xlog_slice_snapshot(
 			log->l_mxfs_snap_bytes = pf->bytes;
 			log->l_mxfs_snap_unstable_seen = pf->unstable_seen;
 			mxfs_xfs_probe(mp,
-	"MXFS: P-FRSTAB-STABLE slot=%u passes=%d unstable_seen=%d wall_ms=%u prefetched=1 age_ms=%u waited_ms=%u -- slice snapshot immutable (proven on the worker); recovery reads now served from it",
+	"MXFS: P-FRSTAB-STABLE slot=%u passes=%d unstable_seen=%d wall_ms=%u prefetched=1 age_ms=%u waited_ms=%u trusted=%d -- slice snapshot immutable (proven on the worker); recovery reads now served from it",
 				   log->l_mxfs_victim_slot, pf->passes,
 				   pf->unstable_seen, pf->wall_ms,
 				   jiffies_to_msecs(jiffies - pf->t_start),
-				   jiffies_to_msecs(jiffies - tw));
+				   jiffies_to_msecs(jiffies - tw), pf->trust ? 1 : 0);
 			kfree(pf);
 			return 0;
 		}
@@ -681,8 +783,9 @@ mxfs_xlog_slice_snapshot(
 			   log->l_mxfs_victim_slot, error);
 	}
 
+	trust = mxfs_fr_trusted(mp, log->l_mxfs_victim_slot, log->l_mxfs_victim_epoch);
 	error = mxfs_slice_stabilize(mp, log->l_targ, log->l_logBBstart, bytes,
-				     log->l_mxfs_victim_slot, &snap, &unstable,
+				     log->l_mxfs_victim_slot, trust, &snap, &unstable,
 				     &passes, &wall_ms);
 	if (error)
 		return error;
@@ -690,8 +793,8 @@ mxfs_xlog_slice_snapshot(
 	log->l_mxfs_snap_bytes = bytes;
 	log->l_mxfs_snap_unstable_seen = unstable;
 	mxfs_xfs_probe(mp,
-	"MXFS: P-FRSTAB-STABLE slot=%u passes=%d unstable_seen=%d wall_ms=%u -- slice snapshot immutable; recovery reads now served from it",
-		   log->l_mxfs_victim_slot, passes, unstable, wall_ms);
+	"MXFS: P-FRSTAB-STABLE slot=%u passes=%d unstable_seen=%d wall_ms=%u trusted=%d -- slice snapshot immutable; recovery reads now served from it",
+		   log->l_mxfs_victim_slot, passes, unstable, wall_ms, trust ? 1 : 0);
 	return 0;
 }
 
@@ -1756,12 +1859,17 @@ xlog_find_tail(
 	xfs_lsn_t		tail_lsn;
 	bool			wrapped = false;
 	bool			clean = false;
+	/* the discovery's walls for P309-LOGTAIL (l_mxfs_rd_n) */
+	unsigned long		ft_t0 = jiffies;
+	uint32_t		head_ms, head_rd;
 
 	/*
 	 * Find previous log record
 	 */
 	if ((error = xlog_find_head(log, head_blk)))
 		return error;
+	head_ms = jiffies_to_msecs(jiffies - ft_t0);
+	head_rd = log->l_mxfs_rd_n;
 	ASSERT(*head_blk < INT_MAX);
 
 	buffer = xlog_alloc_buffer(log, 1);
@@ -1880,13 +1988,17 @@ xlog_find_tail(
 	 */
 	if (log->l_mp->m_mxfs_dlm)
 		mxfs_xfs_probe(log->l_mp,
-	"MXFS: P309-LOGTAIL %s head_blk=%lld tail_blk=%lld tail_lsn=0x%llx head_rec_lsn=0x%llx cycle=%d clean=%d",
+	"MXFS: P309-LOGTAIL %s head_blk=%lld tail_blk=%lld tail_lsn=0x%llx head_rec_lsn=0x%llx cycle=%d clean=%d find_ms=%u head_ms=%u head_reads=%u reads=%u read_ms=%u read_max_ms=%u read_kb=%llu",
 			   xlog_is_mxfs_foreign_replay(log) ? "foreign" :
 			   xlog_is_mxfs_adopted_slice(log) ? "adopted" : "own",
 			   (long long)*head_blk, (long long)*tail_blk,
 			   (unsigned long long)atomic64_read(&log->l_tail_lsn),
 			   (unsigned long long)log->l_ailp->ail_head_lsn,
-			   log->l_curr_cycle, clean ? 1 : 0);
+			   log->l_curr_cycle, clean ? 1 : 0,
+			   jiffies_to_msecs(jiffies - ft_t0), head_ms, head_rd,
+			   log->l_mxfs_rd_n, log->l_mxfs_rd_ms,
+			   log->l_mxfs_rd_max_ms,
+			   (unsigned long long)(log->l_mxfs_rd_bytes >> 10));
 
 	/*
 	 * Make sure that there are no blocks in front of the head
@@ -1907,8 +2019,22 @@ xlog_find_tail(
 	 * But... if the -device- itself is readonly, just skip this.
 	 * We can't recover this device anyway, so it won't matter.
 	 */
-	if (!xfs_readonly_buftarg(log->l_targ))
+	if (!xfs_readonly_buftarg(log->l_targ)) {
+		/* the replayer-recovery item's R decomposition: under a busy
+		 * drive the foreign replay spent 1.2-4.3 s between P309-LOGTAIL
+		 * and 'Starting recovery' (lapq_rrc5b4 laps 9, 10); time the
+		 * stale-block clearing that sits there */
+		u64 csb_t0 = ktime_get_ns();
+
 		error = xlog_clear_stale_blocks(log, tail_lsn);
+		if (log->l_mp->m_mxfs_dlm && xlog_is_mxfs_foreign_replay(log))
+			mxfs_xfs_probe(log->l_mp,
+		"MXFS: P-FR-CLEARSTALE ms=%llu head_blk=%lld tail_lsn=0x%llx rc=%d -- the foreign slice's stale-block clearing before recovery",
+				(unsigned long long)((ktime_get_ns() - csb_t0) /
+						     NSEC_PER_MSEC),
+				(long long)*head_blk,
+				(unsigned long long)tail_lsn, error);
+	}
 
 done:
 	kvfree(buffer);
@@ -2203,6 +2329,18 @@ xlog_clear_stale_blocks(
 	 */
 	if (tail_distance <= 0) {
 		ASSERT(tail_distance == 0);
+		return 0;
+	}
+
+	/* fr_skip_clear_stale: the checks above ran; a foreign replay leaves
+	 * the victim's slice as its crash left it (see the switch) */
+	if (READ_ONCE(mxfs_fr_skip_clear_stale) &&
+	    xlog_is_mxfs_foreign_replay(log)) {
+		if (log->l_mp->m_mxfs_dlm)
+			mxfs_xfs_probe(log->l_mp,
+		"MXFS: P-FR-CLEARSTALE-SKIPPED head=%d/%d tail=%d/%d distance=%d -- the foreign slice is left as the crash left it; its next tenant clears before it appends",
+				head_cycle, head_block, tail_cycle, tail_block,
+				tail_distance);
 		return 0;
 	}
 
@@ -6554,7 +6692,7 @@ xlog_recover_iunlink_ag(
 		 * legacy agino-hashed leftovers.
 		 */
 		if (mp->m_mxfs_dlm &&
-		    !mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm) &&
+		    !mxfs_v5_dlm_alone_skips(mp->m_mxfs_dlm, MXFS_SS_RECOVER_IUNLINK_BUCKETS) &&
 		    bucket != (int)(mp->m_mxfs_node_slot %
 				    XFS_AGI_UNLINKED_BUCKETS)) {
 			if (be32_to_cpu(agi->agi_unlinked[bucket]) !=
@@ -7450,6 +7588,8 @@ xlog_recover(
  * processing. This allows all the recovery code run here not to care about the
  * memory allocation context it is running in.
  */
+extern int mxfs_dbg_recover_iunlink_hold_ms;	/* xfs/xfs_mxfs_relbar.c */
+
 int
 xlog_recover_finish(
 	struct xlog	*log)
@@ -7478,6 +7618,26 @@ xlog_recover_finish(
 	 * would have problems pushing the intents out of the way.
 	 */
 	xfs_log_force(log->l_mp, XFS_LOG_SYNC);
+
+	/* TEST ONLY (site 59, xfs/xfs_mxfs_relbar.c): park before the pass */
+	if (unlikely(READ_ONCE(mxfs_dbg_recover_iunlink_hold_ms) > 0)) {
+		struct xfs_mount *hmp = log->l_mp;
+		int held = 0;
+
+		mxfs_probe("mxfs: P-DBG-RECOVER-IUNLINK-HOLD slot=%u alone_now=%d single=%d hold_ms=%d -- TEST ONLY: mount-time recovery parked before its unlinked-bucket pass\n",
+			hmp->m_mxfs_node_slot,
+			hmp->m_mxfs_dlm ? (int)mxfs_v5_dlm_alone_now(hmp->m_mxfs_dlm) : -1,
+			hmp->m_mxfs_dlm ? (int)mxfs_v5_dlm_is_single_node(hmp->m_mxfs_dlm) : -1,
+			READ_ONCE(mxfs_dbg_recover_iunlink_hold_ms));
+		while (held < READ_ONCE(mxfs_dbg_recover_iunlink_hold_ms)) {
+			msleep(100);
+			held += 100;
+		}
+		mxfs_probe("mxfs: P-DBG-RECOVER-IUNLINK-HOLD-END slot=%u held_ms=%d alone_now=%d single=%d\n",
+			hmp->m_mxfs_node_slot, held,
+			hmp->m_mxfs_dlm ? (int)mxfs_v5_dlm_alone_now(hmp->m_mxfs_dlm) : -1,
+			hmp->m_mxfs_dlm ? (int)mxfs_v5_dlm_is_single_node(hmp->m_mxfs_dlm) : -1);
+	}
 
 	xlog_recover_process_iunlinks(log);
 

@@ -414,7 +414,26 @@ xfs_symlink_remote_truncate(
 		if (error)
 			return error;
 
-		xfs_trans_binval(tp, bp);
+		/*
+		 * The buffer is fresh and untyped (and unread when not cached),
+		 * so its CANCEL proof comes from what this truncate established:
+		 * the range is this symlink's own data-fork mapping, under its
+		 * ILOCK_EXCL (mxfs_trans_binval_bound re-checks both).
+		 */
+		{
+			struct mxfs_binval_bind bind = {
+				.kind		= MXFS_BIND_INODE_FORK,
+				.blft		= XFS_BLFT_SYMLINK_BUF,
+				.ops		= &xfs_symlink_buf_ops,
+				.owner		= ip,
+				.fork_ip	= ip,
+				.whichfork	= XFS_DATA_FORK,
+				.fileoff	= mval[i].br_startoff,
+				.site		= "symlink",
+			};
+
+			mxfs_trans_binval_bound(tp, bp, &bind);
+		}
 	}
 
 	/* Unmap the remote blocks. */

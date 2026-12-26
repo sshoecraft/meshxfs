@@ -16,11 +16,11 @@
 set -u
 LABEL=${1:?label}; NODE=${2:-test3}; PEER=${3:-test4}
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd); cd "$REPO"
-E=tests/evidence
+E=/mxfs/evidence
 fails=0
 echo "=== dialloc_validate_ab label=$LABEL node=$NODE peer=$PEER $(date -u +%FT%TZ) ==="
 MXFS_DIALLOC_VALIDATE=0 timeout 180 tests/dialloc_disklive_inject.sh "${LABEL}k0" "$NODE" "$PEER" 16 > "$E/ab_${LABEL}_k0.txt" 2>&1; rc0=$?
-out0=$(grep -ao 'out=tests/evidence/[^ ]*' "$E/ab_${LABEL}_k0.txt" | tail -1 | cut -d= -f2)
+out0=$(grep -ao 'out=/mxfs/evidence/[^ ]*' "$E/ab_${LABEL}_k0.txt" | tail -1 | cut -d= -f2)
 sig0=$(cat "$out0/dmesg_$NODE.txt" 2>/dev/null | grep -ac 'P-CR62 .*DISK-LIVE\|P-CR63-DEFER-DISKLIVE\|Filesystem has been shut down\|xfs_do_force_shutdown')
 gotx0=$(grep -ao 'receiving the DISK-LIVE number X=[0-9]* got=[0-9]*' "$E/ab_${LABEL}_k0.txt" | grep -ao 'got=[0-9]*' | cut -d= -f2)
 echo "  INFO arm0 (knob off) rc=$rc0 disklive_or_shutdown_signatures=$sig0 X_handed_out=${gotx0:-?} out=$out0"
@@ -34,7 +34,7 @@ timeout 300 ./run.sh 32/disk/caw/mpath prep_cluster > "$E/ab_${LABEL}_prep.log" 
 echo "  INFO prep rc=$prc"
 [ $prc -eq 0 ] || { echo "  FAIL prep after arm0 failed"; fails=$((fails+1)); }
 MXFS_DIALLOC_VALIDATE=1 timeout 180 tests/dialloc_disklive_inject.sh "${LABEL}k1" "$NODE" "$PEER" 16 > "$E/ab_${LABEL}_k1.txt" 2>&1; rc1=$?
-out1=$(grep -ao 'out=tests/evidence/[^ ]*' "$E/ab_${LABEL}_k1.txt" | tail -1 | cut -d= -f2)
+out1=$(grep -ao 'out=/mxfs/evidence/[^ ]*' "$E/ab_${LABEL}_k1.txt" | tail -1 | cut -d= -f2)
 dl1=$(grep -ao 'P-DIALLOC-DISKLIVE for X: [0-9]*' "$E/ab_${LABEL}_k1.txt" | grep -ao '[0-9]*$')
 echo "  INFO arm1 (knob on) rc=$rc1 P-DIALLOC-DISKLIVE=$dl1 out=$out1"
 if [ "$rc1" -eq 0 ] && [ "${dl1:-0}" -gt 0 ]; then echo "  PASS arm1 contained the fault"; else echo "  FAIL arm1 (rc=$rc1 disklive=$dl1)"; fails=$((fails+1)); fi

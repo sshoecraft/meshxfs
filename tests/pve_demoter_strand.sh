@@ -44,7 +44,7 @@
 # walk's create + stat + remove (~15 s healthy on this pair), so ~110 s at the
 # defaults; the run's own timeout is LAPS x 150 s + 60 s.
 #
-# Evidence: tests/evidence/pve_demoter_strand/<UTC stamp>[-label]/
+# Evidence: /mxfs/evidence/pve_demoter_strand/<UTC stamp>[-label]/
 set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 SSHP="$REPO/tools/mxfs_sshpass.sh"
@@ -56,7 +56,7 @@ WORK_S=${WORK_S:-40}
 STRAND_MS=${STRAND_MS:-5000}
 export MNT=${MNT:-/mnt/shared}
 LABEL=${1:-}
-EVID="$REPO/tests/evidence/pve_demoter_strand/$(date -u +%Y%m%dT%H%M%SZ)${LABEL:+-$LABEL}"
+EVID="/mxfs/evidence/pve_demoter_strand/$(date -u +%Y%m%dT%H%M%SZ)${LABEL:+-$LABEL}"
 mkdir -p "$EVID" || exit 2
 MARK="mxfs-test: pve_demoter_strand $(basename "$EVID") start"
 

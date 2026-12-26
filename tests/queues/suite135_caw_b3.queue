@@ -1,0 +1,3 @@
+# build FAE0805B5BAFABA0C1591DD: full 2-node CAW suite
+sleep 120
+./run.sh 2/disk/caw/direct --group g2c

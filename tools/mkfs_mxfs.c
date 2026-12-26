@@ -36,6 +36,8 @@
 #include <sys/stat.h>
 #include <sys/ioctl.h>
 #include <linux/fs.h>
+#include <sys/vfs.h>            /* statfs: a loop's backing file on a shared filesystem */
+#include <pthread.h>
 
 #include <mxfs/mxfs_super.h>
 #include <mxfs/mxfs_dirshard.h>  /* MXFS_DIRSHARD_SB_INCOMPAT, MXFS_FORMAT_F_DIRSHARD */
@@ -136,6 +138,27 @@
 /* ─── CRC32C (Castagnoli polynomial 0x82F63B78), hardware when present ─── */
 
 #include "crc32c.h"
+
+/* ─── The run exclusion (mkfs_run_exclusion, below) ───
+ * The offline tools' proof and claim (tools/mxfs_offline.h): over a readable MXFS
+ * volume this run marks the old primary superblock and holds the LUN's reservation
+ * before its first write, then writes the new primary superblock already marked,
+ * and clears that mark (key first) only once the format is durable.
+ * D-MKFS-MXFS-F-FORMATS-A-VOLUME-WITH-NO-OFFLINE-RUN-EXCLUSION. */
+#include "mxfs_offline.h"
+
+static struct mxfs_off_claim mkfs_claim;
+static bool mkfs_marked;                /* the claim is held: the new primary sb is written marked */
+static struct mxfs_off_owner mkfs_owner;        /* the owner record the mark carries */
+static uint8_t mkfs_sb_marked[4096] __attribute__((aligned(4096)));
+static uint32_t mkfs_sb_ss;             /* 0 until the new primary sb is written marked */
+static bool mkfs_done;                  /* the format finished and its mark is cleared */
+static bool mkfs_excl_ran;              /* the proof passed: the old envelope goes first */
+static uint64_t mkfs_new_sb_off;        /* this format's primary superblock (xfs_data_offset) */
+static bool mkfs_stub_done;             /* this format's primary sb sector already carries the mark */
+static uint64_t mkfs_tk_key;            /* a takeover with no envelope: the stopped run's key */
+static const char *mkfs_fence_device = "";  /* the device, for the per-write DRBD fence check */
+static bool mkfs_stub_unknown;          /* (b)/(c): the stub's write has an unknown outcome */
 
 /* ─── Big-endian write helpers ─── */
 
@@ -290,6 +313,24 @@ static uint32_t ceil_log2(uint32_t v)
 /* TEST ONLY (-Z): skip the XFS log-region zero.  See the log zeroing block. */
 static bool skip_log_zero;
 
+/*
+ * -L zero|claim: who zeroes the XFS log slices' payload.  zero: this tool
+ * does, with BLKZEROOUT over the whole log area (the control).  claim: this
+ * tool leaves it, because every slice's lifecycle record is written
+ * INIT_REQUIRED (write_slife_records) and nothing reads a slice's payload
+ * before a claimant has zeroed it through the kernel's FUA path, read it back
+ * and persisted READY (docs/slice-lifecycle.md; the claim in
+ * pal/linux/xfs_super.c runs before the log is mounted, foreign recovery skips
+ * a slice that is not READY).  The design already treats this tool's zero as
+ * untrusted; on a 4096-byte-block LUN it was 5.6-6.0 s of a 7 s format
+ * (D-1CAW4K-CLUSTER-OPS-TIMING-OVER-10S-WITH-A-5S-MOUNT-GAP).  claim is the
+ * default: a reformat over a filesystem whose every slice held its genuine
+ * dirty log lost nothing and replayed nothing old, on 4096- and 512-byte LUNs,
+ * through first claims, peer recovery, own-slice recovery and a cold check
+ * (lapq_mlc4); -L zero is the control.
+ */
+static bool log_zero_by_claim = true;
+
 /* -D: format with directory sharding available (docs/dir-sharding.md).  Sets
  * both on-disk gates together, the XFS sb incompat bit 29 and the envelope
  * MXFS_FORMAT_F_DIRSHARD; without it neither is set and the kernel never
@@ -336,8 +377,195 @@ static uint32_t hdr_blocks(void)
 }
 
 /*
- * Write a buffer to fd at the given offset.
- * Uses pwrite with O_DIRECT alignment via posix_memalign.
+ * ─── Writes that execute at most once on a multipath LUN ───
+ * (D-MKFS-REGION-WRITES-ON-MULTIPATH-CAN-BE-OVERTAKEN-BY-A-LATE-REQUEUED-COPY)
+ *
+ * An ordinary write through dm-multipath that meets a path failure is requeued
+ * onto another path while the original may still sit queued at the target on
+ * the failed one, and the target accepts both from this host's initiator.  The
+ * original executing after the commit, or after the mark is released and a
+ * node mounts, reverts or overwrites a block of the live volume.  A WRITE(16)
+ * or WRITE SAME(16) sent by SG_IO goes down one path and is never cloned or
+ * requeued (tools/mxfs_offline.h, above mxfs_off_plat_write), so on a SCSI LUN
+ * every write this format makes goes out that way: the region writes, the
+ * zeroing (BLKZEROOUT is the kernel's WRITE SAME, requeueable like any other
+ * write), a forced format's signature wipe, and the mark's release where the
+ * target has no COMPARE AND WRITE.  A command that fails has an unknown outcome
+ * and stops the run; nothing is then written the ordinary way instead.
+ *
+ * The bulk writes carry no FUA.  What makes them durable is the same as for the
+ * ordinary writes: the flush before the superblock that names the regions and
+ * the flush after it.  A flush reaches the logical unit's cache whichever path
+ * carries it, and every passthrough write it must cover has already completed.
+ * Step 1b's two writes keep FUA (mkfs_write_once).
+ *
+ * Only once the run's block-0 identity probe has passed (mxfs_off_sg == 1): a
+ * passthrough on a partition or an offset map addresses the whole LUN.  64 KiB a
+ * command, as resize_mxfs: within the smallest max_hw_sectors a path may have
+ * (sg_io refuses a longer transfer before sending it).
+ *
+ * MKFS_MXFS_SG_WRITES=0 is the control: every write the ordinary way, as before.
+ */
+#define MKFS_SG_CHUNK 65536u
+static int mkfs_sg_writes = -1;         /* -1 not read yet, 0 the control, 1 on */
+static uint64_t mkfs_sg_cmds;           /* passthrough write commands this run completed */
+static uint64_t mkfs_ws_bytes;          /* the largest WRITE SAME this device takes, 0 none */
+static int mkfs_ws_refused;             /* a WRITE SAME was refused: zero by WRITE(16) */
+static uint8_t mkfs_zbuf[MKFS_SG_CHUNK] __attribute__((aligned(4096)));    /* stays zero */
+
+static bool mkfs_sg_on(void)
+{
+    if (mkfs_sg_writes < 0) {
+        const char *v = getenv("MKFS_MXFS_SG_WRITES");
+
+        mkfs_sg_writes = !(v && !strcmp(v, "0"));
+        if (!mkfs_sg_writes)
+            fprintf(stderr, "mkfs.mxfs: TEST CONTROL in effect: MKFS_MXFS_SG_WRITES=0: the "
+                    "format's writes go the ordinary way, which dm-multipath can requeue "
+                    "onto another path while the original is still queued on the failed "
+                    "one\n");
+    }
+    return mkfs_sg_writes && mxfs_off_is_blkdev && mxfs_off_sg == 1;
+}
+
+/* say why a passthrough write stopped the run */
+static void mkfs_sg_fail(const char *what, uint64_t off, uint64_t len, int rc)
+{
+    if (rc == -4)
+        pr_err("mkfs.mxfs: RESERVATION CONFLICT on the passthrough %s of %llu bytes at "
+               "offset %llu: another initiator holds the LUN; that write was not made, "
+               "nothing more is written\n", what, (unsigned long long)len,
+               (unsigned long long)off);
+    else
+        pr_err("mkfs.mxfs: the passthrough %s of %llu bytes at offset %llu failed "
+               "(rc %d), its outcome unknown; nothing more is written.  The volume has no "
+               "envelope until a format completes: run mkfs_mxfs -f again\n", what,
+               (unsigned long long)len, (unsigned long long)off, rc);
+}
+
+/* len bytes at off, both whole blocks of dev_lbs, as passthrough WRITE(16)s without
+ * FUA.  0 written; -1 failed (said), the failed command's outcome unknown */
+static int mkfs_sg_write(int fd, uint64_t off, const void *buf, uint64_t len)
+{
+    unsigned char cdb[16];
+    uint8_t *data;
+    uint64_t done = 0;
+    int rc = 0;
+
+    if (len == 0)
+        return 0;
+    if (!dev_lbs || off % dev_lbs || len % dev_lbs) {
+        pr_err("mkfs.mxfs: a write of %llu bytes at offset %llu is not in whole %u-byte "
+               "blocks; nothing more is written\n", (unsigned long long)len,
+               (unsigned long long)off, dev_lbs);
+        return -1;
+    }
+    if (posix_memalign((void **)&data, 4096, MKFS_SG_CHUNK) != 0) {
+        pr_err("mkfs.mxfs: posix_memalign failed for a passthrough write\n");
+        return -1;
+    }
+    while (done < len) {
+        uint32_t n = len - done < MKFS_SG_CHUNK ? (uint32_t)(len - done) : MKFS_SG_CHUNK;
+
+        memcpy(data, (const uint8_t *)buf + done, n);
+        mxfs_off_sg_lba_cdb(cdb, 0x8A, (off + done) / dev_lbs, n / dev_lbs, false);
+        rc = mxfs_off_sg_cmd(fd, cdb, 16, data, n, SG_DXFER_TO_DEV);
+        if (rc != 0) {
+            mkfs_sg_fail("write", off + done, n, rc);
+            break;
+        }
+        done += n;
+        __atomic_add_fetch(&mkfs_sg_cmds, 1, __ATOMIC_RELAXED);
+    }
+    free(data);
+    return rc == 0 ? 0 : -1;
+}
+
+/* the largest zeroing command the device takes, in whole blocks and at most 4 MiB:
+ * queue/write_zeroes_max_bytes of the block device, which on a dm-multipath map is
+ * the limit every path shares.  0 where it takes none */
+static uint64_t mkfs_ws_max(int fd)
+{
+    struct stat st;
+    char path[96];
+    unsigned long long v = 0;
+    FILE *f;
+
+    if (fstat(fd, &st) != 0 || !S_ISBLK(st.st_mode) || !dev_lbs)
+        return 0;
+    snprintf(path, sizeof(path), "/sys/dev/block/%u:%u/queue/write_zeroes_max_bytes",
+             major(st.st_rdev), minor(st.st_rdev));
+    f = fopen(path, "r");
+    if (!f)
+        return 0;
+    if (fscanf(f, "%llu", &v) != 1)
+        v = 0;
+    fclose(f);
+    if (v > 4194304)
+        v = 4194304;
+    return v - v % dev_lbs;
+}
+
+/* n bytes at off, whole blocks, zeroed by passthrough: WRITE SAME(16) of one zero
+ * block in commands of mkfs_ws_bytes, or WRITE(16)s of zeros where the device takes
+ * no WRITE SAME (none offered, or one refused as an ILLEGAL REQUEST, which executed
+ * nothing).  Several threads may zero disjoint chunks at once.  0 done; -1 failed */
+static int mkfs_sg_zero(int fd, uint64_t off, uint64_t n)
+{
+    unsigned char cdb[16];
+    uint64_t done = 0;
+
+    while (done < n) {
+        uint64_t c;
+        int rc;
+
+        if (mkfs_ws_bytes && !__atomic_load_n(&mkfs_ws_refused, __ATOMIC_RELAXED)) {
+            c = n - done < mkfs_ws_bytes ? n - done : mkfs_ws_bytes;
+            mxfs_off_sg_lba_cdb(cdb, 0x93, (off + done) / dev_lbs, (uint32_t)(c / dev_lbs),
+                                false);
+            rc = mxfs_off_sg_cmd(fd, cdb, 16, mkfs_zbuf, dev_lbs, SG_DXFER_TO_DEV);
+            if (rc == -2) {
+                __atomic_store_n(&mkfs_ws_refused, 1, __ATOMIC_RELAXED);
+                continue;
+            }
+            if (rc != 0) {
+                mkfs_sg_fail("WRITE SAME", off + done, c, rc);
+                return -1;
+            }
+        } else {
+            c = n - done < MKFS_SG_CHUNK ? n - done : MKFS_SG_CHUNK;
+            mxfs_off_sg_lba_cdb(cdb, 0x8A, (off + done) / dev_lbs, (uint32_t)(c / dev_lbs),
+                                false);
+            rc = mxfs_off_sg_cmd(fd, cdb, 16, mkfs_zbuf, (uint32_t)c, SG_DXFER_TO_DEV);
+            if (rc != 0) {
+                mkfs_sg_fail("zero write", off + done, c, rc);
+                return -1;
+            }
+        }
+        done += c;
+        __atomic_add_fetch(&mkfs_sg_cmds, 1, __ATOMIC_RELAXED);
+    }
+    return 0;
+}
+
+/* one zeroing chunk the way this run zeroes: by passthrough on a SCSI LUN, else
+ * BLKZEROOUT.  0 done; non-zero failed */
+static int mkfs_zero_chunk(int fd, uint64_t off, uint64_t n)
+{
+    uint64_t range[2] = { off, n };
+
+    if (mkfs_sg_on())
+        return mkfs_sg_zero(fd, off, n);
+    /* on DRBD the run's fence still its own before every write (tools/mxfs_offline.h
+     * THE DRBD RUN FENCE): one undone stops the format with its mark kept */
+    if (mxfs_off_drbd_fence_check(fd, "mkfs.mxfs", mkfs_fence_device) != 0)
+        return -1;
+    return ioctl(fd, BLKZEROOUT, range);
+}
+
+/*
+ * Write a buffer to fd at the given offset: by passthrough on a SCSI LUN (above),
+ * otherwise pwrite with O_DIRECT alignment via posix_memalign.
  */
 static int write_sectors(int fd, uint64_t offset, const void *buf, uint64_t len)
 {
@@ -345,6 +573,12 @@ static int write_sectors(int fd, uint64_t offset, const void *buf, uint64_t len)
     ssize_t ret;
     uint64_t done = 0;
 
+    if (mkfs_sg_on())
+        return mkfs_sg_write(fd, offset, buf, len);
+    /* on DRBD the run's fence still its own before every write (tools/mxfs_offline.h
+     * THE DRBD RUN FENCE): one undone stops the format with its mark kept */
+    if (mxfs_off_drbd_fence_check(fd, "mkfs.mxfs", mkfs_fence_device) != 0)
+        return -1;
     if (posix_memalign(&aligned, 4096, len) != 0) {
         pr_err("mkfs.mxfs: posix_memalign failed for %llu bytes\n",
                (unsigned long long)len);
@@ -403,6 +637,122 @@ static int write_record(int fd, uint64_t start, uint64_t off, const void *buf,
 }
 
 /*
+ * Read the whole zeroed disklock region back (zero_region only samples one
+ * block every 4 MB) and say whether every byte is zero.  The certificate below
+ * is a claim about every lock record, so it rests on every byte having been
+ * read, not on BLKZEROOUT or pwrite having reported success.
+ */
+static bool region_reads_all_zero(int fd, uint64_t offset, uint64_t len)
+{
+    const uint64_t chunk = 4194304;
+    uint8_t *buf;
+    uint64_t done;
+    bool zero = true;
+
+    if (posix_memalign((void **)&buf, 4096, chunk) != 0)
+        return false;
+    for (done = 0; done < len && zero; done += chunk) {
+        uint64_t n = len - done < chunk ? len - done : chunk;
+        uint64_t i;
+
+        if (pread(fd, buf, n, offset + done) != (ssize_t)n) {
+            zero = false;
+            break;
+        }
+        for (i = 0; i < n; i++)
+            if (buf[i]) {
+                pr_err("mkfs.mxfs: disklock region byte at %llu reads 0x%02x after "
+                       "zeroing; no clean-table certificate is written\n",
+                       (unsigned long long)(offset + done + i), buf[i]);
+                zero = false;
+                break;
+            }
+    }
+    free(buf);
+    return zero;
+}
+
+/*
+ * The clean-table certificate (include/mxfs/mxfs_super.h) in every heartbeat
+ * record: the disklock region was just zeroed and is read back whole here, so
+ * no lock record holds a bit of any slot index, and a node that claims slot k
+ * first need not read the whole lock table to learn that (the module's
+ * caw_own_reclaim_cert).  The record's header stays zero -- every reader still
+ * sees what mkfs always left -- and the block sits in the body, which nobody
+ * reads unless the record is ACTIVE.  Each record is read back and compared.
+ * If any byte of the region did not read back zero, no certificate is written
+ * and every first mount scans, as before.  Only with -C.
+ */
+/* -C: write the certificates */
+static bool format_hb_cert;
+/* set when write_hb_clean_certs wrote and read back every certificate: the
+ * superblock then carries MXFS_FORMAT_F_HBCERT, which a kernel that does not
+ * know the certificate refuses */
+static int hb_certs_written;
+
+static int write_hb_clean_certs(int fd, uint64_t disklock_offset,
+                                uint64_t disklock_size, const uint8_t uuid[16])
+{
+    uint8_t rec[MXFS_DISKLOCK_RECORD_SIZE];
+    uint8_t *back;
+    uint32_t fs_gen = mxfs_tauth_fs_gen(uuid);
+    int slot, rc = 0;
+
+    if (!format_hb_cert)
+        return 0;
+    if (!region_reads_all_zero(fd, disklock_offset, disklock_size)) {
+        pr_info("  clean-table certificates: not written (the zeroed disklock region "
+                "did not read back all zero)\n");
+        return 0;
+    }
+    if (posix_memalign((void **)&back, 4096, dev_lbs) != 0) {
+        pr_err("mkfs.mxfs: posix_memalign failed for certificate readback\n");
+        return -1;
+    }
+    for (slot = 0; slot < MXFS_DISKLOCK_HB_SLOTS && !rc; slot++) {
+        struct mxfs_hb_clean_cert c;
+        uint64_t unit = disklock_offset + (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
+
+        memset(rec, 0, sizeof(rec));
+        mxfs_hb_clean_cert_fill(&c, MXFS_HB_CLEAN_CERT_KIND_MKFS, (uint32_t)slot,
+                                fs_gen, 0, 0, 0);
+        c.crc32c = crc32c(~0U, &c, MXFS_HB_CLEAN_CERT_CRC_LEN);
+        memcpy(rec + MXFS_HB_CLEAN_CERT_OFF, &c, sizeof(c));
+        rc = write_record(fd, disklock_offset, unit, rec, sizeof(rec));
+    }
+    if (!rc && fsync(fd) < 0) {
+        pr_err("mkfs.mxfs: certificate fsync failed: %s\n", strerror(errno));
+        rc = -1;
+    }
+    for (slot = 0; slot < MXFS_DISKLOCK_HB_SLOTS && !rc; slot++) {
+        struct mxfs_hb_clean_cert c;
+        uint64_t phys = mxfs_rec_phys(disklock_offset,
+                                      disklock_offset + (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE,
+                                      dev_lbs);
+
+        memset(rec, 0, sizeof(rec));
+        mxfs_hb_clean_cert_fill(&c, MXFS_HB_CLEAN_CERT_KIND_MKFS, (uint32_t)slot,
+                                fs_gen, 0, 0, 0);
+        c.crc32c = crc32c(~0U, &c, MXFS_HB_CLEAN_CERT_CRC_LEN);
+        memcpy(rec + MXFS_HB_CLEAN_CERT_OFF, &c, sizeof(c));
+        if (pread(fd, back, dev_lbs, phys) != (ssize_t)dev_lbs ||
+            memcmp(back, rec, sizeof(rec)) != 0) {
+            pr_err("mkfs.mxfs: heartbeat record %d did not read back as written "
+                   "(a node still writing to the device, or storage that dropped "
+                   "the write)\n", slot);
+            rc = -1;
+        }
+    }
+    free(back);
+    if (!rc) {
+        hb_certs_written = 1;
+        pr_verbose("  clean-table certificates written in %d heartbeat records\n",
+                   MXFS_DISKLOCK_HB_SLOTS);
+    }
+    return rc;
+}
+
+/*
  * Zero a region on disk, writing in 1MB chunks.
  *
  * v0.3.30: prefer BLKZEROOUT ioctl (uses SCSI WRITE SAME with UNMAP — kernel
@@ -412,6 +762,55 @@ static int write_record(int fd, uint64_t start, uint64_t off, const void *buf,
  * VM/iSCSI/LIO setups that silently drop writes (root cause: pwrite
  * returned success but disklock region retained pre-mkfs ASCII text).
  */
+/*
+ * The 4 MB BLKZEROOUT commands of one region, issued from several threads over
+ * disjoint chunks (MKFS_MXFS_ZERO_THREADS, 1-16; 1 = one after another, as
+ * before).  No command grows: each is still one 4 MB WRITE SAME, so the SCST
+ * serialization concern below is unchanged; only how many are in flight is.
+ * On a 4K-native LUN the disklock region is 512 MiB (one 512-byte record per
+ * 4 KiB block) against 32 MiB on 512e, so a serial loop of 128 commands at the
+ * target's ~50 ms each held mkfs at 6.6-7.2 s there (mkfs_timing at
+ * 1/disk/caw/direct4k and 1/net/mesh/direct4k) and spent most of
+ * cluster_ops_timing's 10 s budget before its first mount
+ * (D-1CAW4K-CLUSTER-OPS-TIMING-OVER-10S-WITH-A-5S-MOUNT-GAP).
+ */
+struct zero_par {
+    int fd;
+    uint64_t offset;
+    uint64_t len;
+    uint64_t next;              /* next chunk index, taken atomically */
+    int failed;
+};
+
+static void *zero_par_fn(void *arg)
+{
+    struct zero_par *zp = arg;
+    uint64_t nchunks = (zp->len + 4194303) / 4194304;
+
+    for (;;) {
+        uint64_t i = __atomic_fetch_add(&zp->next, 1, __ATOMIC_RELAXED);
+        uint64_t off, n;
+
+        if (i >= nchunks || __atomic_load_n(&zp->failed, __ATOMIC_RELAXED))
+            break;
+        off = i * 4194304;
+        n = zp->len - off < 4194304 ? zp->len - off : 4194304;
+        if (mkfs_zero_chunk(zp->fd, zp->offset + off, n) != 0) {
+            __atomic_store_n(&zp->failed, 1, __ATOMIC_RELAXED);
+            break;
+        }
+    }
+    return NULL;
+}
+
+static double mono_ms(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+}
+
 static int zero_region(int fd, uint64_t offset, uint64_t len)
 {
     void *zbuf;
@@ -421,6 +820,53 @@ static int zero_region(int fd, uint64_t offset, uint64_t len)
     uint64_t verify_off;
     ssize_t ret;
     int rc = 0;
+    /* MKFS_MXFS_PHASE_TIMES=1: one line per region, how long its zeroing and
+     * its verify took (stdout), so a slow mkfs says where the time went */
+    int phase = getenv("MKFS_MXFS_PHASE_TIMES") && atoi(getenv("MKFS_MXFS_PHASE_TIMES"));
+    int nthreads = getenv("MKFS_MXFS_ZERO_THREADS") ? atoi(getenv("MKFS_MXFS_ZERO_THREADS")) : 1;
+    const char *method = "blkzeroout";
+    double t_zero0 = mono_ms(), t_zero1 = 0, t_ver0;
+    /* resolved here, before any zeroing thread starts: on a SCSI LUN the zeroing is
+     * passthrough, and a chunk that fails stops the run rather than being zeroed
+     * again the ordinary way (the requeueable write it replaces) */
+    bool sg = mkfs_sg_on();
+    static bool ws_read;
+
+    if (sg) {
+        if (!ws_read) {
+            mkfs_ws_bytes = mkfs_ws_max(fd);
+            ws_read = true;
+        }
+        method = mkfs_ws_bytes && !mkfs_ws_refused ? "sg-writesame" : "sg-write";
+    }
+    if (nthreads < 1)
+        nthreads = 1;
+    if (nthreads > 16)
+        nthreads = 16;
+    if (nthreads > 1) {
+        struct zero_par zp = { fd, offset, len, 0, 0 };
+        pthread_t th[16];
+        int started = 0, t;
+
+        for (t = 0; t < nthreads; t++)
+            if (pthread_create(&th[t], NULL, zero_par_fn, &zp) == 0)
+                started++;
+            else
+                break;
+        if (started == 0)
+            zero_par_fn(&zp);   /* no thread: do it here, one at a time */
+        for (t = 0; t < started; t++)
+            pthread_join(th[t], NULL);
+        if (!zp.failed) {
+            pr_verbose("  %s %llu bytes at %llu OK (4MB chunks, %d threads)\n", method,
+                       (unsigned long long)len, (unsigned long long)offset, started ? started : 1);
+            t_zero1 = mono_ms();
+            goto verify;
+        }
+        if (sg)
+            return -1;
+        /* a chunk failed: zero the whole region again by pwrite, as below */
+    }
 
     /* Try BLKZEROOUT first — kernel-level zero with WRITE SAME / discard.
      * Issue it in bounded chunks: one BLKZEROOUT over the whole region
@@ -438,18 +884,20 @@ static int zero_region(int fd, uint64_t offset, uint64_t len)
             uint64_t zchunk = len - zdone;
             if (zchunk > 4194304)
                 zchunk = 4194304;
-            uint64_t range[2] = { offset + zdone, zchunk };
-            zrc = ioctl(fd, BLKZEROOUT, range);
+            zrc = mkfs_zero_chunk(fd, offset + zdone, zchunk);
             if (zrc != 0)
                 break;
             zdone += zchunk;
         }
         if (zrc == 0 && zdone == len) {
-            pr_verbose("  BLKZEROOUT %llu bytes at %llu OK (4MB chunks)\n",
+            pr_verbose("  %s %llu bytes at %llu OK (4MB chunks)\n", method,
                        (unsigned long long)len,
                        (unsigned long long)offset);
+            t_zero1 = mono_ms();
             goto verify;
         }
+        if (sg)
+            return -1;
         /* ioctl unsupported or failed mid-region — fall through to pwrite
          * for the whole region (pwrite re-zeros from the start; idempotent) */
     }
@@ -476,8 +924,13 @@ static int zero_region(int fd, uint64_t offset, uint64_t len)
     }
 
     free(zbuf);
+    method = "pwrite";
+    t_zero1 = mono_ms();
 
 verify:
+    t_ver0 = mono_ms();
+    if (sg)     /* a WRITE SAME refused part-way leaves the rest to WRITE(16)s */
+        method = mkfs_ws_bytes && !mkfs_ws_refused ? "sg-writesame" : "sg-write";
     /* fsync to flush any buffering (esp. when O_DIRECT was unavailable) */
     if (fsync(fd) < 0) {
         pr_err("mkfs.mxfs: zero_region fsync failed: %s\n", strerror(errno));
@@ -560,6 +1013,10 @@ verify:
     pr_verbose("  verified %llu bytes at %llu are zero\n",
                (unsigned long long)len,
                (unsigned long long)offset);
+    if (phase)
+        printf("mkfs.mxfs: PHASE zero_region off=%llu len=%llu method=%s threads=%d zero_ms=%.1f verify_ms=%.1f\n",
+               (unsigned long long)offset, (unsigned long long)len, method, nthreads,
+               t_zero1 - t_zero0, mono_ms() - t_ver0);
 
 out:
     free(vbuf);
@@ -697,6 +1154,12 @@ static int write_mxfs_super(int fd, uint64_t super_offset,
         sup.flags |= MXFS_FORMAT_F_LBS;
         sup.logical_block_size = dev_lbs;
     }
+    /* the heartbeat records carry the clean-table certificate */
+    if (hb_certs_written)
+        sup.flags |= MXFS_FORMAT_F_HBCERT;
+    /* every lock record's probe bound is 0, which is true of the zeroed
+     * table (MXFS_FORMAT_F_PROBEBOUND): no entry has been placed anywhere */
+    sup.flags |= MXFS_FORMAT_F_PROBEBOUND;
     /* 0.88.0: the slice lifecycle region (mxfs_super.h, MXFS_FORMAT_F_SLIFE). */
     sup.slife_offset = slife_offset;
     sup.slife_size = slife_size;
@@ -772,7 +1235,7 @@ static int write_bootstrap_record(int fd, uint64_t offset, const uint8_t *uuid)
 
     memset(&r, 0, sizeof(r));
     r.magic = MKFS_BOOTSTRAP_MAGIC;
-    r.ver = 5;                              /* MXFS_BOOTSTRAP_VERSION */
+    r.ver = 5;                              /* MXFS_BOOTSTRAP_REC_VERSION (dlm/bootstrap.h) */
     r.state = 0;                            /* IDLE */
     memcpy(r.fs_uuid, uuid, 16);
     r.crc32c = crc32c(~0U, &r, sizeof(r));
@@ -1458,6 +1921,7 @@ static int format_xfs_native(int fd, uint64_t data_size, uint64_t base_offset,
                              uint32_t *logblocks_out)
 {
     uint32_t log_node_count = *log_node_count_io;   /* 0 = auto-size */
+    bool count_explicit = log_node_count != 0;      /* -n given */
     uint32_t h = hdr_blocks();  /* blocks the AG headers take: 1 at 512, 4 at 4096 */
     struct xfs_geom geom;
     uint8_t *hdr = NULL;    /* the AG headers, a sector each */
@@ -1589,9 +2053,24 @@ static int format_xfs_native(int fd, uint64_t data_size, uint64_t base_offset,
      * exclusive); 64 AGs on the same rig: all 32 nodes 14-30s across 8 laps.
      * The log must fit one AG, so agcount is capped at dblocks/log_ag_need;
      * the lever is device size (or fewer slices).  Correctness does not depend
-     * on this — say so loudly and compute the minimum size that fixes it.
+     * on this.
+     *
+     * The default count is the node limit (32 slices), not the cluster's size:
+     * the sharing exists only once a node takes a slot >= agcount, which mkfs
+     * cannot know, and costs pace, never correctness.  A WARNING with a minimum
+     * device size on every default format of an ordinary LUN under ~64 GB read
+     * as "device too small"
+     * (D-MKFS-DEFAULT-FORMAT-WARNS-AGCOUNT-BELOW-32-ON-EVERY-LUN-UNDER-64GB), so
+     * a default format says it in one line, and the warning with the sizing
+     * rule is kept for an explicit -n above agcount: a count the device cannot
+     * give every node its own AG for, chosen by the user.
      */
-    if (log_node_count > 0 && geom.agcount < log_node_count) {
+    if (log_node_count > 0 && geom.agcount < log_node_count && !count_explicit) {
+        pr_info("mkfs.mxfs: %u allocation groups for %u node slots: nodes in slots "
+                "%u-%u share a home AG with a lower slot (pace under contention, "
+                "never correctness)\n", geom.agcount, log_node_count,
+                geom.agcount, log_node_count - 1);
+    } else if (log_node_count > 0 && geom.agcount < log_node_count) {
         uint64_t log_ag_need = (uint64_t)geom.logblocks + h + 4 + 4 + 16;
         uint64_t need_blocks = log_ag_need * (uint64_t)log_node_count;
         uint32_t shared = log_node_count - geom.agcount;
@@ -1714,6 +2193,17 @@ static int format_xfs_native(int fd, uint64_t data_size, uint64_t base_offset,
         memset(hdr, 0, (size_t)h * XFS_BLOCKSIZE);
 
         write_sb_sector(hdr + 0, &geom, agno);
+        /* the run exclusion: the new primary superblock is written marked in progress,
+         * with this run's owner record, so a mount that reads the new envelope before
+         * the format is done is refused as it is by the old marked one; the mark is
+         * cleared (from this image) once everything is durable */
+        if (agno == 0 && mkfs_marked) {
+            hdr[MXFS_OFF_SB_INPROGRESS] = 1;
+            memcpy(hdr + MXFS_OFF_OWNER_OFF, &mkfs_owner, sizeof(mkfs_owner));
+            xfs_set_crc(hdr, dev_lbs, MXFS_OFF_SB_CRC_OFF);
+            memcpy(mkfs_sb_marked, hdr, dev_lbs);
+            mkfs_sb_ss = dev_lbs;
+        }
         /* longest = the larger free extent; if two extents, free2_len is the bigger one */
         {
             uint32_t longest = free_len;
@@ -1895,6 +2385,17 @@ static int format_xfs_native(int fd, uint64_t data_size, uint64_t base_offset,
             pr_err("mkfs.mxfs: TEST ONLY -Z: log region NOT zeroed (%u blocks "
                    "at byte %llu keep their previous contents)\n",
                    geom.logblocks, (unsigned long long)log_phys_byte);
+        } else if (log_zero_by_claim) {
+            /* -L claim: each slice is zeroed and proven by its first
+             * claimant before anything reads it (the lifecycle records
+             * written INIT_REQUIRED below) */
+            if (getenv("MKFS_MXFS_PHASE_TIMES") &&
+                atoi(getenv("MKFS_MXFS_PHASE_TIMES")))
+                printf("mkfs.mxfs: PHASE zero_region off=%llu len=%llu "
+                       "method=claim threads=0 zero_ms=0.0 verify_ms=0.0\n",
+                       (unsigned long long)log_phys_byte,
+                       (unsigned long long)geom.logblocks * XFS_BLOCKSIZE);
+            pr_verbose("  Log slices left to the claim-time zero (-L claim)\n");
         } else if (zero_region(fd, log_phys_byte,
                         (uint64_t)geom.logblocks * XFS_BLOCKSIZE) < 0)
             goto out;
@@ -1922,22 +2423,11 @@ out:
  * (filesystems, partition tables, LVM, RAID, swap), then the XFS magic for a
  * host without blkid.
  */
-static const char *existing_signature(const char *device, char *buf, size_t buflen)
+/* Whatever blkid -p finds (it has no MXFS prober, so a MeshXFS volume shows as
+ * nothing, or as a stale signature another format left outside MXFS's own
+ * regions), or NULL. */
+static const char *blkid_signature(const char *device, char *buf, size_t buflen)
 {
-    unsigned char sb[512];
-    int fd = open(device, O_RDONLY);
-
-    if (fd >= 0) {
-        ssize_t n = pread(fd, sb, sizeof(sb), 0);
-
-        close(fd);
-        if (n == (ssize_t)sizeof(sb)) {
-            if (!memcmp(sb, "MXFS", 4))
-                return "an MXFS filesystem";
-            if (!memcmp(sb, "XFSB", 4))
-                return "an XFS filesystem";
-        }
-    }
     if (!strchr(device, '\'') &&
         (access("/sbin/blkid", X_OK) == 0 || access("/usr/sbin/blkid", X_OK) == 0)) {
         char cmd[512], line[128];
@@ -1960,23 +2450,932 @@ static const char *existing_signature(const char *device, char *buf, size_t bufl
     return NULL;
 }
 
+static const char *existing_signature(const char *device, char *buf, size_t buflen)
+{
+    unsigned char sb[512];
+    int fd = open(device, O_RDONLY);
+
+    if (fd >= 0) {
+        ssize_t n = pread(fd, sb, sizeof(sb), 0);
+
+        close(fd);
+        if (n == (ssize_t)sizeof(sb)) {
+            uint32_t m = (uint32_t)sb[0] | (uint32_t)sb[1] << 8 |
+                         (uint32_t)sb[2] << 16 | (uint32_t)sb[3] << 24;
+
+            if (m == MXFS_FORMAT_MAGIC)
+                return "an MXFS filesystem";
+            if (!memcmp(sb, "XFSB", 4))
+                return "an XFS filesystem";
+        }
+    }
+    return blkid_signature(device, buf, buflen);
+}
+
+/*
+ * A forced format clears every signature blkid knows before writing anything.
+ * MXFS writes only its own regions, so a foreign superblock outside them (an
+ * OCFS2 one at 8 KiB, a GPT backup at the end of the device) survived the
+ * format and blkid, udev and Proxmox went on reporting the MeshXFS volume as
+ * the old filesystem (D-MKFS-FORCE-LEAVES-FOREIGN-SIGNATURES-BLKID-REPORTS-MXFS-AS-OCFS2).
+ * Returns 0 when blkid finds nothing afterwards.
+ */
+static int wipe_foreign_signatures(const char *device)
+{
+    char sigbuf[160], cmd[512];
+    const char *found = blkid_signature(device, sigbuf, sizeof(sigbuf));
+    int rc;
+
+    if (!found)
+        return 0;
+    if (access("/sbin/wipefs", X_OK) != 0 && access("/usr/sbin/wipefs", X_OK) != 0) {
+        pr_err("mkfs.mxfs: %s holds %s and wipefs is not installed to clear it; "
+               "install util-linux or clear it first\n", device, found);
+        return -1;
+    }
+    pr_info("mkfs.mxfs: clearing %s from %s\n", found, device);
+    snprintf(cmd, sizeof(cmd), "wipefs -a -q -- '%s'", device);
+    rc = system(cmd);
+    if (rc != 0) {
+        pr_err("mkfs.mxfs: wipefs -a %s failed (status %d)\n", device, rc);
+        return -1;
+    }
+    found = blkid_signature(device, sigbuf, sizeof(sigbuf));
+    if (found) {
+        pr_err("mkfs.mxfs: %s still holds %s after wipefs -a\n", device, found);
+        return -1;
+    }
+    return 0;
+}
+
+/*
+ * A forced format's foreign signatures cleared on a SCSI LUN by passthrough
+ * (mkfs_sg_on, above write_sectors): wipefs -a's own writes go the ordinary way,
+ * and a copy of one requeued behind a path failure could land after step 5 and
+ * zero bytes of the new envelope (the PMBR's 0x1fe and swap's 0xff6 both sit in
+ * its first block).  wipefs lists what -a would erase (offset and length of each
+ * magic); each magic's blocks are read (READ(16) FUA), the magic zeroed and the
+ * blocks written back (WRITE(16) FUA), executed at most once.  The run's
+ * descriptor stays open throughout.  0 cleared or nothing found; -1 failed or not
+ * listable (nothing is then cleared the ordinary way).
+ */
+static int wipe_signatures_sg(int fd, const char *device)
+{
+    char sigbuf[160], cmd[512], line[128];
+    const char *found = blkid_signature(device, sigbuf, sizeof(sigbuf));
+    unsigned nsig = 0;
+    FILE *p;
+    int rc = 0;
+
+    if (!found)
+        return 0;
+    if (access("/sbin/wipefs", X_OK) != 0 && access("/usr/sbin/wipefs", X_OK) != 0) {
+        pr_err("mkfs.mxfs: %s holds %s and wipefs is not installed to list it; "
+               "install util-linux or clear it first\n", device, found);
+        return -1;
+    }
+    pr_info("mkfs.mxfs: clearing %s from %s (SCSI passthrough)\n", found, device);
+    snprintf(cmd, sizeof(cmd),
+             "wipefs --noheadings --parsable --output OFFSET,LENGTH -- '%s' 2>/dev/null",
+             device);
+    p = popen(cmd, "r");
+    if (!p) {
+        pr_err("mkfs.mxfs: wipefs could not be run to list %s's signatures\n", device);
+        return -1;
+    }
+    while (rc == 0 && fgets(line, sizeof(line), p)) {
+        unsigned long long so, sl;
+        uint64_t b0, nb;
+        uint8_t *blk;
+
+        if (sscanf(line, "%llx,%llu", &so, &sl) != 2 || sl == 0 || sl > 4096) {
+            pr_err("mkfs.mxfs: wipefs listed a signature this run cannot read: %s", line);
+            rc = -1;
+            break;
+        }
+        b0 = so / dev_lbs * dev_lbs;
+        nb = (so + sl - b0 + dev_lbs - 1) / dev_lbs * dev_lbs;
+        if (posix_memalign((void **)&blk, 4096, nb) != 0) {
+            rc = -1;
+            break;
+        }
+        if (mxfs_off_plat_read(fd, b0, blk, (uint32_t)nb, dev_lbs) != 0) {
+            pr_err("mkfs.mxfs: reading the %llu-byte signature at offset 0x%llx failed\n",
+                   sl, so);
+            rc = -1;
+        } else {
+            int wrc;
+
+            memset(blk + (so - b0), 0, sl);
+            wrc = mxfs_off_plat_write(fd, b0, blk, (uint32_t)nb, dev_lbs);
+            if (wrc != 0) {
+                mkfs_sg_fail("signature clear", b0, nb, wrc);
+                rc = -1;
+            } else {
+                nsig++;
+            }
+        }
+        free(blk);
+    }
+    if (pclose(p) != 0 && rc == 0) {
+        pr_err("mkfs.mxfs: wipefs failed to list %s's signatures\n", device);
+        rc = -1;
+    }
+    if (rc != 0)
+        return -1;
+    found = blkid_signature(device, sigbuf, sizeof(sigbuf));
+    if (found) {
+        pr_err("mkfs.mxfs: %s still holds %s after clearing %u signature(s)\n", device,
+               found, nsig);
+        return -1;
+    }
+    return 0;
+}
+
 /* ─── Usage ─── */
+
+/* ─── The run exclusion ───
+ *
+ * mkfs_mxfs -f overwrites every region of a volume.  Before its first write it
+ * proves that nothing else can be writing the device, in the form the offline tools
+ * use (tools/mxfs_offline.h), and fails closed:
+ *  (a) a readable MXFS volume (envelope, and a primary superblock of its sector size
+ *      at its data offset): no heartbeat slot advancing over the recheck window, no
+ *      PR key registered, no DRBD peer able to write (mxfs_off_prove_no_writer); then
+ *      the shared claim -- the mark set by COMPARE AND WRITE in the old primary
+ *      superblock, the run's Write Exclusive - Registrants Only reservation, the
+ *      second look (mxfs_off_claim_snapshot/take).  A mark another run holds refuses;
+ *      a stopped mkfs_mxfs run's own mark is taken over when its owner is proven gone
+ *      (its host and boot with its pid gone, or -R <host>).
+ *  (b) an MXFS magic whose envelope or superblock cannot be used: there is no superblock
+ *      to mark; the heartbeat table at this format's disklock offset over the same
+ *      window, the PR keys, the DRBD peer's role.
+ *  (c) no MXFS volume (a first format): the PR keys and the DRBD peer's role (no node can
+ *      be mounted on it, so there is no heartbeat table to read and no window to wait).
+ *  In (b) and (c) the run then marks the sector THIS format's primary superblock goes to
+ *  (mkfs_mark_new_sb): a stub carrying sb_inprogress and this run's owner record, set by
+ *  COMPARE AND WRITE from what the look read, then the run's reservation and a second look
+ *  -- the claim's own order.  So in every case, from the run's first write on, the sector
+ *  a mount reads as the primary superblock is marked (a mount that read the old envelope
+ *  and stalls before its superblock read is refused at that read: code review of the
+ *  exclusion, second pass, B2), two formats racing on one LUN exclude each other (the
+ *  CAW, then the reservation), and a stopped run leaves a mark it can find again.
+ *  In (a) with a layout that moves the primary superblock, the stub is written at the
+ *  new offset before the old envelope is invalidated.  A rerun that finds no envelope
+ *  but this format's sector marked by a stopped mkfs_mxfs run takes that run over as (a)
+ *  does (owner proven gone, or -R <host>; its run key preempted): B3.
+ * A device that answers no SCSI PR and is not DRBD needs none of it: the module admits a
+ * clustered mount only where PR answers, so only this host could hold it, and the exclusive
+ * open has ruled that out (the cost of a format there is unchanged).
+ * A dead node's heartbeat record does not advance, so it never refuses.  A registered
+ * PR key always refuses, this host's own included (a format would erase the ledger
+ * entry that lets the next mount recognise it), and the remedy is printed.
+ */
+static void mkfs_key_remedy(const char *device)
+{
+    fprintf(stderr,
+            "mkfs.mxfs: an initiator whose key is registered can still write %s, and a\n"
+            "  format over it would erase the ledger entry that lets the next mount\n"
+            "  recognise the key.  On the host whose initiator registered it (this host\n"
+            "  too, if it is its own: a mount that ended without its teardown), let it go:\n"
+            "      sg_persist --out --register --param-rk=<key> --param-sark=0 %s\n"
+            "  and fence a node that is down.  Then run mkfs_mxfs again.  Nothing has been\n"
+            "  written.\n", device, device);
+}
+
+/* the device-level proof alone, for a device with no usable envelope: the PR keys and the
+ * DRBD role, and with `window` (an MXFS magic is there: case (b)) the heartbeat table at this
+ * format's disklock offset over the recheck window.  A first format (case (c)) has no
+ * heartbeat table to read: a node cannot be mounted on a device with no MXFS volume. */
+static int mkfs_device_proof(int fd, int dfd, const char *device, uint64_t new_dl_off,
+                             bool window)
+{
+    uint64_t keys[MXFS_OFF_PR_MAX_KEYS];
+    int m, n, unsupported = 0;
+
+    if (window && mxfs_off_hb_window_quiet(dfd, new_dl_off, dev_lbs) != 0) {
+        fprintf(stderr, "mkfs.mxfs: %s: refused: a node is heartbeating into it; nothing "
+                "has been written\n", device);
+        return -1;
+    }
+    m = mxfs_off_drbd_minor(fd);
+    if (m >= 0) {
+        /* the claim's own rule (mxfs_off_device_writers): the link Connected on protocol C,
+         * this replica Primary and the peer Secondary -- a link that is down lets a Primary
+         * peer write its own replica (code review of the exclusion, F6) */
+        char why[512];
+
+        if (mxfs_off_device_writers(fd, why, sizeof(why)) != 0) {
+            fprintf(stderr, "mkfs.mxfs: %s: refused: %s; nothing has been written\n", device,
+                    why);
+            return -1;
+        }
+        printf("  DRBD: the link is Connected on protocol C and the peer is Secondary\n");
+        return 0;
+    }
+    n = mxfs_off_pr_read_keys(fd, keys, MXFS_OFF_PR_MAX_KEYS, &unsupported);
+    if (unsupported) {
+        printf("  SCSI PR: this device answers no PERSISTENT RESERVE IN: no registered "
+               "initiator to check\n");
+        return 0;
+    }
+    if (n < 0) {
+        fprintf(stderr, "mkfs.mxfs: %s: refused: PERSISTENT RESERVE IN (READ KEYS) failed, "
+                "so a registered writer cannot be ruled out; nothing has been written\n",
+                device);
+        return -1;
+    }
+    if (n > 0) {
+        int foreign = 0;
+
+        /* in a takeover of a stopped format its own run key (the one its mark's owner record
+         * names) is the one this run moves or preempts, not a writer; any other key -- another
+         * run's MXOR key included -- still refuses (third review, F6) */
+        for (int i = 0; i < n; i++)
+            foreign += !(mkfs_tk_key && keys[i] == mkfs_tk_key);
+        if (foreign > 0) {
+            bool runonly = true;
+
+            for (int i = 0; i < n; i++)
+                runonly &= mxfs_off_run_key(keys[i]);
+            fprintf(stderr, "mkfs.mxfs: %s: refused: %d PR key(s) are registered on this "
+                    "LUN:\n", device, n);
+            for (int i = 0; i < n; i++)
+                fprintf(stderr, "          0x%016llx%s\n", (unsigned long long)keys[i],
+                        mxfs_off_run_key(keys[i]) ? "  (an offline run's key)" : "");
+            if (runonly && !mkfs_tk_key)
+                /* no envelope and only run keys: most likely a mkfs_mxfs run stopped after it
+                 * invalidated the old envelope, whose mark is where ITS layout put the primary
+                 * superblock -- not where this run's options put it (third review, F5) */
+                fprintf(stderr, "mkfs.mxfs: %s: only offline runs' keys: if a mkfs_mxfs run "
+                        "stopped here, run mkfs_mxfs -f again with that run's options on the "
+                        "unchanged device (its mark is then found and taken over); a chk_mxfs, "
+                        "mxfs_admin or resize_mxfs run is finished by that tool's own -r.\n",
+                        device);
+            mkfs_key_remedy(device);
+            return -1;
+        }
+        printf("  SCSI PR: only the stopped run's key, moved or preempted when its mark is "
+               "taken over\n");
+        return 0;
+    }
+    printf("  SCSI PR: no registered initiator\n");
+    return 0;
+}
+
+/* this run's owner record, as mxfs_off_claim_take writes it (the token drawn here) */
+static int mkfs_owner_fill(struct mxfs_off_owner *o)
+{
+    char hn[64] = "";
+
+    memset(o, 0, sizeof(*o));
+    memcpy(o->magic, MXFS_OFF_OWNER_MAGIC, 8);
+    o->tool = MXFS_OFF_TOOL_MKFS;
+    o->pid = (uint32_t)getpid();
+    o->when = (uint64_t)time(NULL);
+    gethostname(hn, sizeof(hn) - 1);
+    memcpy(o->host, hn, sizeof(o->host));
+    mxfs_off_owner_start_put(o);        /* tools/mxfs_offline.h THE OWNER'S START TIME */
+    mxfs_off_host_uuid(o->host_uuid);
+    o->pidns = mxfs_off_pidns();
+    mxfs_off_boot_id(o->boot);
+    return read_random_bytes(&o->token, sizeof(o->token));
+}
+
+/* the marked stub of this format's primary superblock: the MXSB magic, sb_sectsize,
+ * sb_inprogress and the owner record, CRC-sealed; every other field zero.  A mount reading
+ * it is refused at its first superblock read (the mark, or the fields); step 4 replaces it
+ * with the real superblock, marked the same, in one write */
+static void mkfs_stub_sb(uint8_t *sec, uint32_t ss, const struct mxfs_off_owner *o)
+{
+    memset(sec, 0, ss);
+    put_be32(sec, MXFS_SB_MAGIC);
+    put_be16(sec + 102, (uint16_t)ss);
+    sec[MXFS_OFF_SB_INPROGRESS] = 1;
+    memcpy(sec + MXFS_OFF_OWNER_OFF, o, sizeof(*o));
+    xfs_set_crc(sec, ss, MXFS_OFF_SB_CRC_OFF);
+}
+
+/* is this sector a primary superblock (stub or real) marked by a mkfs_mxfs run? */
+static bool mkfs_sector_mkfs_marked(const uint8_t *sec, struct mxfs_off_owner *o)
+{
+    return (((uint32_t)sec[0] << 24) | ((uint32_t)sec[1] << 16) |
+            ((uint32_t)sec[2] << 8) | sec[3]) == MXFS_SB_MAGIC &&
+           sec[MXFS_OFF_SB_INPROGRESS] && mxfs_off_mark_owner(sec, o) == MXFS_OFF_TOOL_MKFS;
+}
+
+/* (b)/(c): mark this format's primary superblock sector, as the claim marks (a)'s: a
+ * takeover holds the reservation first (the stopped run's key preempted, its mark standing
+ * throughout); the stub by COMPARE AND WRITE from `snap` (what the look read there); a
+ * fresh run then takes its reservation; then the second look -- the sector still this
+ * run's, no writer at the device.  0 marked; -1 refused (printed), with nothing of the
+ * run's left but what is said. */
+static int mkfs_mark_new_sb(int fd, int dfd, const char *device, const uint8_t *snap,
+                            bool takeover)
+{
+    uint8_t stub[4096] __attribute__((aligned(4096)));
+    uint8_t cur[4096] __attribute__((aligned(4096)));
+    char why[1024] = "";
+    const uint32_t ss = dev_lbs;
+    const uint64_t off = mkfs_new_sb_off;
+    int rc;
+
+    if (mkfs_owner_fill(&mkfs_owner) != 0)
+        return -1;
+    mkfs_stub_sb(stub, ss, &mkfs_owner);
+    /* this boot in this machine's record before the mark names it (tools/mxfs_offline.h
+     * THIS MACHINE'S BOOTS): the mkfs_mxfs -f that takes this run over, should it stop,
+     * asks for it */
+    if (mxfs_off_boot_proof())
+        mxfs_off_boot_record("mkfs.mxfs", device, "mkfs_mxfs -f", "-R");
+    if (takeover && mxfs_off_resv_take(fd, "mkfs.mxfs", device, &mkfs_owner, true) != 0) {
+        fprintf(stderr, "mkfs.mxfs: %s: refused: the stopped run's mark was not taken over; "
+                "nothing has been written\n", device);
+        return -1;
+    }
+    mxfs_off_tolerate_run_keys = false;
+    rc = mxfs_off_plat_caw(fd, off, snap, stub, ss);
+    if (rc == -2 || rc == -3) {
+        /* no COMPARE AND WRITE (DRBD with the peer Secondary, a harness's loop, a target
+         * without the command): the sector read again must still be what the look read;
+         * on a SCSI LUN the reservation taken next keeps a second run out */
+        if (mxfs_off_plat_read(dfd, off, cur, ss, ss) < 0 || memcmp(cur, snap, ss) != 0)
+            rc = 1;
+        else
+            rc = write_sectors(fd, off, stub, ss) == 0 && fsync(fd) == 0 ? 0 : -1;
+    } else if (rc == -1 && mxfs_off_plat_read(dfd, off, cur, ss, ss) == 0) {
+        rc = !memcmp(cur, stub, ss) ? 0 : !memcmp(cur, snap, ss) ? -5 : -1;
+    }
+    if (rc != 0) {
+        fprintf(stderr, "mkfs.mxfs: %s: refused: %s\n", device,
+                rc == 1 ? "the sector this format's primary superblock goes to changed since "
+                          "the look read it (another format, or a writer, on another node); "
+                          "nothing has been written" :
+                rc == -4 ? "a node holds the LUN's reservation (it is mounting or mounted); "
+                           "nothing has been written" :
+                rc == -5 ? "marking it failed with an unknown outcome and it reads unmarked; "
+                           "nothing else has been written, but a command still queued at the "
+                           "target may yet land the mark: if it does, run mkfs_mxfs -f again "
+                           "on this host (it takes its own stopped mark over)" :
+                           "marking it failed and its state is unknown: the mark MAY be set; "
+                           "when no node runs a format, run mkfs_mxfs -f again");
+        (void)mxfs_off_resv_drop(fd, "mkfs.mxfs", device);
+        /* a mark that may yet stand keeps the DRBD fence with it (the caller) */
+        mkfs_stub_unknown = rc == -1 || rc == -5;
+        return -1;
+    }
+    mkfs_marked = true;                 /* the release clears it; the exit note names it */
+    mkfs_stub_done = true;
+    /* the second look; a fresh run registers only now, its mark standing */
+    if (!takeover && (rc = mxfs_off_resv_take(fd, "mkfs.mxfs", device, &mkfs_owner,
+                                              false)) != 0)
+        snprintf(why, sizeof(why), "this run's reservation could not be held (above)");
+    else if (mxfs_off_plat_read(dfd, off, cur, ss, ss) < 0)
+        snprintf(why, sizeof(why), "the marked sector could not be read again");
+    else if (memcmp(cur, stub, ss) != 0)
+        snprintf(why, sizeof(why), "the marked sector was rewritten after this run marked it "
+                 "(a writer that takes no claim)");
+    else
+        (void)mxfs_off_device_writers(fd, why, sizeof(why));
+    if (why[0]) {
+        /* the key goes before the mark (no key without a mark); the sector goes back to
+         * what the look read, only if it is still this run's stub */
+        if (mxfs_off_resv_drop(fd, "mkfs.mxfs", device) != 0) {
+            fprintf(stderr, "mkfs.mxfs: %s: refused: %s; the mark stays with this run's key: "
+                    "when no node runs a format, run mkfs_mxfs -f again on this host\n",
+                    device, why);
+            return -1;
+        }
+        rc = mxfs_off_plat_caw(fd, off, stub, snap, ss);
+        if (rc == -2 || rc == -3)
+            rc = mxfs_off_plat_read(dfd, off, cur, ss, ss) == 0 && !memcmp(cur, stub, ss) &&
+                 write_sectors(fd, off, snap, ss) == 0 && fsync(fd) == 0 ? 0 : -1;
+        fprintf(stderr, "mkfs.mxfs: %s: refused: %s; %s\n", device, why,
+                rc == 0 && takeover ? "the stopped run's mark is put back (its key already "
+                                      "gone), nothing else was written" :
+                rc == 0 ? "the mark is cleared, nothing else was written" :
+                rc == 1 ? "the sector was rewritten since the mark, nothing else was written" :
+                          "the mark could NOT be cleared: when no node runs a format, run "
+                          "mkfs_mxfs -f again");
+        if (rc == 0 || rc == 1)
+            mkfs_marked = mkfs_stub_done = false;
+        return -1;
+    }
+    printf("  this format's primary superblock sector (byte %llu) is marked in progress: "
+           "no node can mount until the format is done\n", (unsigned long long)off);
+    return 0;
+}
+
+/* a loop device another path can reach: its backing file mapped by another loop device too,
+ * or on a filesystem other hosts can mount (network or cluster).  0 neither; -1 refused
+ * (printed).  The exclusive open keeps out a second opener of THIS device node only. */
+static int mkfs_loop_shared(const struct stat *st, const char *device)
+{
+    static const struct { long magic; const char *name; } shared_fs[] = {
+        { 0x6969, "NFS" }, { 0xFF534D42, "CIFS" }, { 0xFE534D42, "SMB2" },
+        { 0x00C36400, "Ceph" }, { 0x01161970, "GFS2" }, { 0x7461636F, "OCFS2" },
+        { 0x65735546, "FUSE" }, { 0x47504653, "GPFS" }, { 0x0BD00BD0, "Lustre" },
+    };
+    char p[160], bf[4096];
+    struct stat bst;
+    struct statfs sfs;
+    DIR *d;
+    struct dirent *de;
+    FILE *f;
+    size_t l;
+
+    snprintf(p, sizeof(p), "/sys/dev/block/%u:%u/loop/backing_file", major(st->st_rdev),
+             minor(st->st_rdev));
+    f = fopen(p, "re");
+    if (!f || !fgets(bf, sizeof(bf), f)) {
+        if (f)
+            fclose(f);
+        fprintf(stderr, "mkfs.mxfs: %s: refused: its loop backing file cannot be read (%s), "
+                "so another path to it cannot be ruled out; nothing has been written\n",
+                device, p);
+        return -1;
+    }
+    fclose(f);
+    l = strlen(bf);
+    while (l && (bf[l - 1] == '\n' || bf[l - 1] == ' '))
+        bf[--l] = 0;
+    if (stat(bf, &bst) != 0) {
+        fprintf(stderr, "mkfs.mxfs: %s: refused: its backing file %s cannot be examined (%s); "
+                "nothing has been written\n", device, bf, strerror(errno));
+        return -1;
+    }
+    if (statfs(bf, &sfs) == 0) {
+        for (size_t i = 0; i < sizeof(shared_fs) / sizeof(shared_fs[0]); i++)
+            if ((long)sfs.f_type == shared_fs[i].magic) {
+                fprintf(stderr, "mkfs.mxfs: %s: refused: its backing file %s is on %s, which "
+                        "other hosts can reach, and a loop device answers no persistent "
+                        "reservation to keep them out; nothing has been written\n", device,
+                        bf, shared_fs[i].name);
+                return -1;
+            }
+    }
+    d = opendir("/sys/block");
+    while (d && (de = readdir(d)) != NULL) {
+        char q[300], ob[4096];
+        struct stat ost;
+        FILE *g;
+
+        if (strncmp(de->d_name, "loop", 4) != 0)
+            continue;
+        snprintf(q, sizeof(q), "/sys/block/%s/dev", de->d_name);
+        g = fopen(q, "re");
+        if (g) {
+            unsigned ma, mi;
+
+            if (fscanf(g, "%u:%u", &ma, &mi) == 2 && makedev(ma, mi) == st->st_rdev) {
+                fclose(g);
+                continue;               /* this device itself */
+            }
+            fclose(g);
+        }
+        snprintf(q, sizeof(q), "/sys/block/%s/loop/backing_file", de->d_name);
+        g = fopen(q, "re");
+        if (!g)
+            continue;                   /* not attached */
+        if (!fgets(ob, sizeof(ob), g)) {
+            fclose(g);
+            continue;
+        }
+        fclose(g);
+        l = strlen(ob);
+        while (l && (ob[l - 1] == '\n' || ob[l - 1] == ' '))
+            ob[--l] = 0;
+        if (stat(ob, &ost) == 0 && ost.st_dev == bst.st_dev && ost.st_ino == bst.st_ino) {
+            fprintf(stderr, "mkfs.mxfs: %s: refused: /dev/%s maps the same backing file (%s), "
+                    "and the exclusive open does not cover it: a mount there would be "
+                    "formatted under; detach it first.  Nothing has been written\n", device,
+                    de->d_name, bf);
+            closedir(d);
+            return -1;
+        }
+    }
+    if (d)
+        closedir(d);
+    return 0;
+}
+
+/* step 1b's writes, durable and executed at most once: WRITE(16) passthrough on a SCSI LUN
+ * (dm-multipath never requeues it, so a late copy cannot land after the commit or the
+ * release: third review, F9 -- the class of D-OFFLINE-TOOL-WRITE-ON-MULTIPATH-OVERTAKEN-BY-A-
+ * LATE-REQUEUED-WRITE), else the ordinary write and a flush.  0 written; -1 failed */
+static int mkfs_write_once(int fd, uint64_t off, const void *buf, uint32_t len)
+{
+    int rc = mxfs_off_plat_write(fd, off, buf, len, dev_lbs);
+
+    if (rc == -2)
+        rc = write_sectors(fd, off, buf, len) == 0 && fsync(fd) == 0 ? 0 : -1;
+    return rc == 0 ? 0 : -1;
+}
+
+/* does any heartbeat slot at this disklock offset read ACTIVE (or not read at all)?  Then
+ * the window is waited, which refuses a beating one or an unreadable one */
+static bool mkfs_hb_any_active(int dfd, uint64_t dl)
+{
+    for (int slot = 0; slot < MXFS_OFF_HB_SLOTS; slot++) {
+        uint8_t sec[512];
+        const struct mxfs_off_hb_hdr *hh = (const void *)sec;
+
+        if (mxfs_off_read_sector_direct(dfd, mxfs_off_hb_offset(dl, slot, dev_lbs), sec) < 0)
+            return true;
+        if (hh->magic == MXFS_OFF_HB_MAGIC && hh->flags == MXFS_OFF_HB_FLAG_ACTIVE)
+            return true;
+    }
+    return false;
+}
+
+static int mkfs_run_exclusion(int fd, const char *device, uint64_t device_size,
+                              uint64_t new_dl_off)
+{
+    uint8_t env[4096] __attribute__((aligned(4096)));
+    uint8_t sb[4096] __attribute__((aligned(4096)));
+    const struct mxfs_ondisk_super *e = (const void *)env;
+    bool magic = false, usable = false, own_mark = false;
+    uint32_t lbs = 0;
+    int dfd, rc;
+
+    /* A device that answers no SCSI PR and is not a DRBD replica: since 0.73.1 the module
+     * admits a clustered mount only where PR answers (v5_fence_capability_admit, both
+     * transports); without it only a single_node_exclusive mount, whose exclusion is the
+     * topology (no second initiator reaches the device) -- and a mount on this host already
+     * failed the O_EXCL open.  So no other writer can exist and there is nothing to mark
+     * (no COMPARE AND WRITE either).  A harness's own loop device (MXFS_OFF_TEST_LOOP, as the
+     * offline tools honour it) is proven and claimed as a LUN is, for the offline checks. */
+    {
+        struct stat st;
+        uint64_t keys[MXFS_OFF_PR_MAX_KEYS];
+        int unsupported = 0;
+        bool testloop = fstat(fd, &st) == 0 && major(st.st_rdev) == 7 &&
+                        getenv("MXFS_OFF_TEST_LOOP");
+
+        if (!testloop && mxfs_off_drbd_minor(fd) < 0) {
+            int n = mxfs_off_pr_read_keys(fd, keys, MXFS_OFF_PR_MAX_KEYS, &unsupported);
+
+            if (unsupported) {
+                /* only a device the module cannot fence through either: not SCSI-backed
+                 * (a SCSI disk refusing passthrough is a partition or a map, whose LUN
+                 * may well carry keys) and not NVMe (the module reads keys through the
+                 * block layer's pr_ops, which an NVMe namespace has while it answers no
+                 * SG_IO): code review of the exclusion, F5 */
+                char dir[64], link[512];
+                ssize_t ll;
+                bool scsi, nvme;
+
+                snprintf(dir, sizeof(dir), "/sys/dev/block/%u:%u", major(st.st_rdev),
+                         minor(st.st_rdev));
+                scsi = mxfs_off_sysfs_scsi_backed(dir, 0);
+                ll = readlink(dir, link, sizeof(link) - 1);
+                link[ll > 0 ? ll : 0] = 0;
+                nvme = strstr(link, "nvme") != NULL;
+                if (scsi || nvme) {
+                    fprintf(stderr, "mkfs.mxfs: %s: refused: %s, so no registered initiator "
+                            "can be ruled out; run it on the whole LUN (as root).  Nothing has "
+                            "been written\n", device, scsi ?
+                            "a SCSI disk sits under this device but it answers no SCSI "
+                            "passthrough (a partition or a map)" :
+                            "this NVMe device's persistent reservations cannot be read here");
+                    return -1;
+                }
+                /* the exclusive open covers this device node only: a loop whose backing file
+                 * another loop device maps, or that lives on a filesystem other hosts reach,
+                 * can be mounted through the other path (third review, F3) */
+                if (major(st.st_rdev) == 7 && mkfs_loop_shared(&st, device) != 0)
+                    return -1;
+                pr_info("Run exclusion: %s answers no persistent reservation and is not a "
+                        "DRBD replica: no node can mount it but on this host (which the "
+                        "exclusive open rules out)\n", device);
+                /* no proof and no mark, but the old envelope still goes first (step 1b): a
+                 * format stopped part-way leaves nothing a mount can follow (third review, F3) */
+                mkfs_excl_ran = true;
+                return 0;
+            }
+            if (n < 0) {
+                fprintf(stderr, "mkfs.mxfs: %s: refused: PERSISTENT RESERVE IN (READ KEYS) "
+                        "failed, so a registered writer cannot be ruled out; nothing has "
+                        "been written\n", device);
+                return -1;
+            }
+        }
+    }
+    dfd = open(device, O_RDONLY | O_DIRECT);
+    if (dfd < 0) {
+        pr_err("mkfs.mxfs: %s: cannot open it O_DIRECT for the run exclusion's reads: %s\n",
+               device, strerror(errno));
+        return -1;
+    }
+    mxfs_off_is_blkdev = true;          /* main() refuses anything else */
+    /* SCSI passthrough must address this device before anything is read through it, so the
+     * case is decided from reads of the platter (READ(16) with FUA on a SCSI LUN, as the
+     * claim's looks read), not from a plain read another initiator's write may not have
+     * reached (code review of the exclusion, F4 / second pass B6) */
+    mxfs_off_lbs = dev_lbs;
+    if (mxfs_off_sg_probe(dfd, "mkfs.mxfs", device) < 0) {
+        close(dfd);
+        return -1;
+    }
+    /* a read that fails is a refusal, never "no volume": the case decided from it would skip
+     * the proof a volume needs (code review of the exclusion, F4) */
+    if (mxfs_off_plat_read(dfd, 0, env, sizeof(env), dev_lbs) != 0) {
+        fprintf(stderr, "mkfs.mxfs: %s: refused: the device's first block could not be read, "
+                "so what it holds cannot be told; nothing has been written\n", device);
+        close(dfd);
+        return -1;
+    }
+    if (e->magic == MXFS_FORMAT_MAGIC) {
+        magic = true;
+        lbs = mxfs_super_lbs(e);
+        /* (a) only for a volume a module can mount here: the device's own logical block size
+         * (the module refuses a mismatch, so a node cannot hold such a volume; the claim could
+         * not even read it at the envelope's block size).  Anything else is (b): its window,
+         * keys and mark cover it (third review of the exclusion, F1) */
+        if ((lbs == 512 || lbs == 4096) && lbs == dev_lbs &&
+            e->xfs_data_offset &&
+            e->xfs_data_offset % lbs == 0 && e->xfs_data_offset % dev_lbs == 0 &&
+            e->xfs_data_offset + sizeof(sb) <= device_size &&
+            e->disklock_offset && e->disklock_offset < e->xfs_data_offset) {
+            if (mxfs_off_plat_read(dfd, e->xfs_data_offset, sb, sizeof(sb), dev_lbs) != 0) {
+                fprintf(stderr, "mkfs.mxfs: %s: refused: the primary superblock at byte %llu "
+                        "could not be read; nothing has been written\n", device,
+                        (unsigned long long)e->xfs_data_offset);
+                close(dfd);
+                return -1;
+            }
+            if ((((uint32_t)sb[0] << 24) | ((uint32_t)sb[1] << 16) |
+                 ((uint32_t)sb[2] << 8) | sb[3]) == MXFS_SB_MAGIC &&
+                (((uint32_t)sb[102] << 8) | sb[103]) == lbs) {
+                usable = true;
+                own_mark = sb[MXFS_OFF_SB_INPROGRESS] &&
+                           mxfs_off_mark_owner(sb, NULL) == MXFS_OFF_TOOL_MKFS;
+            }
+        }
+    }
+    if (!usable) {
+        /* (b): the heartbeat table is looked at where a readable envelope puts it, else
+         * where this format will (F12) */
+        uint64_t dl = magic && e->disklock_offset && e->disklock_offset < device_size ?
+                      e->disklock_offset : new_dl_off;
+
+        uint8_t snap[4096] __attribute__((aligned(4096)));
+        struct mxfs_off_owner prev;
+        bool tk = false;
+
+        pr_info("Run exclusion: %s; checking what the device answers\n",
+                magic ? "an MXFS signature whose envelope or superblock cannot be used"
+                      : "no MXFS volume on the device");
+        if (mxfs_off_plat_read(dfd, mkfs_new_sb_off, snap, dev_lbs, dev_lbs) < 0) {
+            fprintf(stderr, "mkfs.mxfs: %s: refused: the sector this format's primary "
+                    "superblock goes to (byte %llu) could not be read; nothing has been "
+                    "written\n", device, (unsigned long long)mkfs_new_sb_off);
+            close(dfd);
+            return -1;
+        }
+        /* a stopped mkfs_mxfs run that had invalidated the old envelope: its mark at this
+         * format's primary superblock sector is all that is left of it (B3) */
+        if (mkfs_sector_mkfs_marked(snap, &prev)) {
+            const char *pc = getenv("MXFS_OFF_TAKEOVER_PROOF");
+            bool proof_off = pc && !strcmp(pc, "0");
+
+            if (!proof_off && mxfs_off_owner_alive_here(&prev)) {
+                fprintf(stderr, "mkfs.mxfs: %s: the primary superblock is marked by a "
+                        "mkfs_mxfs run that is RUNNING on this host (pid %u): it is never "
+                        "taken over.  Nothing has been written.\n", device, prev.pid);
+                close(dfd);
+                return -1;
+            }
+            /* -R states a host down for good: never one that is running this command (the
+             * mark a run of this machine left in this boot, in a PID namespace this one
+             * cannot test) */
+            if (!proof_off && !mxfs_off_owner_dead_here(&prev) &&
+                mxfs_off_owner_this_boot(&prev)) {
+                fprintf(stderr, "mkfs.mxfs: %s: the primary superblock is marked by a "
+                        "mkfs_mxfs run (pid %u) of THIS machine in THIS boot, whose process "
+                        "cannot be tested from here (another PID namespace, a container's): "
+                        "it cannot be shown stopped and may be alive, and -R cannot state a "
+                        "running host down for good.  Nothing has been written.  Run "
+                        "mkfs_mxfs -f from that namespace once none runs there.\n", device,
+                        prev.pid);
+                close(dfd);
+                return -1;
+            }
+            if (!proof_off && !mxfs_off_owner_dead_here(&prev) &&
+                !mxfs_off_owner_down_stated(&prev)) {
+                fprintf(stderr, "mkfs.mxfs: %s: the primary superblock is marked by a "
+                        "mkfs_mxfs run (pid %u on host %.40s) that cannot be shown stopped "
+                        "from here%s: it may still be running.  Nothing has been written.  Run "
+                        "mkfs_mxfs -f on that host once none runs there, or, if that host "
+                        "is down for good, state it with -R %.40s.\n", device, prev.pid,
+                        prev.host, mxfs_off_owner_why(&prev), prev.host);
+                close(dfd);
+                return -1;
+            }
+            printf("  a stopped mkfs_mxfs run's mark (pid %u on host %.40s): taking it "
+                   "over\n", prev.pid, prev.host);
+            tk = true;
+            mkfs_tk_key = mxfs_off_owner_key(&prev);
+        }
+        mxfs_off_tolerate_run_keys = tk;
+        /* THE DRBD RUN FENCE (tools/mxfs_offline.h) holds here as in (a): a stopped run's
+         * fence is lifted before the look (a takeover's, or one that left no mark), and this
+         * run's is taken after the look and before the stub -- a first format, a format over
+         * an unusable envelope and the takeover of a format past step 1b ran on the looks
+         * alone (review F3, F4) */
+        rc = mxfs_off_drbd_fence_inherit(fd, "mkfs.mxfs", device, tk) != 0 ? -1 : 0;
+        /* (c) waits no window unless a slot there reads ACTIVE: mounted nodes keep the
+         * envelope in memory, so byte 0 damaged under them (a stray wipefs, pvcreate) must not
+         * read as a first format while they beat (third review, F10) */
+        if (rc == 0) {
+            rc = mkfs_device_proof(fd, dfd, device, dl, magic || mkfs_hb_any_active(dfd, dl));
+            /* a takeover's look refused: the stopped run's stub stands, so its fence is made
+             * again, as this run's, for the next takeover to lift once this run is over --
+             * a peer that connected for the look must not resync and be promoted onto the
+             * half-done format (review F13), as mxfs_off_claim_take does for a claim */
+            if (rc != 0 && tk && mxfs_off_drbd_fence_wanted(fd) &&
+                mxfs_off_drbd_block_wanted()) {
+                printf("  DRBD: the stopped run's mark stands; making its fence again\n");
+                fflush(stdout);
+                if (mxfs_off_drbd_fence_take(fd, "mkfs.mxfs", device, true) != 0)
+                    fprintf(stderr, "mkfs.mxfs: %s: the stopped run's DRBD fence could NOT be "
+                            "made again in full (above): until a takeover finishes, keep the "
+                            "peer Secondary\n", device);
+            }
+        }
+        /* a takeover's fence keeps whatever down it reaches: the stopped run's stub stands
+         * either way (review F13) */
+        if (rc == 0 && mxfs_off_drbd_fence_take(fd, "mkfs.mxfs", device, tk) != 0)
+            rc = -1;
+        if (rc == 0) {
+            rc = mkfs_mark_new_sb(fd, dfd, device, snap, tk);
+            /* refused: the fence goes where no mark of a run stands (a fresh run's stub not
+             * written, or cleared again); it stays with a mark that may (a takeover's, the
+             * stopped run's; a stub whose write has an unknown outcome or could not be
+             * cleared), for the takeover that lifts both */
+            if (rc != 0 && !tk && !mkfs_marked && !mkfs_stub_unknown)
+                (void)mxfs_off_drbd_fence_drop(fd, "mkfs.mxfs", device);
+        }
+        mxfs_off_tolerate_run_keys = false;
+        close(dfd);
+        if (rc == 0)
+            mkfs_excl_ran = true;
+        return rc;
+    }
+    pr_info("Run exclusion: an MXFS volume; proving no node and no offline run holds it\n");
+    /* a stopped mkfs_mxfs run's own key is the one its takeover preempts below */
+    mxfs_off_tolerate_run_keys = own_mark;
+    rc = mxfs_off_prove_no_writer(fd, dfd, e->disklock_offset, lbs);
+    mxfs_off_tolerate_run_keys = false;
+    close(dfd);
+    if (rc != 0) {
+        uint64_t keys[MXFS_OFF_PR_MAX_KEYS];
+        int unsupported = 0;
+
+        int n;
+
+        fprintf(stderr, "mkfs.mxfs: %s: refused (above); nothing has been written\n", device);
+        /* every registered key is named, whatever refused first (the proof stops at a beating
+         * slot before it reads the keys): this host's own registration among them is what the
+         * operator has to let go */
+        n = mxfs_off_pr_read_keys(fd, keys, MXFS_OFF_PR_MAX_KEYS, &unsupported);
+        if (n > 0) {
+            fprintf(stderr, "mkfs.mxfs: %s: %d PR key(s) are registered on this LUN:\n", device, n);
+            for (int i = 0; i < n; i++)
+                fprintf(stderr, "          0x%016llx%s\n", (unsigned long long)keys[i],
+                        mxfs_off_run_key(keys[i]) ? "  (an offline run's key)" : "");
+            mkfs_key_remedy(device);
+        }
+        return -1;
+    }
+    /* mkfs replaces whatever format the volume has */
+    mxfs_off_format_any = true;
+    if (mxfs_off_claim_snapshot(&mkfs_claim, fd, "mkfs.mxfs", MXFS_OFF_TOOL_MKFS, device,
+                                true) != 0)
+        return -1;
+    if (read_random_bytes(&mkfs_claim.token, sizeof(mkfs_claim.token)) < 0)
+        return -1;
+    if (mxfs_off_claim_take(&mkfs_claim) != 0)
+        return -1;
+    memcpy(&mkfs_owner, mkfs_claim.mark + MXFS_OFF_OWNER_OFF, sizeof(mkfs_owner));
+    mkfs_marked = true;
+    mkfs_excl_ran = true;
+    return 0;
+}
+
+/* the format durable: the run's key goes first, then the new primary superblock's
+ * mark, by COMPARE AND WRITE from the image this run wrote (a key that cannot be let
+ * go keeps the mark, so no key stands without one) */
+static int mkfs_release_mark(int fd, const char *device, uint64_t sb_off)
+{
+    uint8_t clr[4096] __attribute__((aligned(4096)));
+    int rc;
+
+    if (!mkfs_marked)
+        return 0;
+    if (!mkfs_sb_ss) {
+        pr_err("mkfs.mxfs: %s: the format wrote no marked primary superblock; it stays "
+               "marked\n", device);
+        return -1;
+    }
+    mxfs_off_test_hold("mkfs.mxfs", "prerelease");
+    /* the reservation asked once more after the format's last write, as the shared
+     * claim's release does (mxfs_off_claim_release,
+     * D-OFFLINE-RUN-RESERVATION-DROPPED-BY-THE-TARGET-UNTIL-THE-NEXT-CHECK): a
+     * reservation the target dropped or a PR CLEAR removed during the format let an
+     * unregistered writer write beside it, so the volume stays marked and the format is
+     * run again.  MXFS_OFF_RELEASE_RESV_CHECK=0 is the control. */
+    {
+        const char *rs = getenv("MXFS_OFF_RELEASE_RESV_CHECK");
+
+        if (!(rs && !strcmp(rs, "0")) &&
+            mxfs_off_resv_check(fd, "mkfs.mxfs", device) != 0) {
+            pr_err("mkfs.mxfs: %s: this format's reservation did not last to its end, so "
+                   "another writer may have written beside it: the volume stays marked in "
+                   "progress; when no node runs a format, run mkfs_mxfs -f again on this "
+                   "host\n", device);
+            return -1;
+        }
+    }
+    /* the DRBD run fence must have lasted to the format's end too (mxfs_offline.h, THE
+     * DRBD RUN FENCE): one undone let the peer write beside the format.  (b)/(c) take
+     * it as (a) does (review F3), so this holds for every case */
+    if (mxfs_off_drbd_fence_check_full(fd, "mkfs.mxfs", device) != 0) {
+        pr_err("mkfs.mxfs: %s: the volume stays marked in progress; run mkfs_mxfs -f again "
+               "on this host\n", device);
+        return -1;
+    }
+    if (mxfs_off_resv_drop(fd, "mkfs.mxfs", device) != 0)
+        return -1;
+    memcpy(clr, mkfs_sb_marked, mkfs_sb_ss);
+    clr[MXFS_OFF_SB_INPROGRESS] = 0;
+    memset(clr + MXFS_OFF_OWNER_OFF, 0, sizeof(struct mxfs_off_owner));
+    xfs_set_crc(clr, mkfs_sb_ss, MXFS_OFF_SB_CRC_OFF);
+    rc = mxfs_off_plat_caw(fd, sb_off, mkfs_sb_marked, clr, mkfs_sb_ss);
+    /* no COMPARE AND WRITE here (DRBD, a test loop, a target without it -- (b)/(c) mark on
+     * one, the reservation keeping a second run out): the sector read again must still be
+     * this run's marked image */
+    if (rc == -2 || rc == -3) {
+        uint8_t cur[4096] __attribute__((aligned(4096)));
+
+        /* a SCSI LUN with no COMPARE AND WRITE clears it by passthrough WRITE(16) with
+         * FUA, never requeued (mkfs_sg_on, above write_sectors) */
+        rc = mxfs_off_read_direct(fd, sb_off, cur, mkfs_sb_ss) == 0 &&
+             !memcmp(cur, mkfs_sb_marked, mkfs_sb_ss) &&
+             (mkfs_sg_on() ?
+              mxfs_off_plat_write(fd, sb_off, clr, mkfs_sb_ss, mkfs_sb_ss) == 0 :
+              pwrite(fd, clr, mkfs_sb_ss, (off_t)sb_off) == (ssize_t)mkfs_sb_ss &&
+              fsync(fd) == 0) ? 0 : -1;
+    }
+    if (rc != 0) {
+        pr_err("mkfs.mxfs: %s: clearing the format's mark failed (rc %d): the volume stays "
+               "marked in progress; run mkfs_mxfs -f again\n", device, rc);
+        return -1;
+    }
+    mkfs_marked = false;
+    /* the mark cleared: the DRBD link back, the format resyncing to the peer */
+    return mxfs_off_drbd_fence_drop(fd, "mkfs.mxfs", device) == 0 ? 0 : -1;
+}
+
+/* a format that stopped after taking its claim leaves the volume marked (no mount can
+ * start on a half-written volume): say how to finish */
+static void mkfs_exit_note(void)
+{
+    if (mkfs_marked && !mkfs_done)
+        fprintf(stderr, "mkfs.mxfs: the format stopped after marking the volume in "
+                "progress; no node can mount it.  Run mkfs_mxfs -f again on this host, with "
+                "the same options on the same-sized device, to finish (its mark is taken over "
+                "once this run is gone; "
+                "%s).\n", mkfs_stub_done ?
+                "the old envelope may already be gone, and the mark is found where this "
+                "format puts its primary superblock" : "the old envelope still names it");
+}
 
 static void usage(const char *prog)
 {
     fprintf(stderr,
-            "Usage: %s [-f] [-c name] [-D] [-n count] [-d size] [-t entries] [-H version] [-v] [-V] [-Z] DEVICE\n"
+            "Usage: %s [-f] [-R host] [-c name] [-D] [-L zero|claim] [-n count] [-d size] [-t entries] [-H version] [-v] [-V] [-Z] DEVICE\n"
             "\n"
             "Format a block device for MXFS (Multinode XFS).\n"
             "\n"
             "  -f          Format even if DEVICE already holds a filesystem or\n"
-            "              partition table (without -f that is refused)\n"
+            "              partition table (without -f that is refused).  Over an\n"
+            "              MXFS volume the format first proves no node has it mounted\n"
+            "              and no offline tool runs on it, and marks it in progress\n"
+            "  -R HOST     A stopped format's mark names HOST, which is down for\n"
+            "              good: take that mark over (a format stopped on this host\n"
+            "              is taken over without it once its process is gone)\n"
             "  -c NAME     Record the cluster this filesystem belongs to\n"
             "              (1-63 of A-Z a-z 0-9 . _ -); every mount must then\n"
             "              pass -o cluster=NAME.  Change it later with mxfs_admin\n"
             "  -D          EXPERIMENTAL: allow directory sharding on this\n"
             "              filesystem (also needs the mxfs module parameter\n"
             "              dirshard_mkdir_enable=1); off by default\n"
+            "  -L MODE     Who zeroes the XFS log slices: claim (default) = each\n"
+            "              slice's first claimant, which zeroes and proves it\n"
+            "              before anything reads it; zero = this tool, over the\n"
+            "              whole log area (every slice is recorded INIT_REQUIRED\n"
+            "              either way)\n"
             "  -n COUNT    Per-node XFS log slices = max cluster nodes for\n"
             "              this FS (1-32; default: auto-sized from device)\n"
             "  -d SIZE     Cap the XFS data area at SIZE bytes (K/M/G/T suffix;\n"
@@ -1985,6 +3384,11 @@ static void usage(const char *prog)
             "              on a larger LUN.\n"
             "  -H VERSION  TEST ONLY: write authority-ledger routing VERSION\n"
             "              (1 or 2; default 2), to measure one module on both\n"
+            "  -C          Write the clean-table certificate into every heartbeat\n"
+            "              record (after reading the zeroed lock table back whole),\n"
+            "              so a node's first mount of a slot need not read the\n"
+            "              whole lock table; marks the volume MXFS_FORMAT_F_HBCERT,\n"
+            "              which a module that does not know it refuses\n"
             "  -v          Verbose output\n"
             "  -V          Print version and exit\n"
             "  -Z          TEST ONLY: do not zero the XFS log region (keeps a\n"
@@ -1993,6 +3397,21 @@ static void usage(const char *prog)
             "\n"
             "Creates: [super 4KB] [journal 64MB] [disklock 32MB] [XFS data to end]\n",
             prog);
+}
+
+/* TEST ONLY: a stop point along the format's write order, held through
+ * MXFS_OFF_TEST_HOLD=<stage>:<seconds> like the claim's (tools/mxfs_offline.h): a
+ * check that kills the run there sees what a format stopped at that stage leaves.
+ * What the run printed is flushed first.  The stages, in order: wiped (step 1b: the
+ * old envelope invalidated, no region touched), journal (step 2 done), disklock
+ * (step 3), regions (steps 3a-3b: manifests, ledgers, bootstrap, lifecycle zeroed),
+ * xfs (step 4), slife (step 4a: the lifecycle records), precommit (everything flushed,
+ * the new envelope not yet written), committed (the new envelope durable, the mark
+ * not yet released).  Unset: nothing. */
+static void mkfs_stage_hold(const char *stage)
+{
+    fflush(stdout);
+    mxfs_off_test_hold("mkfs.mxfs", stage);
 }
 
 /* ─── Main ─── */
@@ -2023,10 +3442,28 @@ int main(int argc, char *argv[])
     uint32_t tauth_npages = 0;          /* -t: authority-ledger records, 0 = derive */
     uint64_t tauth_seed = 0;            /* per-format routing-hash seed */
 
-    while ((opt = getopt(argc, argv, "fc:Dn:d:t:H:vVZ")) != -1) {
+    while ((opt = getopt(argc, argv, "fc:CDL:n:d:t:H:R:vVZ")) != -1) {
         switch (opt) {
         case 'f':
             force = true;
+            break;
+        case 'R':
+            /* the operator's statement that the host of a stopped format's mark is
+             * down for good: its mark may be taken over (tools/mxfs_offline.h) */
+            mxfs_off_owner_down = optarg;
+            break;
+        case 'C':
+            format_hb_cert = true;
+            break;
+        case 'L':
+            if (strcmp(optarg, "zero") == 0) {
+                log_zero_by_claim = false;
+            } else if (strcmp(optarg, "claim") == 0) {
+                log_zero_by_claim = true;
+            } else {
+                pr_err("mkfs.mxfs: -L MODE must be zero or claim\n");
+                return 1;
+            }
             break;
         case 'H':
             if (strcmp(optarg, "1") == 0) {
@@ -2145,6 +3582,7 @@ int main(int argc, char *argv[])
     }
 
     device = argv[optind];
+    mkfs_fence_device = device;
 
     /* Validate device exists and is a block device */
     if (stat(device, &st) < 0) {
@@ -2221,6 +3659,8 @@ int main(int argc, char *argv[])
             return 1;
         }
     }
+    /* a forced format's wipe of foreign signatures is a write: it comes after the run
+     * exclusion (step 1) */
 
     /* ─── Calculate offsets ─── */
 
@@ -2340,7 +3780,7 @@ int main(int argc, char *argv[])
             human_size(slife_size, hbuf, sizeof(hbuf)));
     pr_info("  XFS data:   %llu - %llu (%s)\n",
             (unsigned long long)xfs_data_offset,
-            (unsigned long long)(device_size - 1),
+            (unsigned long long)(xfs_data_offset + xfs_data_size - 1),
             human_size(xfs_data_size, hbuf, sizeof(hbuf)));
     pr_info("\n");
 
@@ -2378,6 +3818,109 @@ int main(int argc, char *argv[])
         return 1;
     }
 
+    /* ─── Step 1a: the run exclusion, before any write (mkfs_run_exclusion) ───
+     * On by default; MKFS_MXFS_RUN_EXCLUSION=0 is the control (no proof and no mark, as
+     * before: lapq_mkx3's mountreg control formatted under a mounted node). */
+    atexit(mkfs_exit_note);
+    {
+        const char *rx = getenv("MKFS_MXFS_RUN_EXCLUSION");
+        static const char *const ctl[] = { "MXFS_OFF_RUN_RESERVE", "MXFS_OFF_TAKEOVER_PROOF",
+                                           "MXFS_OFF_CLAIM_SETTLE",
+                                           NULL };
+
+        /* a test control that weakens the exclusion is said, never silent (F11) */
+        for (int i = 0; ctl[i]; i++) {
+            const char *v = getenv(ctl[i]);
+
+            if (v && !strcmp(v, "0"))
+                fprintf(stderr, "mkfs.mxfs: TEST CONTROL in effect: %s=0 weakens the run "
+                        "exclusion\n", ctl[i]);
+        }
+        mkfs_new_sb_off = xfs_data_offset;
+        if (rx && !strcmp(rx, "0"))
+            fprintf(stderr, "mkfs.mxfs: TEST CONTROL in effect: MKFS_MXFS_RUN_EXCLUSION=0: no "
+                    "proof, no mark, no reservation; a node mounted or an offline run on "
+                    "another node is formatted under\n");
+        else if (mkfs_run_exclusion(fd, device, device_size, disklock_offset) != 0) {
+            close(fd);
+            return 1;
+        }
+    }
+    /* a forced format clears foreign signatures (wipefs opens the device exclusively,
+     * so this run's descriptor is let go around it; its mark and reservation stand) */
+    if (force && mkfs_sg_on()) {
+        /* on a SCSI LUN by passthrough, the descriptor kept (wipe_signatures_sg) */
+        if (!strchr(device, '\'') && wipe_signatures_sg(fd, device) != 0) {
+            close(fd);
+            return 1;
+        }
+    } else if (force) {
+        close(fd);
+        if (!strchr(device, '\'') && wipe_foreign_signatures(device) != 0)
+            return 1;
+        fd = open(device, O_RDWR | O_EXCL | O_DIRECT);
+        if (fd < 0) {
+            pr_err("mkfs.mxfs: %s: cannot open it again after the signature wipe: %s\n",
+                   device, strerror(errno));
+            return 1;
+        }
+    }
+    /* ─── Step 1b: the old envelope goes first ───
+     * Until step 5 writes the new envelope no node can find a volume here, so none can start
+     * a mount on half-written regions, whatever the case (a mount that read the old envelope
+     * before this fails its post-claim envelope recheck).  Without it the old envelope stayed
+     * valid to the end, and in a format with no mark the new primary superblock it pointed at
+     * was readable and unmarked from step 4 (code review of the exclusion, F2).
+     * Before it, in (a) with a layout that moves the primary superblock, that new sector is
+     * marked too (in (b)/(c) mkfs_mark_new_sb already did): a run stopped from here on
+     * leaves no envelope, and its rerun finds the mark there and takes the run over (B3).
+     * On EVERY path that formats, the exclusion or not: with the exclusion switched off
+     * (MKFS_MXFS_RUN_EXCLUSION=0, the only way past its refusals on an NVMe device or a
+     * DRBD resource not Connected yet) the old envelope used to stay valid to step 5, so a
+     * reformat with another layout that stopped part-way left it, magic and CRC good, in
+     * charge of regions the new format had partly overwritten: the old lifecycle records
+     * and the old primary superblock where the new layout had not reached them, a new
+     * journal and new lock table where it had.  MKFS_MXFS_ENVELOPE_FIRST=0 is the control
+     * of that path alone (no invalidation without the exclusion, as before); with the
+     * exclusion the envelope always goes first. */
+    {
+        static const uint8_t zenv[MXFS_SUPER_SIZE] __attribute__((aligned(4096)));
+        const char *ef = getenv("MKFS_MXFS_ENVELOPE_FIRST");
+        bool env_first = mkfs_excl_ran || !(ef && !strcmp(ef, "0"));
+
+        if (!env_first)
+            fprintf(stderr, "mkfs.mxfs: TEST CONTROL in effect: MKFS_MXFS_ENVELOPE_FIRST=0: "
+                    "the old envelope stays valid until the new one replaces it; a format "
+                    "that stops part-way leaves it in charge\n");
+        if (mkfs_marked && !mkfs_stub_done) {
+            uint8_t stub[4096] __attribute__((aligned(4096)));
+
+            /* at an unchanged offset the claim's own mark is already there */
+            mkfs_stub_sb(stub, dev_lbs, &mkfs_owner);
+            if (mkfs_claim.sb_off != xfs_data_offset &&
+                mkfs_write_once(fd, xfs_data_offset, stub, dev_lbs) != 0) {
+                pr_err("mkfs.mxfs: %s: marking the new primary superblock's sector failed\n",
+                       device);
+                close(fd);
+                return 1;
+            }
+            mkfs_stub_done = true;
+        }
+
+        if (env_first) {
+            pr_info("Invalidating the old envelope (no node can mount until the format is "
+                    "done)...\n");
+            if (mkfs_write_once(fd, 0, zenv, MXFS_SUPER_SIZE) != 0) {
+                pr_err("mkfs.mxfs: %s: invalidating the old envelope failed\n", device);
+                close(fd);
+                return 1;
+            }
+            /* TEST ONLY (MXFS_OFF_TEST_HOLD=wiped:<s>): a run stopped with no envelope left
+             * (what it printed flushed first: a lap that kills it reads the geometry from it) */
+            mkfs_stage_hold("wiped");
+        }
+    }
+
     /* Generate filesystem UUID upfront (used by journal, XFS, and MXFS super) */
     if (gen_uuid(uuid) < 0) {
         close(fd);
@@ -2391,6 +3934,7 @@ int main(int argc, char *argv[])
         close(fd);
         return 1;
     }
+    mkfs_stage_hold("journal");
 
     /* ─── Step 3: Zero disklock region ─── */
 
@@ -2399,10 +3943,12 @@ int main(int argc, char *argv[])
                (unsigned long long)disklock_size,
                (unsigned long long)disklock_offset);
 
-    if (zero_region(fd, disklock_offset, disklock_size) < 0) {
+    if (zero_region(fd, disklock_offset, disklock_size) < 0 ||
+        write_hb_clean_certs(fd, disklock_offset, disklock_size, uuid) < 0) {
         close(fd);
         return 1;
     }
+    mkfs_stage_hold("disklock");
 
     /* ─── Step 3a: Zero the recovery manifest region ───
      * A manifest slot is valid only with its own header magic + seal, so a
@@ -2466,6 +4012,7 @@ int main(int argc, char *argv[])
             return 1;
         }
     }
+    mkfs_stage_hold("regions");
 
     /* ─── Step 4: Format XFS natively ─── */
 
@@ -2481,6 +4028,7 @@ int main(int argc, char *argv[])
         close(fd);
         return 1;
     }
+    mkfs_stage_hold("xfs");
 
     /* ─── Step 4a: the slice lifecycle records (0.88.0): INIT_REQUIRED ───
      *
@@ -2497,10 +4045,19 @@ int main(int argc, char *argv[])
         close(fd);
         return 1;
     }
+    mkfs_stage_hold("slife");
 
     /* ─── Step 5: Write MXFS superblock at offset 0 ─── */
 
     pr_info("Writing MXFS superblock...\n");
+    /* the run's reservation still its own before the commit: one the target dropped (a PR
+     * CLEAR, a takeover from another node) excluded nobody for part of the format, which then
+     * stops with the volume marked (code review of the exclusion, F10) */
+    if (mkfs_marked && (mxfs_off_resv_check(fd, "mkfs.mxfs", device) != 0 ||
+                        mxfs_off_drbd_fence_check(fd, "mkfs.mxfs", device) != 0)) {
+        close(fd);
+        return 1;
+    }
     /* every region must be durable before the superblock names them */
     if (fsync(fd) < 0) {
         pr_err("mkfs.mxfs: flush before the superblock failed: %s\n",
@@ -2508,6 +4065,7 @@ int main(int argc, char *argv[])
         close(fd);
         return 1;
     }
+    mkfs_stage_hold("precommit");
     {
         /* blocks → basic blocks (512B): multiply by blocksize/512 */
         uint32_t slice_blocks = xfs_logblocks / log_node_count;
@@ -2542,8 +4100,25 @@ int main(int argc, char *argv[])
         close(fd);
         return 1;
     }
+    mkfs_stage_hold("committed");
+
+    /* everything durable: the run's key, then its mark (mkfs_release_mark) */
+    if (mkfs_release_mark(fd, device, xfs_data_offset) != 0) {
+        close(fd);
+        return 1;
+    }
+    mkfs_done = true;
 
     close(fd);
+
+    /* which way this format wrote, for a lap to grade (D-MKFS-REGION-WRITES-ON-MULTIPATH-
+     * CAN-BE-OVERTAKEN-BY-A-LATE-REQUEUED-COPY) */
+    if (mkfs_sg_on())
+        pr_info("Writes: %llu SCSI passthrough commands, none requeueable (zeroing by %s)\n",
+                (unsigned long long)mkfs_sg_cmds,
+                mkfs_ws_bytes && !mkfs_ws_refused ? "WRITE SAME(16)" : "WRITE(16)");
+    else if (mxfs_off_is_blkdev && mxfs_off_sg == 1)
+        pr_info("Writes: the ordinary path (MKFS_MXFS_SG_WRITES=0)\n");
 
     pr_info("\n%s formatted successfully (%s usable)\n\n",
             device, human_size(xfs_data_size, hbuf, sizeof(hbuf)));

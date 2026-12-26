@@ -35,7 +35,7 @@ A=${NODES%%,*}
 MNT=/mnt/shared
 NFILES=${NFILES:-10000}
 . tests/lib/rig.sh
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_cawcreatetrace_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_cawcreatetrace_$LABEL
 mkdir -p "$OUT"
 echo "TRACE caw_create start $(date -u +%FT%TZ) label=$LABEL at=$CONFIG A=$A nfiles=$NFILES out=$OUT"
 prep=$(MXFS_FORCE_PREP=1 timeout 120 ./run.sh "$CONFIG" ${MXFS_GROUP:+--group "$MXFS_GROUP"} prep_cluster < /dev/null 2>&1)

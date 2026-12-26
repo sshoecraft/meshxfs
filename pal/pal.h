@@ -271,6 +271,19 @@ mxfs_thread_t *mxfs_pal_thread_create(void (*fn)(void *), void *arg);
 mxfs_thread_t *mxfs_pal_thread_create_rt(void (*fn)(void *), void *arg);
 
 /*
+ * Raise the calling thread's block I/O priority to the real-time class for
+ * the I/O it submits from here on; returns a token that
+ * mxfs_pal_io_prio_restore() takes to put back what the thread had.  A bio
+ * that carries no priority of its own is given its submitter's at
+ * submission, and an I/O scheduler that honours classes (mq-deadline, bfq)
+ * dispatches real-time requests before best-effort ones in the same queue.
+ * It reorders this host's own queue only; it does nothing to contention on
+ * the storage behind it.  User mode: no-op, token 0.
+ */
+int mxfs_pal_io_prio_raise(void);
+void mxfs_pal_io_prio_restore(int token);
+
+/*
  * Wait for a thread to finish and free its resources.
  */
 void mxfs_pal_thread_join(mxfs_thread_t *t);
@@ -288,6 +301,22 @@ int mxfs_pal_thread_join_timeout(mxfs_thread_t *t, uint32_t timeout_ms);
  * task (mxfs_pal_dump_task_stack).  0 when unavailable (user mode).
  */
 int mxfs_pal_thread_pid(mxfs_thread_t *t);
+
+/*
+ * Wake a PAL thread out of the mxfs_pal_sleep_ms_interruptible() it is in, so
+ * a stop flag its loop tests after each sleep is seen now instead of when that
+ * sleep would have ended.  For a teardown that raises the flag and then joins,
+ * the join no longer waits out the worker's idle slice (D-SURVIVOR-LOCK-REQS-
+ * TO-A-DEPARTING-MASTER-WAIT-OUT-ITS-TEARDOWN: a clean departure's serial
+ * joins took 335-1143 ms before its announcement, the window in which peers'
+ * requests to it are dropped).  It interrupts nothing but that sleep.  Kernel:
+ * a wake that lands while the thread is running is lost, so in the few
+ * instructions between a loop's flag test and its next sleep the thread still
+ * sleeps that slice in full; user mode: the wake is kept, and the thread's
+ * next interruptible sleep returns at once.  Safe on any thread from its
+ * creation until its join; NULL is a no-op.
+ */
+void mxfs_pal_thread_wake(mxfs_thread_t *t);
 
 /*
  * Kernel only: print every thread created here that no join has freed, one
@@ -524,9 +553,27 @@ mxfs_sock_t *mxfs_pal_tcp_accept(mxfs_sock_t *listener);
 
 /*
  * Send exactly len bytes over a TCP connection.
- * Returns 0 on success, negative errno on failure.
+ * Returns 0 on success, negative errno on failure.  With tcp_send_whole_msg
+ * on, a failure after part of the message is already in the socket returns
+ * -EPROTO: the stream is broken there, and the caller must not send the
+ * message again on it.
  */
 int mxfs_pal_tcp_send(mxfs_sock_t *s, const void *buf, uint32_t len);
+
+/*
+ * Test injector: the next mxfs_pal_tcp_send on s puts only `bytes` of its
+ * message in the socket and then takes a full socket's send timeout seven
+ * times in a row, sending nothing meanwhile (0 = off).  The peer layer's
+ * dbg_peer_send_partial_n arms it for one lock message.
+ */
+void mxfs_pal_tcp_inject_partial(mxfs_sock_t *s, uint32_t bytes);
+/*
+ * The same cut, then one hard error instead of the timeouts: -EINTR in the
+ * kernel PAL (kernel_sendmsg with a signal pending on the sending task), EIO in
+ * the user-mode PAL (whose send already retries EINTR itself).  The peer
+ * layer's dbg_peer_send_partial_hard selects it.
+ */
+void mxfs_pal_tcp_inject_partial_hard(mxfs_sock_t *s, uint32_t bytes);
 
 /*
  * Receive exactly len bytes from a TCP connection.
@@ -536,9 +583,48 @@ int mxfs_pal_tcp_send(mxfs_sock_t *s, const void *buf, uint32_t len);
 int mxfs_pal_tcp_recv(mxfs_sock_t *s, void *buf, uint32_t len);
 
 /*
- * Set TCP_NODELAY and SO_KEEPALIVE on a TCP socket.
+ * What a connected TCP socket's own state says about its peer taking what is
+ * sent: segments sent and not yet acknowledged (*unacked), how many times the
+ * oldest of them has been retransmitted with no acknowledgement
+ * (*retransmits), how long ago the last acknowledgement arrived
+ * (*last_ack_ms), and how many probes have gone out since the last
+ * acknowledgement (*probes: TCP's icsk_probes_out, TCP_INFO's tcpi_probes).
+ * A segment this host's own stack refused to send (a local firewall's OUTPUT
+ * drop) is never counted as sent, so it adds to neither *unacked nor
+ * *retransmits; it waits in the write queue while the zero-window probe timer
+ * counts *probes, and every acknowledgement clears *probes.  A sample taken
+ * without the socket's lock, for telling a peer whose kernel acknowledges this
+ * node's sends from one that acknowledges nothing (a partition, or a death).
+ * Returns 0, or a negative errno for a handle that is not a connected TCP
+ * socket.
  */
-void mxfs_pal_tcp_set_opts(mxfs_sock_t *s);
+int mxfs_pal_tcp_ack_state(mxfs_sock_t *s, uint32_t *unacked,
+			   uint32_t *retransmits, uint32_t *last_ack_ms,
+			   uint32_t *probes);
+
+/*
+ * Set a lock-network TCP socket's options: buffers, timeouts, TCP_NODELAY,
+ * SO_KEEPALIVE and the liveness timers (mxfs_pal_tcp_set_liveness).  two_node:
+ * the mount's cluster registers exactly two identities, this node and the
+ * socket's peer, which picks the two-node value of every timer left at its
+ * automatic default.
+ */
+void mxfs_pal_tcp_set_opts(mxfs_sock_t *s, bool two_node);
+
+/*
+ * The liveness timers alone -- keepalive idle, interval and count, and
+ * TCP_USER_TIMEOUT -- set again on a connected socket, for a mount whose
+ * cluster changed size after the socket was set up.  Takes the socket's own
+ * lock; the caller keeps the socket from being closed meanwhile.
+ */
+void mxfs_pal_tcp_set_liveness(mxfs_sock_t *s, bool two_node);
+
+/*
+ * The values mxfs_pal_tcp_set_liveness applies for a profile, for the line that
+ * reports a profile change.
+ */
+void mxfs_pal_tcp_liveness_values(bool two_node, int *keepidle_s, int *keepintvl_s,
+				  int *keepcnt, int *user_timeout_ms);
 
 /*
  * Get the remote peer's IPv4 address from an accepted TCP socket.
@@ -559,6 +645,15 @@ void mxfs_pal_tcp_shutdown(mxfs_sock_t *s);
  * Shut down and close a TCP socket.
  */
 void mxfs_pal_tcp_close(mxfs_sock_t *s);
+
+/*
+ * The bytes a connected TCP socket still holds, for a diagnostic line: received
+ * and not yet read (*inq), written and not yet acknowledged by the peer (*outq),
+ * and of those, not yet sent at all (*unsent).  Read without the socket's lock,
+ * so a snapshot.  Every value 0 and -EINVAL for anything but a connected TCP
+ * socket.  Returns 0 or a negative errno.
+ */
+int mxfs_pal_tcp_queued(mxfs_sock_t *s, uint32_t *inq, uint32_t *outq, uint32_t *unsent);
 
 /* ─── UDP Networking ─── */
 
@@ -625,6 +720,13 @@ int mxfs_pal_udp_set_recv_timeout(mxfs_sock_t *s, uint32_t timeout_ms);
 uint64_t mxfs_pal_time_ms(void);
 
 /*
+ * The same clock as mxfs_pal_time_ms() (monotonic, this node's own), in
+ * microseconds.  For timing a step that takes well under a millisecond, where
+ * whole milliseconds average to 0 (the ledger store's per-phase timers).
+ */
+uint64_t mxfs_pal_time_us(void);
+
+/*
  * Get real (wall-clock) time in seconds since Unix epoch.
  * Use for file timestamps (atime, mtime, ctime).
  */
@@ -653,6 +755,14 @@ uint64_t mxfs_pal_time_real_ms(void);
  * Sleep for the given number of milliseconds.
  */
 void mxfs_pal_sleep_ms(uint32_t ms);
+
+/*
+ * Sleep for `us` microseconds, by a high-resolution timer below 20 ms.
+ * mxfs_pal_sleep_ms counts scheduler ticks, so on a 250 Hz kernel (Debian,
+ * Proxmox VE) its 1 ms is 4 to 8: too coarse where nodes space their writes by
+ * the time one write takes.  Uninterruptible, as mxfs_pal_sleep_ms.
+ */
+void mxfs_pal_sleep_us(uint32_t us);
 
 /*
  * Sleep INTERRUPTIBLY.
@@ -909,6 +1019,23 @@ int mxfs_pal_scsi_pr_register_swap(mxfs_bdev_t *dev, uint64_t old_key,
                                    uint64_t new_key);
 
 /*
+ * Remove `key` from this host's own nexuses that hold it (REGISTER rk=key
+ * sark=0 down every path of a multipath map, or the one nexus).  Fences
+ * nobody: a nexus answers only for its own registration.  0 when at least one
+ * nexus held the key and gave it up; -ENOKEY when none that answered held it;
+ * -EOPNOTSUPP without PR; other negative errno / status on failure.
+ */
+int mxfs_pal_scsi_pr_unregister_key(mxfs_bdev_t *dev, uint64_t key);
+
+/*
+ * After a self-succession swapped a previous key for `key` on the paths that
+ * held it: register `key` on the other paths of a multipath map as a mount does.
+ * 0 on success or when the device is not a multipath map; -EEXIST when a path
+ * holds another registration (the paths this call added are undone).
+ */
+int mxfs_pal_scsi_pr_register_rest(mxfs_bdev_t *dev, uint64_t key);
+
+/*
  * Acquire a persistent reservation of `type` (an MXFS_PAL_PR_TYPE_* wire
  * value; only WR_EX_RO and WR_EX_AR are accepted).
  *
@@ -1005,6 +1132,33 @@ int mxfs_pal_scsi_pr_own_nexuses(mxfs_bdev_t *dev, uint64_t key, uint32_t type,
                                  int *good, int *paths);
 int mxfs_pal_scsi_pr_collapse_to_one_nexus(mxfs_bdev_t *dev, uint64_t key,
                                            uint32_t type);
+/*
+ * Ask each path the multipath map knows as registered with `key` whether its
+ * own nexus still holds it (a matching RESERVE, or with no reservation in force
+ * a REGISTER key -> key: either changes nothing); a path refused
+ * with RESERVATION CONFLICT was preempted.  0: answered (*known asked,
+ * *preempted refused, *unanswered); 1: no per-path registration known;
+ * -EAGAIN: the map changed meanwhile.  Contract in pal/linux/kern.c.
+ */
+int mxfs_pal_scsi_pr_known_paths_preempted(mxfs_bdev_t *dev, uint64_t key,
+                                           int *known, int *preempted,
+                                           int *unanswered);
+
+#ifdef __KERNEL__
+/* The abandoned-write fence (mp_abandoned_fence, pal/linux/kern.c): called
+ * first by each write end_io of the filesystem's device; true = the bio is held
+ * and `end_io` is called for it when the fence round ends. */
+struct bio;
+struct block_device;
+bool mxfs_pal_mp_gate_bio(struct bio *bio, void (*end_io)(struct bio *));
+/* a write bio whose end_io is not the module's (direct I/O, discard): routed
+ * through the gate first; call just before submission */
+void mxfs_pal_mp_wrap_bio(struct bio *bio);
+/* a synchronous writer's wait (0: nothing to wait for or the failed path is
+ * fenced; -EIO: nothing could be proven) -- e.g. before a passthrough write
+ * falls back to an ordinary bio */
+int mxfs_pal_mp_sync_wait(struct block_device *bdev);
+#endif
 
 /*
  * Read all currently registered keys.
@@ -1076,7 +1230,7 @@ int mxfs_pal_scsi_pr_implemented(mxfs_bdev_t *dev);
  * storage sees is the ESXi host's, not this node's, and ESXi itself registers
  * and unregisters this node's reservation key: a VM's key leaves the array
  * when its VM is powered off (measured on ESXi 8.0.2, physical-mode RDM,
- * tests/evidence/vsphere/probe-rdm-poweroff-key.txt), before any peer could
+ * /mxfs/evidence/vsphere/probe-rdm-poweroff-key.txt), before any peer could
  * fence it.
  *
  * Returns 1 and names the adapter in `name` ("vmw_pvscsi (host1)") when it
@@ -1237,6 +1391,143 @@ struct mxfs_pal_target_id {
 };
 
 int mxfs_pal_scsi_target_id(mxfs_bdev_t *dev, struct mxfs_pal_target_id *out);
+
+/* ─── THE TARGET'S RETIREMENT CLASS, ON EVERY PATH ───
+ *
+ * 0.90.138 (D-LIO-PREEMPT-AND-ABORT-SELECTS-VICTIMS-BY-HOLDER-KEY,
+ * D-LIO-LU-RESET-WITNESS-OVERCLAIMS-RETIREMENT).  A PREEMPT AND ABORT or a
+ * LOGICAL UNIT RESET retires a fenced node's accepted commands only on a target
+ * that implements it that way, and LIO does not: it picks the commands a PREEMPT
+ * AND ABORT aborts by the reservation holder's key, and three paths escape its
+ * LU reset.  INQUIRY's identity fields are configurable on every software target,
+ * so they cannot say which build answers.  A target whose retirement behaviour was
+ * read from its own source says so itself, in a vendor-specific VPD page:
+ *
+ *   page 0xC9, bytes 4-19   the token MXFS_RETIRE_VPD_TOKEN, NUL-padded
+ *              byte 20      capability bits, MXFS_RETIRE_CAP_*
+ *              bytes 21-52  the target build's identity, ASCII, NUL-padded
+ *
+ * A target without the page answers ILLEGAL REQUEST, and the page cannot be
+ * configured into LIO.  This reads the page, and the evidence that the target is
+ * LIO, on every path of the device: each SCSI disk path of a multipath map
+ * (mxfs_pr_paths_get), or the one disk.  Every read is a passthrough bounded by
+ * timeout_ms with no retry, so a path that stopped answering costs at most that.
+ *
+ * out->caps is the AND of every path's bits, and it is 0 unless every path
+ * answered the same page (token, bits and build) about the same logical unit
+ * with no LIO evidence.  Returns 0 with *out filled (out->caps may be 0: an
+ * unproven target is a result, not an error); -EOPNOTSUPP where no SCSI disk
+ * backs the device; other negative errno on failure, with out->caps 0.
+ *
+ * LIO EVIDENCE THAT CONFIGFS CANNOT RENAME.  The vendor, product, revision and
+ * the NAA designator's company identifier are all configfs attributes of a LIO
+ * unit (target_core_configfs.c target_wwn_*), so an appliance built on LIO can
+ * carry none of the strings the identity check looks for.  Its persistent
+ * reservation emulation answers PERSISTENT RESERVE IN / REPORT CAPABILITIES
+ * from compiled-in constants (target_core_pr.c
+ * core_scsi3_pri_report_capabilities): length 8, CRH|SIP_C|ATP_C|PTPL_C (0x1D),
+ * TMV with ALLOW COMMANDS 001b (0x90, plus PTPL_A 0x01 while persistence is
+ * active), and the six-type mask 0xEA 0x01.  That answer is the PR emulation
+ * whose PREEMPT AND ABORT selects commands by the holder's key, so it is the
+ * evidence that matters.  SCST, stock and the lab's, answers ALLOW COMMANDS
+ * 100b (byte 3 0xC0/0xC1, scst_pres.c scst_pr_report_caps) and does not match.
+ * Every path's answer is kept (prcap) and logged; a match is LIO evidence
+ * (lio_pr, folded into lio).  A path that could not be asked counts in
+ * caps_unread, apart from unread, so it never withholds a class the target's
+ * page states.
+ *
+ * CTL EVIDENCE.  FreeBSD's CTL (ctld, and the appliances built on it) handles
+ * PREEMPT AND ABORT as a plain PREEMPT: ctl.c ctl_pro_preempt clears the
+ * preempted keys and aborts no task, then answers GOOD.  Its LOGICAL UNIT RESET
+ * only flags the queued tasks aborted and answers FUNCTION COMPLETE at once
+ * (ctl_do_lun_reset), so neither operation retires a victim's accepted commands.
+ * Its REPORT CAPABILITIES answer is compiled in, the same from FreeBSD 11.4 to
+ * main: length 8, CRH alone (0x10), TMV with ALLOW COMMANDS 101b (0xD0), and the
+ * same type mask as LIO's, 0xEA 0x01.  Its INQUIRY identity defaults to vendor
+ * "FREEBSD" and product "CTLDISK" (ctl_private.h), which ctl.conf can change.
+ * Either is CTL evidence (ctl_pr for the answer, folded into ctl), and it
+ * refuses exactly as LIO evidence does.
+ */
+#define MXFS_RETIRE_VPD_PAGE         0xC9
+#define MXFS_RETIRE_VPD_TOKEN        "MXFS-RETIRE-V1"
+#define MXFS_RETIRE_VPD_LEN          53          /* bytes 0-52 */
+#define MXFS_RETIRE_CAP_PA_NEXUS     0x01        /* PREEMPT AND ABORT aborts every
+                                                  * command of every session of each
+                                                  * preempted I_T nexus, and its status
+                                                  * follows their completion */
+#define MXFS_RETIRE_CAP_LUR_ALL      0x02        /* a LOGICAL UNIT RESET's response
+                                                  * follows the completion of every
+                                                  * command of every session on the
+                                                  * unit */
+#define MXFS_RETIRE_MAX_PATHS        8
+
+struct mxfs_pal_retire_path {
+    char    name[32];       /* the disk's name, sdX */
+    char    vendor[9];
+    char    model[17];
+    char    build[33];      /* the page's build identity, "" when absent */
+    int     page_rc;        /* 0 read; -EOPNOTSUPP no page; other errno: unread */
+    uint8_t caps;           /* the page's bits, 0 when absent */
+    bool    lio;            /* LIO evidence on this path (identity or lio_pr) */
+    bool    lio_pr;         /* REPORT CAPABILITIES is LIO's compiled-in answer */
+    bool    ctl;            /* CTL evidence on this path (identity or ctl_pr) */
+    bool    ctl_pr;         /* REPORT CAPABILITIES is CTL's compiled-in answer */
+    bool    same_lu;        /* the same logical-unit designators as the first path */
+    int     caps_rc;        /* REPORT CAPABILITIES: 0 read; -EOPNOTSUPP not
+                             * supported; -ENOLINK path offline; other: unread */
+    uint8_t prcap[6];       /* its bytes 0-5 when read, else 0 */
+};
+
+#define MXFS_RETIRE_LIO_PRCAP_LEN    8           /* LIO's answer, bytes 0-1 */
+#define MXFS_RETIRE_LIO_PRCAP_B2     0x1D        /* CRH|SIP_C|ATP_C|PTPL_C */
+#define MXFS_RETIRE_LIO_PRCAP_B3     0x90        /* TMV, ALLOW COMMANDS 001b
+                                                  * (masked with 0xFE: PTPL_A) */
+#define MXFS_RETIRE_LIO_PRCAP_B4     0xEA        /* the type mask */
+#define MXFS_RETIRE_LIO_PRCAP_B5     0x01
+#define MXFS_RETIRE_CTL_PRCAP_B2     0x10        /* CRH alone */
+#define MXFS_RETIRE_CTL_PRCAP_B3     0xD0        /* TMV, ALLOW COMMANDS 101b
+                                                  * (masked with 0xFE) */
+
+struct mxfs_pal_retire_class {
+    int      npaths;
+    uint8_t  caps;          /* bits proven on every path; 0 when any path fails */
+    bool     lio;           /* LIO evidence on any path */
+    bool     ctl;           /* CTL evidence on any path */
+    bool     unread;        /* some path's page could not be read */
+    bool     caps_unread;   /* some online path's REPORT CAPABILITIES could not
+                             * be read */
+    bool     mismatch;      /* paths disagree: page bytes or logical unit */
+    struct mxfs_pal_retire_path p[MXFS_RETIRE_MAX_PATHS];
+};
+
+/* the fingerprint's test on one REPORT CAPABILITIES answer (bytes 0-5) */
+static inline bool mxfs_retire_prcap_is_lio(const uint8_t *b)
+{
+    return b[0] == 0 && b[1] == MXFS_RETIRE_LIO_PRCAP_LEN &&
+           b[2] == MXFS_RETIRE_LIO_PRCAP_B2 &&
+           (b[3] & 0xFE) == MXFS_RETIRE_LIO_PRCAP_B3 &&
+           b[4] == MXFS_RETIRE_LIO_PRCAP_B4 && b[5] == MXFS_RETIRE_LIO_PRCAP_B5;
+}
+
+/* the same test for CTL's answer; its type mask is LIO's */
+static inline bool mxfs_retire_prcap_is_ctl(const uint8_t *b)
+{
+    return b[0] == 0 && b[1] == MXFS_RETIRE_LIO_PRCAP_LEN &&
+           b[2] == MXFS_RETIRE_CTL_PRCAP_B2 &&
+           (b[3] & 0xFE) == MXFS_RETIRE_CTL_PRCAP_B3 &&
+           b[4] == MXFS_RETIRE_LIO_PRCAP_B4 && b[5] == MXFS_RETIRE_LIO_PRCAP_B5;
+}
+
+/* CTL's default identity (ctl_private.h CTL_VENDOR, CTL_*_PRODUCT), as the
+ * trimmed INQUIRY fields both PAL builds keep */
+static inline bool mxfs_retire_ident_is_ctl(const char *vendor, const char *model)
+{
+    return !strcmp(vendor, "FREEBSD") || !strcmp(model, "CTLDISK") ||
+           !strcmp(model, "CTLDEVICE");
+}
+
+int mxfs_pal_scsi_retire_class(mxfs_bdev_t *dev, unsigned int timeout_ms,
+                               struct mxfs_pal_retire_class *out);
 
 /* ─── LOGICAL UNIT RESET, WITNESSED ───
  *
@@ -1467,6 +1758,11 @@ bool mxfs_pal_ipv4_is_local(const char *addr);
  *          HOW=POWERED_OFF or BOOTED_AGAIN, or RUNNING; nothing is changed;
  *   FENCE  as CHECK, powering the VM off first when it is still running
  *          that boot.
+ *   CHECK_RESET, FENCE_RESET  the strict modes: `boot` ends ONLY when the VM
+ *          is powered off (HOW=POWERED_OFF); a later boot is never evidence.
+ *          FENCE_RESET powers the VM off whenever it is not already, whatever
+ *          boot it runs, and reports ENDED only on reading POWERED_OFF back
+ *          (vcenter_fence_reset_only, dlm/v5_mount.c).
  * Returns 0 when the helper ran (out->delivered says whether a complete
  * report arrived), a negative errno when it could not be run.  Nothing it
  * returns is a verdict: the caller judges the fields.
@@ -1474,6 +1770,8 @@ bool mxfs_pal_ipv4_is_local(const char *addr);
 #define MXFS_PAL_FENCEH_ARM	1
 #define MXFS_PAL_FENCEH_CHECK	2
 #define MXFS_PAL_FENCEH_FENCE	3
+#define MXFS_PAL_FENCEH_CHECK_RESET	4
+#define MXFS_PAL_FENCEH_FENCE_RESET	5
 #define MXFS_PAL_FENCEH_REPORT_MAX 2048
 struct mxfs_pal_fenceh_report {
     bool     delivered;
@@ -1482,7 +1780,9 @@ struct mxfs_pal_fenceh_report {
     char     reason[96];        /* why not delivered */
     char     mode[12];
     char     result[16];        /* ARMED, ENDED, RUNNING, REFUSED */
-    char     how[24];           /* POWERED_OFF, BOOTED_AGAIN (RESULT=ENDED) */
+    char     how[24];           /* RESULT=ENDED: POWERED_OFF (every mode), or
+                                 * BOOTED_AGAIN (CHECK and FENCE only, the
+                                 * vcenter_fence_reset_only=0 control) */
     char     vm[96];            /* the VM's name and instance UUID */
     char     power[24];         /* its power state as last read */
     char     vm_boot[40];       /* the boot it is tagged with */
@@ -1512,6 +1812,10 @@ int mxfs_pal_fence_req_post(const struct mxfs_pal_fence_req *r);
 /* 1 = a confirmed request of this filesystem names exactly (host, boot) */
 int mxfs_pal_fence_req_boot_confirmed(const uint8_t fs_uuid[16],
                                       const uint8_t host[16], const uint8_t boot[16]);
+/* the id of this filesystem's request naming (host, boot), confirmed or
+ * not; 0 = none posted */
+uint64_t mxfs_pal_fence_req_id_for_boot(const uint8_t fs_uuid[16],
+                                        const uint8_t host[16], const uint8_t boot[16]);
 /* Can an operator reach the confirmations at all? */
 bool mxfs_pal_fence_confirm_channel(void);
 
@@ -1588,9 +1892,23 @@ int mxfs_pal_lu_paths_offline(const uint8_t *ident, int len, int *npaths);
  * passthrough moves to another path of the same logical unit while one is
  * online.  1 = a path was passed over; 0 = `dev` has no resolved path (a plain
  * disk, a stack of no SCSI disks, or the kernel's path_avoid=0).  Sends no
- * command; the unanswered one is left to its transport.
+ * command; the unanswered one is left to its transport.  `issued` is the path
+ * the unanswered command was sent down, as mxfs_pal_bdev_cached_path returned
+ * it when the command was issued, or 0 when that is not known; with the
+ * kernel's path_unanswered_issue_spare=1 a cached path that is not `issued` is
+ * kept (the cache has moved off the command's path since it was sent).
  */
-int mxfs_pal_bdev_path_unanswered(mxfs_bdev_t *dev);
+int mxfs_pal_bdev_path_unanswered(mxfs_bdev_t *dev, unsigned long issued);
+/*
+ * An opaque identity of the path `dev`'s passthroughs go to now (the multipath
+ * cache entry's path), 0 when it has none.  Two calls that return different
+ * non-zero values saw the cache move to another path between them.  Reads the
+ * cache only; sends no command.  The heartbeat records it per command when the
+ * command is issued, to tell the abandon which path the command went down, and
+ * for a test-only forcing (dbg_hb_abandon_await_move_ms, dlm/disklock.c); never
+ * used to pick a path.
+ */
+unsigned long mxfs_pal_bdev_cached_path(mxfs_bdev_t *dev);
 /*
  * The host and boot named in the peer's register of a shared attachment, as
  * read from the disk now: 1 = a valid register of the peer naming both; 0 =

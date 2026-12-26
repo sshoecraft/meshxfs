@@ -55,13 +55,20 @@ probably finishes."
   is the single most-repeated correction in this project's history.
 - **A timeout IS a test failure**, even with zero errors. Kill it, record FAIL,
   and diagnose the slowness as a first-class bug.
-- **2× native XFS is the hard performance ceiling — for workloads, not tools.**
-  It grades what a filesystem does under load (I/O, metadata operations,
-  rsync, recovery under a workload), not the userspace tools (`mkfs_mxfs`,
-  `chk_mxfs`, `resize_mxfs`) against `mkfs.xfs`/`xfs_repair`/`xfs_growfs`.
-  (User directive, 2026-10-01.)  If XFS does it in 7s and
-  mxfs takes 200s, mxfs FAILED even if every byte is correct. Nobody will use a
-  clustered FS slower than GFS2/OCFS2; nobody uses those because they are slow.
+- **The performance yardstick depends on node count.**
+  On one node, MXFS is compared with native XFS on the
+  same device: a workload more than 2x native XFS is a
+  performance defect. On N nodes, MXFS is compared with
+  the other clustered filesystems (GFS2, OCFS2) at the
+  same N nodes on the same storage, apples to apples;
+  native XFS is not the yardstick for a cluster. The
+  benchmarks report it that way. This grades what the
+  filesystem does under load, not the userspace tools
+  (`mkfs_mxfs`, `chk_mxfs`, `resize_mxfs`) against
+  `mkfs.xfs`/`xfs_repair`/`xfs_growfs` (user directive,
+  2026-10-01). Performance is not a release gate (user
+  directive, 2026-12-05). Nobody will use a clustered FS
+  slower than GFS2/OCFS2.
 - **Never widen a timeout to make a test pass**, and never re-run with a bigger
   one "to see if it finishes." The slowness is the bug.
 - Do not wrap `run.sh` in an outer `timeout`. It already enforces each test's
@@ -176,9 +183,46 @@ all the forensic detail: `docs/host-safety.md`.
 
 ---
 
+### RULE: ALLOCATE TEST VMS THROUGH THE POOL MANAGER
+
+- Every run that needs lab VMs gets them from `tools/vm_pool.sh`: never a fixed node list, a
+  script's default, or a group typed by hand.
+- If the pool manager cannot express what a run needs, extend the pool manager; never bypass it.
+
+---
+
 ### RULE: CONSULT ANOTHER MODEL WHEN STUCK
 
-(User directive, 2026-10-10.)
+(User directive, 2026-10-10; Astra then Fable, 2026-10-29.)
+
+Do the engineering yourself first: read the code and the reference
+sources (~/src/linux, GFS2/OCFS2 — memory `reference-clustered-fs-sources`),
+instrument and measure, and own the decision. A consult is a second
+opinion on a hard call, not a routine checkpoint.
+
+Consult Astra (`mcp__ask_astra__query`) when one of these holds:
+
+- The user asks for a consult in that turn.
+- A design choice is hard to reverse once shipped — on-disk format,
+  wire protocol, fencing or recovery semantics, a durability contract —
+  and there is more than one plausible shape. Bring the shapes and the
+  evidence for each; ask for hazards, not for permission.
+- A troubleshooting loop has not converged after two build/deploy cycles
+  on the same hypothesis. Bring what was instrumented, what it showed,
+  what is ruled out.
+
+Do not consult to have an analysis you already made reviewed, to pick
+the next defect, to sanity-check a fix whose cause an instrument has
+already proven, or before a small, reversible change. One consult per
+unresolved question; the reply is an opinion that measurements outrank.
+
+If Astra fails, fall back to Fable (`mcp__ask_fable__query`).
+
+**Call mechanics:** pass just `prompt`; leave the `model` arg UNSET (the
+ask tool already selects the correct backend model, do NOT pin a model
+id). **ALWAYS OMIT `max_tokens`** (on any `ask_*` tool): setting it caps
+the *total* budget including the model's internal reasoning tokens, and
+the answer comes back truncated mid-design — wasting the call.
 
 ---
 
@@ -209,67 +253,53 @@ all the forensic detail: `docs/host-safety.md`.
 
 ---
 
-### RULE: ZERO ACCEPTED KNOWN DEFECTS
+### RULE: INTEGRITY AND STABILITY BLOCK A RELEASE
 
-MXFS's release and promotion bar is ZERO UNRESOLVED CREDIBLE DEFECTS.
-A defect is any observed or evidence-backed violation of required
-correctness, coherency, durability, recovery, safety, or RULE: TIMEOUTS ARE PERFORMANCE ASSERTIONS, NOT SAFETY NETS
-performance behavior.  Reproducibility is a troubleshooting objective,
-not a requirement for the defect to count.
+(Owner directive, 2026-12-05. Replaces "ZERO ACCEPTED KNOWN
+DEFECTS", which the owner never wrote.)
 
-Every credible defect remains OPEN until exactly one evidence-backed
-disposition is reached:
+Only a defect that breaks data integrity or stability, the first
+two of THE THREE MUST-HAVES, blocks a release:
 
-1. DISPROVED — direct evidence establishes that the reported behavior
-   was not an MXFS defect.
-2. FIXED AND VERIFIED — RULE: TROUBLESHOOTING IS A LOOP, NOT A GUESS proves the cause, the patch targets that
-   cause, and testing that exercises the cause passes cleanly under
-   unchanged acceptance criteria.
+1. Data integrity: corruption or lost data, under any test.
+2. Stability: a crash, hang, or shutdown of a node, or a file
+   operation stalled over 30 s (data/release_policy.json),
+   under ordinary load.
 
-"Cannot reproduce" is not DISPROVED.  A patch, plausible explanation,
-clean single run, workaround, or documentation is not FIXED AND
-VERIFIED.  Instrument, narrow, stress, and preserve the evidence until
-one of the two dispositions is proven.  A session ending requires an
-explicit open-status handoff, not closure.
+Performance, the third must-have, is not a release gate. A
+performance defect is recorded in the queue and marked noblock;
+it is work, not a blocker.
 
-FORBIDDEN: accepting, normalizing, closing, or relabeling a defect
-because it is rare, intermittent, difficult to reproduce, low-impact,
-pre-existing, inherited from upstream, triggered only by stress or an
-unusual workload, covered by a workaround, risky or difficult to fix,
-blocked by a deadline or session boundary, or also present in another
-filesystem.  Never cite GFS2, OCFS2, XFS, or any other system's defects
-as permission for MXFS to retain one.  Never rename a defect a "known
-limitation," "expected behavior," or "documented issue," and never
-redefine the requirement after failure to make the defect disappear.
+Everything else is recorded in the queue and marked noblock
+(`ccproject_defects.py update <id> -I noblock --impact-why
+"..."`). It does not hold a release. That includes a wrong
+print line, a utility or harness bug, and a stability defect
+seen only under rare or deliberately induced conditions: host
+storage saturation, injected path death, injected latency,
+forced fences, non-default switches. Mark it noblock as soon as
+its record shows the trigger is induced. Time goes to what
+affects users 99% of the time.
 
-Be cautious about HOW to fix; never about WHETHER an established defect
-must be fixed.  Do not rush, guess, weaken a test, or claim success
-without verification.  State only what the evidence proves: the observed
-defect was fixed under the stated verification.  Never promise that an
-untested workload cannot reveal a new defect.  That limit on claims is
-an integrity requirement, not permission to accept, defer, close, ship,
-or recommend promotion with an unresolved defect.
+Only a defect in the filesystem itself (the module and its
+shipped tools) can block a release; a test-harness or rig
+defect never does.
 
 THE QUEUE: `data/defects.json`, read and written ONLY by
-`tools/defects.py`.  It holds what is still broken and nothing else.
+`ccproject_defects.py` (the harness: `tools/defects.py`, which
+`.ccproject/driver.py` wraps).  It holds what is still broken and nothing else.
 There is no `status` field, because membership IS the status: a defect is
 in the queue, or it was removed with the evidence that disposed of it.
 
 ```
-tools/defects.py                    the queue, severity order, one line each
-tools/defects.py -d                 each entry's summary and next step
-tools/defects.py show <id>          one full entry (id or unique substring)
-tools/defects.py 2 tcp              what blocks a 2-node TCP release
-tools/defects.py 2 tcp --release    narrowed to integrity + stability only
-tools/defects.py add|update|remove  the ONLY writer — never hand-edit the JSON
-tools/defects.py batch|measure        declare a calibration or control batch; record its rate
-tools/defects.py plan-verify|verify   a verification batch sized from that rate; its verdict
-tools/defects.py propose|review       a decision that stops something blocking, and its review
-tools/criteria.py incidents           every failure nothing accounts for (exit 1 while any)
+ccproject_defects.py                          the queue, severity order, one line each
+ccproject_defects.py -d                       each entry's summary and next step
+ccproject_defects.py show <id>                one full entry (id or unique substring)
+ccproject_defects.py --at 2/net/mesh/direct   what blocks a 2-node TCP release (exit 1 while any)
+ccproject_defects.py add|update|remove        the ONLY writer — never hand-edit the JSON
+ccproject_criteria.py --at 2/net/mesh/direct  the board at one configuration
+ccproject_criteria.py incidents               every failure nothing accounts for (exit 1 while any)
 ```
 
-A noblock rating, a narrower reach, a verify, a removal, and a detector-defect
-or infra finding apply only with an approval from the release-reviewer agent.
 The numbers in data/release_policy.json change only with the owner's approval.
 
 Every record carries `nodes` (the smallest cluster it has been observed
@@ -281,29 +311,13 @@ it must be read from that record's own evidence, never guessed from its
 prose.  A keyword sweep is a starting order, never an adjudication.
 
 Removal is a disposition and carries the same burden as one:
-`tools/defects.py remove <id> --why "what was measured"` refuses to run
-without that text, and prints the `CHANGELOG.md` entry to paste.  The
+`ccproject_defects.py remove <id> --fixed|--disproved --why "what was measured"`
+refuses to run without them, and prints the `CHANGELOG.md` entry to paste.  The
 `--why` must state which of the two dispositions above was reached and
 what proved it.
 
-**Commit `data/defects.json` with the change that caused it**, never in a
-batch afterwards.  The queue carries no dates, so the commit date IS the
-date, and a week of queue changes landing in one commit erases that week
-permanently.  What it erases is the only number that says whether this is
-converging: **closed : found**.  Above 1 the queue shrinks; below 1 it
-grows however fast the loop runs, and it has never exceeded 1.0 in a whole
-week of this project's history — 0.50, 0.56, 0.79, 0.49, 0.94
-(`docs/cost-audit.md`).  A metric that fails silently in the direction of
-good news is worse than no metric.
-
-THE RELEASE BAR (user directive, 2026-09-10): shipping 2-node TCP means
-100% data integrity and stability — nothing may corrupt or lose data, and
-nothing may crash, hang, or shut down a node.  A defect that does neither
-does not block that release.  It stays in the queue; it is not a gate.
-This takes the entire pace/timeout axis off the release path, and it is a
-scoping decision, not a disposition — it closes nothing.
-A file operation stalled longer than 30 s (data/release_policy.json) is a
-stability defect, not a pace one.
+**Commit and push only during a release, just before it is published.**
+(Owner directive, 2026-10-24.)
 
 ---
 
@@ -331,7 +345,7 @@ bills as one request.
   produces a budget failure with no evidence, and orphans you cannot inspect
   because RULE: NEVER WEDGE THE LAB HOST forbids the `ps` that would find them.
 - **Never skip a verification run, a measurement, or a disposition check to save
-  a request.** RULE: TIMEOUTS ARE PERFORMANCE ASSERTIONS, NOT SAFETY NETS, RULE: NEVER WEDGE THE LAB HOST and RULE: ZERO ACCEPTED KNOWN DEFECTS outrank this one. A request spent proving a fix
+  a request.** RULE: TIMEOUTS ARE PERFORMANCE ASSERTIONS, NOT SAFETY NETS, RULE: NEVER WEDGE THE LAB HOST and RULE: INTEGRITY AND STABILITY BLOCK A RELEASE outrank this one. A request spent proving a fix
   is the cheapest one you will ever spend.
 - Do not hardcode the allowance number anywhere; re-derive it at each exhaustion
   with `scripts/ccloop_request_audit.py`. Vendors change quotas.
@@ -356,7 +370,7 @@ the record.
 
 **The cap is itself a hazard.** Capping the report makes the *weaker* model
 choose which evidence survives, and selection is a conclusion wearing
-evidence's clothes: verbatim excerpts look RULE: ZERO ACCEPTED KNOWN DEFECTS-compliant while silently
+evidence's clothes: verbatim excerpts look RULE: INTEGRITY AND STABILITY BLOCK A RELEASE-compliant while silently
 omitting the line that mattered. Therefore every delegated report MUST
 state the exact commands run and the **pre-truncation total** ("173
 matches, returning 40") so the parent can see the cap bite. A

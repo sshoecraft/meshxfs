@@ -148,7 +148,7 @@ the instrument-first loop; reproduction was still owed at session end.
 
 `docs/history/docs/history/docs/history/compiled-tcp-2node-sess563-564.md`
 finishes the root-attribution: the failing run's own complete artifact
-(`tests/evidence/run_dir_reuse_coherency_20260905T165217Z`) sat unopened through
+(`/mxfs/evidence/run_dir_reuse_coherency_20260905T165217Z`) sat unopened through
 **four sessions** while two separate hypotheses (H-0939-A, then the sess563
 retained-marker inversion above) were built on the board's `reason` string
 instead. The artifact's own third terminal record — never surfaced on the

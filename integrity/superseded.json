@@ -1,0 +1,47 @@
+{
+ "about": "Integrity runs whose verdict was made by a harness defect since fixed (integrity/release_gate.py). Such a run is neither a pass nor a failure: the workload still needs a pass on the build. Each entry names the fix and what showed the failure was the harness's alone.",
+ "runs": [
+  {
+   "run": "v-sata/mxfs-caw/2n/20261220T192440Z/integrity/r1",
+   "defect": "the kernel-log check read the routine P-HBSCAN timing line (scan=withdrawn) as a withdrawal",
+   "fix": "harness/row.sh KPAT_INFO excuses P-HBSCAN",
+   "evidence": "WORKLOAD_RC 0, FS_CHECK_OK; harness/node/kscan.sh with the fixed patterns over kernel_log.test11.txt and kernel_log.test12.txt: KSCAN_END 0 on both"
+  },
+  {
+   "run": "v-sata/mxfs-caw/2n/20261220T192440Z/integ-powercut/r1",
+   "defect": "the kernel-log check read the routine P-HBSCAN timing line (scan=withdrawn) as a withdrawal",
+   "fix": "harness/row.sh KPAT_INFO excuses P-HBSCAN",
+   "evidence": "WORKLOAD_RC 0, FS_CHECK_OK; harness/node/kscan.sh with the fixed patterns over kernel_log.test11.txt and kernel_log.test12.txt: KSCAN_END 0 on both"
+  },
+  {
+   "run": "v-sata/mxfs-caw/2n/20261220T192440Z/integ-stall/r1",
+   "defect": "the storage-stall test failed the stalled node for its own report of losing the filesystem, and the kernel-log check read P-HBSCAN as a withdrawal",
+   "fix": "harness/node/kscan.sh fenced mode, harness/row.sh fenced_by_design and KPAT_INFO",
+   "evidence": "every INTEG_VERIFY ok=1 (survivor and rejoined victim, 1024 blocks, no damage of any class), FS_CHECK_OK; the only bad line was LOST_LOG test12 ok=0; harness/node/kscan.sh fenced=1 over dmesg_stall.test12.txt and kernel_log.test12.txt, fenced=0 over kernel_log.test11.txt: KSCAN_END 0 on all three"
+  },
+  {
+   "run": "v-sata/mxfs-tcp/2n/20261220T204951Z/integ-stall/r1",
+   "defect": "the kernel-log check failed the stalled node for its own fence and shutdown, and read P-HBSCAN as a withdrawal",
+   "fix": "harness/node/kscan.sh fenced mode, harness/row.sh fenced_by_design and KPAT_INFO",
+   "evidence": "WORKLOAD_RC 0, FS_CHECK_OK; harness/node/kscan.sh fenced=1 over kernel_log.test12.txt and fenced=0 over kernel_log.test11.txt: KSCAN_END 0 on both"
+  },
+  {
+   "run": "v-sata/mxfs-caw/2n/20261220T192440Z/integ-samefile/r1",
+   "defect": "the samefile writer opened its file by name a second time while the other node replaced or renamed that name, so it split its writes across two files (replace mode) or wrote nothing (rename mode)",
+   "fix": "integrity/node/stampio.py reopens the file it holds through /proc/self/fd",
+   "evidence": "three reruns with the open-file debug lines on (integrity/diag/v-sata/mxfs-caw/2n/20261220T221333Z) showed the free deferred every time the peer held the file open, including verdict=ours; the foreign and stale blocks were the writer's own second file; D-2CAW-FILE-OPEN-ON-THE-PEER-FREED-AT-UNLINK-ITS-BLOCKS-REUSED removed as disproved"
+  },
+  {
+   "run": "v-sata/mxfs-tcp/4n/20261221T194601Z/integ-partition/r1",
+   "defect": "the kernel-log check failed the node the test cut off for its own minority withdrawal: P-TCP-MINORITY-SEEN and P-TCP-MINORITY-WITHDRAW, which come before the first fence line at three or more nodes, were not known as the start of the loss",
+   "fix": "harness/node/kscan.sh fenced mode starts the loss at P-TCP-MINORITY-SEEN/WITHDRAW; integrity/wl/integ.sh was_fenced knows the withdrawal",
+   "evidence": "every INTEG_VERIFY ok=1 (three keepers and the rejoined node, 2048 blocks each, no damage of any class), FS_CHECK_OK, GATE_OK; the only bad line was LOST_LOG test14 ok=0; harness/node/kscan.sh fenced=1 over dmesg_partition.test14.txt: KSCAN_END 0, and 2 with a BUG and a corruption line appended after the loss; fenced=0 over the keepers' logs: KSCAN_END 0"
+  },
+  {
+   "run": "v-sata/mxfs-caw/16n/20261223T012100Z/devtree/r1",
+   "defect": "the LUN image shared its blocks with a cp --reflink copy: the target (SCST vdisk_fileio, async o_direct) failed reads with Hardware Error / Internal target failure, and lost acknowledged writes that begin or end inside a 4 KiB block, as journal records do",
+   "fix": "harness/luns.sh check_unshared refuses such an image; tools/lun_pool.sh snapshot never makes a block-sharing copy",
+   "evidence": "no MXFS involved: tests/scst_shared_image_write_loss.sh, 4 laps with journal-shaped writes (/mxfs/evidence/scst_shared_image/20261223T032926Z, 033325Z, 033734Z, 034141Z): shared image 120-180 failed reads a lap and 5, 0, 0, 4 acknowledged sectors lost, plain image 0 lost in all 4. The same row on the same packages with the image contiguous again (20261223T015300Z): FS_CHECK_OK, GATE_OK, no failed read"
+  }
+ ]
+}

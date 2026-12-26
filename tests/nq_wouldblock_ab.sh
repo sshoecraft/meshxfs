@@ -22,7 +22,7 @@
 #
 # Usage: tests/nq_wouldblock_ab.sh <cfg> <group> <node> <n> <tag> <laps>
 #   e.g. tests/nq_wouldblock_ab.sh 2/net/mesh/mpath g2b test16 16384 nqa 4
-# Results go to a scratch board (tests/evidence/nq_wouldblock_ab/<tag>/
+# Results go to a scratch board (/mxfs/evidence/nq_wouldblock_ab/<tag>/
 # criteria.json) so the prep's cell stays off the release board.
 #
 # Budget (derived): prep 72-137 s measured, bounded at 280 s; the staging is
@@ -31,7 +31,7 @@ set -u
 cd "$(dirname "$0")/.." || exit 2
 CFG=${1:?configuration}; GROUP=${2:?rig group}; NODE=${3:?node}; N=${4:?files}
 TAG=${5:?tag}; LAPS=${6:?laps}
-EV="tests/evidence/nq_wouldblock_ab/$TAG"
+EV="/mxfs/evidence/nq_wouldblock_ab/$TAG"
 mkdir -p "$EV" || exit 2
 BOARD="$EV/criteria.json"
 [ -f "$BOARD" ] || cp data/criteria.json "$BOARD" || exit 2

@@ -8,7 +8,7 @@
 # Gated on chain 75 DONE (rig idle) AND on the go-file the session creates
 # after editing the harness (never edit a bash script while it runs).
 cd /src/mxfs || exit 1
-GATE=tests/evidence/sess454_chain75_admission_arms_s454b.log
-GO=tests/evidence/.sess454_chain76_go
+GATE=/mxfs/evidence/sess454_chain75_admission_arms_s454b.log
+GO=/mxfs/evidence/.sess454_chain76_go
 while ! grep -q "^DONE" "$GATE" 2>/dev/null || [ ! -e "$GO" ]; do sleep 30; done
 exec tests/sess452_chain71_retire_pending.sh "${1:-s454c}" "${2:-0EB2C07B99A80502A11C6B1}"

@@ -57,6 +57,59 @@ module_param_named(reload_wtrylock_spin, mxfs_reload_wtrylock_spin, int, 0644);
 MODULE_PARM_DESC(reload_wtrylock_spin,
                  "Max down_write_trylock attempts in the stale-inode reload "
                  "before deferring (default 64; legacy was 1000)");
+
+/*
+ * TEST ONLY: a directory reload's fork-rebuild lock answers "contended" for this percentage of
+ * multi-node directory reloads, through the same exit as a real contended bail (the buffer
+ * released, i_dlm_stale left set, nothing rebuilt).  The natural bail needs another holder of the
+ * directory's i_lock at the instant of the reload, which a slow LUN makes common and a fast one
+ * rare; this makes it certain, so whatever an operation does with the base a bail leaves can be
+ * measured on any LUN (D-CMPBENCH-CAW-LIVE-READ-RETURNS-ANOTHER-FILES-BLOCKS-AFTER-PEER-UNLINK).
+ * 0 = off (default).  Writing it resets dbg_dir_reload_bail_n.
+ */
+static int mxfs_dbg_dir_reload_bail_pct;
+static atomic_t mxfs_dbg_dir_reload_bail_n = ATOMIC_INIT(0);
+static int dbg_dir_reload_bail_pct_set(const char *val,
+				       const struct kernel_param *kp)
+{
+	int rc = param_set_int(val, kp);
+
+	if (!rc)
+		atomic_set(&mxfs_dbg_dir_reload_bail_n, 0);
+	return rc;
+}
+static const struct kernel_param_ops dbg_dir_reload_bail_pct_ops = {
+	.set = dbg_dir_reload_bail_pct_set,
+	.get = param_get_int,
+};
+module_param_cb(dbg_dir_reload_bail_pct, &dbg_dir_reload_bail_pct_ops,
+		&mxfs_dbg_dir_reload_bail_pct, 0644);
+MODULE_PARM_DESC(dbg_dir_reload_bail_pct,
+	"TEST ONLY: percentage of multi-node directory reloads whose fork-rebuild lock answers contended (the natural bail's exit); 0=off; writing it resets dbg_dir_reload_bail_n");
+/* TEST ONLY: the same for regular files (file_reload_again) */
+static int mxfs_dbg_file_reload_bail_pct;
+module_param_named(dbg_file_reload_bail_pct, mxfs_dbg_file_reload_bail_pct, int, 0644);
+MODULE_PARM_DESC(dbg_file_reload_bail_pct,
+	"TEST ONLY: percentage of multi-node regular-file reloads whose fork-rebuild lock answers contended; 0=off");
+static atomic_t mxfs_dbg_file_reload_bail_n = ATOMIC_INIT(0);
+module_param_named(dbg_file_reload_bail_n, mxfs_dbg_file_reload_bail_n.counter, int, 0444);
+MODULE_PARM_DESC(dbg_file_reload_bail_n,
+	"TEST ONLY: regular-file reloads dbg_file_reload_bail_pct made give up, since load");
+module_param_named(dbg_dir_reload_bail_n, mxfs_dbg_dir_reload_bail_n.counter,
+		   int, 0444);
+MODULE_PARM_DESC(dbg_dir_reload_bail_n,
+	"directory reloads that dbg_dir_reload_bail_pct made bail, since it was last written");
+/*
+ * TEST ONLY: dbg_dir_reload_bail_pct leaves a single-node mount alone, but a node whose peers
+ * have left can still have a reload bail on its own tasks' contention for i_lock, and what the
+ * owed-reload gate does with that bail on a sole survivor is a question of its own
+ * (D-SOLE-SURVIVOR-SKIPS-AN-OWED-DIRECTORY-RELOAD-AND-SERVES-THE-STALE-FORK, H-OWA2).  1 lets the
+ * injector act on a single-node mount too; 0 = multi-node only (default).
+ */
+static int mxfs_dbg_dir_reload_bail_sole;
+module_param_named(dbg_dir_reload_bail_sole, mxfs_dbg_dir_reload_bail_sole, int, 0644);
+MODULE_PARM_DESC(dbg_dir_reload_bail_sole,
+	"TEST ONLY: 1 = dbg_dir_reload_bail_pct also bails directory reloads on a single-node mount; 0 = multi-node only (default)");
 /*
  * nlink LEDGER (see xfs_bumplink).  Prints the three points where a
  * directory's link count can move — bump (P180-NLB), reload adopt (P180-NLR),
@@ -92,6 +145,58 @@ int mxfs_reload_skip_owned;	/* skip reload stale when no cross-node EX handoff (
  * 5 severs averted.  DEFAULT 1. */
 int mxfs_reload_size_keep = 1;
 module_param_named(reload_size_keep, mxfs_reload_size_keep, int, 0644);
+
+/* Counting only, uncapped, in every setting: reloads of a regular file whose VFS
+ * size was above the size the reload holds for the platter.  _sever_seen: with
+ * delalloc, dirty or writeback pages (P-RELOAD-SIZESEVER's case); _above_disk:
+ * with none, an in-core size no platter image carries (the record
+ * D-32CAWMPATH-DIR-REUSE-ROUND7's candidate R2, read by tests/dir_reuse_path_flap.sh). */
+static atomic_t mxfs_reload_size_sever_seen = ATOMIC_INIT(0);
+module_param_named(reload_size_sever_seen, mxfs_reload_size_sever_seen.counter, int, 0444);
+MODULE_PARM_DESC(reload_size_sever_seen,
+	"reloads of a regular file with pending data whose VFS size was above the platter size (read-only)");
+static atomic_t mxfs_reload_size_above_disk = ATOMIC_INIT(0);
+module_param_named(reload_size_above_disk, mxfs_reload_size_above_disk.counter, int, 0444);
+MODULE_PARM_DESC(reload_size_above_disk,
+	"reloads of a regular file with no pending data whose VFS size was above the platter size (read-only)");
+
+/*
+ * D-A-RELOAD-THAT-CANNOT-READ-THE-DINODE-SERVES-THE-PRE-GRANT-IMAGE (the round-7 record's candidate R2, asked of
+ * today's code).  A reload's dinode read is retried 10 times over ~30 ms; when every try fails (EIO, or a torn
+ * cluster's EFSCORRUPTED) the reload used to clear i_dlm_stale and return, so the acquire went on with whatever
+ * image was in core before the grant: for a regular file a peer had appended to and released, the size and extent
+ * map of before the append.  The read envelope then read that short size without an error, and a later acquire
+ * met a cached grant and never read the platter again.
+ * 1 (default): a regular file whose reload could not read its dinode is marked as a rejected image -- i_dlm_stale
+ * kept, the fork refused (xfs_iread_extents), the next access rebuilding from the platter -- and the read and stat
+ * boundaries (mxfs_read_coherency_envelope, the getattr lock) try the reload once more with no VFS lock held and
+ * fail the call with EIO if it still cannot read, rather than serve the image of before the grant.
+ * A directory whose reload could not read its dinode is owed that reload (P-RELOAD-READFAIL-OWED): the gate behind
+ * the grant (mxfs_ilock_dir_owed_admit) repeats it before any operation is served from the fork, and past its bound
+ * fails the operations that may fail with EIO.  Called reloaded instead, it answered lookups from the fork of before
+ * the grant: ENOENT for a name a peer had made, a removed name still found.
+ * 0: the old silent keep (the same-build control).
+ * reload_readfail: reloads whose dinode read failed every try, in any setting (read-only).
+ * dbg_reload_readfail (TEST ONLY, default 0): that many regular-file reloads on this node fail their dinode read as
+ * if every try had failed (P-DBG-RELOAD-READFAIL), the injector the control/fix lap arms on the reader.  With
+ * dbg_reload_readfail_dir=<inode number> (TEST ONLY, default 0) they are that directory's reloads instead.
+ */
+int mxfs_reload_readfail_refuse = 1;
+module_param_named(reload_readfail_refuse, mxfs_reload_readfail_refuse, int, 0644);
+MODULE_PARM_DESC(reload_readfail_refuse,
+	"a file or directory whose reload could not read its dinode is refused (a file: stale, fork rejected, the read/stat retry once, then EIO; a directory: the reload stays owed and is repeated before it is used, then EIO) instead of serving its pre-grant image (1, default); 0 = the old silent keep (test control)");
+static atomic_t mxfs_reload_readfail = ATOMIC_INIT(0);
+module_param_named(reload_readfail, mxfs_reload_readfail.counter, int, 0444);
+MODULE_PARM_DESC(reload_readfail,
+	"reloads whose dinode read failed every try (read-only)");
+static atomic_t mxfs_dbg_reload_readfail = ATOMIC_INIT(0);
+module_param_named(dbg_reload_readfail, mxfs_dbg_reload_readfail.counter, int, 0644);
+MODULE_PARM_DESC(dbg_reload_readfail,
+	"TEST ONLY: the next N regular-file reloads fail their dinode read as if every try had (default 0)");
+static unsigned long long mxfs_dbg_reload_readfail_dir;
+module_param_named(dbg_reload_readfail_dir, mxfs_dbg_reload_readfail_dir, ullong, 0644);
+MODULE_PARM_DESC(dbg_reload_readfail_dir,
+	"TEST ONLY: inode number of the directory whose reloads dbg_reload_readfail fails, instead of regular files' (default 0 = regular files)");
 
 /* 32-node dir EX-loop root fix: when a handoff reload
  * finds the on-disk dinode IDENTICAL to in-core (di_changecount==i_version,
@@ -711,6 +816,88 @@ mxfs_danode_crcfail_probe(struct xfs_buf *bp)
 	kfree(fu);
 }
 
+/*
+ * TEST ONLY, one-shot: the next revocation of inode dbg_revoke_delay_ino waits
+ * dbg_revoke_delay_ms before its ILOCK (a cluster EX acquire of the dead copy),
+ * then disarms.  The revocation is the acquire the soak stall's bound relmark
+ * waits belonged to; it reaches the lock manager only while the copy's release
+ * is in flight, and on its own it runs microseconds before a punted release
+ * starts (lapq_sss4: revoked 14 us ahead of the release), so a directed lap
+ * orders it into a held release with this
+ * (D-2TCP-SOAK-UNLINK-OF-A-SHARED-NAME-STALLED-31S-NO-PEER-DEATH).
+ */
+static unsigned long long mxfs_dbg_revoke_delay_ino;
+module_param_named(dbg_revoke_delay_ino, mxfs_dbg_revoke_delay_ino, ullong, 0644);
+MODULE_PARM_DESC(dbg_revoke_delay_ino,
+	"TEST ONLY, one-shot: delay the next incarnation revocation of this inode by dbg_revoke_delay_ms before its lock; 0 = off (default)");
+static unsigned int mxfs_dbg_revoke_delay_ms;
+module_param_named(dbg_revoke_delay_ms, mxfs_dbg_revoke_delay_ms, uint, 0644);
+MODULE_PARM_DESC(dbg_revoke_delay_ms,
+	"TEST ONLY: the delay dbg_revoke_delay_ino applies, ms");
+
+/*
+ * D-ON-32-DISK-CAW-MPATH-CACHE-COHERENCY-S-RENAME: how the revocation locks
+ * the dead copy.  1 (default) = the two local semaphores xfs_ilock takes, in
+ * its order, and nothing else.  0 = xfs_ilock(IOLOCK_EXCL | MMAPLOCK_EXCL),
+ * which on a cluster mount is also a cluster EX acquire on the inode number:
+ * the control.
+ *
+ * The revocation only zaps this node's mappings and page cache of an
+ * incarnation the platter has already disowned; the shell is clean by
+ * construction and nothing on disk changes.  i_rwsem excludes every local
+ * buffered/direct read and write, invalidate_lock every local fault, so the two
+ * local locks are the whole of the exclusion it needs.  The cluster EX adds a
+ * revocation of every peer's grant on that number, and the number is the live
+ * incarnation's: lapq_drc32j lap 12 measured it on 32/disk/caw/mpath, where each
+ * of 31 nodes revoked ~110 dead copies during cache_coherency's rename verify
+ * and every one took EX on a file all 32 nodes were reading (P291-EXWIN
+ * path=claim mode=5 comm=kworker, then P15-REL-ABORT orph=1 up to the 250 ms
+ * orphan gate while the release held the shell's reference, then the lookup's
+ * retire ladder and drain wait on that reference): ~0.4 s a file, a 30-41 s
+ * verify against 5 s on the one node with no dead copies.  With the local
+ * locks the same verify ran 4-5 s on every node with no kworker EX at all
+ * (lapq_rvl3, four rows an arm), and on two nodes a reader of its peer's reused
+ * numbers, with the peer appending to them while the revocations ran, read
+ * every file whole (lapq_prc2, prc4, prc5).  Writing it resets
+ * poison_revoke_local_n.
+ */
+static int mxfs_poison_revoke_local = 1;
+static atomic_t mxfs_poison_revoke_local_n = ATOMIC_INIT(0);
+static int poison_revoke_local_set(const char *val,
+				   const struct kernel_param *kp)
+{
+	int rc = param_set_int(val, kp);
+
+	if (!rc)
+		atomic_set(&mxfs_poison_revoke_local_n, 0);
+	return rc;
+}
+static const struct kernel_param_ops poison_revoke_local_ops = {
+	.set = poison_revoke_local_set,
+	.get = param_get_int,
+};
+module_param_cb(poison_revoke_local, &poison_revoke_local_ops,
+		&mxfs_poison_revoke_local, 0644);
+MODULE_PARM_DESC(poison_revoke_local,
+	"1 = a dead incarnation's revocation takes only the local IOLOCK/MMAPLOCK semaphores, no cluster acquire (default); 0 = xfs_ilock with its cluster EX; writing it resets poison_revoke_local_n");
+module_param_named(poison_revoke_local_n,
+		   mxfs_poison_revoke_local_n.counter, int, 0444);
+MODULE_PARM_DESC(poison_revoke_local_n,
+	"revocations that locked the dead copy locally, without a cluster acquire, since poison_revoke_local was last written");
+
+static void
+mxfs_incarn_revoke_unlock(
+	struct xfs_inode	*ip,
+	bool			local)
+{
+	if (local) {
+		up_write(&VFS_I(ip)->i_mapping->invalidate_lock);
+		up_write(&VFS_I(ip)->i_rwsem);
+	} else {
+		xfs_iunlock(ip, XFS_IOLOCK_EXCL | XFS_MMAPLOCK_EXCL);
+	}
+}
+
 static void
 mxfs_incarn_revoke_work_fn(
 	struct work_struct	*work)
@@ -720,8 +907,29 @@ mxfs_incarn_revoke_work_fn(
 	struct xfs_inode	*ip = rv->ip;
 	struct inode		*vi = VFS_I(ip);
 	bool			reincarnated;
+	bool			local = READ_ONCE(mxfs_poison_revoke_local) != 0;
 
-	xfs_ilock(ip, XFS_IOLOCK_EXCL | XFS_MMAPLOCK_EXCL);
+	if (unlikely(READ_ONCE(mxfs_dbg_revoke_delay_ino) == ip->i_ino) &&
+	    cmpxchg(&mxfs_dbg_revoke_delay_ino, ip->i_ino, 0ULL) == ip->i_ino) {
+		unsigned int ms = READ_ONCE(mxfs_dbg_revoke_delay_ms);
+
+		pr_warn("mxfs: P-DBG-REVOKE-DELAY ino=%llu gen=%u ms=%u rel_state=%u state=%u -- TEST ONLY: the revocation waits before its lock\n",
+			(unsigned long long)ip->i_ino, rv->gen, ms,
+			(unsigned int)READ_ONCE(ip->i_mxfs_rel_state),
+			(unsigned int)READ_ONCE(ip->i_dlm_state));
+		if (ms)
+			msleep(ms);
+	}
+	if (local) {
+		/* xfs_ilock's local half, same order and lockdep classes */
+		down_write_nested(&vi->i_rwsem,
+				  XFS_IOLOCK_DEP(XFS_IOLOCK_EXCL));
+		down_write_nested(&vi->i_mapping->invalidate_lock,
+				  XFS_MMAPLOCK_DEP(XFS_MMAPLOCK_EXCL));
+		atomic_inc(&mxfs_poison_revoke_local_n);
+	} else {
+		xfs_ilock(ip, XFS_IOLOCK_EXCL | XFS_MMAPLOCK_EXCL);
+	}
 	/*
 	 * D-STALE-NAME-SETATTR: a create that took this number reset the shell
 	 * for its new file after the poison was queued
@@ -738,7 +946,7 @@ mxfs_incarn_revoke_work_fn(
 		xfs_iflags_set(ip, MXFS_IF_INCARN_STALE);
 	up_read(&ip->i_lock);
 	if (reincarnated) {
-		xfs_iunlock(ip, XFS_IOLOCK_EXCL | XFS_MMAPLOCK_EXCL);
+		mxfs_incarn_revoke_unlock(ip, local);
 		pr_warn_ratelimited(
 			"mxfs: P-REVOKE-REINCARNATED ino=%llu condemned_gen=%u gen=%u -- the shell was reset for a new file before its revocation ran; leaving it alone\n",
 			(unsigned long long)ip->i_ino, rv->gen,
@@ -752,7 +960,7 @@ mxfs_incarn_revoke_work_fn(
 		unmap_mapping_range(vi->i_mapping, 0, 0, 1);
 		truncate_inode_pages(vi->i_mapping, 0);
 	}
-	xfs_iunlock(ip, XFS_IOLOCK_EXCL | XFS_MMAPLOCK_EXCL);
+	mxfs_incarn_revoke_unlock(ip, local);
 	pr_warn_ratelimited(
 		"mxfs: P34H-INCARN-REVOKED ino=%llu gen=%u i_count=%d nrpages=%lu -- dead-incarnation mappings zapped, page cache discarded\n",
 		(unsigned long long)ip->i_ino, vi->i_generation,
@@ -978,6 +1186,66 @@ mxfs_incarn_refused_locked(
 	return true;
 }
 
+/*
+ * D-GETXATTR-THROUGH-A-JUST-POISONED-DEAD-INCARNATION-READS-THE-OLD-ATTR-FORK:
+ * the read and map paths gate a poisoned shell before they lock
+ * (mxfs_inode_incarn_estale) or not at all (xfs_attr_get, xfs_attr_list,
+ * xfs_attr_set, xfs_readlink), and the acquire under their own lock is where a
+ * reload finds another incarnation on the platter and poisons the shell.  The
+ * map read that follows then uses the dead incarnation's fork: its attr leaf,
+ * its extents, its symlink target.  lapq_pcr1 (pcr1f1/f2 round 1): B's
+ * getxattr read the old file's attr-leaf address right after
+ * P-RELOAD-XINCARN-POISON.  mxfs_incarn_map_refused is the check after such a
+ * lock: counted and logged whenever the shell is poisoned there (either
+ * setting), and with incarn_refuse_map=1 the caller unlocks and fails -ESTALE,
+ * which the VFS retries on a fresh lookup of a path.  1 is the default:
+ * lapq_gpi2 (2/disk/caw, one build) measured it against 0.  With 0, B's first
+ * getxattr, listxattr or readlink of new files on reused inode numbers went
+ * bad 74 and 66 times per arm, 58 and 46 of them the previous file's values
+ * or target returned silently, the rest EUCLEAN.  Every bad read's inode was
+ * named by a poisoned-map line.  With 1, 67 and 71 acquires were refused and
+ * all 102 first reads per arm returned the new bytes after the VFS's relookup.
+ * 0 is the same-build control.
+ */
+int mxfs_incarn_refuse_map = 1;
+module_param_named(incarn_refuse_map, mxfs_incarn_refuse_map, int, 0644);
+MODULE_PARM_DESC(incarn_refuse_map,
+	"1 = an xattr read/write, readlink, readdir or file-map acquire that finds its shell poisoned (a dead incarnation) after its own lock fails -ESTALE before reading the fork (default); 0 = it reads through the shell as before (the same-build control)");
+static atomic_t mxfs_incarn_map_poisoned = ATOMIC_INIT(0);
+module_param_named(incarn_map_poisoned, mxfs_incarn_map_poisoned.counter, int, 0444);
+MODULE_PARM_DESC(incarn_map_poisoned,
+	"Map acquires that found their shell poisoned after the lock, either setting, since load (read-only)");
+static atomic_t mxfs_incarn_map_refused_n = ATOMIC_INIT(0);
+module_param_named(incarn_map_refused, mxfs_incarn_map_refused_n.counter, int, 0444);
+MODULE_PARM_DESC(incarn_map_refused,
+	"Of those, the ones refused -ESTALE (incarn_refuse_map=1), since load (read-only)");
+
+bool
+mxfs_incarn_map_refused(
+	struct xfs_inode	*ip,
+	const char		*op)
+{
+	static atomic_t		pm_n = ATOMIC_INIT(0);
+	bool			refuse;
+
+	if (likely(!ip->i_mount->m_mxfs_dlm) ||
+	    !xfs_iflags_test(ip, MXFS_IF_INCARN_STALE))
+		return false;
+	atomic_inc(&mxfs_incarn_map_poisoned);
+	refuse = READ_ONCE(mxfs_incarn_refuse_map) != 0;
+	if (atomic_inc_return(&pm_n) <= 2000)
+		pr_warn("mxfs: P-INCARN-MAP-POISONED op=%s ino=%llu gen=%u refuse=%d comm=%s total=%d -- the shell is a dead incarnation under this map lock; %s\n",
+			op, (unsigned long long)ip->i_ino,
+			VFS_I(ip)->i_generation, refuse ? 1 : 0, current->comm,
+			atomic_read(&mxfs_incarn_map_poisoned),
+			refuse ? "refusing -ESTALE before the fork is read" :
+			"reading through it (incarn_refuse_map 0)");
+	if (!refuse)
+		return false;
+	atomic_inc(&mxfs_incarn_map_refused_n);
+	return true;
+}
+
 void
 mxfs_incarn_poison(
 	struct xfs_inode	*ip)
@@ -1175,12 +1443,41 @@ mxfs_reload_free_core(
 	}
 }
 
+/*
+ * (D-32CAWMPATH-CRASH-CONSISTENCY-FRESH-DIR-CREATES-OVERRAN-90S-BUDGET):
+ * which call site reloaded the watched directory.  In a fresh shared directory
+ * on 32/disk/caw/mpath every create reloaded the parent twice while this node
+ * held its EX grant (P-RELOAD-IDENTICAL twice per create, each re-reading the
+ * inode cluster and staling every cached directory block, so the create's
+ * lookup re-read them all from the LUN), and nothing logged says which caller
+ * asked.  Watched inode only (watch_ino), dynamic debug, so it costs nothing
+ * unless both are armed.  mxfs_dlm_reload_inode prints its caller; the
+ * _under form prints its own, which is mxfs_dlm_reload_inode for that path.
+ */
+static void
+mxfs_reload_caller_probe(struct xfs_inode *ip, bool post_release,
+			 bool under_grant, void *caller)
+{
+	extern unsigned long long mxfs_watch_ino;
+
+	if (likely(!mxfs_watch_ino) || ip->i_ino != mxfs_watch_ino)
+		return;
+	mxfs_probe("mxfs: P-RELOAD-CALLER ino=%llu src=%u post_release=%d under_grant=%d mode=%u stale=%d epoch=%lu dir_gen=%u loaded_gen=%u valid_epoch=%u caller=%pS comm=%s realns=%llu\n",
+		(unsigned long long)ip->i_ino, ip->i_dlm_stale_src,
+		post_release ? 1 : 0, under_grant ? 1 : 0, ip->i_dlm_mode,
+		ip->i_dlm_stale ? 1 : 0, ip->i_dlm_epoch, ip->i_dlm_dir_gen,
+		ip->i_dlm_dir_loaded_gen, ip->i_dlm_dir_valid_epoch, caller,
+		current->comm, (unsigned long long)ktime_get_real_ns());
+}
+
 void
 mxfs_dlm_reload_inode(
 	struct xfs_inode	*ip,
 	uint8_t			expect_ftype,
 	bool			post_release)
 {
+	mxfs_reload_caller_probe(ip, post_release, false,
+				 __builtin_return_address(0));
 	/* The grant-less form: no caller of this signature holds a grant it
 	 * took after the previous holder's drain (the consumer refresh runs
 	 * before its acquire, the iget paths hold none), so the corpse
@@ -1424,6 +1721,33 @@ static void mxfs_reload_kept_next(struct xfs_inode *ip,
 	disk_next = be32_to_cpu(dip->di_next_unlinked);
 	if (disk_next == incore_next)
 		return;
+	/*
+	 * The in-core next is ahead of the image when this node changed it
+	 * itself: committed and not yet on the platter (a live iunlink-store
+	 * record whose value the image lacks), or still in flight -- the
+	 * transaction's iunlink item publishes a pending-transition certificate
+	 * before it advances i_next_unlinked and writes the store record only at
+	 * precommit, so a reload inside that window finds the certificate and no
+	 * record (lap pcb4/4: refreshed into exactly that window, two orphans).
+	 * Either way the image is the one that is behind (reload_next_keep_owed).
+	 */
+	if (READ_ONCE(mxfs_reload_next_keep_owed)) {
+		uint32_t	committed = 0;
+		bool		pending = READ_ONCE(ip->i_mxfs_nu_cert_valid) &&
+					  READ_ONCE(ip->i_mxfs_nu_cert_next) ==
+						incore_next;
+
+		if (pending ||
+		    mxfs_iunl_store_ahead_of(ip->i_mount, ip, disk_next,
+					     &committed)) {
+			atomic_inc(&mxfs_reload_next_kept_owed);
+			mxfs_probe("mxfs: P-RELOAD-NEXT-KEPT-OWED ino=%llu incore_next=0x%x disk_next=0x%x committed=0x%x pending=%d prev=0x%x comm=%s -- the dinode's next pointer is older than one this node committed or is committing; in-core kept\n",
+				(unsigned long long)ip->i_ino, incore_next,
+				disk_next, committed, pending ? 1 : 0,
+				ip->i_prev_unlinked, current->comm);
+			return;
+		}
+	}
 	refresh = READ_ONCE(mxfs_reload_next_refresh) != 0;
 	atomic_inc(&mxfs_reload_next_stale);
 	if (refresh) {
@@ -1586,7 +1910,7 @@ static void mxfs_reload_adopt_disk_fork(struct xfs_inode *ip,
 		int		aliases = 0, inuse = 0;
 
 		spin_lock(&vi->i_lock);
-		hlist_for_each_entry(al, &vi->i_dentry, d_u.d_alias) {
+		mxfs_for_each_alias(al, vi) {
 			aliases++;
 			if (d_count(al) > 0)
 				inuse++;
@@ -1605,6 +1929,45 @@ static void mxfs_reload_adopt_disk_fork(struct xfs_inode *ip,
 				atomic_read(&vi->i_count),
 				post_release ? 1 : 0, genuine_handoff ? 1 : 0,
 				ip->i_dlm_mode, current->comm, n);
+	}
+	/*
+	 * D-OPEN-OF-A-FILE-A-PEER-DELETED-RETURNS-ESTALE-NOT-ENOENT, H-E4: a shell
+	 * poisoned for one incarnation (P34H-INCARN-POISON) that then adopts
+	 * another one's dinode here keeps the poison flag under the live
+	 * generation: the revocation sees the generation moved and leaves it as
+	 * a create's reset (P-REVOKE-REINCARNATED), and every open of the live
+	 * file answers ESTALE until the shell is retired.  Measured once after a
+	 * power cut: poison at 1713.555 s, P-REVOKE-REINCARNATED 1.7 ms later,
+	 * the live file's read ESTALE, the shell retired only at 1731.7 s.  This
+	 * names every such adopt, mode-0 shells included (the cross-incarnation
+	 * line above skips them).  Logging only.
+	 */
+	if (!reload_identical && dip &&
+	    xfs_iflags_test(ip, MXFS_IF_INCARN_STALE) &&
+	    be32_to_cpu(dip->di_gen) != VFS_I(ip)->i_generation) {
+		static atomic_t	aop_n = ATOMIC_INIT(0);
+		int		n = atomic_inc_return(&aop_n);
+
+		if (n <= 4000)
+			pr_warn("mxfs: P-ADOPT-OVER-POISON ino=%llu incore_gen=%u disk_gen=%u incore_mode=0%o disk_mode=0%o i_count=%d exposed=%d opens=%d post_release=%d comm=%s total=%d rl=%s/%u/%lldms/%d prev_rl=%s/%u/%lldms/%d -- a poisoned shell is adopting another incarnation's dinode in place\n",
+				(unsigned long long)ip->i_ino,
+				VFS_I(ip)->i_generation, be32_to_cpu(dip->di_gen),
+				VFS_I(ip)->i_mode, be16_to_cpu(dip->di_mode),
+				atomic_read(&VFS_I(ip)->i_count),
+				mxfs_inode_exposed(ip) ? 1 : 0,
+				atomic_read(&ip->i_mxfs_open_n),
+				post_release ? 1 : 0, current->comm, n,
+				mxfs_rl_src_name(ip->i_mxfs_rl_src),
+				ip->i_mxfs_rl_gen,
+				mxfs_rl_age_ms(ip->i_mxfs_rl_ns),
+				ip->i_mxfs_rl_pid,
+				mxfs_rl_src_name(ip->i_mxfs_rl_prev_src),
+				ip->i_mxfs_rl_prev_gen,
+				mxfs_rl_age_ms(ip->i_mxfs_rl_prev_ns),
+				ip->i_mxfs_rl_prev_pid);
+		/* which acquire adopts: the first few, with their stacks */
+		if (n <= 4)
+			dump_stack();
 	}
 	if (reload_identical)
 		mxfs_reload_kept_next(ip, dip, reload_kept_ahead);
@@ -1633,6 +1996,7 @@ static void mxfs_reload_adopt_disk_fork(struct xfs_inode *ip,
 		 * any prior "leaf verified ENOENT-consistent" datascan state
 		 * is void.  Re-arm one scan (see i_mxfs_dscan_clean_key). */
 		ip->i_mxfs_dscan_clean_key = ~0ULL;
+		ip->i_dlm_dscan_ok_epoch = 0;
 	}
 
 	error = reload_identical ? 0 : xfs_inode_from_disk(ip, dip);
@@ -1681,8 +2045,20 @@ static void mxfs_reload_adopt_disk_fork(struct xfs_inode *ip,
 		/* (D3): adoption succeeded — in-core now IS the disk
 		 * incarnation; clear any dead-incarnation verdict. */
 		ip->i_mxfs_dead_incarn_gen = 0;
-		if (!reload_identical)
+		if (!reload_identical) {
+			extern void xfs_diflags_to_iflags(struct xfs_inode *ip,
+							  bool init);
+
 			ip->i_mxfs_fork_rejected = false;
+			/*
+			 * xfs_inode_from_disk set i_diflags from the platter but
+			 * not the VFS inode's S_IMMUTABLE/S_APPEND/S_SYNC/
+			 * S_NOATIME, which only xfs_setup_inode derives.  Without
+			 * this a peer's chattr +i stays invisible to this node's
+			 * open and write checks until the inode is evicted.
+			 */
+			xfs_diflags_to_iflags(ip, false);
+		}
 		/*
 		 * (D3 residual): the in-core image was just REPLACED by
 		 * the platter image, so by construction nothing in core is
@@ -1934,6 +2310,17 @@ static void mxfs_reload_adopt_disk_fork(struct xfs_inode *ip,
 		 * pages or delalloc severs the pending append — writeback treats
 		 * the pages as beyond-EOF and the eventual setfilesize clamps to
 		 * the shrunken VFS i_size (silent no-op).  Detect exactly that. */
+		/* counted in every setting, before the i_size decision below
+		 * changes nothing: a regular file whose VFS size is above the
+		 * size this reload holds for the platter, with pending data
+		 * (the sever) or without it (an in-core size the platter never
+		 * published: D-32CAWMPATH-DIR-REUSE-ROUND7 candidate R2) */
+		if (S_ISREG(VFS_I(ip)->i_mode) &&
+		    ip->i_disk_size < i_size_read(VFS_I(ip)) &&
+		    !(ip->i_delayed_blks ||
+		      mapping_tagged(VFS_I(ip)->i_mapping, PAGECACHE_TAG_DIRTY) ||
+		      mapping_tagged(VFS_I(ip)->i_mapping, PAGECACHE_TAG_WRITEBACK)))
+			atomic_inc(&mxfs_reload_size_above_disk);
 		if (S_ISREG(VFS_I(ip)->i_mode) &&
 		    ip->i_disk_size < i_size_read(VFS_I(ip)) &&
 		    (ip->i_delayed_blks ||
@@ -1941,6 +2328,7 @@ static void mxfs_reload_adopt_disk_fork(struct xfs_inode *ip,
 		     mapping_tagged(VFS_I(ip)->i_mapping, PAGECACHE_TAG_WRITEBACK))) {
 			static atomic_t p_szsev_n = ATOMIC_INIT(0);
 
+			atomic_inc(&mxfs_reload_size_sever_seen);
 			if (atomic_inc_return(&p_szsev_n) <= 300)
 				mxfs_probe("mxfs: P-RELOAD-SIZESEVER ino=%llu vfs=%llu disk=%llu delayed=%llu dirty=%d wb=%d state=%u ident=%d keep=%d comm=%s\n",
 					(unsigned long long)ip->i_ino,
@@ -2689,6 +3077,132 @@ static void mxfs_reload_sf_dir_self_revert_check(struct xfs_inode *ip,
  * holds a staged free.  unlprev_tenure=0 is the same-build control: it reports
  * and changes nothing.
  */
+/*
+ * D-32CAWMPATH-DIR-REUSE-ROUND7-RANK9-FAILED-WITH-READDIR-AND-LOOKUPS-WHOLE, the
+ * 0.75.46 candidate.  The whole-slot copy below gives the kept buffer's slot the
+ * fresh dinode, fork included, the moment a protected reload adopts it, so the
+ * stale unlogged fork 0.75.46 repairs at flush can no longer form: the flush
+ * control dbg_iflush_fork_publish_skip alone does not restore the flush as it
+ * was before 0.75.46 (lapq_dfs1: 240-2308 protected reloads per node, 0 stale
+ * forks at flush in either arm).  dbg_kept_slot_whole_skip (TEST ONLY, default
+ * 0) leaves the slot as the buffer had it, as no build before this refresh
+ * existed did; with dbg_iflush_fork_publish_skip=1 the pair is the pre-0.75.46
+ * path.  The next-pointer refresh is a separate fix and is unchanged.  Counters,
+ * either setting: kept_slot_whole_refreshed (slots the copy rewrote),
+ * kept_slot_whole_skipped (slots the switch left stale).
+ */
+static int mxfs_dbg_kept_slot_whole_skip;
+module_param_named(dbg_kept_slot_whole_skip, mxfs_dbg_kept_slot_whole_skip, int, 0644);
+MODULE_PARM_DESC(dbg_kept_slot_whole_skip,
+	"TEST ONLY: 1 = a protected reload that adopts the fresh dinode whole leaves the kept buffer's slot as it was (no build before the kept-slot refresh did otherwise); the control arm of the 0.75.46 A/B only (default 0)");
+static atomic_t mxfs_kept_slot_whole_refreshed = ATOMIC_INIT(0);
+module_param_named(kept_slot_whole_refreshed, mxfs_kept_slot_whole_refreshed.counter, int, 0444);
+MODULE_PARM_DESC(kept_slot_whole_refreshed,
+	"Kept cluster-buffer slots the protected reload's whole-dinode refresh rewrote, since load (read-only)");
+static atomic_t mxfs_kept_slot_whole_skipped = ATOMIC_INIT(0);
+module_param_named(kept_slot_whole_skipped, mxfs_kept_slot_whole_skipped.counter, int, 0444);
+MODULE_PARM_DESC(kept_slot_whole_skipped,
+	"Kept cluster-buffer slots left differing from the adopted dinode by dbg_kept_slot_whole_skip, since load (read-only)");
+
+/*
+ * D-32CAWMPATH-DIR-REUSE-ROUND7-RANK9-FAILED-WITH-READDIR-AND-LOOKUPS-WHOLE,
+ * the cluster-write route.  A kept slot left stale here (the skip above, or
+ * unlprev_tenure=0) holds the inode image the buffer last read, older than
+ * the platter's.  iflush_fork_unlogged_ext sees that slot reach the platter
+ * only when its own inode is flushed core-only.  When this node writes the
+ * cluster buffer for a DIFFERENT dirty inode, the write carries every slot as
+ * the buffer has it, and the stale inode's whole old image lands with no
+ * flush of that inode at all.  COUNTING ONLY, in either setting: each slot
+ * left stale is remembered by buffer address, offset and the stale image's
+ * di_crc; the inode-buffer write verifier then counts every submission in
+ * which such a slot still carries that crc (re-serializing the inode would
+ * have changed it, so the slot is being written on another inode's behalf).
+ * A slot whose crc has changed is forgotten.  kept_slot_stale_tracked counts
+ * the slots remembered, kept_slot_stale_written the submissions that carried
+ * one; line P-KEPT-SLOT-STALE-WRITTEN.  The table is small and overwrites its
+ * oldest entry, so tracked minus live entries is not a loss count.
+ */
+#define MXFS_KSW_SLOTS	256
+struct mxfs_ksw_entry {
+	struct xfs_mount	*mp;
+	xfs_daddr_t		daddr;
+	unsigned int		off;
+	xfs_ino_t		ino;
+	__le32			stale_crc;
+	bool			live;
+};
+static struct mxfs_ksw_entry mxfs_ksw_tab[MXFS_KSW_SLOTS];
+static DEFINE_SPINLOCK(mxfs_ksw_lock);
+static unsigned int mxfs_ksw_next;
+static atomic_t mxfs_ksw_live = ATOMIC_INIT(0);
+static atomic_t mxfs_kept_slot_stale_tracked = ATOMIC_INIT(0);
+module_param_named(kept_slot_stale_tracked, mxfs_kept_slot_stale_tracked.counter, int, 0444);
+MODULE_PARM_DESC(kept_slot_stale_tracked,
+	"Kept cluster-buffer slots a protected reload left stale (dbg_kept_slot_whole_skip or unlprev_tenure=0), remembered for kept_slot_stale_written, since load (read-only)");
+static atomic_t mxfs_kept_slot_stale_written = ATOMIC_INIT(0);
+module_param_named(kept_slot_stale_written, mxfs_kept_slot_stale_written.counter, int, 0444);
+MODULE_PARM_DESC(kept_slot_stale_written,
+	"Inode-cluster buffer submissions that carried a remembered stale kept slot unchanged, i.e. written for another inode's flush, since load (read-only, counting only)");
+
+static void mxfs_ksw_track(struct xfs_mount *mp, struct xfs_buf *bp,
+			   struct xfs_dinode *dip, struct xfs_inode *ip)
+{
+	struct mxfs_ksw_entry	*e;
+	unsigned int		off = (char *)dip - (char *)bp->b_addr;
+
+	if (off + mp->m_sb.sb_inodesize > BBTOB(bp->b_length))
+		return;
+	spin_lock(&mxfs_ksw_lock);
+	e = &mxfs_ksw_tab[mxfs_ksw_next];
+	mxfs_ksw_next = (mxfs_ksw_next + 1) % MXFS_KSW_SLOTS;
+	if (!e->live)
+		atomic_inc(&mxfs_ksw_live);
+	e->mp = mp;
+	e->daddr = xfs_buf_daddr(bp);
+	e->off = off;
+	e->ino = ip->i_ino;
+	e->stale_crc = dip->di_crc;
+	e->live = true;
+	spin_unlock(&mxfs_ksw_lock);
+	atomic_inc(&mxfs_kept_slot_stale_tracked);
+}
+
+void mxfs_kept_slot_stale_write_check(struct xfs_buf *bp)
+{
+	struct xfs_mount	*mp = bp->b_mount;
+	xfs_daddr_t		daddr;
+	unsigned int		len, i;
+
+	if (likely(!atomic_read(&mxfs_ksw_live)) || !mp || !bp->b_addr)
+		return;
+	daddr = xfs_buf_daddr(bp);
+	len = BBTOB(bp->b_length);
+	spin_lock(&mxfs_ksw_lock);
+	for (i = 0; i < MXFS_KSW_SLOTS; i++) {
+		struct mxfs_ksw_entry	*e = &mxfs_ksw_tab[i];
+		struct xfs_dinode	*dip;
+		int			n;
+
+		if (!e->live || e->mp != mp || e->daddr != daddr ||
+		    e->off + mp->m_sb.sb_inodesize > len)
+			continue;
+		dip = (struct xfs_dinode *)((char *)bp->b_addr + e->off);
+		if (dip->di_crc != e->stale_crc) {
+			e->live = false;
+			atomic_dec(&mxfs_ksw_live);
+			continue;
+		}
+		n = atomic_inc_return(&mxfs_kept_slot_stale_written);
+		mxfs_probe_ratelimited("mxfs: P-KEPT-SLOT-STALE-WRITTEN ino=%llu daddr=%lld off=%u slot_size=%lld slot_nx=%u slot_cc=%llu comm=%s total=%d -- an inode-cluster write carries a kept slot left stale by a protected reload, unchanged (written for another inode)\n",
+			(unsigned long long)e->ino, (long long)daddr, e->off,
+			(long long)be64_to_cpu(dip->di_size),
+			be32_to_cpu(dip->di_nextents),
+			(unsigned long long)be64_to_cpu(dip->di_changecount),
+			current->comm, n);
+	}
+	spin_unlock(&mxfs_ksw_lock);
+}
+
 static void mxfs_reload_kept_slot_refresh(struct xfs_mount *mp,
 					  struct xfs_inode *ip,
 					  struct xfs_buf *bp,
@@ -2736,9 +3250,24 @@ static void mxfs_reload_kept_slot_refresh(struct xfs_mount *mp,
 			(unsigned long long)be64_to_cpu(fdip->di_changecount),
 			refresh ? 1 : 0, ip->i_dlm_mode, current->comm);
 	}
-	if (!refresh)
+	if (!refresh) {
+		mxfs_ksw_track(mp, bp, dip, ip);
 		return;
+	}
 	if (whole) {
+		if (READ_ONCE(mxfs_dbg_kept_slot_whole_skip)) {
+			atomic_inc(&mxfs_kept_slot_whole_skipped);
+			mxfs_ksw_track(mp, bp, dip, ip);
+			mxfs_probe_ratelimited("mxfs: P-KEPT-SLOT-WHOLE-SKIP ino=%llu buf_nx=%u fresh_nx=%u buf_size=%lld fresh_size=%lld comm=%s -- the kept slot is left as the buffer had it (dbg_kept_slot_whole_skip)\n",
+				(unsigned long long)ip->i_ino,
+				be32_to_cpu(dip->di_nextents),
+				be32_to_cpu(fdip->di_nextents),
+				(long long)be64_to_cpu(dip->di_size),
+				(long long)be64_to_cpu(fdip->di_size),
+				current->comm);
+			return;
+		}
+		atomic_inc(&mxfs_kept_slot_whole_refreshed);
 		memcpy(dip, fdip, mp->m_sb.sb_inodesize);
 		return;
 	}
@@ -2895,6 +3424,11 @@ static int mxfs_reload_verify_dinode_snapshot(struct xfs_dinode **snap_io,
 					(be16_to_cpu(fdip->di_mode) & S_IFMT) == 0;
 				bool self_auth = false;
 				bool clean_held = false;
+
+				/* H-E5: this reload judges the shell by its
+				 * private read, not by the kept buffer */
+				ip->i_mxfs_rl_src = MXFS_RL_SRC_FRESH;
+				ip->i_mxfs_rl_gen = be32_to_cpu(fdip->di_gen);
 
 				/*
 				 * CLASS-B ROOT FIX
@@ -3280,8 +3814,7 @@ static int mxfs_reload_lock_for_fork_rebuild(struct xfs_inode *ip,
 		 * is "serve stale for this call, reload right after" — the
 		 * same outcome the spin reached 3.5 ms later, minus the burn.
 		 */
-		if (atomic_read(&ip->i_mxfs_ilk_rd_held) > 0 &&
-		    ip->i_mxfs_ilk_rd_pid == current->pid) {
+		if (mxfs_ilk_rd_held_by_current(ip)) {
 			mxfs_probe_ratelimited(
 			    "mxfs: P173-RELOAD-SELFREAD ino=%llu rd_held=%d rd_last=%pS pid=%d comm=%s -- caller holds ILOCK_SHARED; reload deferred (no impossible-lock spin)\n",
 				(unsigned long long)ip->i_ino,
@@ -3290,6 +3823,31 @@ static int mxfs_reload_lock_for_fork_rebuild(struct xfs_inode *ip,
 				current->pid, current->comm);
 			xfs_buf_relse((*bp_ref));
 			/* leave i_dlm_stale set → next lock-free access reloads */
+			{ block_outcome = MXFS_BLOCK_RETURN; goto mxfs_reload_lock_for_fork_rebuild_exit; }
+		}
+
+		if (unlikely(READ_ONCE(mxfs_dbg_file_reload_bail_pct) > 0) &&
+		    S_ISREG(VFS_I(ip)->i_mode) && ip->i_mount->m_mxfs_dlm &&
+		    !mxfs_v5_dlm_is_single_node(ip->i_mount->m_mxfs_dlm) &&
+		    (get_random_u32() % 100U) <
+			(u32)READ_ONCE(mxfs_dbg_file_reload_bail_pct)) {
+			atomic_inc(&mxfs_dbg_file_reload_bail_n);
+			xfs_buf_relse((*bp_ref));
+			{ block_outcome = MXFS_BLOCK_RETURN; goto mxfs_reload_lock_for_fork_rebuild_exit; }
+		}
+
+		/* TEST ONLY: see mxfs_dbg_dir_reload_bail_pct */
+		if (unlikely(READ_ONCE(mxfs_dbg_dir_reload_bail_pct) > 0) &&
+		    S_ISDIR(VFS_I(ip)->i_mode) && ip->i_mount->m_mxfs_dlm &&
+		    (READ_ONCE(mxfs_dbg_dir_reload_bail_sole) ||
+		     !mxfs_v5_dlm_is_single_node(ip->i_mount->m_mxfs_dlm)) &&
+		    (get_random_u32() % 100U) <
+			(u32)READ_ONCE(mxfs_dbg_dir_reload_bail_pct)) {
+			atomic_inc(&mxfs_dbg_dir_reload_bail_n);
+			mxfs_probe_ratelimited(
+			    "mxfs: P-DBG-DIR-RELOAD-BAIL ino=%llu comm=%s -- TEST ONLY: injected contended bail\n",
+				(unsigned long long)ip->i_ino, current->comm);
+			xfs_buf_relse((*bp_ref));
 			{ block_outcome = MXFS_BLOCK_RETURN; goto mxfs_reload_lock_for_fork_rebuild_exit; }
 		}
 
@@ -3859,17 +4417,34 @@ static void mxfs_reload_probe_dinode_readstale(struct xfs_inode *ip,
 		extern int	mxfs_pal_bdev_read_plain_bdev(
 					struct block_device *, uint64_t,
 					void *, uint32_t);
+		extern int	mxfs_buf_read_plain_bounded(
+					struct xfs_buftarg *, uint64_t,
+					void *, uint32_t, const char *);
 		struct xfs_buftarg *p133_tp = mp->m_ddev_targp;
 		uint32_t	p133_len = BBTOB(ip->i_imap.im_len);
 		void		*p133_tmp;
 		static atomic_t	p133_rsn = ATOMIC_INIT(0);
+		int		p133_rc = -EINVAL;
 
 		p133_tmp = ((p133_len & 511) == 0 && p133_len) ?
 			kmalloc(p133_len, GFP_NOFS) : NULL;
-		if (p133_tmp && p133_tp && p133_tp->bt_bdev &&
-		    mxfs_pal_bdev_read_plain_bdev(p133_tp->bt_bdev,
-			(uint64_t)ip->i_imap.im_blkno + p133_tp->bt_sector_offset,
-			p133_tmp, p133_len) == 0) {
+		if (p133_tmp && p133_tp && p133_tp->bt_bdev) {
+			uint64_t p133_lba = (uint64_t)ip->i_imap.im_blkno +
+					    p133_tp->bt_sector_offset;
+
+			/* buf_read_bounded: the bounded reader, or (switch off,
+			 * not a multipath map) the plain read as before; a
+			 * bounded read that failed skips this comparison rather
+			 * than wait on the dead path (switch_review_1113c R7) */
+			p133_rc = mxfs_buf_read_plain_bounded(p133_tp, p133_lba,
+							      p133_tmp, p133_len,
+							      "reload-p133");
+			if (p133_rc == 1)
+				p133_rc = mxfs_pal_bdev_read_plain_bdev(
+						p133_tp->bt_bdev, p133_lba,
+						p133_tmp, p133_len);
+		}
+		if (p133_rc == 0) {
 			struct xfs_dinode *p133_dd =
 				p133_tmp + ip->i_imap.im_boffset;
 			/* < a864 > VARIANT-AGNOSTIC R-a/R-b probe.
@@ -3935,6 +4510,20 @@ static void mxfs_reload_probe_dinode_readstale(struct xfs_inode *ip,
 }
 
 /*
+ * reload_protect_total (read-only): reloads that kept the cached cluster buffer
+ * because it carries this node's uncheckpointed changes to a co-resident inode
+ * (the P91-RELOAD-PROTECT line, which is ratelimited).  Each one adopts the
+ * reloaded inode's dinode from a private platter read and leaves the buffer
+ * slot as it was: the precondition of a stale fork under a later core-only
+ * flush.  It needs two nodes' inodes in one inode cluster, so it counts how
+ * often a geometry with fewer AGs than nodes reaches that state.
+ */
+static atomic_t mxfs_reload_protect_total = ATOMIC_INIT(0);
+module_param_named(reload_protect_total, mxfs_reload_protect_total.counter, int, 0444);
+MODULE_PARM_DESC(reload_protect_total,
+		 "Reloads that kept a cluster buffer carrying uncheckpointed changes to a co-resident inode, since load (read-only)");
+
+/*
  * Invalidate the local buffer cache entry for this inode's
  * cluster buffer.  The other node wrote updated data to this
  * LBA on disk, but our buffer cache still has the old copy.
@@ -3945,10 +4534,14 @@ static void mxfs_reload_invalidate_cluster_buf(struct xfs_inode *ip,
 					       bool genuine_handoff,
 					       struct xfs_mount *mp,
 					       bool *kept_protected_io,
-					       bool post_release)
+					       bool post_release,
+					       uint8_t *rl_src_out)
 {
 	bool kept_protected = *kept_protected_io;
 
+	/* where the image the reload judges by will come from (H-E5): read
+	 * from the device unless a cached cluster buffer is kept below */
+	*rl_src_out = MXFS_RL_SRC_READ;
 	{
 		struct xfs_buf	*stale_bp = NULL;
 		bool		reload_owned_skip = false;
@@ -3995,12 +4588,14 @@ static void mxfs_reload_invalidate_cluster_buf(struct xfs_inode *ip,
 			 * xfs_iget_recycle / xfs_iget_cache_miss.
 			 */
 			if (mxfs_buf_has_uncheckpointed_mods(stale_bp)) {
+				atomic_inc(&mxfs_reload_protect_total);
 				mxfs_probe_ratelimited(
 				    "mxfs: P91-RELOAD-PROTECT ino=0x%llx blkno=0x%llx flags=0x%x -- keeping in-core authoritative cluster buffer\n",
 				    (unsigned long long)ip->i_ino,
 				    (unsigned long long)ip->i_imap.im_blkno,
 				    stale_bp->b_flags);
 				kept_protected = true;
+				*rl_src_out = MXFS_RL_SRC_PROTECTED;
 			} else if (reload_owned_skip) {
 				/*
 				 * no cross-node EX handoff -> no peer wrote
@@ -4017,7 +4612,9 @@ static void mxfs_reload_invalidate_cluster_buf(struct xfs_inode *ip,
 				    (unsigned long long)ip->i_ino,
 				    (unsigned long long)ip->i_imap.im_blkno,
 				    stale_bp->b_flags);
+				*rl_src_out = MXFS_RL_SRC_OWNED;
 			} else {
+				*rl_src_out = MXFS_RL_SRC_REREAD;
 				if (unlikely(mxfs_read_attr_probe)) {
 					long long m0, mn;
 
@@ -4056,6 +4653,25 @@ static void mxfs_reload_invalidate_cluster_buf(struct xfs_inode *ip,
 	}
 
 	*kept_protected_io = kept_protected;
+}
+
+/*
+ * H-E5 (D-OPEN-OF-A-FILE-A-PEER-DELETED-RETURNS-ESTALE-NOT-ENOENT): a reload
+ * has its image in hand; keep where it came from and the generation it
+ * carries, the previous reload's record beside it (see i_mxfs_rl_src).
+ * Unlocked, log-only: two racing reloads leave either one's record.
+ */
+static void mxfs_reload_src_note(struct xfs_inode *ip, uint8_t src,
+				 uint32_t gen)
+{
+	ip->i_mxfs_rl_prev_src = ip->i_mxfs_rl_src;
+	ip->i_mxfs_rl_prev_gen = ip->i_mxfs_rl_gen;
+	ip->i_mxfs_rl_prev_pid = ip->i_mxfs_rl_pid;
+	ip->i_mxfs_rl_prev_ns = ip->i_mxfs_rl_ns;
+	ip->i_mxfs_rl_src = src;
+	ip->i_mxfs_rl_gen = gen;
+	ip->i_mxfs_rl_pid = current->pid;
+	ip->i_mxfs_rl_ns = ktime_get_ns();
 }
 
 /*
@@ -4277,7 +4893,7 @@ static void mxfs_reload_dir_handoff_signal(struct xfs_inode *ip,
 	bool genuine_handoff = *genuine_handoff_io;
 
 	if (S_ISDIR(VFS_I(ip)->i_mode) && mp->m_mxfs_dlm &&
-	    !mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm)) {
+	    !mxfs_v5_dlm_alone_skips(mp->m_mxfs_dlm, MXFS_SS_RELOAD_DIR_HANDOFF)) {
 		/* (design review): LEVEL-triggered epoch is the primary signal.
 		 * The master bumps a monotonic per-resource dir_epoch on EVERY
 		 * cross-node EX handoff and stamps it on each grant; if the epoch on
@@ -4760,7 +5376,10 @@ static int mxfs_reload_skip_if_self_ahead(struct xfs_inode *ip,
 				(ra_iip &&
 				 (ra_iip->ili_fields ||
 				  test_bit(XFS_LI_IN_AIL,
-					   &ra_iip->ili_item.li_flags)));
+					   &ra_iip->ili_item.li_flags))) ||
+				/* a drain that ended in a shutdown destaged
+				 * nothing; do not adopt the platter over it */
+				xfs_is_shutdown(mp);
 			if (!ra_self_ahead) {
 				static atomic_t p14d_n = ATOMIC_INIT(0);
 
@@ -5002,18 +5621,78 @@ mxfs_reload_wait_foreign_demoter_exit:
 	return mxfs_reload_wait_foreign_demoter_outcome;
 }
 
+/*
+ * The rebuild did not run and the directory's fork is still the one this
+ * reload was asked to replace, while the acquire that asked for it goes on to
+ * serve operations from it.  A lookup on that fork resolves a name a peer has
+ * removed to whatever now holds the inode number (D-CMPBENCH-CAW-LIVE-READ-
+ * RETURNS-ANOTHER-FILES-BLOCKS-AFTER-PEER-UNLINK: a read through the name
+ * returned the peer's new file), and a modification maps a block the peer
+ * added as a hole or commits over the peer's extents (measured with
+ * dbg_dir_reload_bail_pct=50: XFS_DABUF_MAP_HOLE_OK shutdowns in xfs_create on
+ * both nodes, a platter whose leaf names unmapped data blocks, files no entry
+ * names).  Record the reload as owed, with this call's arguments and stale
+ * source, so mxfs_dlm_ilock_begin repeats exactly this call before it lets an
+ * operation through.  A later bail with weaker arguments keeps the stronger
+ * ones owed.
+ */
+static void
+mxfs_reload_note_owed(
+	struct xfs_inode	*ip,
+	bool			post_release,
+	bool			under_grant)
+{
+	uint8_t			owed;
+
+	if (!S_ISDIR(VFS_I(ip)->i_mode))
+		return;
+	owed = READ_ONCE(ip->i_mxfs_reload_owed);
+	if (!(owed & MXFS_RELOAD_OWED))
+		ip->i_mxfs_reload_owed_src = ip->i_dlm_stale_src;
+	WRITE_ONCE(ip->i_mxfs_reload_owed, owed | MXFS_RELOAD_OWED |
+		   (post_release ? MXFS_RELOAD_OWED_POSTREL : 0) |
+		   (under_grant ? MXFS_RELOAD_OWED_UNDERGRANT : 0));
+}
+
+/*
+ * The in-core image of a regular file is the one of before the grant and must
+ * not be served: it stays stale, the fork is refused, and the next reload
+ * rebuilds it even if every field it compares matches.  The read and stat
+ * boundaries read the inode once more and fail EIO.
+ */
 void
-mxfs_dlm_reload_inode_under(
+mxfs_reload_refuse_image(
+	struct xfs_inode	*ip,
+	uint8_t			src)
+{
+	ip->i_mxfs_fork_rejected = true;
+	if (ip->i_df.if_format == XFS_DINODE_FMT_EXTENTS ||
+	    ip->i_df.if_format == XFS_DINODE_FMT_BTREE)
+		ip->i_df.if_needextents = 1;
+	ip->i_dlm_stale = true; ip->i_dlm_stale_src = src;
+}
+
+/*
+ * *bailed is set by the exits that leave the fork unchanged for a reason a
+ * retry can outlast -- a release drain still running (on entry, and the P34J
+ * pre-adopt recheck), i_lock contended, a dinode that could not be read, no
+ * verifiable image -- and by no other exit: every other one is the reload's
+ * decision about the fork.
+ */
+static void
+mxfs_dlm_reload_inode_core(
 	struct xfs_inode	*ip,
 	uint8_t			expect_ftype,
 	bool			post_release,
-	bool			under_grant)
+	bool			under_grant,
+	bool			*bailed)
 {
 	struct xfs_mount	*mp = ip->i_mount;
 	struct xfs_buf		*bp;
 	struct xfs_dinode	*dip;
 	struct xfs_dinode	*snap = NULL;	/* immutable dinode snapshot */
 	bool			kept_protected = false;	/* P91 guard kept stale buf */
+	uint8_t			rl_src = MXFS_RL_SRC_NONE; /* H-E5: the image's source */
 	int			error;
 	void			*merge_ours = NULL;	/* pre-reload SF snapshot */
 	uint32_t		merge_ours_bytes = 0;	/* */
@@ -5113,8 +5792,10 @@ mxfs_dlm_reload_inode_under(
 		int mxfs_reload_wait_foreign_demoter_outcome;
 
 		mxfs_reload_wait_foreign_demoter_outcome = mxfs_reload_wait_foreign_demoter(ip);
-		if (mxfs_reload_wait_foreign_demoter_outcome == MXFS_BLOCK_RETURN)
+		if (mxfs_reload_wait_foreign_demoter_outcome == MXFS_BLOCK_RETURN) {
+			*bailed = true;
 			return;
+		}
 	}
 	r_entry_epoch = READ_ONCE(ip->i_dlm_epoch);
 
@@ -5271,7 +5952,7 @@ mxfs_dlm_reload_inode_under(
 	}
 
 	mxfs_reload_invalidate_cluster_buf(ip, genuine_handoff, mp,
-					   &kept_protected, post_release);
+					   &kept_protected, post_release, &rl_src);
 
 	/*
 	 * FACE-2 FIX: bounded retry on a TRANSIENT reuse-window
@@ -5301,8 +5982,25 @@ mxfs_dlm_reload_inode_under(
 			msleep(3);
 		}
 		rl_tbp = ktime_get_ns();
+		/* TEST ONLY (dbg_reload_readfail): this reload's read failed every try */
+		if (unlikely(atomic_read(&mxfs_dbg_reload_readfail) > 0) &&
+		    (READ_ONCE(mxfs_dbg_reload_readfail_dir) ?
+		     S_ISDIR(VFS_I(ip)->i_mode) &&
+		     ip->i_ino == READ_ONCE(mxfs_dbg_reload_readfail_dir) :
+		     S_ISREG(VFS_I(ip)->i_mode)) &&
+		    atomic_dec_if_positive(&mxfs_dbg_reload_readfail) >= 0) {
+			if (!error)
+				xfs_buf_relse(bp);
+			error = -EIO;
+			pr_warn("mxfs: P-DBG-RELOAD-READFAIL ino=%llu size=%lld disk_size=%lld under_grant=%d post_release=%d comm=%s -- injected: the reload's dinode read failed every try\n",
+				(unsigned long long)ip->i_ino,
+				(long long)i_size_read(VFS_I(ip)),
+				(long long)ip->i_disk_size, under_grant ? 1 : 0,
+				post_release ? 1 : 0, current->comm);
+		}
 	}
 	if (error) {
+		atomic_inc(&mxfs_reload_readfail);
 		/* run83 forensics: 800 consecutive rc=-5 with no
 		 * ioerror alert and no shutdown — name the imap daddr and the
 		 * in-core cluster buffer's exact state so the silent-EIO source
@@ -5335,11 +6033,45 @@ mxfs_dlm_reload_inode_under(
 		mxfs_pal_log(MXFS_LOG_WARN,
 			"mxfs: DLM inode reload imap_to_bp failed: ino=%llu rc=%d",
 			(unsigned long long)ip->i_ino, error);
+		/*
+		 * A regular file's in-core size and extent map are the image of
+		 * before this grant: a peer may have appended and released since.
+		 * Do not call it reloaded.  Mark it as a rejected image, as a
+		 * from_disk failure is marked: stale kept, the fork refused, the
+		 * next reload rebuilding even if every field it compares matches.
+		 * The read and stat boundaries retry once and fail EIO.
+		 */
+		if (READ_ONCE(mxfs_reload_readfail_refuse) &&
+		    S_ISREG(VFS_I(ip)->i_mode)) {
+			mxfs_reload_refuse_image(ip, 30);
+			pr_warn_ratelimited("mxfs: P-RELOAD-READFAIL-REFUSE ino=%llu rc=%d size=%lld under_grant=%d comm=%s -- the reload could not read the dinode; the pre-grant image is refused, not served\n",
+				(unsigned long long)ip->i_ino, error,
+				(long long)i_size_read(VFS_I(ip)),
+				under_grant ? 1 : 0, current->comm);
+			return;
+		}
+		/*
+		 * A directory's fork is the image of before this grant too, and a
+		 * peer may have changed its names since: called reloaded, a lookup
+		 * answers ENOENT for a name that exists, or finds the inode a
+		 * removed name had.  The reload stays owed, as after a bail: the
+		 * gate behind the grant repeats it, and past its bound an operation
+		 * that may fail gets EIO.
+		 */
+		if (READ_ONCE(mxfs_reload_readfail_refuse) &&
+		    S_ISDIR(VFS_I(ip)->i_mode)) {
+			pr_warn_ratelimited("mxfs: P-RELOAD-READFAIL-OWED ino=%llu rc=%d under_grant=%d comm=%s -- the reload could not read the directory's dinode; owed, not called reloaded\n",
+				(unsigned long long)ip->i_ino, error,
+				under_grant ? 1 : 0, current->comm);
+			*bailed = true;
+			return;
+		}
 		ip->i_dlm_stale = false;
 		return;
 	}
 
 	dip = xfs_buf_offset(bp, ip->i_imap.im_boffset);
+	mxfs_reload_src_note(ip, rl_src, be32_to_cpu(dip->di_gen));
 
 	/*
 	 * 0.89.0 (D-0977): AN EXPOSED SHELL'S INCARNATION IS IMMUTABLE.  A
@@ -5386,7 +6118,7 @@ mxfs_dlm_reload_inode_under(
 	 * the number did that work.  0 restores the exposed-only poison, the
 	 * A/B control.
 	 */
-	if (mp->m_mxfs_dlm && !mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm) &&
+	if (mp->m_mxfs_dlm && !mxfs_v5_dlm_alone_skips(mp->m_mxfs_dlm, MXFS_SS_RELOAD_CROSS_INCARN) &&
 	    VFS_I(ip)->i_mode != 0 &&
 	    be32_to_cpu(dip->di_gen) != VFS_I(ip)->i_generation &&
 	    (mxfs_inode_exposed(ip) ||
@@ -5410,7 +6142,7 @@ mxfs_dlm_reload_inode_under(
 			int		aliases = 0, inuse = 0;
 
 			spin_lock(&vi->i_lock);
-			hlist_for_each_entry(al, &vi->i_dentry, d_u.d_alias) {
+			mxfs_for_each_alias(al, vi) {
 				aliases++;
 				if (d_count(al) > 0)
 					inuse++;
@@ -5954,8 +6686,10 @@ mxfs_dlm_reload_inode_under(
 		int block_outcome;
 
 		block_outcome = mxfs_reload_lock_for_fork_rebuild(ip, &bp);
-		if (block_outcome == MXFS_BLOCK_RETURN)
+		if (block_outcome == MXFS_BLOCK_RETURN) {
+			*bailed = true;
 			return;
+		}
 	}
 
 	{
@@ -5965,8 +6699,12 @@ mxfs_dlm_reload_inode_under(
 							     &dip,
 							     kept_protected,
 							     &error);
-		if (outcome == MXFS_BLOCK_RETURN)
+		if (outcome == MXFS_BLOCK_RETURN) {
+			/* no image to rebuild from (allocation, re-read or a
+			 * torn image eight times over): the fork is unchanged */
+			*bailed = true;
 			return;
+		}
 	}
 
 	/*
@@ -6678,7 +7416,12 @@ mxfs_dlm_reload_inode_under(
 		if (bp)
 			xfs_buf_relse(bp);
 		up_write(&ip->i_lock);
-		/* leave i_dlm_stale set — caller retries post-drain */
+		/* leave i_dlm_stale set — caller retries post-drain (for a
+		 * directory, mxfs_dlm_ilock_begin does, before it serves an
+		 * operation: measured, this bail under a fresh grant let a create
+		 * run on a 44-extent fork over a 46-extent platter, and its flush
+		 * wrote the smaller map over the peer's, P32-IFLUSH-NXSHRINK) */
+		*bailed = true;
 		return;
 	}
 
@@ -6870,6 +7613,14 @@ mxfs_dlm_reload_inode_under(
 	/* a rejected platter image was not a reload: stay stale so the next
 	 * access tries the platter again */
 	ip->i_dlm_stale = ip->i_mxfs_fork_rejected;
+	/* r7_census class 1: a completed reload after a cached install; it
+	 * replaced the image only if it read the platter (not the kept cached
+	 * buffer) and did not keep an in-core image judged ahead */
+	if (unlikely(READ_ONCE(mxfs_r7_census)) && !ip->i_mxfs_fork_rejected)
+		mxfs_r7_cinst_reloaded(ip, !reload_kept_ahead &&
+				(ip->i_mxfs_rl_src == MXFS_RL_SRC_READ ||
+				 ip->i_mxfs_rl_src == MXFS_RL_SRC_REREAD ||
+				 ip->i_mxfs_rl_src == MXFS_RL_SRC_FRESH));
 
 	up_write(&ip->i_lock);
 
@@ -6908,6 +7659,45 @@ mxfs_dlm_reload_inode_under(
 		 * is the equivalent at reload time for the specific dir. */
 		invalidate_inode_pages2(VFS_I(ip)->i_mapping);
 	}
+}
+
+/* false: the reload gave up without a decision about the inode (see *bailed
+ * above), which is as it was */
+bool
+mxfs_dlm_reload_inode_under(
+	struct xfs_inode	*ip,
+	uint8_t			expect_ftype,
+	bool			post_release,
+	bool			under_grant)
+{
+	bool			bailed = false;
+	uint8_t			owed;
+
+	mxfs_reload_caller_probe(ip, post_release, under_grant,
+				 __builtin_return_address(0));
+	mxfs_dlm_reload_inode_core(ip, expect_ftype, post_release, under_grant,
+				   &bailed);
+	if (!S_ISDIR(VFS_I(ip)->i_mode))
+		return !bailed;
+	if (bailed) {
+		mxfs_reload_note_owed(ip, post_release, under_grant);
+		return false;
+	}
+	/*
+	 * The reload decided about the fork: rebuilt it, found it identical, or
+	 * kept it on a guard's judgement.  That discharges what was owed only
+	 * if this call was asked at least as much: a keep under post_release=0
+	 * is not a decision about an owed post_release=1 adopt, whose guards
+	 * would not have kept it.
+	 */
+	owed = READ_ONCE(ip->i_mxfs_reload_owed);
+	if (!(owed & MXFS_RELOAD_OWED))
+		return true;
+	if (((owed & MXFS_RELOAD_OWED_POSTREL) && !post_release) ||
+	    ((owed & MXFS_RELOAD_OWED_UNDERGRANT) && !under_grant))
+		return true;
+	WRITE_ONCE(ip->i_mxfs_reload_owed, 0);
+	return true;
 }
 
 void
@@ -7073,6 +7863,8 @@ mxfs_dlm_reset_inode_for_create(
 		}
 		VFS_I(ip)->i_generation = r4c_ok ? r4c_gen :
 			VFS_I(ip)->i_generation + 1;
+		mxfs_gen_note(ip, r4c_ok ? MXFS_GEN_SRC_R4C_PLATTER :
+					   MXFS_GEN_SRC_R4C_BUMP);
 	}
 
 	/*

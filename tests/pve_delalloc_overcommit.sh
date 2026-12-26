@@ -26,7 +26,7 @@
 #              on the nested pair's replicated disk).  On the physical pair
 #              pass 210: the two writes put LEFT_MIB (3 GiB) on each disk,
 #              which XFS on a scratch DRBD resource there writes in ~104 s
-#              (tests/evidence/yardstick-3g-0.90.105.log), twice that
+#              (/mxfs/evidence/yardstick-3g-0.90.105.log), twice that
 # Exit 0 when neither host's fsync failed after its writes were accepted and
 # neither kernel log shows a writeback error or a shutdown.
 set -u
@@ -39,7 +39,7 @@ LEFT_MIB=${LEFT_MIB:-3072}
 WRITE_MIB=${WRITE_MIB:-2048}
 BUDGET=${STEP_BUDGET:-180}
 D=$MNT/overcommit
-EVID="$REPO/tests/evidence/pve_delalloc_overcommit/$(date -u +%Y%m%dT%H%M%SZ)-$LABEL"
+EVID="/mxfs/evidence/pve_delalloc_overcommit/$(date -u +%Y%m%dT%H%M%SZ)-$LABEL"
 mkdir -p "$EVID" || exit 1
 bad=0
 

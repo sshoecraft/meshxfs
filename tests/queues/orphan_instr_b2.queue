@@ -1,0 +1,10 @@
+# D-CHURN-DEFERRED-FREE-ZOMBIE-LEFT-ON-NO-UNLINKED-BUCKET-ORPHAN-LEAK, H-O1 discriminator: power-cut laps with
+# instr=1 (P83-UNL-REMCHK compares every removed inode's in-core and on-disk next pointer) and a cold chk.
+# Waits for lane rarecb2 (12 laps ahead, bound 12 x 1025 s derived worst case).
+scripts/lane_after.sh rarecb2 4 12300
+export GROUP=g2d
+export CONFIG=2/net/mesh/mpath
+export MXFS_CONFIG_LOCK_WAIT_S=600
+export MODE=powercut
+export EXTRA_MODARGS=instr=1
+tests/resv_ahead_recovery_lap.sh pcorph 4

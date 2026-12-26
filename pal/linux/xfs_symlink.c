@@ -46,6 +46,13 @@ xfs_readlink(
 
 	xfs_ilock(ip, XFS_ILOCK_SHARED);
 
+	/* the acquire under this lock may just have poisoned the shell: its
+	 * target is a dead incarnation's (incarn_refuse_map) */
+	if (mxfs_incarn_map_refused(ip, "readlink")) {
+		xfs_iunlock(ip, XFS_ILOCK_SHARED);
+		return -ESTALE;
+	}
+
 	pathlen = ip->i_disk_size;
 	if (!pathlen)
 		goto out_corrupt;
@@ -108,7 +115,9 @@ xfs_symlink(
 	struct xfs_dquot	*gdqp;
 	struct xfs_dquot	*pdqp;
 	uint			resblks;
-	xfs_ino_t		ino;
+	xfs_ino_t		ino = NULLFSINO;
+	/* the step whose failure took the symlink to out_trans_cancel */
+	const char		*cancel_site = "pre-dialloc";
 
 	*ipp = NULL;
 
@@ -124,6 +133,14 @@ xfs_symlink(
 	if (pathlen >= XFS_SYMLINK_MAXLEN)      /* total string too long */
 		return -ENAMETOOLONG;
 	ASSERT(pathlen > 0);
+
+	/* TEST ONLY: see dbg_ns_insert_hold_ms (xfs/xfs_inode.c) */
+	if (mp->m_mxfs_dlm) {
+		extern void mxfs_dbg_ns_insert_hold(struct xfs_inode *,
+				const struct xfs_name *, const char *);
+
+		mxfs_dbg_ns_insert_hold(dp, link_name, "symlink");
+	}
 
 	/* Make sure that we have allocated dquot(s) on disk. */
 	error = xfs_icreate_dqalloc(&args, &udqp, &gdqp, &pdqp);
@@ -191,11 +208,82 @@ xfs_symlink(
 	}
 
 	/*
+	 * The name the VFS found absent may have been created by a peer before
+	 * the EX acquire above reloaded dp, and the insert below would not look
+	 * for it (D-SYMLINK-AND-LINK-INSERT-A-NAME-A-PEER-CREATED-AFTER-THE-
+	 * LOOKUP-NO-RECHECK, ns_insert_recheck).  Nothing is dirty yet, so EEXIST
+	 * here is a clean cancel.
+	 */
+	if (mp->m_mxfs_dlm) {
+		extern int mxfs_ns_insert_recheck_name(struct xfs_trans *,
+				struct xfs_inode *, const struct xfs_name *,
+				const char *);
+
+		error = mxfs_ns_insert_recheck_name(tp, dp, link_name,
+						    "symlink");
+		if (error)
+			goto out_trans_cancel;
+	}
+
+	/*
 	 * Allocate an inode for the symlink.
 	 */
+	cancel_site = "dialloc";
 	error = xfs_dialloc(&tp, &args, &ino);
-	if (!error)
-		error = xfs_icreate(tp, ino, &args, &du.ip);
+	if (error)
+		goto out_trans_cancel;
+
+	/*
+	 * xfs_dialloc has dirtied the transaction, and a remote target's blocks
+	 * and the directory insert both allocate after it, so finding no room
+	 * for either is a dirty cancel that shuts the filesystem down
+	 * (D-SYMLINK-AND-TMPFILE-LINK-ALLOCATE-AFTER-DIRTYING-SO-ENOSPC-SHUTS-
+	 * THE-NODE-DOWN).  Secure the room for both now, while the symlink can
+	 * still be turned into an orphan and committed, as xfs_create does
+	 * (create_dir_room).
+	 */
+	if (mp->m_mxfs_dlm) {
+		extern int mxfs_secure_dir_room(struct xfs_trans *,
+				struct xfs_inode *, const struct xfs_name *,
+				xfs_agnumber_t, bool, unsigned int,
+				const char *);
+
+		cancel_site = "dir-room";
+		error = mxfs_secure_dir_room(tp, dp, link_name,
+					     XFS_INO_TO_AGNO(mp, ino), false,
+					     fs_blocks, "symlink");
+		if (error == -ENOSPC) {
+			struct xfs_icreate_args	orphan = args;
+
+			/* the allocated inode freed as a regular-file orphan,
+			 * the create's exit for a name it cannot insert */
+			orphan.flags |= XFS_ICREATE_TMPFILE;
+			orphan.mode = S_IFREG | 0600;
+			cancel_site = "enospc-orphan";
+			error = xfs_icreate(tp, ino, &orphan, &du.ip);
+			if (!error)
+				error = xfs_iunlink(tp, du.ip);
+			if (error)
+				goto out_trans_cancel;
+			/* this node made the orphan and owns its free */
+			du.ip->i_mxfs_unlink_epoch = READ_ONCE(du.ip->i_dlm_epoch);
+			xfs_iflags_set(du.ip, MXFS_IF_LOCAL_UNLINK);
+			error = xfs_trans_commit(tp);
+			xfs_iunlock(du.ip, XFS_ILOCK_EXCL);
+			xfs_finish_inode_setup(du.ip);
+			xfs_irele(du.ip);
+			xfs_iunlock(dp, XFS_ILOCK_EXCL);
+			xfs_parent_finish(mp, du.ppargs);
+			xfs_qm_dqrele(udqp);
+			xfs_qm_dqrele(gdqp);
+			xfs_qm_dqrele(pdqp);
+			return error ? error : -ENOSPC;
+		}
+		if (error)
+			goto out_trans_cancel;
+	}
+	cancel_site = "icreate";
+	error = xfs_icreate(tp, ino, &args, &du.ip);
 	if (error)
 		goto out_trans_cancel;
 
@@ -252,6 +340,7 @@ xfs_symlink(
 			mxfs_dlm_publish_inode(du.ip);
 	}
 
+	cancel_site = "write-target";
 	error = xfs_symlink_write_target(tp, du.ip, du.ip->i_ino, target_path,
 			pathlen, fs_blocks, resblks);
 	if (error)
@@ -262,6 +351,7 @@ xfs_symlink(
 	/*
 	 * Create the directory entry for the symlink.
 	 */
+	cancel_site = "dir-create-child";
 	error = xfs_dir_create_child(tp, resblks, &du);
 	if (error)
 		goto out_trans_cancel;
@@ -297,6 +387,25 @@ xfs_symlink(
 	return 0;
 
 out_trans_cancel:
+	/*
+	 * A dirty cancel shuts the filesystem down, and the lines XFS prints for
+	 * it name neither the step that failed nor its errno (as for a create,
+	 * P-CREATE-DIRTY-CANCEL).  A clean cancel is an ordinary refusal and
+	 * stays quiet.
+	 */
+	if (tp->t_flags & XFS_TRANS_DIRTY) {
+		static DEFINE_RATELIMIT_STATE(symlink_dirty_rs, 30 * HZ, 10);
+
+		if (__ratelimit(&symlink_dirty_rs))
+			pr_err("mxfs: P-SYMLINK-DIRTY-CANCEL site=%s error=%d dp=%llu ino=%llu agno=%lld fs_blocks=%llu comm=%s pid=%d -- a symlink failed after its transaction was dirtied; cancelling it shuts the filesystem down\n",
+				cancel_site, error,
+				(unsigned long long)dp->i_ino,
+				(unsigned long long)ino,
+				(ino && ino != NULLFSINO) ?
+					(long long)XFS_INO_TO_AGNO(mp, ino) : -1LL,
+				(unsigned long long)fs_blocks,
+				current->comm, current->pid);
+	}
 	xfs_trans_cancel(tp);
 out_release_inode:
 	/*

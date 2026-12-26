@@ -35,7 +35,7 @@ WL_S=30
 cd "$(dirname "$0")/.." || exit 2
 SSH=tools/mxfs_sshpass.sh
 MNT=${MXFS_MNT:-/mnt/shared}
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_tcptok
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_tcptok
 mkdir -p "$OUT"
 TREE_SV=$(modinfo mxfs.ko 2>/dev/null | awk '/srcversion/{print $2}')
 fails=0

@@ -59,7 +59,7 @@ SSH=tools/mxfs_sshpass.sh
 MNT=${MXFS_MNT:-/mnt/shared}
 P=/sys/module/mxfs/parameters
 . "$(dirname "$0")/lib/rig.sh"
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_bmbtrdskip_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_bmbtrdskip_$LABEL
 mkdir -p "$OUT"
 fails=0
 t0=$(date +%s); el() { echo $(( $(date +%s) - t0 )); }

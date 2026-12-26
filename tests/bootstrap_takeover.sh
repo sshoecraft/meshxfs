@@ -48,7 +48,7 @@ HOLD_BOUND=300
 [ "$POINT" = 14 ] && HOLD_BOUND=360
 TAKEOVER_BOUND=660
 PEER_BOUND=300
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_boottakeover${POINT}
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_boottakeover${POINT}
 mkdir -p "$OUT"
 TREE_SV=$(modinfo mxfs.ko 2>/dev/null | awk '/srcversion/{print $2}')
 KO_MD5=$(md5sum mxfs.ko | awk '{print $1}')

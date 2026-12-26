@@ -5,9 +5,9 @@
 #   build ~3 min; prep 300; zeroinc 300; matrix <420 (bound 480); deaths ~240/case (bound 360)
 cd /src/mxfs || exit 1
 LABEL=${1:-s436i}
-LOG=tests/evidence/sess436_chain9_0419_zeroinc_openunlink_$LABEL.log
-EV=tests/evidence/sess436_chain9_0419_zeroinc_openunlink_$LABEL
-GATE=tests/evidence/sess436_chain8_ubsweep_clean_s436h.log
+LOG=/mxfs/evidence/sess436_chain9_0419_zeroinc_openunlink_$LABEL.log
+EV=/mxfs/evidence/sess436_chain9_0419_zeroinc_openunlink_$LABEL
+GATE=/mxfs/evidence/sess436_chain8_ubsweep_clean_s436h.log
 VIRSH="sudo virsh -c qemu:///system"
 mkdir -p "$EV"
 {

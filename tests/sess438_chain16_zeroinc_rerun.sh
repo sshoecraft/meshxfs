@@ -8,9 +8,9 @@
 # V restart 45 s.
 cd /src/mxfs || exit 1
 LABEL=${1:-s438b}
-LOG=tests/evidence/sess438_chain16_zeroinc_rerun_$LABEL.log
-EV=tests/evidence/sess438_chain16_zeroinc_rerun_$LABEL
-GATE=tests/evidence/sess438_chain15_takeover_rerun_s438a.log
+LOG=/mxfs/evidence/sess438_chain16_zeroinc_rerun_$LABEL.log
+EV=/mxfs/evidence/sess438_chain16_zeroinc_rerun_$LABEL
+GATE=/mxfs/evidence/sess438_chain15_takeover_rerun_s438a.log
 VIRSH="sudo virsh -c qemu:///system"
 mkdir -p "$EV"
 {

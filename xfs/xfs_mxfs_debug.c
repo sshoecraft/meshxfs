@@ -116,6 +116,289 @@ bool mxfs_dbg_p106_inject_take(uint64_t ino)
 	return true;
 }
 
+/*
+ * dbg_recycle_force_poison: TEST ONLY, default 0.  A shot budget for
+ * D-32CAWMPATH-DIR-REUSE-ROUND7-RANK9-FAILED-WITH-READDIR-AND-LOOKUPS-WHOLE's
+ * forced A/B of the poisoned-shell recycle (recycle_poisoned_reread,
+ * recycle_stale_sideread, recycle_adopt_fail_refuse).  Each shot turns the next
+ * non-create recycle of a REGULAR FILE shell (unpoisoned, or poisoned but
+ * stale-marked) into the shape a shell whose last reference went to the
+ * revocation worker arrives in: poisoned (MXFS_IF_INCARN_STALE) and NOT
+ * stale-marked, so the branch runs without the stale-marked re-read that
+ * otherwise covers it.  The reuse churn never sends a file there on its own:
+ * dir_reuse_coherency drops every cache before its lookups (lapq_drm1-3, 192
+ * rounds at 8 nodes; lapq_drf1/drf2: 0 shots); tests/drc_recycle_lap.sh's
+ * reader meets its own cached old incarnations, which arrive poisoned AND
+ * stale-marked (lapq_drf3: 517 P-RECYCLE-POISONED stale_in=1 read=1 adopted
+ * with recycle_poisoned_reread=0).  A shot on the live incarnation is harmless
+ * in both settings (kept is correct there; the fix's re-read says
+ * outcome=current); on a reused number the control keeps the dead life and the
+ * fix adopts the platter's.  P-DBG-RECYCLE-FORCE-POISON names every shot (with
+ * stale_in and poisoned_in); P-RECYCLE-POISONED then prints its outcome in both
+ * settings.
+ * recycle_force_poison_n is the shots taken since the module loaded.
+ */
+static int mxfs_dbg_recycle_force_poison;
+module_param_named(dbg_recycle_force_poison, mxfs_dbg_recycle_force_poison, int, 0644);
+MODULE_PARM_DESC(dbg_recycle_force_poison,
+	"TEST ONLY shot budget (default 0=off): the next N non-create recycles of an unpoisoned regular-file shell are turned into a poisoned, unmarked shell (the revocation worker's shape), forcing the poisoned-shell recycle branch (P-DBG-RECYCLE-FORCE-POISON)");
+static atomic_t mxfs_recycle_force_poison_n = ATOMIC_INIT(0);
+module_param_named(recycle_force_poison_n, mxfs_recycle_force_poison_n.counter, int, 0444);
+MODULE_PARM_DESC(recycle_force_poison_n, "shots dbg_recycle_force_poison has taken since load");
+
+bool mxfs_dbg_recycle_force_poison_take(void)
+{
+	int left;
+
+	do {
+		left = READ_ONCE(mxfs_dbg_recycle_force_poison);
+		if (likely(left <= 0))
+			return false;
+	} while (cmpxchg(&mxfs_dbg_recycle_force_poison, left, left - 1) != left);
+	atomic_inc(&mxfs_recycle_force_poison_n);
+	return true;
+}
+
+/*
+ * dbg_ail_reg_hold_ms: TEST ONLY, default 0.  The forcing for
+ * D-32CAWMPATH-DIR-REUSE-ROUND7-RANK9-FAILED-WITH-READDIR-AND-LOOKUPS-WHOLE's
+ * sufficient-cause A/B of the regular-file EX-release chain (reg_release_land
+ * 0 vs 3, pub_claim_write_guard 0 as the 09-04 build had no publish-claim mask).
+ * When xfsaild's push has queued a buffer that carries a regular file's inode
+ * item it copied in (IFLUSHING), the push's delwri submit waits this many ms
+ * before the write is issued.  It changes only WHEN that write goes out, never
+ * what is written: the core stays IFLUSHING with its write unissued for longer,
+ * which is the window in which a release drain's cluster flushes all skip the
+ * core (P-REG-DURABLE-FAIL rerr=-11).  ail_reg_hold_n counts the holds taken
+ * (write 0 to reset).
+ */
+static unsigned int mxfs_dbg_ail_reg_hold_ms;
+module_param_named(dbg_ail_reg_hold_ms, mxfs_dbg_ail_reg_hold_ms, uint, 0644);
+MODULE_PARM_DESC(dbg_ail_reg_hold_ms,
+	"TEST ONLY (default 0=off): ms xfsaild holds its delwri submit when a queued buffer carries a regular file's inode it copied in (widens the IFLUSHING window a release drain skips; timing only)");
+static atomic_t mxfs_ail_reg_hold_n = ATOMIC_INIT(0);
+module_param_named(ail_reg_hold_n, mxfs_ail_reg_hold_n.counter, int, 0644);
+MODULE_PARM_DESC(ail_reg_hold_n, "holds dbg_ail_reg_hold_ms has taken (write 0 to reset)");
+
+unsigned int mxfs_dbg_ail_reg_hold_ms_get(void)
+{
+	return READ_ONCE(mxfs_dbg_ail_reg_hold_ms);
+}
+
+void mxfs_dbg_ail_reg_hold_count(void)
+{
+	atomic_inc(&mxfs_ail_reg_hold_n);
+}
+
+/*
+ * dbg_reg_land_pause_ms: TEST ONLY, default 0.  The other half of that forcing.
+ * A file written without a sync is still in the CIL when its EX release starts;
+ * the drain's own log force moves it to the AIL and its own cluster flush takes
+ * it at once, so xfsaild almost never holds the core the drain wants (lapq_rrh1
+ * C1: ail_reg_hold_n ~500 a node, reg_rel_undurable 0).  With this set, a
+ * regular file's EX release forces the log, pushes the AIL as log-space
+ * pressure does, and waits this many ms before its landing loop: xfsaild copies
+ * the core in during the wait and dbg_ail_reg_hold_ms keeps its write unissued,
+ * which is the chain's state.  Nothing written changes; only which thread writes
+ * the core, and when.  reg_land_pause_n counts the pauses (write 0 to reset).
+ */
+static unsigned int mxfs_dbg_reg_land_pause_ms;
+module_param_named(dbg_reg_land_pause_ms, mxfs_dbg_reg_land_pause_ms, uint, 0644);
+MODULE_PARM_DESC(dbg_reg_land_pause_ms,
+	"TEST ONLY (default 0=off): a regular file's EX release forces the log, pushes the AIL and waits this many ms before landing its core (lets xfsaild take the core first; timing only)");
+static atomic_t mxfs_reg_land_pause_n = ATOMIC_INIT(0);
+module_param_named(reg_land_pause_n, mxfs_reg_land_pause_n.counter, int, 0644);
+MODULE_PARM_DESC(reg_land_pause_n, "pauses dbg_reg_land_pause_ms has taken (write 0 to reset)");
+
+unsigned int mxfs_dbg_reg_land_pause_ms_get(void)
+{
+	return READ_ONCE(mxfs_dbg_reg_land_pause_ms);
+}
+
+void mxfs_dbg_reg_land_pause_count(void)
+{
+	atomic_inc(&mxfs_reg_land_pause_n);
+}
+
+/*
+ * dbg_relcore_eio_ino: TEST ONLY, default 0 = off (item
+ * round7-release-core-write-error-grant, record
+ * D-32CAWMPATH-DIR-REUSE-ROUND7-RANK9-FAILED-WITH-READDIR-AND-LOOKUPS-WHOLE,
+ * question A1Q1).  Writing a regular file's inode number arms ONE shot: the
+ * next time that file's core is copied into its inode-cluster buffer (xfs_iflush,
+ * by whichever flusher: xfsaild asynchronously, or a release's landing loop
+ * synchronously), that buffer's write is failed at submit the way a device
+ * error fails it (-EIO set and the I/O completed, buffer not staled first), and
+ * the production error handling takes it from there: an async write is retried
+ * per the metadata error config, a sync xfs_bwrite returns the error and shuts
+ * the mount down.  The lap arms it after the writer's write and before the
+ * peer's read, so the copy-in it takes is the one the release's drain causes.
+ * Measured why it is not tied to the landing loop: on 18 laps
+ * (lapq_rce1c/t, rce2c/t, rce3c/t) an EX regular file's release never wrote its
+ * own core there; mxfsaild wrote it while the release's AIL drain waited, which
+ * runs before the obligation gates and the unlock.  The shot is consumed when
+ * taken; writing 0 disarms.  Refused (-EPERM) unless the module was built with
+ * -DMXFS_TEST_INJECT (scripts/queue_build_module.sh MXFS_KCFLAGS), so a
+ * production build cannot be armed.  relcore_inject_n counts the shots taken.
+ */
+static atomic64_t mxfs_dbg_relcore_eio_ino = ATOMIC64_INIT(0);
+static atomic_t mxfs_relcore_inject_n = ATOMIC_INIT(0);
+/* the sticky region (dbg_relcore_eio_sticky, below); any write of the arm clears it */
+static atomic64_t mxfs_dbg_relcore_sticky_daddr = ATOMIC64_INIT(0);
+/*
+ * dbg_relcore_eio_dry=1 is the control: the same arm and the same one-shot
+ * take, but the write is not failed; relcore_inject_dry_n counts the takes,
+ * i.e. that the target's core was copied in for a write after the arm.
+ *
+ * dbg_relcore_eio_sticky=1: once the shot is taken, every later WRITE of that
+ * same cluster (same daddr) fails too, until dbg_relcore_eio_ino is written
+ * (any value, 0 included): a persistent write error on that region of the LUN.
+ * Measured why: a one-shot failure of an async xfsaild write is resubmitted at
+ * once by xfs_buf_ioend_handle_error and the retry lands (lapq_rce4c/t: six
+ * fire laps, every one healed in the same call), which tests nothing.
+ */
+static atomic_t mxfs_dbg_relcore_eio_sticky = ATOMIC_INIT(0);
+static atomic_t mxfs_relcore_sticky_fail_n = ATOMIC_INIT(0);
+
+static int
+mxfs_dbg_relcore_sticky_set(const char *val, const struct kernel_param *kp)
+{
+	int	v;
+	int	rc = kstrtoint(val, 0, &v);
+
+	if (rc)
+		return rc;
+#ifndef MXFS_TEST_INJECT
+	if (v)
+		return -EPERM;
+#endif
+	atomic_set(&mxfs_dbg_relcore_eio_sticky, v ? 1 : 0);
+	return 0;
+}
+
+static int
+mxfs_dbg_relcore_sticky_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%d\n", atomic_read(&mxfs_dbg_relcore_eio_sticky));
+}
+
+static const struct kernel_param_ops mxfs_dbg_relcore_sticky_ops = {
+	.set = mxfs_dbg_relcore_sticky_set,
+	.get = mxfs_dbg_relcore_sticky_get,
+};
+module_param_cb(dbg_relcore_eio_sticky, &mxfs_dbg_relcore_sticky_ops, NULL, 0644);
+MODULE_PARM_DESC(dbg_relcore_eio_sticky,
+	"TEST ONLY (default 0; refused unless built with -DMXFS_TEST_INJECT): after dbg_relcore_eio_ino's shot, keep failing writes of that cluster until the arm is rewritten");
+module_param_named(relcore_sticky_fail_n, mxfs_relcore_sticky_fail_n.counter, int, 0444);
+MODULE_PARM_DESC(relcore_sticky_fail_n, "writes failed by dbg_relcore_eio_sticky after the shot (0 at module load)");
+
+/* the sticky region: called at submit for every write while armed */
+bool mxfs_dbg_relcore_sticky_hit(u64 daddr)
+{
+	s64	d = atomic64_read(&mxfs_dbg_relcore_sticky_daddr);
+
+	if (likely(!d) || (u64)d != daddr)
+		return false;
+	atomic_inc(&mxfs_relcore_sticky_fail_n);
+	return true;
+}
+
+/* the shot's buffer: with sticky on, its region keeps failing */
+void mxfs_dbg_relcore_sticky_arm(u64 daddr)
+{
+	if (atomic_read(&mxfs_dbg_relcore_eio_sticky))
+		atomic64_set(&mxfs_dbg_relcore_sticky_daddr, (s64)daddr);
+}
+static atomic_t mxfs_dbg_relcore_eio_dry = ATOMIC_INIT(0);
+static atomic_t mxfs_relcore_inject_dry_n = ATOMIC_INIT(0);
+
+static int
+mxfs_dbg_relcore_dry_set(const char *val, const struct kernel_param *kp)
+{
+	int	v;
+	int	rc = kstrtoint(val, 0, &v);
+
+	if (rc)
+		return rc;
+#ifndef MXFS_TEST_INJECT
+	if (v)
+		return -EPERM;
+#endif
+	atomic_set(&mxfs_dbg_relcore_eio_dry, v ? 1 : 0);
+	return 0;
+}
+
+static int
+mxfs_dbg_relcore_dry_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%d\n", atomic_read(&mxfs_dbg_relcore_eio_dry));
+}
+
+static const struct kernel_param_ops mxfs_dbg_relcore_dry_ops = {
+	.set = mxfs_dbg_relcore_dry_set,
+	.get = mxfs_dbg_relcore_dry_get,
+};
+module_param_cb(dbg_relcore_eio_dry, &mxfs_dbg_relcore_dry_ops, NULL, 0644);
+MODULE_PARM_DESC(dbg_relcore_eio_dry,
+	"TEST ONLY (default 0; refused unless built with -DMXFS_TEST_INJECT): dbg_relcore_eio_ino holds and takes the target's release core write but does not fail it (the control)");
+module_param_named(relcore_inject_dry_n, mxfs_relcore_inject_dry_n.counter, int, 0444);
+MODULE_PARM_DESC(relcore_inject_dry_n, "dry takes of dbg_relcore_eio_ino: the release landing loop wrote the target's core (0 at module load)");
+
+
+static int
+mxfs_dbg_relcore_eio_set(const char *val, const struct kernel_param *kp)
+{
+	u64	v;
+	int	rc = kstrtoull(val, 0, &v);
+
+	if (rc)
+		return rc;
+#ifndef MXFS_TEST_INJECT
+	if (v)
+		return -EPERM;
+#endif
+	atomic64_set(&mxfs_dbg_relcore_sticky_daddr, 0);
+	atomic64_set(&mxfs_dbg_relcore_eio_ino, (s64)v);
+	return 0;
+}
+
+static int
+mxfs_dbg_relcore_eio_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%llu\n",
+			  (unsigned long long)atomic64_read(&mxfs_dbg_relcore_eio_ino));
+}
+
+static const struct kernel_param_ops mxfs_dbg_relcore_eio_ops = {
+	.set = mxfs_dbg_relcore_eio_set,
+	.get = mxfs_dbg_relcore_eio_get,
+};
+module_param_cb(dbg_relcore_eio_ino, &mxfs_dbg_relcore_eio_ops, NULL, 0644);
+MODULE_PARM_DESC(dbg_relcore_eio_ino,
+	"TEST ONLY (default 0=off; refused unless built with -DMXFS_TEST_INJECT): fail with -EIO, once, the release landing loop's cluster write of this regular file's core");
+module_param_named(relcore_inject_n, mxfs_relcore_inject_n.counter, int, 0444);
+MODULE_PARM_DESC(relcore_inject_n, "release core-home writes failed by dbg_relcore_eio_ino (0 at module load)");
+
+/* once per arming, for the armed inode number: 0 = not taken, 1 = taken
+ * (fail this write), 2 = taken dry (the control: note it, do not fail it) */
+int mxfs_dbg_relcore_eio_take(u64 ino)
+{
+	s64	armed = atomic64_read(&mxfs_dbg_relcore_eio_ino);
+
+	if (likely(!armed) || (u64)armed != ino)
+		return 0;
+	if (atomic64_cmpxchg(&mxfs_dbg_relcore_eio_ino, armed, 0) != armed)
+		return 0;
+	if (atomic_read(&mxfs_dbg_relcore_eio_dry)) {
+		atomic_inc(&mxfs_relcore_inject_dry_n);
+		pr_warn("mxfs: P-RELCORE-INJECT-DRY ino=%llu comm=%s -- the armed core is being copied in for a write (control: not failed)\n",
+			(unsigned long long)ino, current->comm);
+		return 2;
+	}
+	atomic_inc(&mxfs_relcore_inject_n);
+	return 1;
+}
+
 static int mxfs_dbg_sb_late_dirty;
 module_param_named(dbg_sb_late_dirty, mxfs_dbg_sb_late_dirty, int, 0644);
 MODULE_PARM_DESC(dbg_sb_late_dirty,
@@ -239,6 +522,148 @@ mxfs_dbg_bast_defer(struct xfs_inode *ip, const char *who)
 		(unsigned long long)ip->i_ino, ip->i_dlm_bast_pending ? 1 : 0,
 		ip->i_dlm_mode, ip->i_dlm_state, VFS_I(ip)->i_nlink,
 		VFS_I(ip)->i_mode);
+}
+
+/*
+ * TEST ONLY: the two overlaps mxfs.rel_late_run closes, made on demand
+ * (tests/late_release_lap.sh).  All default 0 = off.
+ *
+ * dbg_grant_hold_ino, one-shot, holds this node's next slow-path acquire of
+ * the inode between the lock manager's grant and the install of its mode, for
+ * dbg_grant_hold_ms or until a release run has committed under it and ended.
+ * dbg_grant_hold_mode names the acquire meant (5 exclusive, 3 shared, 0 any).
+ * dbg_grant_hold_rel=1 starts a release run of the inode as the hold begins,
+ * as one queued earlier and coming late.  P-DBG-GRANT-HOLD says at the end
+ * whether the lock manager still holds for this node the mode the acquirer is
+ * about to install: held=0 is the lost grant.
+ *
+ * dbg_rel_entry_hold_ino, one-shot, holds a release run that entered on a
+ * grant after it has read its mode and before it reads the generation, starts
+ * a second run beside it, which gives that grant up, and lets the first go on
+ * when an acquire of this node sits in the hold above, or after
+ * dbg_rel_entry_hold_ms.
+ */
+static unsigned long long mxfs_dbg_grant_hold_ino;
+module_param_named(dbg_grant_hold_ino, mxfs_dbg_grant_hold_ino, ullong, 0644);
+MODULE_PARM_DESC(dbg_grant_hold_ino, "TEST ONLY one-shot: hold this inode's next slow-path acquire between its grant and the install of its mode (0=off)");
+static int mxfs_dbg_grant_hold_ms = 1500;
+module_param_named(dbg_grant_hold_ms, mxfs_dbg_grant_hold_ms, int, 0644);
+MODULE_PARM_DESC(dbg_grant_hold_ms, "TEST ONLY: longest hold for dbg_grant_hold_ino (ms)");
+static int mxfs_dbg_grant_hold_mode;
+module_param_named(dbg_grant_hold_mode, mxfs_dbg_grant_hold_mode, int, 0644);
+MODULE_PARM_DESC(dbg_grant_hold_mode, "TEST ONLY: dbg_grant_hold_ino takes only an acquire of this mode (5=EX, 3=PR, 0=any)");
+static int mxfs_dbg_grant_hold_rel;
+module_param_named(dbg_grant_hold_rel, mxfs_dbg_grant_hold_rel, int, 0644);
+MODULE_PARM_DESC(dbg_grant_hold_rel, "TEST ONLY: 1 = dbg_grant_hold_ino also starts a release run of the inode as the hold begins");
+static unsigned long long mxfs_dbg_rel_entry_hold_ino;
+module_param_named(dbg_rel_entry_hold_ino, mxfs_dbg_rel_entry_hold_ino, ullong, 0644);
+MODULE_PARM_DESC(dbg_rel_entry_hold_ino, "TEST ONLY one-shot: hold this inode's next release run between its read of the mode and of the grant generation, with a second run started beside it (0=off)");
+static int mxfs_dbg_rel_entry_hold_ms = 8000;
+module_param_named(dbg_rel_entry_hold_ms, mxfs_dbg_rel_entry_hold_ms, int, 0644);
+MODULE_PARM_DESC(dbg_rel_entry_hold_ms, "TEST ONLY: longest hold for dbg_rel_entry_hold_ino (ms)");
+static unsigned long long mxfs_dbg_grant_held_now;	/* the inode whose acquire is held */
+
+void
+mxfs_dbg_grant_hold(
+	struct xfs_inode	*ip,
+	uint8_t			mode)
+{
+	struct mxfs_v5_dlm	*dlm = ip->i_mount->m_mxfs_dlm;
+	int			want = READ_ONCE(mxfs_dbg_grant_hold_mode);
+	u64			bound = (u64)max(READ_ONCE(mxfs_dbg_grant_hold_ms), 0) *
+					NSEC_PER_MSEC;
+	unsigned long		epoch0;
+	uint32_t		gen;
+	uint8_t			before, raw;
+	bool			committed = false;
+	u64			t0;
+
+	if (likely(!READ_ONCE(mxfs_dbg_grant_hold_ino)) || !dlm ||
+	    mxfs_v5_dlm_is_single_node(dlm) || mxfs_is_demoter(ip) ||
+	    (want && want != mode) ||
+	    !mxfs_dbg_ino_take(&mxfs_dbg_grant_hold_ino, ip->i_ino))
+		return;
+	before = READ_ONCE(ip->i_dlm_mode);
+	gen = mxfs_v5_dlm_inode_grant_gen(dlm, ip->i_ino);
+	epoch0 = READ_ONCE(ip->i_dlm_epoch);
+	t0 = ktime_get_ns();
+	WRITE_ONCE(mxfs_dbg_grant_held_now, ip->i_ino);
+	if (READ_ONCE(mxfs_dbg_grant_hold_rel) && igrab(VFS_I(ip))) {
+		ip->i_dlm_bastq_src = 28;	/* a late release run, test only */
+		if (!mxfs_bast_arm_queue(ip))
+			iput(VFS_I(ip));	/* already queued */
+	}
+	while (ktime_get_ns() - t0 < bound && !xfs_is_shutdown(ip->i_mount)) {
+		usleep_range(500, 1000);
+		if (READ_ONCE(ip->i_dlm_epoch) != epoch0 &&
+		    !READ_ONCE(ip->i_dlm_demoter) &&
+		    !READ_ONCE(ip->i_dlm_demoter2)) {
+			committed = true;
+			break;
+		}
+	}
+	raw = mxfs_v5_dlm_inode_held_rawmode(dlm, ip->i_ino);
+	pr_warn("mxfs: P-DBG-GRANT-HOLD ino=%llu want=%u mode_before=%u gen=%u gen_now=%u committed=%d raw_mode=%u held=%d master_self=%d waited_ms=%llu comm=%s -- TEST ONLY: the acquirer now installs its mode; held=0 means its own node gave the grant away\n",
+		(unsigned long long)ip->i_ino, mode, before, gen,
+		mxfs_v5_dlm_inode_grant_gen(dlm, ip->i_ino),
+		committed ? 1 : 0, raw, raw >= mode ? 1 : 0,
+		mxfs_v5_dlm_inode_master_self(dlm, ip->i_ino),
+		(unsigned long long)((ktime_get_ns() - t0) / NSEC_PER_MSEC),
+		current->comm);
+	WRITE_ONCE(mxfs_dbg_grant_held_now, 0);
+}
+
+/* TEST ONLY: start a second release run beside the calling one.  A work item
+ * does not run beside itself, so the second run is on the other; returns
+ * whether the caller is on the delayed one. */
+static bool
+mxfs_dbg_second_run(
+	struct xfs_inode	*ip)
+{
+	bool			delayed = current_work() == &ip->i_dlm_bast_dwork.work;
+
+	if (igrab(VFS_I(ip))) {
+		spin_lock(&ip->i_dlm_lock);
+		ip->i_dlm_bast_pending = true;
+		ip->i_dlm_bastq_src = 28;	/* the second run, test only */
+		spin_unlock(&ip->i_dlm_lock);
+		if (!(delayed ? mxfs_bast_arm_queue(ip) :
+				mxfs_bast_arm_queue_delayed(ip, 0)))
+			xfs_irele(ip);		/* that work is queued already */
+	}
+	return delayed;
+}
+
+void
+mxfs_dbg_rel_entry_hold(
+	struct xfs_inode	*ip,
+	uint8_t			held_mode)
+{
+	u64			bound = (u64)max(READ_ONCE(mxfs_dbg_rel_entry_hold_ms), 0) *
+					NSEC_PER_MSEC;
+	bool			delayed;
+	bool			met = false;
+	u64			t0;
+
+	if (likely(!READ_ONCE(mxfs_dbg_rel_entry_hold_ino)) ||
+	    !ip->i_mount->m_mxfs_dlm || held_mode == MXFS_LOCK_NL ||
+	    !mxfs_dbg_ino_take(&mxfs_dbg_rel_entry_hold_ino, ip->i_ino))
+		return;
+	t0 = ktime_get_ns();
+	delayed = mxfs_dbg_second_run(ip);
+	while (ktime_get_ns() - t0 < bound && !xfs_is_shutdown(ip->i_mount)) {
+		if (READ_ONCE(mxfs_dbg_grant_held_now) == ip->i_ino) {
+			met = true;
+			break;
+		}
+		usleep_range(500, 1000);
+	}
+	pr_warn("mxfs: P-DBG-REL-ENTRY-HOLD ino=%llu found=%u mode=%u acq=%u met=%d delayed=%d waited_ms=%llu comm=%s -- TEST ONLY: a release run goes on with the mode it read before the hold; met=1 means a new grant waits for its acquirer to install it\n",
+		(unsigned long long)ip->i_ino, held_mode,
+		READ_ONCE(ip->i_dlm_mode), READ_ONCE(ip->i_dlm_acq_inflight),
+		met ? 1 : 0, delayed ? 1 : 0,
+		(unsigned long long)((ktime_get_ns() - t0) / NSEC_PER_MSEC),
+		current->comm);
 }
 
 /*
@@ -449,11 +874,42 @@ MODULE_PARM_DESC(dbg_rel_pause_ino,
 unsigned int mxfs_dbg_rel_pause_stage;
 module_param_named(dbg_rel_pause_stage, mxfs_dbg_rel_pause_stage, uint, 0644);
 MODULE_PARM_DESC(dbg_rel_pause_stage,
-	"DEBUG: release-drain pausepoint 1-5 (see source; 0=off)");
+	"DEBUG: release-drain pausepoint 1-7 (see source; 0=off)");
 unsigned int mxfs_dbg_rel_pause_ms;
 module_param_named(dbg_rel_pause_ms, mxfs_dbg_rel_pause_ms, uint, 0644);
 MODULE_PARM_DESC(dbg_rel_pause_ms,
 	"DEBUG: width of the release-drain pause in ms (0=off)");
+
+/*
+ * TEST ONLY (H-PHANTOM-REGRANT): with the pause at stage 5 (after the
+ * clean-release marker, before the wire unlock), also take the release's
+ * DEMOTING/BAST off the inode and wake its waiters before holding, so a local
+ * acquire made during the hold goes to the lock manager inside that window --
+ * as one whose state a stale writer overwrote would.  It reaches the
+ * convergence point the fix guards whatever route the natural case took.
+ *
+ * Stage 6 lies before the marker, after the release has tested for the last
+ * time that no mode was installed: an acquire answered there carries nothing
+ * that tells the grant from a good one (mxfs_rel_late_run, bit 64).  2 leaves
+ * the state to the module: it starts a second release run beside this one,
+ * whose abort used to store NONE under it (bit 8).
+ */
+static int mxfs_dbg_rel_pause_trample;
+module_param_named(dbg_rel_pause_trample, mxfs_dbg_rel_pause_trample, int, 0644);
+MODULE_PARM_DESC(dbg_rel_pause_trample,
+	"TEST ONLY, one-shot: at the next release pause at stage 5, 6 or 7, 3 = only disarm (the pause fires once), 1 = set the inode's DEMOTING/BAST state to NONE and wake its waiters before holding (a local acquire then reaches the lock manager while the release holds), 2 = start a second release run beside it instead; then disarm itself and dbg_rel_pause_ms; 0 = off (default)");
+
+/*
+ * TEST ONLY: 1 = the release pause fires only on a copy already poisoned as a
+ * dead incarnation (MXFS_IF_INCARN_STALE, set by mxfs_incarn_poison before its
+ * revocation is queued).  The number's earlier, live releases on the same node
+ * then pass untouched, and the one-shot is kept for the dead copy's release
+ * (D-2TCP-SOAK-UNLINK-OF-A-SHARED-NAME-STALLED-31S-NO-PEER-DEATH's directed lap).
+ */
+static int mxfs_dbg_rel_pause_stale_only;
+module_param_named(dbg_rel_pause_stale_only, mxfs_dbg_rel_pause_stale_only, int, 0644);
+MODULE_PARM_DESC(dbg_rel_pause_stale_only,
+	"TEST ONLY: 1 = the dbg_rel_pause_* pause fires only when the inode is a poisoned dead incarnation; 0 = any release of dbg_rel_pause_ino (default)");
 
 void
 mxfs_dbg_rel_pause(
@@ -462,15 +918,90 @@ mxfs_dbg_rel_pause(
 {
 	unsigned int	ms = READ_ONCE(mxfs_dbg_rel_pause_ms);
 
+	int		trample;
+
 	if (likely(!ms) ||
 	    READ_ONCE(mxfs_dbg_rel_pause_stage) != stage ||
 	    READ_ONCE(mxfs_dbg_rel_pause_ino) != ip->i_ino)
 		return;
+	if (READ_ONCE(mxfs_dbg_rel_pause_stale_only) &&
+	    !xfs_iflags_test(ip, MXFS_IF_INCARN_STALE))
+		return;
+	/* one-shot: the trampled pause fires once and disarms itself and the
+	 * pause, so each arm tests exactly one release (a re-armed release of the
+	 * same inode would otherwise pause again, lapq_phr1 line 6: 5 pauses in a
+	 * lap) */
+	trample = stage >= 5 ? xchg(&mxfs_dbg_rel_pause_trample, 0) : 0;
+	if (trample)
+		WRITE_ONCE(mxfs_dbg_rel_pause_ms, 0);
+	if (trample == 3) {
+		pr_warn("mxfs: P-DBG-REL-ONCE ino=%llu stage=%u state=%u mode=%u -- TEST ONLY: one release held\n",
+			(unsigned long long)ip->i_ino, stage,
+			(unsigned int)ip->i_dlm_state,
+			(unsigned int)ip->i_dlm_mode);
+	} else if (trample == 2) {
+		mxfs_dbg_second_run(ip);
+		pr_warn("mxfs: P-DBG-REL-SECOND ino=%llu stage=%u state=%u mode=%u master_self=%d -- TEST ONLY: a second release run started beside this one\n",
+			(unsigned long long)ip->i_ino, stage,
+			(unsigned int)ip->i_dlm_state,
+			(unsigned int)ip->i_dlm_mode,
+			mxfs_v5_dlm_inode_master_self(ip->i_mount->m_mxfs_dlm,
+						      ip->i_ino));
+	} else if (trample) {
+		unsigned int was;
+
+		spin_lock(&ip->i_dlm_lock);
+		was = ip->i_dlm_state;
+		if (was == MXFS_DLM_ISTATE_DEMOTING ||
+		    was == MXFS_DLM_ISTATE_BAST)
+			ip->i_dlm_state = MXFS_DLM_ISTATE_NONE;
+		spin_unlock(&ip->i_dlm_lock);
+		wake_up_all(&ip->i_dlm_wait);
+		pr_warn("mxfs: P-DBG-REL-TRAMPLE ino=%llu stage=%u state_was=%u mode=%u master_self=%d -- TEST ONLY: the release's state taken off the inode before its unlock\n",
+			(unsigned long long)ip->i_ino, stage, was,
+			(unsigned int)ip->i_dlm_mode,
+			mxfs_v5_dlm_inode_master_self(ip->i_mount->m_mxfs_dlm,
+						      ip->i_ino));
+	}
 	mxfs_probe("mxfs: P-D512-RELPAUSE ino=%llu stage=%u ms=%u -- holding release drain\n",
 		(unsigned long long)ip->i_ino, stage, ms);
 	msleep(ms);
 	mxfs_probe("mxfs: P-D512-RELPAUSE-END ino=%llu stage=%u\n",
 		(unsigned long long)ip->i_ino, stage);
+}
+
+/*
+ * TEST ONLY (mxfs.rel_late_run bit 128): a kernel thread that was let in to work
+ * under the grant a release is giving up is held before it goes on.  Any delay
+ * there does the same: the thread is counted and then waits for the inode's
+ * rwsem.  The release does not look at the count again, so the unlock goes out
+ * and the thread writes after it.
+ */
+static unsigned int mxfs_dbg_rel_kthread_hold_ms;
+module_param_named(dbg_rel_kthread_hold_ms, mxfs_dbg_rel_kthread_hold_ms, uint, 0644);
+MODULE_PARM_DESC(dbg_rel_kthread_hold_ms,
+	"TEST ONLY, one-shot: hold the next kernel thread that is let in under a grant a release of inode dbg_rel_pause_ino is giving up, this many ms; 0 = off (default)");
+
+void
+mxfs_dbg_rel_kthread_hold(
+	struct xfs_inode	*ip)
+{
+	unsigned int	ms;
+
+	if (likely(!READ_ONCE(mxfs_dbg_rel_kthread_hold_ms)) ||
+	    READ_ONCE(mxfs_dbg_rel_pause_ino) != ip->i_ino)
+		return;
+	ms = xchg(&mxfs_dbg_rel_kthread_hold_ms, 0);
+	if (!ms)
+		return;
+	pr_warn("mxfs: P-DBG-REL-KTHREAD-HOLD ino=%llu ms=%u open=%u comm=%s -- TEST ONLY: a kernel thread let in under an outgoing grant is held\n",
+		(unsigned long long)ip->i_ino, ms, ip->i_dlm_rel_open,
+		current->comm);
+	msleep(ms);
+	pr_warn("mxfs: P-DBG-REL-KTHREAD-HOLD-END ino=%llu open=%u mode=%u state=%u comm=%s\n",
+		(unsigned long long)ip->i_ino, ip->i_dlm_rel_open,
+		(unsigned int)ip->i_dlm_mode, (unsigned int)ip->i_dlm_state,
+		current->comm);
 }
 
 /*
@@ -524,6 +1055,94 @@ int mxfs_poison_retire_wait = 1;
 module_param_named(poison_retire_wait, mxfs_poison_retire_wait, int, 0644);
 MODULE_PARM_DESC(poison_retire_wait,
 	"poisoned-shell retirement: 1=both fixes, wait for the queued revocation AND retire on a watched drain (default); 0=pre-fix, neither; 2=no wait but retire on a watched drain (exercises the drain path, which mode 1 rarely reaches)");
+
+/*
+ * A BAST work that fires on an inode still being built by xfs_iget_cache_miss
+ * (not yet in the inode cache) used to drop its reference unless the count read
+ * 1.  That read races the miss path inserting the inode and its caller dropping
+ * the base reference, and the loser keeps a reference nobody owns.  1 (default):
+ * a reference that reads as the last means the inode is in the cache now, so the
+ * work runs its ordinary release on it, which drops the reference; 0 keeps it
+ * (the old leak-not-crash answer), the control.
+ */
+int mxfs_bast_stale_recheck = 1;
+module_param_named(bast_stale_recheck, mxfs_bast_stale_recheck, int, 0644);
+MODULE_PARM_DESC(bast_stale_recheck,
+	"BAST work whose inode was not yet in the cache, holding what reads as the last reference: 1=re-check the cache and run the ordinary release on the inode (default); 0=keep the reference (pre-fix control)");
+
+/*
+ * TEST ONLY: milliseconds the identity-failed BAST work sleeps between its
+ * verdict and what it does with its reference, so the race above is met on
+ * demand rather than once in days of laps.  0 = off.  Never ship on.
+ */
+int mxfs_dbg_p142_window_ms;
+module_param_named(dbg_p142_window_ms, mxfs_dbg_p142_window_ms, int, 0644);
+MODULE_PARM_DESC(dbg_p142_window_ms,
+	"DEBUG: ms an identity-failed BAST work sleeps before disposing of its reference (0=off)");
+
+/*
+ * TEST ONLY: microseconds an identity-failed BAST work spins before deciding on
+ * its reference, ending early at the first instant its reference is the only
+ * one on an inode now in the cache (the race met, P142-*-SPIN-MET).  0 = off.
+ * The counters say how each spin ended: met, timed out with another holder, or
+ * not started because the count was already 1 (not the race).
+ */
+int mxfs_dbg_p142_spin_us;
+module_param_named(dbg_p142_spin_us, mxfs_dbg_p142_spin_us, int, 0644);
+MODULE_PARM_DESC(dbg_p142_spin_us,
+	"DEBUG: us an identity-failed BAST work spins for its reference to become the last one on a cached inode (0=off)");
+atomic_t mxfs_p142_spin_met_n = ATOMIC_INIT(0);
+module_param_named(p142_spin_met_n, mxfs_p142_spin_met_n.counter, int, 0444);
+MODULE_PARM_DESC(p142_spin_met_n,
+	"DEBUG: dbg_p142_spin_us spins that ended with the work holding the last reference on a cached inode");
+atomic_t mxfs_p142_spin_timeout_n = ATOMIC_INIT(0);
+module_param_named(p142_spin_timeout_n, mxfs_p142_spin_timeout_n.counter, int, 0444);
+MODULE_PARM_DESC(p142_spin_timeout_n,
+	"DEBUG: dbg_p142_spin_us spins that reached the bound with another reference still held");
+/*
+ * TEST ONLY: microseconds xfs_iget_cache_miss waits before inserting an inode
+ * whose BAST work its own coordination armed and which is still queued or
+ * running (no transaction, no inode lock held).  The work then runs on the
+ * placeholder and decides about its reference around the insert -- the window
+ * the natural orphan fell into.  0 = off.  p142_insert_delay_n counts the waits.
+ */
+int mxfs_dbg_p142_insert_delay_us;
+module_param_named(dbg_p142_insert_delay_us, mxfs_dbg_p142_insert_delay_us, int, 0644);
+MODULE_PARM_DESC(dbg_p142_insert_delay_us,
+	"DEBUG: us the inode cache miss waits before the insert when the inode's BAST work is busy (0=off)");
+atomic_t mxfs_p142_insert_delay_n = ATOMIC_INIT(0);
+module_param_named(p142_insert_delay_n, mxfs_p142_insert_delay_n.counter, int, 0444);
+MODULE_PARM_DESC(p142_insert_delay_n,
+	"DEBUG: waits dbg_p142_insert_delay_us has made");
+/*
+ * TEST ONLY: 1 makes xfs_lookup, on a first pass whose inode has its BAST work
+ * queued or running, take its rebind arm as if the directory's grant had been
+ * lost: the arm's drop of the inode, its parent re-acquire and its second
+ * reading run unmodified, only the trigger is forced.  2 makes it drop the
+ * inode and get it again straight after the iget returns, before anything that
+ * can wait on the inode's lock (the drop-and-retry_iget shape of the lookup's
+ * own retry arms).  0 = off.  p142_force_rebind_n counts the forced drops.
+ */
+int mxfs_dbg_p142_force_rebind;
+module_param_named(dbg_p142_force_rebind, mxfs_dbg_p142_force_rebind, int, 0644);
+MODULE_PARM_DESC(dbg_p142_force_rebind,
+	"DEBUG: 1=xfs_lookup takes its rebind arm once when the inode it got has its BAST work busy; 2=drops and re-gets it right after the iget instead (0=off)");
+atomic_t mxfs_p142_force_rebind_n = ATOMIC_INIT(0);
+module_param_named(p142_force_rebind_n, mxfs_p142_force_rebind_n.counter, int, 0444);
+MODULE_PARM_DESC(p142_force_rebind_n,
+	"DEBUG: rebinds dbg_p142_force_rebind has forced");
+atomic_t mxfs_p142_spin_yield_n = ATOMIC_INIT(0);
+module_param_named(p142_spin_yield_n, mxfs_p142_spin_yield_n.counter, int, 0444);
+MODULE_PARM_DESC(p142_spin_yield_n,
+	"DEBUG: dbg_p142_spin_us spins ended because another arm of the inode's BAST work was queued (that instance owns a reference of its own)");
+atomic_t mxfs_p142_spin_timeout_cur_n = ATOMIC_INIT(0);
+module_param_named(p142_spin_timeout_cur_n, mxfs_p142_spin_timeout_cur_n.counter, int, 0444);
+MODULE_PARM_DESC(p142_spin_timeout_cur_n,
+	"DEBUG: of p142_spin_timeout_n, spins whose inode was in the cache when the bound was reached (the caller kept its reference); the rest were still not inserted");
+atomic_t mxfs_p142_spin_entry1_n = ATOMIC_INIT(0);
+module_param_named(p142_spin_entry1_n, mxfs_p142_spin_entry1_n.counter, int, 0444);
+MODULE_PARM_DESC(p142_spin_entry1_n,
+	"DEBUG: dbg_p142_spin_us spins not started because the count already read 1 (not the race)");
 
 unsigned long long mxfs_dbg_rel_fail_ino;
 module_param_named(dbg_rel_fail_ino, mxfs_dbg_rel_fail_ino, ullong, 0644);
@@ -704,8 +1323,7 @@ mxfs_dland_record(u64 daddr, u64 owner, u32 incarn, u32 sum, int cnt,
 	e->realns = ktime_get_real_ns();
 	memcpy(e->comm, current->comm, sizeof(e->comm));
 	e->comm[sizeof(e->comm) - 1] = 0;
-	strncpy(e->ops, ops ? ops : "?", sizeof(e->ops) - 1);
-	e->ops[sizeof(e->ops) - 1] = 0;
+	strscpy(e->ops, ops ? ops : "?", sizeof(e->ops));
 }
 
 static int
@@ -904,6 +1522,37 @@ module_param_named(resurrect_gen_window, mxfs_resurrect_gen_window, int, 0644);
 MODULE_PARM_DESC(resurrect_gen_window,
                  "iflush resurrection guard: skip flushing a peer-freed inode "
                  "when (u32)(disk_gen - incore_gen) is in [1,N]; 0=off, default 64");
+
+/*
+ * D-NEW-INODE-FIRST-FLUSH-DROPPED-AS-A-RESURRECTION-THEN-EVICT-OBLIGATION-
+ * SHUTDOWN: the guard's evidence is a FREED image, a later incarnation's free.
+ * A slot no incarnation has ever been written to still holds the chunk-init
+ * image: changecount 0 (every created inode starts its iversion at 1 and keeps
+ * it on free) and no flush LSN.  Its generation is the chunk's random seed, not
+ * a free bump, so a new inode's first flush over it is never a resurrection,
+ * whatever the two numbers are.  Two flushes of freshly created inodes were
+ * dropped this way (gen_hist proved the in-core generation was xfs_icreate's
+ * own draw) and the evict tripwire shut the node down.
+ * 1 = such a pristine image never triggers the guard (default); 0 = the guard
+ * as before (the same-build control).
+ */
+int mxfs_resurrect_pristine_exempt = 1;
+module_param_named(resurrect_pristine_exempt, mxfs_resurrect_pristine_exempt, int, 0644);
+MODULE_PARM_DESC(resurrect_pristine_exempt,
+                 "iflush resurrection guard: a never-written chunk-init image (changecount 0, no flush lsn) "
+                 "is not a free and never triggers the guard: 1=on (default), 0=the guard as before");
+
+/*
+ * TEST ONLY (default 0): every Nth inode xfs_icreate makes on a multi-node
+ * mount reads its slot's platter image and, when that is a pristine chunk-init
+ * image, sets the new generation 2 below the image's -- the case the guard
+ * above took for a resurrection, made on demand instead of once in hundreds of
+ * runs.  P-DBG-GEN-NEAR-INIT prints each one.
+ */
+int mxfs_dbg_icreate_gen_near_init;
+module_param_named(dbg_icreate_gen_near_init, mxfs_dbg_icreate_gen_near_init, int, 0644);
+MODULE_PARM_DESC(dbg_icreate_gen_near_init,
+                 "TEST ONLY: every Nth create over a pristine chunk-init slot takes the slot's generation minus 2 (0=off, default)");
 
 /*
  * gate for the dir DATA/leaf-block xfsaild-skip chokepoint
@@ -1545,6 +2194,65 @@ mxfs_caw_samenode_selftest_write(
 	error = mxfs_v5_dlm_caw_samenode_selftest(v5, ino, mode);
 	atomic_set(&mxfs_caw_samenode_busy, 0);
 
+	return error ? error : count;
+}
+
+/*
+ * TEST ONLY: debugfs trigger for the give-up-after-handoff reproducer
+ * (mxfs_v5_dlm_caw_upgrade_probe; tests/caw_giveup_handoff_lap.sh).  Write
+ * "<cmd> [ino]" or "<cmd> +<N>": 1 lock PR and keep, 2 convert to EX, 3 unlock,
+ * 4 lock EX and keep, 5 report.  ino 0/absent = a SHARED reserved key one past
+ * the samenode exerciser's, (agcount + 1 + 65) << (agblklog + inopblog) | 1,
+ * unallocatable by geometry and the same on every node; +N names the reserved
+ * key at offset N instead (64..1024).  No busy gate: a blocking convert
+ * and a report may run together.  The write returns count, or the command's
+ * negative rc.
+ */
+ssize_t
+mxfs_caw_upgrade_probe_write(
+	struct file		*file,
+	const char __user	*ubuf,
+	size_t			count,
+	loff_t			*ppos)
+{
+	struct xfs_mount	*mp = file->private_data;
+	struct mxfs_v5_dlm	*v5 = mp->m_mxfs_dlm;
+	char			kbuf[64];
+	int			cmd = 0;
+	unsigned long long	ino = 0;
+	unsigned int		resv = 0;
+	int			error;
+
+	if (!v5)
+		return -ENODEV;
+	if (xfs_is_shutdown(mp))
+		return -ESHUTDOWN;
+	if (count == 0 || count >= sizeof(kbuf))
+		return -EINVAL;
+	if (copy_from_user(kbuf, ubuf, count))
+		return -EFAULT;
+	kbuf[count] = '\0';
+	if (sscanf(kbuf, "%d +%u", &cmd, &resv) == 2) {
+		/*
+		 * "<cmd> +<N>": the geometry-reserved key at offset N,
+		 * (agcount + 1 + N) << (agblklog + inopblog) | 1, so a lap can
+		 * name a reserved key without knowing the geometry.  65 is the
+		 * default below, which is also the superblock summary lock's
+		 * key (xfs_mxfs_sb.c), taken EX by every unmount's final sync
+		 * and by the log covers; 64 is the samenode exerciser's.  A lap
+		 * that must not share its key with a real lock passes +66.
+		 */
+		if (resv < 64 || resv > 1024)
+			return -EINVAL;
+		ino = ((uint64_t)(mp->m_sb.sb_agcount + 1 + resv)
+		       << (mp->m_sb.sb_agblklog + mp->m_sb.sb_inopblog)) | 1;
+	} else if (sscanf(kbuf, "%d %llu", &cmd, &ino) < 1) {
+		return -EINVAL;
+	}
+	if (ino == 0)
+		ino = ((uint64_t)(mp->m_sb.sb_agcount + 1 + 65)
+		       << (mp->m_sb.sb_agblklog + mp->m_sb.sb_inopblog)) | 1;
+	error = mxfs_v5_dlm_caw_upgrade_probe(v5, cmd, ino);
 	return error ? error : count;
 }
 

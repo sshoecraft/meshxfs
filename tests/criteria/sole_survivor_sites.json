@@ -9,20 +9,60 @@
   "generated": "tools/sole_survivor_audit.py --baseline",
   "note": "Reviewed inventory of single-node fast paths that SKIP WORK. A guard here is not thereby safe; it is thereby KNOWN. Regenerate ONLY after classifying the new sites -- re-baselining to clear a red is the same act as widening a timeout to make a test pass.",
   "sites": {
+    "dlm/v5_mount.c::mxfs_v5_dlm_alone_now": {
+      "class": "durable",
+      "guards": 1,
+      "note": "The membership predicate's own bookkeeping, moved here from mxfs_v5_dlm_is_single_node when that split into alone_now / is_single_node / alone_skips: a multi-node answer latches ever_multi and re-arms the sole-survivor note; the alone branch only prints P-SOLE-SURVIVOR once per episode and leaves ever_multi unchanged. No step is skipped. [judged 2026-11-28 session 12, w2v3 guard_census NEW]"
+    },
+    "dlm/v5_mount.c::mxfs_v5_dlm_alone_skips": {
+      "class": "durable",
+      "guards": 1,
+      "note": "The per-site wrapper (enum mxfs_alone_site, dlm/v5_mount.h) that replaced the bare single-node tests at the converted sites listed 'gone' by the census: a mount that has had a peer runs every site on the multi-node arm (sole_survivor_multi=1, sole_survivor_sites=all by default, D-SOLE-SURVIVOR-* records, lapq_ssm1 FIX HOLDS); a mount that never had a peer skips only the sites outside never_multi_sites (default 26, 27, 60, 61, the ones a peer's first join can observe, measured lapq_nmj2). Each site's decision and its ran/skipped counters are per enum value, so the census sees one guard here for all of them; a new caller must add an enum value and its default bit. [judged 2026-11-28 session 12, w2v3 guard_census NEW]"
+    },
     "dlm/v5_mount.c::mxfs_v5_dlm_is_mds": {
       "class": "unclassified",
-      "guards": 1,
+      "guards": 0,
       "note": "single-node mount answers is_mds=true (v5_mount.c:27348) before the static rule MDS == disklock slot 0; until the metadata-RPC wiring lands every node runs metadata locally, so what a sole survivor's true answer gates is the wiring's to decide"
+    },
+    "dlm/v5_mount.c::mxfs_v5_dlm_is_single_node": {
+      "class": "durable",
+      "guards": 0,
+      "note": "mxfs_v5_dlm_is_single_node records membership history (ever_multi) as a side effect, and the alone branch correctly leaves it unchanged. This is the predicate's own bookkeeping, not a skipped step. The latch is per mount, not on disk: a fresh mount after a peer's run starts never-multi, and its caches start empty too. [judged 2026-11-25, guard census multi-line/negated sweep]"
     },
     "dlm/v5_mount.c::v5_boot_k_lineage": {
       "class": "durable",
       "guards": 0,
       "note": "no guard of its own. The census keyed the guard of mxfs_v5_dlm_is_mds (a single-node mount answers is_mds=true) here while it missed definitions written 'type name(' on one line (D-GUARD-AUDIT-MISSES-ONE-LINE-TYPE-NAME-DEFINITIONS); the earlier note here described the bodies of mxfs_v5_dlm_sole_survivor and mxfs_v5_dlm_never_multi, which are not guards"
     },
+    "dlm/v5_mount.c::v5_join_transition": {
+      "class": "epoch",
+      "guards": 1,
+      "note": "v5_join_transition elides the join prepare only when already multi-node. When alone, a survivor runs the prepare, which is the exclusion that holds peer admission (dlm.c settle gate), so a rejoining peer always meets a drained, view-dropped node. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "dlm/v5_mount.c::v5_membership_cb_tcp": {
+      "class": "durable",
+      "guards": 1,
+      "note": "v5_membership_cb_tcp sets the sticky ever_multi bit from the TCP membership protocol; the alone case correctly writes nothing. This is the latch that arms every mxfs_v5_dlm_sole_survivor guard before a peer can write. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "pal/linux/xfs_buf.c::__xfs_buf_ioend": {
+      "class": "instrument",
+      "guards": 4,
+      "note": "__xfs_buf_ioend's four membership guards gate probes only. The survivor-relevant completion bookkeeping (dir_wr_inflight dec, written_seq at completion) is keyed on b_mxfs_dir_wr_counted, so a departure mid-I/O cannot leak the barrier count. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "pal/linux/xfs_buf.c::mxfs_buf_coherent_reread_verify": {
+      "class": "durable",
+      "guards": 2,
+      "note": "mxfs_buf_coherent_reread_verify keys its \"never erase a local not-yet-home byte\" refusal and slot merge on the dynamic test. Those protect local committed state, which does not depend on membership. Today only a departure inside the CRC-retry loop reaches them alone. Defect: D-SOLE-SURVIVOR-ALONE-SKIPS-WITH-REJOIN-OR-HANG-REACH-UNSETTLED. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
     "pal/linux/xfs_buf.c::mxfs_buf_is_multinode_dir_meta": {
       "class": "durable",
       "guards": 1,
       "note": "A classifier, not an action: answers whether a buffer is multi-node directory metadata, and returns FALSE for a sole survivor. Everything downstream that keys off it therefore stops treating the survivor's dir buffers as shared. Classify the CONSUMERS before deciding this one - a predicate that goes false is only as dangerous as what it gates."
+    },
+    "pal/linux/xfs_buf.c::mxfs_dino_clobber_probe": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "mxfs_dino_clobber_probe is a knob-gated slot-regression detector that already uses the sole-survivor form; skipping it on a never-multi mount costs no measurement that could matter. [judged 2026-11-25, guard census multi-line/negated sweep]"
     },
     "pal/linux/xfs_buf.c::mxfs_dir3_data_drain_merge": {
       "class": "durable",
@@ -39,19 +79,259 @@
       "guards": 0,
       "note": "D-0955, MEASURED: 6 unauthorised passenger slots on a sole survivor after a CLEAN peer unmount. Skipping omits the sectors of in-core inodes this node released to a peer; whole-writing publishes a stale prior-tenure image over the peer's durable inode. The always-on detector P218-CLUSTER-AUTHORITY sits below the same test, so the shipped arm's zero is the instrument's silence, not a clean result. Converted 0.75.126 to a nested decision behind partial_iwrite_sole (default 0) - still UNFIXED, only measurable."
     },
+    "pal/linux/xfs_buf.c::xfs_buf_free": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "xfs_buf_free's guard silences an instr-gated dir-buffer-free trace; nothing else in the free depends on it. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "pal/linux/xfs_buf.c::xfs_buf_read_map": {
+      "class": "durable",
+      "guards": 1,
+      "note": "xfs_buf_read_map's flush-before-cold-read fences pair with the multi-node FUA read path and are unneeded while reads are plain. The 2789 site is a print. Keep these keyed exactly like the FUA gate at xfs_buf.c:14214. Defect: D-SOLE-SURVIVOR-COHERENCY-REREADS-SKIP-FUA (coupled). [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "pal/linux/xfs_buf.c::xfs_buf_readahead_map": {
+      "class": "durable",
+      "guards": 0,
+      "note": "xfs_buf_readahead_map's RA skip is the readahead half of the AG-meta time-travel fence and is only needed when reads go FUA. It must move together with the FUA gate (D-SOLE-SURVIVOR-COHERENCY-REREADS-SKIP-FUA). Defect: D-SOLE-SURVIVOR-COHERENCY-REREADS-SKIP-FUA (coupled). [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "pal/linux/xfs_buf.c::xfs_buf_stale": {
+      "class": "instrument",
+      "guards": 2,
+      "note": "xfs_buf_stale's two guards gate diagnostics only. The stale itself (XBF_STALE, delwri/FUA-fresh clear, idirty mask reset) runs regardless of membership. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "pal/linux/xfs_buf.c::xfs_buf_submit_bio": {
+      "class": "durable",
+      "guards": 5,
+      "note": "In xfs_buf_submit_bio, the line that matters is 10736: the EX-guard clobber suppression switches off for a sole survivor. Its tenure test (dir not held EX) is meaningless alone, but the stale-prior-tenure image it guards against is survivor residue, so it needs a survivor form keyed on dir generation, not lock mode. 9899 is epoch (it is a hand-off barrier); 9761/9952/9990/11139 are instrument; 10115 is off by default. Defect: D-SOLE-SURVIVOR-DIR-COHERENCY-BACKSTOPS-KEYED-ON-ALONE-NOW. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "pal/linux/xfs_buf.c::xfs_buf_submit_ex": {
+      "class": "unclassified",
+      "guards": 15,
+      "note": "OWNED for :14210 (the FUA read gate) by item sole-survivor-skipped-coherency-steps (D-SOLE-SURVIVOR-COHERENCY-REREADS-SKIP-FUA); left unclassified for it. The other 21 guards, judged 2026-11-25: probes/logs (12585 12724 13020 13124 13300 13403 13418 13484 13489 13599 13651 13754 13868 14430) are instrument; 12432 (write_seq stamped at submit alone) and 14704 (bmbt FUA passthrough publish) are epoch; 14601 is default-off; 14001 (FENCE-V1 dir write suppression) is in D-SOLE-SURVIVOR-DIR-COHERENCY-BACKSTOPS-KEYED-ON-ALONE-NOW; 14290/14397/14480 (read-over-logged interlocks) are coupled to the FUA record; the 12432 vs 9899 defer/count race is in D-SOLE-SURVIVOR-ALONE-SKIPS-WITH-REJOIN-OR-HANG-REACH-UNSETTLED."
+    },
+    "pal/linux/xfs_iomap.c::xfs_read_iomap_begin": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "xfs_read_iomap_begin's guard silences an always-on, non-blocking detector; it changes no I/O. A sole_survivor form would let a survivor's stale map show up in the log. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "pal/linux/xfs_super.c::mxfs_drevalidate": {
+      "class": "durable",
+      "guards": 1,
+      "note": "mxfs_drevalidate correctly routes a sole survivor off the bless-all exit at 4806, but its RESURRECT oracle at 5223 still uses is_single_node. The survivor therefore keeps a stale freed-incarnation inode the departed peer reused; 5223 should use the same `!(is_single_node && !sole_survivor)` form as 4806. Defect: D-SOLE-SURVIVOR-ADOPTS-OR-FREES-A-PEER-REUSED-INCARNATION. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "pal/linux/xfs_super.c::xfs_fs_sync_fs": {
+      "class": "epoch",
+      "guards": 1,
+      "note": "xfs_fs_sync_fs skips the peer-visibility AIL push and flush when alone; the log force that makes sync durable runs regardless. A rejoining peer is covered by the freeze in the join prepare. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_alloc.c::xfs_alloc_fixup_trees": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "xfs_alloc_fixup_trees' guard gates the P145-ALLOC journal line only. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_alloc.c::xfs_alloc_put_freelist": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "xfs_alloc_put_freelist's guard gates the P145-AGFL trace only; the AGFL insert and its staleness counter run regardless. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_alloc.c::xfs_alloc_vextent_finish": {
+      "class": "instrument",
+      "guards": 2,
+      "note": "xfs_alloc_vextent_finish's guards gate double-allocation detectors; none alters the allocation. A sole_survivor form would make a survivor's double-alloc visible. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_alloc.c::xfs_free_ag_extent": {
+      "class": "recovery",
+      "guards": 1,
+      "note": "xfs_free_ag_extent's double-free tolerance is multi-node only, so a sole survivor freeing from a stale map hits XFS_IS_CORRUPT. Its exposure depends on the departed peer's disposition and on whether survivor-side extent-map invalidation is honoured. 2377 is instrument. Defect: D-SOLE-SURVIVOR-SHUTS-DOWN-ON-PEER-RESIDUE-THE-MULTI-PATH-HEALS. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_bmap.c::mxfs_free_origin_fill": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "single-node mount returns before snapshotting the freeing inode for P3-SKIP-DBLFREE's origin fields (xfs_bmap.c:5353). Log-only: the snapshot names who queued a free for the stale-map guard's line, and the guard it feeds (mxfs_ag_skip_dblfree) is itself multi-node only, so a single-node free carries an empty origin and skips nothing. Classified 2026-11-13 from lapq_ladr1/ladr2/ladr24's guard_census FAIL (new=2)."
+    },
+    "xfs/libxfs/xfs_bmap.c::xfs_bmap_btalloc_best_length": {
+      "class": "epoch",
+      "guards": 1,
+      "note": "xfs_bmap_btalloc_best_length's guard selects a contention-avoiding AG for dir grows. Skipping it costs locality, not correctness, and with peers present the affine choice comes back automatically. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_bmap.c::xfs_bmap_del_extent_real": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "xfs_bmap_del_extent_real's guard gates the double-free queuer trace only. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_bmap.c::xfs_iread_bmbt_block": {
+      "class": "durable",
+      "guards": 1,
+      "note": "xfs_iread_bmbt_block's FUA refresh of a stale dir bmbt leaf is off for a sole survivor. It is the consume-side backstop to the invalidation that D-SOLE-SURVIVOR-SKIPS-DIR-BMBT-INVALIDATE-STALE says is also off. 1315 is its dinode twin and fails closed. Defect: D-SOLE-SURVIVOR-SKIPS-DIR-BMBT-INVALIDATE-STALE. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_bmap.c::xfs_iread_extents": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "xfs_iread_extents' guard gates a timeline trace only. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_da_btree.c::xfs_da_get_buf": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "xfs_da_get_buf only skips a read-only aliasing detector and its probe line. The get_buf/map path (2966-2972) runs regardless of membership. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_da_btree.c::xfs_da_grow_inode_int": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "xfs_da_grow_inode_int skips only the P34C-DIRGROW log line when alone. The grow and its accounting are not gated. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_da_btree.c::xfs_da_read_buf": {
+      "class": "durable",
+      "guards": 12,
+      "note": "xfs_da_read_buf's membership guards are mostly probes or default-off arms. The two live ones are the dir-gen engage (3296-3319) and the undestaged salvage (3681-3692). Both maintain read-time coherency of cached dir blocks against state written by another node, so they should not depend on member count. Coverage for a survivor rests on the acquire-time reload and the death-time cached-view drop, not on these sites. Defect: D-SOLE-SURVIVOR-DIR-COHERENCY-BACKSTOPS-KEYED-ON-ALONE-NOW. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_da_btree.c::xfs_da_shrink_inode": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "xfs_da_shrink_inode skips one log line when alone. The unmap and invalidate are not gated. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_da_btree.c::xfs_dabuf_map": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "xfs_dabuf_map skips only hole forensics (no state change, temp buffers only). The corruption error path is ungated. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_dir2.c::xfs_dir2_format": {
+      "class": "instrument",
+      "guards": 2,
+      "note": "xfs_dir2_format's guards gate only diagnostics. The format decision and the corruption return do not depend on membership. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_dir2.c::xfs_dir2_shrink_inode": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "xfs_dir2_shrink_inode skips one capped log line when alone. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_dir2.c::xfs_dir_createname_args": {
+      "class": "instrument",
+      "guards": 3,
+      "note": "xfs_dir_createname_args gates three log lines. The stale-base detector's silence on a sole survivor is not evidence that the base was current. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_dir2.c::xfs_dir_lookup": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "xfs_dir_lookup's guard gates the P194 epoch-stale probe and a default-off adopt. If dir_lookup_freshness_gate is ever turned on, its membership test needs reclassifying as durable. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_dir2.c::xfs_dir_lookup_args": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "xfs_dir_lookup_args skips one capped probe when alone. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_dir2_block.c::xfs_dir2_block_lookup_int": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "xfs_dir2_block_lookup_int skips one log line when alone. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_dir2_block.c::xfs_dir2_sf_to_block": {
+      "class": "instrument",
+      "guards": 2,
+      "note": "xfs_dir2_sf_to_block skips two conversion probes when alone. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_dir2_block.c::xfs_dir3_block_read": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "xfs_dir3_block_read gates one diagnostic. The header/owner verification runs alone too. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_dir2_block.c::xfs_dir3_block_read_verify": {
+      "class": "instrument",
+      "guards": 2,
+      "note": "xfs_dir3_block_read_verify gates only forensic prints on verifier failure. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_dir2_block.c::xfs_dir3_block_write_verify": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "xfs_dir3_block_write_verify skips one log line when alone. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
     "xfs/libxfs/xfs_dir2_data.c::mxfs_dir_addname_coherent_refresh": {
       "class": "unclassified",
       "guards": 1,
       "note": ""
+    },
+    "xfs/libxfs/xfs_dir2_data.c::xfs_dir2_data_log_entry": {
+      "class": "instrument",
+      "guards": 3,
+      "note": "xfs_dir2_data_log_entry gates only placement probes. The logging and the b_mxfs_dir_epoch stamp are membership-independent. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_dir2_data.c::xfs_dir2_data_use_free": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "xfs_dir2_data_use_free skips a serialization-hole detector line when alone. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_dir2_data.c::xfs_dir3_data_init": {
+      "class": "instrument",
+      "guards": 4,
+      "note": "xfs_dir3_data_init gates four double-allocation detectors. The init itself is membership-independent. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_dir2_data.c::xfs_dir3_data_write_verify": {
+      "class": "instrument",
+      "guards": 2,
+      "note": "xfs_dir3_data_write_verify gates two write-side content tracers. [judged 2026-11-25, guard census multi-line/negated sweep]"
     },
     "xfs/libxfs/xfs_dir2_leaf.c::mxfs_dir2_leafless_removename": {
       "class": "unclassified",
       "guards": 1,
       "note": ""
     },
+    "xfs/libxfs/xfs_dir2_leaf.c::xfs_dir2_leaf_addname": {
+      "class": "durable",
+      "guards": 0,
+      "note": "xfs_dir2_leaf_addname skips the default-on epoch-stale leaf re-read and the valid_epoch sync when alone. That is invalidation of cached state a departed peer superseded, so it should not depend on member count. Its data-block sibling mxfs_dir_addname_coherent_refresh is still unclassified in sole_survivor_sites.json. Defect: D-SOLE-SURVIVOR-DIR-COHERENCY-BACKSTOPS-KEYED-ON-ALONE-NOW. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_dir2_leaf.c::xfs_dir2_leaf_lookup": {
+      "class": "durable",
+      "guards": 0,
+      "note": "xfs_dir2_leaf_lookup turns off the data-scan fallback for a leaf-hash ENOENT when alone. The fallback compensates for an on-disk inconsistency that outlives the peer, so its gate should not be member count. It does nothing if hole producers are truly gone. Defect: D-SOLE-SURVIVOR-DIR-COHERENCY-BACKSTOPS-KEYED-ON-ALONE-NOW. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_dir2_leaf.c::xfs_dir2_leaf_lookup_int": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "xfs_dir2_leaf_lookup_int skips one capped hole-classification probe when alone. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_dir2_leaf.c::xfs_dir2_leaf_removename": {
+      "class": "epoch",
+      "guards": 1,
+      "note": "xfs_dir2_leaf_removename frees an empty middle dir data block when alone, where with peers it would keep it mapped. The hazard the rule prevents needs a peer's stale cached leaf, which neither a departed peer nor a newly admitted one can hold. This does not cover a peer declared departed while still mounted and unfenced, which is a recovery question for membership, not for this site. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_dir2_node.c::xfs_dir2_node_add_datablk": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "xfs_dir2_node_add_datablk skips only the P46-GROW double-grow correlation probe when alone (xfs_dir2_node.c:1728-1746). A sole survivor loses the measurement and nothing else. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_dir2_node.c::xfs_dir2_node_addname_int": {
+      "class": "durable",
+      "guards": 1,
+      "note": "xfs_dir2_node_addname_int skips the clean-block epoch refresh (default on) and the platter guard (default off) on any single-node mount, sole survivors included. Skipping means a stale cached bestfree can place a new dirent over one the departed peer wrote. This is the same hypothesis as the mxfs_dir3_data_drain_merge note, and reachability after a clean departure is unmeasured. Defect: D-SOLE-SURVIVOR-DIR-COHERENCY-BACKSTOPS-KEYED-ON-ALONE-NOW. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_dir2_node.c::xfs_dir2_node_lookup": {
+      "class": "durable",
+      "guards": 0,
+      "note": "xfs_dir2_node_lookup does not run the data-block heal scan on a single-node mount (xfs_dir2_node.c:2525-2541). A hole a multi-node lost update left on disk stays unhealed on the sole survivor, so a present name looks up as ENOENT. Defect: D-SOLE-SURVIVOR-DIR-COHERENCY-BACKSTOPS-KEYED-ON-ALONE-NOW. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_dir2_node.c::xfs_dir2_node_removename": {
+      "class": "durable",
+      "guards": 0,
+      "note": "xfs_dir2_node_removename skips the leafless expunge when alone, while the leaf-format remove (xfs_dir2_leaf.c:2636) does not gate on membership. A sole survivor cannot remove a name whose hash entry a multi-node lost update dropped. Defect: D-SOLE-SURVIVOR-DIR-COHERENCY-BACKSTOPS-KEYED-ON-ALONE-NOW. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_dir2_sf.c::xfs_dir2_block_to_sf": {
+      "class": "durable",
+      "guards": 1,
+      "note": "xfs_dir2_block_to_sf lets a single-node mount shrink a block dir to shortform, and the suppression it skips applies only with the non-default force_block=1. The resulting format persists but is not an invariant any peer relies on (fb=0 is the shipped multinode mode). [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_dir2_sf.c::xfs_dir2_sf_addname": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "xfs_dir2_sf_addname skips only the instr-gated P-SFADD lost-update detector when alone (xfs_dir2_sf.c:421-459). [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_dir2_sf.c::xfs_dir2_sf_removename": {
+      "class": "instrument",
+      "guards": 2,
+      "note": "xfs_dir2_sf_removename skips two debug-knob-gated probes (P13-SFRM, P8-SFRM) when alone. Nothing a peer left is involved. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
     "xfs/libxfs/xfs_ialloc.c::mxfs_ag_inode_owned": {
       "class": "recovery",
-      "guards": 1,
+      "guards": 0,
       "note": "Returns true for EVERY allocation group when alone, so a sole survivor immediately begins allocating inodes in the departed peer's AGs. Safety depends on the peer's disposition and on per-AG recovery being complete, not on member count. Pairs badly with mxfs_dialloc_two_phase in the same instant: the validator switches off exactly as these AGs open."
     },
     "xfs/libxfs/xfs_ialloc.c::mxfs_agifc_audit": {
@@ -64,10 +344,15 @@
       "guards": 1,
       "note": ""
     },
-    "xfs/libxfs/xfs_ialloc.c::mxfs_dialloc_two_phase": {
+    "xfs/libxfs/xfs_ialloc.c::mxfs_dialloc_pick_in_rec": {
       "class": "durable",
       "guards": 0,
-      "note": "The D-0351/D-0946 containment: reads a picked inode's platter home before anything is dirtied and refuses a number whose home still carries a live dinode - validation of durable state a departed peer wrote. Converted 0.75.126 to a nested decision behind dialloc_validate_sole (default 0) plus probe P951-VALIDATE-OFF-SOLE. Forcing it on for a sole survivor STORMS while D-0947 is open, so that arm cannot yet separate real residue from D-0947's false positive."
+      "note": "mxfs_dialloc_pick_in_rec's single-node branch (xfs_ialloc.c:2943-2951) skips the DISK-LIVE quarantine check, so a sole survivor can allocate a number it quarantined minutes earlier as having a live dinode on the platter. The other skipped steps are peer-exclusion probes and are elidable alone. Defect: D-SOLE-SURVIVOR-DIALLOC-BYPASSES-DISKLIVE-QUARANTINE-AND-VALIDATION. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_ialloc.c::mxfs_dialloc_two_phase": {
+      "class": "durable",
+      "guards": 1,
+      "note": "mxfs_dialloc_two_phase skips candidate validation on a sole survivor by default (:4066). The guard grew from 0 to 1 because the sole-survivor test is now a census-visible condition. The skipped step is validation of durable platter state that a departed peer may have left inconsistent with the inobt. Defect: D-SOLE-SURVIVOR-DIALLOC-BYPASSES-DISKLIVE-QUARANTINE-AND-VALIDATION. | Earlier note: The D-0351/D-0946 containment: reads a picked inode's platter home before anything is dirtied and refuses a number whose home still carries a live dinode - validation of durable state a departed peer wrote. Converted 0.75.126 to a nested decision behind dialloc_validate_sole (default 0) plus probe P951-VALIDATE-OFF-SOLE. Forcing it on for a sole survivor STORMS while D-0947 is open, so that arm cannot yet separate real residue from D-0947's false positive. [judged 2026-11-25, guard census multi-line/negated sweep]"
     },
     "xfs/libxfs/xfs_ialloc.c::mxfs_inode_chunk_may_delete": {
       "class": "durable",
@@ -79,24 +364,299 @@
       "guards": 1,
       "note": "P150 record-level inobt/finobt RMW trace, capped at 20000."
     },
+    "xfs/libxfs/xfs_ialloc.c::mxfs_resv_ahead_fn": {
+      "class": "epoch",
+      "guards": 1,
+      "note": "mxfs_resv_ahead_fn skips the pipelined inode-number reservation when alone. That is pure peer exclusion done early for pace, and nothing a departed peer left depends on it. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_ialloc.c::xfs_dialloc": {
+      "class": "recovery",
+      "guards": 2,
+      "note": "xfs_dialloc on a single-node mount sweeps the departed peer's AGs (4889 via mxfs_ag_inode_owned, already classed recovery) and does not back off on contention (4977, liveness only). Correctness of 4889 rests on frozen AG grants until replay, and the partition leaves mixed clusters behind after a rejoin. Defect: D-SOLE-SURVIVOR-DIALLOC-BYPASSES-DISKLIVE-QUARANTINE-AND-VALIDATION. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_ialloc.c::xfs_dialloc_pick_ag": {
+      "class": "durable",
+      "guards": 0,
+      "note": "xfs_dialloc_pick_ag drops node affinity when alone (4665, and 4632 for dirs), so a sole survivor seeds the departed peer's AG with its own inodes. Cross-node cluster sharing after a rejoin is the durable effect. The relaxed pass in xfs_dialloc (:5012-5025) can also produce sharing, so affinity was never the only defence. Defect: D-SOLE-SURVIVOR-DIALLOC-BYPASSES-DISKLIVE-QUARANTINE-AND-VALIDATION. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_ialloc.c::xfs_dialloc_try_ag": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "xfs_dialloc_try_ag skips a default-off double-allocation detector when alone. It is log-only, so a sole survivor loses measurement only (although it is the measurement that would show residue reuse). [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_ialloc.c::xfs_difree_inobt": {
+      "class": "durable",
+      "guards": 0,
+      "note": "xfs_difree_inobt aborts a double-free with -ESTALE only while multi-node (:5427). A sole survivor that inactivates a shell whose free the departed peer completed bumps ir_freecount and agi_freecount past the mask instead (:5441-5442), and xfs_inode_uninit then runs xfs_iunlink_remove in the dirty transaction (xfs_inode_util.c:1882-1888). Defect: D-SOLE-SURVIVOR-SHUTS-DOWN-ON-PEER-RESIDUE-THE-MULTI-PATH-HEALS. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_ialloc.c::xfs_ialloc_ag_alloc": {
+      "class": "epoch",
+      "guards": 1,
+      "note": "xfs_ialloc_ag_alloc does not mark the AG for the release-time alloc-buffer drain when alone. That drain is a hand-off to peers, and the always-on SYNCINIT FUA init (xfs_ialloc.c:546-590) already made the cluster durable. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_ialloc.c::xfs_ialloc_inode_init": {
+      "class": "epoch",
+      "guards": 2,
+      "note": "xfs_ialloc_inode_init skips a probe (363) and the per-AG drain queueing (643) when alone. The durability that matters is the SYNCINIT FUA write above them, which runs on every MXFS mount. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
     "xfs/libxfs/xfs_inode_buf.c::mxfs_inode_buf_write_dirlog": {
       "class": "unclassified",
       "guards": 1,
       "note": ""
+    },
+    "xfs/libxfs/xfs_inode_buf.c::xfs_inode_buf_verify": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "xfs_inode_buf_verify skips only a capped diagnostic when alone (:91-104). The EFSCORRUPTED verdict is unconditional. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_inode_util.c::xfs_inode_init": {
+      "class": "durable",
+      "guards": 0,
+      "note": "xfs_inode_init skips the create-time fossil clear on any single-node mount. For a sole survivor the P53 consumer is covered at unlink time by the sole-survivor-aware insert defences (xfs_inode_util.c:971-978, :1292-1296), but the platter keeps the fossil until then. Defect: D-SOLE-SURVIVOR-ALONE-SKIPS-WITH-REJOIN-OR-HANG-REACH-UNSETTLED. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_inode_util.c::xfs_iunlink_insert_inode": {
+      "class": "durable",
+      "guards": 1,
+      "note": "xfs_iunlink_insert_inode keeps its fossil defences on a sole survivor (973, default on) but heals a leaked prior-life bucket head only while a peer is a member (1131). A sole survivor that unlinks a reused number whose old bucket entry leaked gets -EFSCORRUPTED from a dirty transaction. Defect: D-SOLE-SURVIVOR-SHUTS-DOWN-ON-PEER-RESIDUE-THE-MULTI-PATH-HEALS. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_inode_util.c::xfs_iunlink_remove": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "xfs_iunlink_remove skips only the no-AG-holder alarm when alone (:1731-1746). [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_inode_util.c::xfs_iunlink_remove_inode": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "xfs_iunlink_remove_inode skips only a counter and probe when alone (:1656-1669). Whether the predecessor EX hold may be elided on a sole survivor is decided at xfs_inode.c:7176-7178, not here. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_sb.c::xfs_log_sb": {
+      "class": "durable",
+      "guards": 0,
+      "note": "xfs_log_sb skips the cluster lazy-counter clamp on any single-node mount, sole survivors included, although their counter drift comes from the multi-node period. The durable-counter fold (:1442-1455) and the recount reinit (xfs_mxfs_sb.c:442) appear to keep drift out of the encoded SB. Defect: D-SOLE-SURVIVOR-SHUTS-DOWN-ON-PEER-RESIDUE-THE-MULTI-PATH-HEALS. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_sb.c::xfs_sb_write_verify": {
+      "class": "durable",
+      "guards": 0,
+      "note": "xfs_sb_write_verify skips the in-place counter clamp on a live single-node mount. A sole survivor's multi-node drift, if it reaches an SB write, shuts the mount down. The unmount path already clamps regardless of membership. Defect: D-SOLE-SURVIVOR-SHUTS-DOWN-ON-PEER-RESIDUE-THE-MULTI-PATH-HEALS. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/libxfs/xfs_trans_inode.c::xfs_trans_log_inode": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "xfs_trans_log_inode's single-node guard covers only the P234 log-without-EX counter/probe and the test-only P-LOG-MIRROR-PHANTOM query; the obligation stamp at :133 is outside it. Cost to a sole survivor: logging at NL/PR after a peer departs is not counted, so a survivor's zero lognoex count means nothing. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/scrub/agheader.c::xchk_iunlink": {
+      "class": "instrument",
+      "guards": 2,
+      "note": "xchk_iunlink is a read-only checker, and it is not built: Kbuild contains no xfs/scrub object (only the comment at Kbuild:163 that fsmap is excluded because it depends on scrub). Its single-node arm is stale relative to the D-0525 slot-bucket layout and would false-positive if scrub were ever linked. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/xfs_dir2_readdir.c::xfs_dir2_block_getdents": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "xfs_dir2_block_getdents :405 gates only the P31-FACEA probe (capped 2000) on the read-failure path; a sole survivor loses the INODE-STALE/BLOCK-STALE attribution of a block read failure, nothing else. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/xfs_dir2_readdir.c::xfs_dir2_leaf_getdents": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "xfs_dir2_leaf_getdents :729 gates a watched-inode probe of each data block consumed; nothing is read, written or invalidated under it. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/xfs_dir2_readdir.c::xfs_readdir": {
+      "class": "durable",
+      "guards": 2,
+      "note": "xfs_readdir:916 skips the reload/dir_gen bump that refreshes a cached dir fork after a peer's change; for a sole survivor this is safe only if a peer's EX tenure always leaves this node grantless (so the acquire at :1211 reloads). :1189 and :1256 are instrument. Defect: D-SOLE-SURVIVOR-DIR-COHERENCY-BACKSTOPS-KEYED-ON-ALONE-NOW. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/xfs_icache.c::xfs_iget_cache_miss": {
+      "class": "durable",
+      "guards": 2,
+      "note": "xfs_iget_cache_miss :3477 (UNTRUSTED inobt lookup without the AG lock) and :3691 (no stale of a cached cluster buffer before building the inode) both skip freshness work against metadata a departed peer may have rewritten; :3797 and :3824 are instrument. The mode-0 ENOENT consequence of :3691 is recovered at :3910; the :3477 consequence is not. Defect: D-SOLE-SURVIVOR-ADOPTS-OR-FREES-A-PEER-REUSED-INCARNATION. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/xfs_icache.c::xfs_iget_check_free_state": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "xfs_iget_check_free_state:2215 gates only the always-on ENOENT attribution probe (cached vs FUA disk mode); a sole survivor's peer-residue ENOENTs go unattributed, nothing else changes. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/xfs_icache.c::xfs_iget_recycle": {
+      "class": "recovery",
+      "guards": 1,
+      "note": "xfs_iget_recycle:1493 skips the platter re-read that adopts a peer-reused incarnation or sanitizes/rejects a peer-freed dead shell; whether it is needed depends on whether a departed peer freed or reused the number, not on member count. The comment at :1495-1500 already makes the poisoned case membership-independent for exactly this reason; the stale/dead-shell cases were not. Defect: D-SOLE-SURVIVOR-ADOPTS-OR-FREES-A-PEER-REUSED-INCARNATION. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/xfs_icache.c::xfs_inode_mark_reclaimable": {
+      "class": "epoch",
+      "guards": 1,
+      "note": "xfs_inode_mark_reclaimable:5955 switches synchronous inactivation (a cross-node AGI-bucket race fix) back to async inodegc when alone; the hazard needs a live peer allocator, and the join path's freeze drains inodegc before admission. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/xfs_inode.c::mxfs_icreate_dbg_gen_near_init": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "TEST-ONLY injector (dbg_icreate_gen_near_init, default 0; D-NEW-INODE-FIRST-FLUSH-DROPPED-AS-A-RESURRECTION-THEN-EVICT-OBLIGATION-SHUTDOWN work): alone, it declines to set a new inode's generation near its pristine slot's; the skipped step is the injection itself, so nothing it skips leaves durable state, a cached obligation or anything a peer can observe. [judged 2026-12-05 session 77, r138 boards guard_census NEW]"
     },
     "xfs/xfs_inode.c::mxfs_iflush_cluster_merge_dirs": {
       "class": "unclassified",
       "guards": 1,
       "note": ""
     },
+    "xfs/xfs_inode.c::mxfs_ilock_map_relock_mode": {
+      "class": "epoch",
+      "guards": 1,
+      "note": "mxfs_ilock_map_relock_mode:120 picks PR instead of EX for the cluster grant of the second take, when the first take's reload left the extent map unread; alone it leaves the PR tag off and asks for EX, which excludes at least as much, and the local lock is exclusive either way. A peer admitted after the test meets an EX request; a peer gone after it leaves a PR, enough to read a map in. The mode returned is the one unlocked. Same choice as xfs_ilock_attr_map_mode. [judged 2026-12-24, 0.90.138 release boards]"
+    },
+    "xfs/xfs_inode.c::mxfs_iunl_reload_inact_inject_one": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "TEST-ONLY fault injector (iunl_reload_inact_inject, default 0, D-2TCP-SOAK-UNLINKED-INODE-LOST-FROM-ITS-AGI-BUCKET work): the single-node test only declines to inject when the mount has no peer; nothing it skips leaves durable state, a cached obligation or anything a peer can observe"
+    },
+    "xfs/xfs_inode.c::mxfs_rename_setlock_inject": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "mxfs_rename_setlock_inject is a test-only pause/hold injector; alone it does not inject, which costs a test arm, not correctness. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/xfs_inode.c::mxfs_secure_dir_room": {
+      "class": "epoch",
+      "guards": 1,
+      "note": "mxfs_secure_dir_room:3824 sizes room for a forced block-format new dir only when that forcing applies (multi-node, mxfs_dir_force_block=1); the sizing and the conversion use the same membership test, so they cannot disagree inside one transaction. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/xfs_inode.c::xfs_create": {
+      "class": "durable",
+      "guards": 7,
+      "note": "Of xfs_create's listed lines, four are probes/test injectors, and :4231/:4255/:5015 are safe because their consumers or backstops match; :4579 (with the two single-gated dir refreshes beside it) is the step that can lose a departed peer's dirent. Defect: D-SOLE-SURVIVOR-DIR-COHERENCY-BACKSTOPS-KEYED-ON-ALONE-NOW. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/xfs_inode.c::xfs_iflush": {
+      "class": "durable",
+      "guards": 16,
+      "note": "xfs_iflush's multi-node arms (P119 non-EX discard, P17B tenure ghost, P25 resurrection, P32D write-poison, P32E epoch fence, the SF-desync and torn-dinode barriers, and the fork-publish at :13666) are all write-masking of residue left by a peer's tenure, and each switches off at a peer's departure while the ghost items it would have masked can still be in this node's AIL. Five lines are pure probes and three are default-off knobs. Defect: D-SOLE-SURVIVOR-IFLUSH-WRITE-MASKS-OFF-WITH-PEER-GHOSTS-IN-AIL. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/xfs_inode.c::xfs_ifree": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "xfs_ifree:10193 gates a debug ledger of which node freed which number; nothing is skipped that a peer or the platter could observe. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/xfs_inode.c::xfs_ilock": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "xfs_ilock:538 gates only a test-time stack capture for EX taken on an inode in another node's affine AG; the DLM admission at :550 is unconditional. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/xfs_inode.c::xfs_ilock_attr_map_mode": {
+      "class": "epoch",
+      "guards": 1,
+      "note": "xfs_ilock_attr_map_mode:343 picks PR vs EX for the cluster grant behind an extent-map load; alone it asks for EX, which excludes at least as much. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/xfs_inode.c::xfs_ilock_data_map_mode": {
+      "class": "epoch",
+      "guards": 1,
+      "note": "xfs_ilock_data_map_mode:261 only decides whether an extent-map load may use PR instead of EX; alone it uses EX. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/xfs_inode.c::xfs_inactive": {
+      "class": "recovery",
+      "guards": 5,
+      "note": "xfs_inactive:7818 skips, alone, the whole \"only the owner may run destructive inactivation\" guard (TOCTOU EX, platter free check, authority B1-B5), and :8807 skips the refusal to free from a stale extent map. Whether destructive inactivation is right depends on whether the departed peer already freed the inode and its blocks, not on member count. :8884 and the four release-side lines are safe. Defect: D-SOLE-SURVIVOR-ADOPTS-OR-FREES-A-PEER-REUSED-INCARNATION. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/xfs_inode.c::xfs_inactive_ifree": {
+      "class": "durable",
+      "guards": 3,
+      "note": "xfs_inactive_ifree: :6874 is backed up by the ungated inobt-already-free -ESTALE arm at :7290, and :7176 is a predecessor lock with no alone counterpart. :7284 skips the FREE-PUBLISH obligation transition, which for an obligation armed before the departure leaves it undischargeable. Defect: D-SOLE-SURVIVOR-PUBOB-ENTRIES-NEVER-DISCHARGED. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/xfs_inode.c::xfs_inode_reload_unlinked_bucket": {
+      "class": "recovery",
+      "guards": 0,
+      "note": "xfs_inode_reload_unlinked_bucket:15665 refuses to walk a peer's bucket for a foreign zombie only while multi; alone the shell left from a departed peer is walked against the upstream agino%64 bucket and returns -EFSCORRUPTED. Whether the inode should be walked at all depends on the departed peer's disposition. Defect: D-SOLE-SURVIVOR-SHUTS-DOWN-ON-PEER-RESIDUE-THE-MULTI-PATH-HEALS. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/xfs_inode.c::xfs_itruncate_extents_flags": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "xfs_itruncate_extents_flags:5883 only names the truncating inode for a later forensic FUA probe; alone a double-free shutdown would lack that attribution. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/xfs_inode.c::xfs_link": {
+      "class": "epoch",
+      "guards": 1,
+      "note": "xfs_link:5659 skips only an ordering-motivated AG pre-acquire for tmpfile links; it is coordination against live peers and a rejoining peer forces the acquire again. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/xfs_inode.c::xfs_lookup": {
+      "class": "epoch",
+      "guards": 8,
+      "note": "xfs_lookup's single-node guards are seven probes/test injectors plus two cross-node coordination steps (visibility nudge + relookup at :1985, creator flush at :2559) whose targets, a peer holding an unpublished incarnation, cannot exist after the peer has gone. What remains for a survivor is a stale parent naming a freed number, which returns -ESTALE instead of retrying. Defect: D-SOLE-SURVIVOR-ALONE-SKIPS-WITH-REJOIN-OR-HANG-REACH-UNSETTLED. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/xfs_inode.c::xfs_remove": {
+      "class": "durable",
+      "guards": 2,
+      "note": "xfs_remove's 10475 guard skips the clean-abort revalidation of the dirent against the held-lock dir image, and so does the modify refresh it depends on (dir_modify.c:1296). The view it checks can be stale because of a departed peer's committed changes, and that depends on whether the mount ever had a peer, not on how many members it has now. 10389 is epoch (AG pre-acquire, nothing to elide when no peer can contend); 10644 is instrument. Defect: D-SOLE-SURVIVOR-DIR-COHERENCY-BACKSTOPS-KEYED-ON-ALONE-NOW. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/xfs_inode.c::xfs_rename": {
+      "class": "durable",
+      "guards": 1,
+      "note": "Of xfs_rename's census lines, 11604 is a probe. The one real guard is 11293. It skips the source/target revalidation and the -ESTALE target preflight, which on a sole survivor is the only check between a dentry snapshot from the peer era and a dirty-transaction cancel. The census should not count `error` as a family local; the wrapper's verdict is one input among many to that variable. Defect: D-SOLE-SURVIVOR-DIR-COHERENCY-BACKSTOPS-KEYED-ON-ALONE-NOW. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/xfs_inode.h::mxfs_quar_gate_locked": {
+      "class": "recovery",
+      "guards": 0,
+      "note": "mxfs_quar_gate_locked clears a stale DLM-denial flag when alone instead of refusing. Whether the op may proceed depends on the dead holder's recovery disposition. That is answered by mxfs_quar_gate_op (xfs_inode.h:2203, 2072-2090), which runs first and ignores membership, so the skipped refusal is only the remote-master echo of the same question. Defect: D-SOLE-SURVIVOR-ALONE-SKIPS-WITH-REJOIN-OR-HANG-REACH-UNSETTLED. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/xfs_inode_item.c::xfs_inode_item_pin": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "xfs_inode_item_pin only gates a detector on membership; skipping it costs the P58 measurement on a sole survivor, not correctness. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/xfs_log_recover.c::xlog_recover_iunlink_ag": {
+      "class": "recovery",
+      "guards": 0,
+      "note": "xlog_recover_iunlink_ag widens the unlinked-bucket sweep from its own slot to all 64 buckets whenever the mount is alone. Whether freeing another slot's bucket is right depends on that slot's owner having left cleanly or been replayed, not on the member count. Defect: D-SOLE-SURVIVOR-SHUTS-DOWN-ON-PEER-RESIDUE-THE-MULTI-PATH-HEALS. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/xfs_mxfs_ag_lock.c::mxfs_ag_cached_phantom_drop": {
+      "class": "epoch",
+      "guards": 0,
+      "note": "mxfs_ag_cached_phantom_drop skips the grant-table cross-check of a cached AG hint when alone. The check only matters against a concurrent grantee, which a rejoining peer reintroduces, and the check resumes at the next acquire after the join. Defect: D-SOLE-SURVIVOR-ALONE-SKIPS-WITH-REJOIN-OR-HANG-REACH-UNSETTLED. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/xfs_mxfs_ag_lock.c::mxfs_ag_dlm_lock_once": {
+      "class": "epoch",
+      "guards": 2,
+      "note": "mxfs_ag_dlm_lock_once keeps a single-era cached AG tenure only while the DLM stays single-node and drops it the moment membership grows (402/664 else-arms). Peer-era hints never qualify, because grant_single is cleared at every release commit. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/xfs_mxfs_ag_lock.c::mxfs_agifc_release_audit": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "mxfs_agifc_release_audit is a read-only cross-check of AGI freecount against the btree leaves at AG release; alone it returns after counting the skip. Costs the audit, not correctness. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
     "xfs/xfs_mxfs_ag_meta.c::mxfs_ag_meta_coldread_discard": {
       "class": "unclassified",
-      "guards": 1,
+      "guards": 0,
       "note": ""
+    },
+    "xfs/xfs_mxfs_ag_meta.c::mxfs_ag_meta_invalidate_stale": {
+      "class": "durable",
+      "guards": 1,
+      "note": "A single-node mount returns before any read-time check of a cached AG-metadata copy (the AGF via xfs_read_agf, the AGI via xfs_read_agi, AG btree blocks via xfs_btree_read_buf_block, the AGFL via mxfs_agfl_read_gen): no generation test and no pre-walk window drop. The guard predates 0.90.138; its '|| !pag->pag_dlm_meta_gen' clause used to follow on the next line, which hid it from the census until the window drop moved that test below it. Durable: a copy cached before a departed peer's tenure on the AG stays stale after the peer leaves (a clean departure runs no cached-view invalidation), and a sibling nested on the survivor's fresh grant before its walk reads it unchecked and allocates from it. Only a never-multi mount has no such copy. Open as D-SOLE-SURVIVOR-AG-META-READS-SKIP-THE-READ-TIME-CHECK-IN-THE-FRESH-GRANT-WINDOW (classified 2026-11-19)."
+    },
+    "xfs/xfs_mxfs_ag_meta.c::mxfs_agfl_read_gen": {
+      "class": "durable",
+      "guards": 1,
+      "note": "The AGFL's read-time check (xfs_alloc_read_agfl calls it before the read; new in 0.90.138 for D-AGFL-READ-HAS-NO-TENURE-CHECK-SIBLING-ON-FRESH-GRANT-USES-STALE-FREELIST): a single-node mount returns before the witness counters and before mxfs_ag_meta_invalidate_stale, so a sole survivor's AGFL read gets neither the generation test nor the pre-walk window drop. Durable for the same reason as that function's guard: a free list cached before a departed peer's tenure is stale after the peer leaves, and a sibling nested on the survivor's fresh grant before the walk would take blocks from it. Open as D-SOLE-SURVIVOR-AG-META-READS-SKIP-THE-READ-TIME-CHECK-IN-THE-FRESH-GRANT-WINDOW (classified 2026-11-19)."
+    },
+    "xfs/xfs_mxfs_ag_meta.c::mxfs_dir_bmbt_invalidate_stale": {
+      "class": "unclassified",
+      "guards": 0,
+      "note": "OWNED by item sole-survivor-skipped-coherency-steps (D-SOLE-SURVIVOR-SKIPS-DIR-BMBT-INVALIDATE-STALE); left for it to class. Census-visible since the multi-line form (2026-11-25)."
+    },
+    "xfs/xfs_mxfs_ag_meta.c::mxfs_dir_gen_bump_on_convert": {
+      "class": "epoch",
+      "guards": 1,
+      "note": "mxfs_dir_gen_bump_on_convert is an off-by-default A/B lever that bumps an in-core per-dir gen at a format conversion. Skipping it when alone leaves nothing a peer can observe and consumes no residue. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/xfs_mxfs_ag_unlock.c::mxfs_preacq_relock_inject_take": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "mxfs_preacq_relock_inject_take is a test-only injector that only arms on a mount with a peer; skipping it affects only the test. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/xfs_mxfs_bast.c::mxfs_bast_close_dir_cil_ail_race": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "In mxfs_bast_close_dir_cil_ail_race the only membership-keyed line is a grown-dir release durability probe; skipping it costs the measurement only. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/xfs_mxfs_bast.c::mxfs_dlm_bast_process": {
+      "class": "epoch",
+      "guards": 3,
+      "note": "mxfs_dlm_bast_process skips, when alone, the hand-off landing of a committed unlinked next pointer (6538), an off-by-default clean-block evict (6835) and a platter audit (6903). The landing is owed only to a peer taking the lock, and the record outlives the skip, so a later multi-node release still lands it. [judged 2026-11-25, guard census multi-line/negated sweep]"
     },
     "xfs/xfs_mxfs_buf.c::mxfs_buf_xfsaild_skip_agmeta_write": {
       "class": "epoch",
-      "guards": 1,
+      "guards": 0,
       "note": "D-0975 tenure-end bmbt eviction. While alone no peer can free or reuse a block of this inode's tree, and the single-to-multi join (mxfs_dlm_join_prepare under freeze_super -> mxfs_dlm_invalidate_cached_views -> mxfs_dlm_drop_clean_cached_blocks) drops every clean cached block and keeps the peer unadmitted while any is retained. Unproven residual: a reader tenure that caches a bmbt block after prepare's drop and ends before the view flip is skipped here and survives the join - tracked in D-BMBT-TENURE-END-EVICT-SKIP-WINDOW-BETWEEN-JOIN-DROP-AND-FLIP"
     },
     "xfs/xfs_mxfs_buf.c::mxfs_buf_xfsaild_skip_bmbt_write": {
@@ -128,6 +688,11 @@
       "class": "unclassified",
       "guards": 1,
       "note": ""
+    },
+    "xfs/xfs_mxfs_buf.c::mxfs_p47_dbg_selfwalk_run": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "mxfs_p47_dbg_selfwalk_run is a test-only exerciser that runs only with peers; skipping it when alone affects only the test. [judged 2026-11-25, guard census multi-line/negated sweep]"
     },
     "xfs/xfs_mxfs_coherency.c::mxfs_dlm_dir_durable_signal": {
       "class": "epoch",
@@ -169,6 +734,16 @@
       "guards": 1,
       "note": ""
     },
+    "xfs/xfs_mxfs_debug.c::mxfs_alloc_witness_show": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "mxfs_alloc_witness_show only formats the stride the witness row checks against; alone it reports stride 1, matching the allocator's own single-node relaxation. Costs measurement fidelity (the row cannot see sole-survivor carves into peer AGs), not correctness. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/xfs_mxfs_debug.c::mxfs_dbg_grant_hold": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "TEST-ONLY hold (dbg_grant_hold_ino, default 0, tests/late_release_lap.sh): alone it does not hold the acquire between its grant and the install of its mode, which costs a test arm; nothing it skips leaves durable state or anything a peer can observe. [judged 2026-12-24, 0.90.138 release boards]"
+    },
     "xfs/xfs_mxfs_dentry.c::mxfs_drevalidate": {
       "class": "unclassified",
       "guards": 1,
@@ -178,6 +753,11 @@
       "class": "unclassified",
       "guards": 0,
       "note": ""
+    },
+    "xfs/xfs_mxfs_dir_bmbt.c::mxfs_dir_bmbt_scan": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "mxfs_dir_bmbt_scan's only membership-keyed line is its summary probe; the bmbt release flush itself is unconditional. [judged 2026-11-25, guard census multi-line/negated sweep]"
     },
     "xfs/xfs_mxfs_dir_bmbt.c::mxfs_dir_data_owner_scan": {
       "class": "unclassified",
@@ -195,9 +775,9 @@
       "note": ""
     },
     "xfs/xfs_mxfs_dir_bmbt.c::mxfs_iflush_force_bmbt_durable": {
-      "class": "unclassified",
-      "guards": 1,
-      "note": ""
+      "class": "epoch",
+      "guards": 3,
+      "note": "mxfs_iflush_force_bmbt_durable skips the leaf-before-dinode write ordering when alone (1400); the other three lines are probes behind it. Safe only if a rejoining peer cannot read the inode's cluster before this node's bmbt leaves land, i.e. only under an exclusion against peer admission that covers the AIL. Defect: D-SOLE-SURVIVOR-ALONE-SKIPS-WITH-REJOIN-OR-HANG-REACH-UNSETTLED. [judged 2026-11-25, guard census multi-line/negated sweep]"
     },
     "xfs/xfs_mxfs_dir_data.c::mxfs_bmbt_write_probe": {
       "class": "unclassified",
@@ -208,6 +788,11 @@
       "class": "unclassified",
       "guards": 1,
       "note": ""
+    },
+    "xfs/xfs_mxfs_dir_data.c::mxfs_dir_data_release_verify": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "mxfs_dir_data_release_verify is an off-by-default read-only release probe; skipping it when alone costs measurement only. [judged 2026-11-25, guard census multi-line/negated sweep]"
     },
     "xfs/xfs_mxfs_dir_data.c::mxfs_dir_record_removed": {
       "class": "unclassified",
@@ -229,10 +814,20 @@
       "guards": 1,
       "note": ""
     },
+    "xfs/xfs_mxfs_dir_evict.c::mxfs_dir_evict_data_blocks": {
+      "class": "durable",
+      "guards": 2,
+      "note": "mxfs_dir_evict_data_blocks turns off its new-tenure and prior-tenure discriminators when alone (601; cur_mep left 0). On a sole survivor those are exactly the tests that recognize a durable-but-stale block from before the departed peer's tenure. Whether grant_stale_base alone catches every such block was not established. Defect: D-SOLE-SURVIVOR-DIR-COHERENCY-BACKSTOPS-KEYED-ON-ALONE-NOW. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
     "xfs/xfs_mxfs_dir_evict.c::mxfs_dir_release_invalidate_data_blocks": {
       "class": "unclassified",
       "guards": 1,
       "note": ""
+    },
+    "xfs/xfs_mxfs_dir_evict.c::mxfs_dlm_dir_consumer_refresh_impl": {
+      "class": "durable",
+      "guards": 1,
+      "note": "mxfs_dlm_dir_consumer_refresh_impl is already keyed correctly: it skips only for never-multi mounts and runs the departed-peer reload and evict for a sole survivor (1707-1708). It is the reader-side model the modify-side refreshes in this batch (dir_modify.c:293, 1296) do not follow. [judged 2026-11-25, guard census multi-line/negated sweep]"
     },
     "xfs/xfs_mxfs_dir_modify.c::mxfs_dir_merge_peer_blocks": {
       "class": "unclassified",
@@ -275,19 +870,24 @@
       "note": ""
     },
     "xfs/xfs_mxfs_dir_modify.c::mxfs_dlm_dir_modify_refresh": {
-      "class": "recovery",
+      "class": "durable",
       "guards": 1,
-      "note": "Sibling of dir_modify_reload_prelock on the modify path; same pending-peer-invalidation consumer shape, same dynamic-membership test, same D-0904 relationship. Read both together and fix both or neither - D-0949 showed what fixing one of a sibling pair costs when the two btrees then disagree."
+      "note": "mxfs_dlm_dir_modify_refresh returns at once on any single-node mount (1296), so a sole survivor's create/remove/rename RMWs whatever dir data blocks it cached before the departed peer's last commits; its reader-side twin consumer_refresh was fixed to run for sole survivors (dir_evict.c:1707). 1461 is dead when alone and should not be counted separately. Defect: D-SOLE-SURVIVOR-DIR-COHERENCY-BACKSTOPS-KEYED-ON-ALONE-NOW. | Earlier note: Sibling of dir_modify_reload_prelock on the modify path; same pending-peer-invalidation consumer shape, same dynamic-membership test, same D-0904 relationship. Read both together and fix both or neither - D-0949 showed what fixing one of a sibling pair costs when the two btrees then disagree. [judged 2026-11-25, guard census multi-line/negated sweep]"
     },
     "xfs/xfs_mxfs_dir_modify.c::mxfs_dlm_dir_modify_reload_prelock": {
-      "class": "recovery",
-      "guards": 1,
-      "note": "A CONSUMER OF A PENDING PEER INVALIDATION, and that is D-0904's defect statement verbatim: 'every consumer of a pending peer-invalidation signal returns early on the single-node bypass before consulting the signal'. D-0904 was closed FIXED AND VERIFIED after fixing ONE such consumer; this is another one and it still tests dynamic membership. It consumes a DIR_MODIFY reload signal before taking the dir lock, so a survivor with an invalidation the departed peer issued and never had serviced skips the reload and keeps serving the pre-invalidation fork. Recovery class, not epoch: whether the signal still matters depends on whether the departed peer's outstanding invalidations were drained, not on member count."
+      "class": "durable",
+      "guards": 2,
+      "note": "mxfs_dlm_dir_modify_reload_prelock returns before any of its fork-adoption checks on a single-node mount (293), including the signal-independent disk-vs-in-core compares. On a sole survivor, a fork the departed peer reformatted or grew is caught only if its owed-reload flag survived. 371 and 443 are dead when alone and should not be counted separately. Defect: D-SOLE-SURVIVOR-DIR-COHERENCY-BACKSTOPS-KEYED-ON-ALONE-NOW. | Earlier note: A CONSUMER OF A PENDING PEER INVALIDATION, and that is D-0904's defect statement verbatim: 'every consumer of a pending peer-invalidation signal returns early on the single-node bypass before consulting the signal'. D-0904 was closed FIXED AND VERIFIED after fixing ONE such consumer; this is another one and it still tests dynamic membership. It consumes a DIR_MODIFY reload signal before taking the dir lock, so a survivor with an invalidation the departed peer issued and never had serviced skips the reload and keeps serving the pre-invalidation fork. Recovery class, not epoch: whether the signal still matters depends on whether the departed peer's outstanding invalidations were drained, not on member count. [judged 2026-11-25, guard census multi-line/negated sweep]"
     },
     "xfs/xfs_mxfs_dir_sf.c::mxfs_dir_sf_premerge_for_release": {
       "class": "unclassified",
       "guards": 1,
       "note": ""
+    },
+    "xfs/xfs_mxfs_dirshard.c::mxfs_dirshard_iget_probe": {
+      "class": "durable",
+      "guards": 0,
+      "note": "mxfs_dirshard_iget_probe skips the platter arbitration of a stale cached shell when alone (990). A sole survivor can hold a shell from before the departed peer's free and reuse of the number (D-0533), so its sharded-dir teardown can clear a manifest entry over a live container. Defect: D-SOLE-SURVIVOR-ADOPTS-OR-FREES-A-PEER-REUSED-INCARNATION. [judged 2026-11-25, guard census multi-line/negated sweep]"
     },
     "xfs/xfs_mxfs_dlm.c::mxfs_dbg_evict_stale_delay": {
       "class": "instrument",
@@ -329,6 +929,11 @@
       "guards": 0,
       "note": "converted 0.83.3 (D-0955): keyed on mxfs_v5_dlm_never_multi; the early-out left a survivor recycled-number create at NL with the dead peer stale mark (s583c ESTALE directory)"
     },
+    "xfs/xfs_mxfs_dlm.c::mxfs_free_owner_check": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "single-node mount returns before the free-owner check (xfs_mxfs_dlm.c:2071), which counts and logs P-FREE-OWNER-SUSPECT (free_owner_suspect/stalemap/kept). At the default free_stalemap_refuse=0 it is a probe and skipping it costs measurement only. Its refuse path (free_stalemap_refuse=1, test-only, default 0) is also skipped on a single-node mount, so a node left alone after a peer changed a file's map would not refuse a free from its stale map: if that switch is ever defaulted on, this guard must be reclassified durable (keyed on never-multi, not alone-now). Classified 2026-11-13 from the guard_census FAIL (new=2)."
+    },
     "xfs/xfs_mxfs_dlm.c::mxfs_init_all_perag_data": {
       "class": "unclassified",
       "guards": 1,
@@ -348,6 +953,16 @@
       "class": "unclassified",
       "guards": 1,
       "note": ""
+    },
+    "xfs/xfs_mxfs_durable.c::mxfs_inode_cluster_durable": {
+      "class": "durable",
+      "guards": 0,
+      "note": "mxfs_inode_cluster_durable skips its CAW on-disk tenure verify when alone; the verify exists because a release can complete before the destage of an older committed change (measured, :692-702), and a peer that wrote and left in that window leaves a durable dinode the survivor's unverified write regresses. Since 0.87.16 a lone mount takes real grants (xfs_mxfs_ilock.c:5736-5777), so the verify would have a slot to read alone. Defect: D-SOLE-SURVIVOR-IFLUSH-WRITE-MASKS-OFF-WITH-PEER-GHOSTS-IN-AIL. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/xfs_mxfs_evict.c::mxfs_dlm_evict": {
+      "class": "durable",
+      "guards": 3,
+      "note": "mxfs_dlm_evict skips six durability steps and one classification when alone; the open-mark clear (979, and :953) is a direct mirror of the measured D-0977 lone-close defect that was fixed only in the bast release path, and the directory drains (660/721) release the grant with committed blocks possibly undestaged, safe only if a rejoining peer cannot acquire before the survivor's AIL writes them. Defect: D-SOLE-SURVIVOR-IFLUSH-WRITE-MASKS-OFF-WITH-PEER-GHOSTS-IN-AIL; D-EVICT-ALONE-LEAVES-THE-PUBLISHED-OPEN-MARK. [judged 2026-11-25, guard census multi-line/negated sweep]"
     },
     "xfs/xfs_mxfs_iclus.c::mxfs_iclus_publish_open_bits": {
       "class": "unclassified",
@@ -369,10 +984,55 @@
       "guards": 1,
       "note": ""
     },
+    "xfs/xfs_mxfs_ilock.c::mxfs_demoter_keep_take": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "mxfs_demoter_keep_take is a test-only fault injector gated off by default; skipping it alone costs only the ability to run that injection on a lone mount. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/xfs_mxfs_ilock.c::mxfs_dlm_ilock_begin": {
+      "class": "durable",
+      "guards": 3,
+      "note": "mxfs_dlm_ilock_begin omits acq_inflight++ and the ACQUIRING state when alone, though lone mounts have taken real grants since 0.87.16 and the release pipeline keys its acquire-in-flight hold on exactly that count (xfs_mxfs_bast.c:4193); whether any release can commit under an in-flight acquire on a lone mount was not established from the code read here. Defect: D-SOLE-SURVIVOR-ALONE-SKIPS-WITH-REJOIN-OR-HANG-REACH-UNSETTLED. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/xfs_mxfs_ilock.c::mxfs_dlm_ilock_end": {
+      "class": "instrument",
+      "guards": 2,
+      "note": "mxfs_dlm_ilock_end's membership test only selects between two detectors for an unpaired end; the holder count and the release machinery below run regardless of membership. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
     "xfs/xfs_mxfs_ilock.c::mxfs_ilock_admit_ioend": {
       "class": "unclassified",
       "guards": 1,
       "note": ""
+    },
+    "xfs/xfs_mxfs_ilock.c::mxfs_ilock_dir_owed_admit": {
+      "class": "durable",
+      "guards": 1,
+      "note": "durable: the skip lets an operation through on a directory fork whose reload is owed (xfs_mxfs_reload.c mxfs_reload_note_owed), the fork a stale acquire asked to replace. A peer's change made it owed and stays on the platter after the peer leaves, so being alone does not discharge the reload; a sole survivor serves lookups and modifications from the superseded fork. Open as D-SOLE-SURVIVOR-SKIPS-AN-OWED-DIRECTORY-RELOAD-AND-SERVES-THE-STALE-FORK (classified 2026-11-06)."
+    },
+    "xfs/xfs_mxfs_ilock.c::mxfs_ilock_dir_owed_nested": {
+      "class": "durable",
+      "guards": 1,
+      "note": "durable: routes to mxfs_ilock_dir_owed_admit with the same single-node exit in front of it, so the same superseded-fork admission on a sole survivor; open as D-SOLE-SURVIVOR-SKIPS-AN-OWED-DIRECTORY-RELOAD-AND-SERVES-THE-STALE-FORK (classified 2026-11-06)."
+    },
+    "xfs/xfs_mxfs_ilock.c::mxfs_ilock_nested_hold_guard": {
+      "class": "epoch",
+      "guards": 1,
+      "note": "mxfs_ilock_nested_hold_guard skips the nested-admit escape alone; it is lock coordination a rejoining peer re-forces, but if an inode is in BAST state with a local holder when the node becomes alone, a nested acquire by that holder has no escape and self-deadlocks. Defect: D-SOLE-SURVIVOR-ALONE-SKIPS-WITH-REJOIN-OR-HANG-REACH-UNSETTLED. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/xfs_mxfs_ilock.c::mxfs_ilock_tenure_change_check": {
+      "class": "durable",
+      "guards": 0,
+      "note": "mxfs_ilock_tenure_change_check validates a cached directory base against peer modifications; alone it is skipped wholesale, so a stale base inherited from the multi era (only reachable through a lossy-handoff or phantom-EX defect) is served without refresh, and the P51/P42 detectors that would show it are off too. Defect: D-SOLE-SURVIVOR-DIR-COHERENCY-BACKSTOPS-KEYED-ON-ALONE-NOW. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/xfs_mxfs_ilock.c::mxfs_ilock_test_strand_inject": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "mxfs_ilock_test_strand_inject is a debug-knob fault injector that needs a peer to complete its scenario, so it is disabled alone; skipping it costs only the injection. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/xfs_mxfs_ilock.c::mxfs_ilock_wait_for_transition": {
+      "class": "epoch",
+      "guards": 1,
+      "note": "mxfs_ilock_wait_for_transition skips the in-loop nested-admit escape when alone; it is coordination a rejoining peer would re-force, but a nested waiter already parked on BAST when the node became alone can self-deadlock. Defect: D-SOLE-SURVIVOR-ALONE-SKIPS-WITH-REJOIN-OR-HANG-REACH-UNSETTLED. [judged 2026-11-25, guard census multi-line/negated sweep]"
     },
     "xfs/xfs_mxfs_noino.c::mxfs_noino_recycle_must_wait": {
       "class": "durable",
@@ -383,6 +1043,11 @@
       "class": "unclassified",
       "guards": 1,
       "note": ""
+    },
+    "xfs/xfs_mxfs_obligation.c::mxfs_icwr_submit": {
+      "class": "epoch",
+      "guards": 0,
+      "note": "mxfs_icwr_submit omits in-flight write accounting while alone; that is safe while nobody can be handed the cluster, but the decision is per-submit with no exclusion against admission, so a write submitted alone and still in flight at a rejoin-time release is invisible to the keyed proof on a cluster with no registry entry. Defect: D-SOLE-SURVIVOR-ALONE-SKIPS-WITH-REJOIN-OR-HANG-REACH-UNSETTLED. [judged 2026-11-25, guard census multi-line/negated sweep]"
     },
     "xfs/xfs_mxfs_open.c::mxfs_dlm_close_release": {
       "class": "unclassified",
@@ -429,6 +1094,16 @@
       "guards": 1,
       "note": ""
     },
+    "xfs/xfs_mxfs_pubob.c::mxfs_pubob_recycle": {
+      "class": "durable",
+      "guards": 1,
+      "note": "mxfs_pubob_recycle returns before touching the store entry when alone, so a FREE obligation from the departed-peer era stays live on a re-allocated number; this is already recorded as D-PUBOB-RECYCLE-ALONE-KEEPS-FREE-ENTRY-ON-NEW-LIFE. Defect: D-PUBOB-RECYCLE-ALONE-KEEPS-FREE-ENTRY-ON-NEW-LIFE. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/xfs_mxfs_pubob.c::mxfs_pubob_stage_flush": {
+      "class": "durable",
+      "guards": 1,
+      "note": "mxfs_pubob_stage_flush publishes no token alone, so the image write that would discharge a departed-peer-era FREE/UNLINK obligation lands without discharging it; already recorded as D-SOLE-SURVIVOR-PUBOB-ENTRIES-NEVER-DISCHARGED. Defect: D-SOLE-SURVIVOR-PUBOB-ENTRIES-NEVER-DISCHARGED. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
     "xfs/xfs_mxfs_relbar.c::mxfs_dlm_relog_authorized": {
       "class": "unclassified",
       "guards": 1,
@@ -438,8 +1113,33 @@
       "class": "unclassified",
       "guards": 1,
       "note": ""
+    },
+    "xfs/xfs_mxfs_reload.c::mxfs_dlm_reload_inode_core": {
+      "class": "durable",
+      "guards": 3,
+      "note": "mxfs_dlm_reload_inode_core skips the cross-incarnation poison alone, so a survivor reloading a shell whose number the departed peer freed and reused adopts the new incarnation in place under stale names and descriptors -- the D-STALE-NAME-SETATTR shape, which the poison was added to fix. Defect: D-SOLE-SURVIVOR-ADOPTS-OR-FREES-A-PEER-REUSED-INCARNATION. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/xfs_mxfs_reload.c::mxfs_reload_adopt_disk_fork": {
+      "class": "epoch",
+      "guards": 3,
+      "note": "mxfs_reload_adopt_disk_fork's alone gates cover two probes and the post-install base stamp; the stamp's absence only leaves the base marked invalid, which forces an extra adopt after a rejoin rather than trusting a stale base. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/xfs_mxfs_reload.c::mxfs_reload_dir_handoff_signal": {
+      "class": "durable",
+      "guards": 0,
+      "note": "mxfs_reload_dir_handoff_signal is skipped alone, so a survivor's first reload after a peer's EX tenure gets no handoff/epoch evidence and relies on the keep-stale guards' other inputs to adopt the peer's dirents; whether those guards can keep the pre-handoff base on a survivor is undetermined from this read. Defect: D-SOLE-SURVIVOR-DIR-COHERENCY-BACKSTOPS-KEYED-ON-ALONE-NOW. [judged 2026-11-25, guard census multi-line/negated sweep]"
+    },
+    "xfs/xfs_mxfs_reload.c::mxfs_reload_lock_for_fork_rebuild": {
+      "class": "instrument",
+      "guards": 2,
+      "note": "mxfs_reload_lock_for_fork_rebuild's membership test only scopes a test-only reload-bail injector (with an explicit _sole override); production behavior is unaffected. [judged 2026-11-25, guard census multi-line/negated sweep] The second guard scopes the same injector for regular files (dbg_file_reload_bail_pct, default 0, no _sole override): alone it does not inject a bail, and the reload it would have turned away goes on. [judged 2026-12-24, 0.90.138 release boards]"
+    },
+    "xfs/xfs_mxfs_reload.c::mxfs_reload_probe_fork_shrink": {
+      "class": "instrument",
+      "guards": 1,
+      "note": "mxfs_reload_probe_fork_shrink is a pure probe (\"DECISIVE PROBE\", :2821-2834); alone it is silent, which costs only visibility of fork shrinks on a survivor. [judged 2026-11-25, guard census multi-line/negated sweep]"
     }
   },
-  "total_guards": 72,
-  "unclassified_sites": 59
+  "total_guards": 291,
+  "unclassified_sites": 57
 }

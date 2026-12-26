@@ -554,13 +554,13 @@ lookups fail.  The crash_consistency `sharded32` variant then reported `sharded
 dir state got=''` and `durable file count 0` on lap 1 (the `.md5` writes hit
 `Not a directory`) while lap 2 PASSED 205/205 on the same module — the sharded
 parent is usable sometimes and a plain non-directory other times.  Evidence:
-tests/evidence/20260902T141126Z_dirshard_stage1, run_crash_consistency_20260902T143454Z
+/mxfs/evidence/20260902T141126Z_dirshard_stage1, run_crash_consistency_20260902T143454Z
 (test1: `P173-RELOAD-SELFREAD ... rd_last=mxfs_dirshard_readdir` with a stack
 trace).  Root cause OPEN — see the D-32NODE-SHARED-DIR-CREATE-PACE ledger record.
 
 ## 0.64.11: the three stage-1 roots behind "0.64.6 on the rig" (sess470)
 
-Read from tests/evidence/20260902T141126Z_dirshard_stage1, the chain-103 log,
+Read from /mxfs/evidence/20260902T141126Z_dirshard_stage1, the chain-103 log,
 the archived peer kernlog of run_crash_consistency_20260902T141742Z and the
 test1 ring of the later cc laps (14:35-14:43Z); test1's own 14:11-14:16Z ring
 was gone by the time it was swept.
@@ -621,7 +621,7 @@ was gone by the time it was swept.
    (`P95D-READDIR-WAIT ... shard=1`).
 
 Verification: tests/sess470_chain109_dirshard_06411.sh (frozen
-tests/evidence/sess470_frozen_06411): stage-1 selftest on test1/test2, dmesg
+/mxfs/evidence/sess470_frozen_06411): stage-1 selftest on test1/test2, dmesg
 capture of both nodes (zero WARNING / xfs_assert_ilocked / P-IMAP-UNTRUSTED /
 P-DIRSHARD-IGET-FAIL wanted), fleet unmount + chk (errors=0, no leak), then
 3 cc sharded16 laps.  Ledger: D-0526 (these three) and

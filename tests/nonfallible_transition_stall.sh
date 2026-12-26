@@ -202,7 +202,7 @@ UMOUNT_MAX=${UMOUNT_MAX:-90}
 MOUNT_MAX=${MOUNT_MAX:-140}      # REMOUNT=1 only; derived in step 8b
 PARM=/sys/module/mxfs/parameters
 DUMP=/src/mxfs/tools/disklock_hb_dump.py
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_nftstall_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_nftstall_$LABEL
 mkdir -p "$OUT"
 fails=0
 . "$(dirname "$0")/lib/rig.sh"

@@ -64,7 +64,7 @@ PARM=/sys/module/mxfs/parameters
 DELAY_MS=${DELAY_MS:-1500}
 WORK_S=${WORK_S:-90}
 NFILES=${NFILES:-8}
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_plgrant_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_plgrant_$LABEL
 mkdir -p "$OUT"
 fails=0
 . "$(dirname "$0")/lib/rig.sh"

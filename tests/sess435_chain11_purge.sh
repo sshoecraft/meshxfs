@@ -1,6 +1,6 @@
 #!/bin/bash
 # sess435 chain 11: D-PURGE-NONATOMIC-PUBLICATION closure arms on 0.41.2.  The
-# sess420 reruns never executed (tests/evidence/s420_fixups_prep_purge_*.log:
+# sess420 reruns never executed (/mxfs/evidence/s420_fixups_prep_purge_*.log:
 # NODE_PREP_FAIL on test1), so the three arms have NO run since the sess420
 # enforcement-arming fix.  Waits for chain 10's DONE.  Each arm ends with the
 # victim dead and the fs needing prep; the harness preps per arm as documented.
@@ -11,8 +11,8 @@
 # NEVER `make modules` before this prints DONE.
 cd /src/mxfs || exit 1
 LABEL=${1:-s435d}
-LOG=tests/evidence/sess435_chain11_purge_$LABEL.log
-GATE=tests/evidence/sess435_chain10_ccprof_s435c.log
+LOG=/mxfs/evidence/sess435_chain11_purge_$LABEL.log
+GATE=/mxfs/evidence/sess435_chain10_ccprof_s435c.log
 {
   echo "=== sess435 chain11 start $(date -u +%FT%TZ) ==="
   for t in $(seq 1 600); do grep -q '^DONE' "$GATE" 2>/dev/null && break; sleep 10; done

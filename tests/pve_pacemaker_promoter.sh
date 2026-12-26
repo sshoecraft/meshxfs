@@ -29,7 +29,7 @@
 # restart, and a pair whose lone node loses quorum would add a Pacemaker stop
 # on participant 1 that their cluster did not have.
 #
-# Evidence: tests/evidence/pve_pacemaker_promoter/<UTC stamp>/
+# Evidence: /mxfs/evidence/pve_pacemaker_promoter/<UTC stamp>/
 set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 SSHP="$REPO/tools/mxfs_sshpass.sh"
@@ -64,7 +64,7 @@ BOOT_BUDGET=300
 # waits for its peer.
 REJOIN_BUDGET=600
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-EVID="$REPO/tests/evidence/pve_pacemaker_promoter/$STAMP"
+EVID="/mxfs/evidence/pve_pacemaker_promoter/$STAMP"
 mkdir -p "$EVID" || exit 1
 say() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$EVID/log"; }
 die() { say "RESULT: FAIL $*"; exit 1; }

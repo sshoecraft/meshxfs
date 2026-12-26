@@ -38,7 +38,7 @@ CYCLES=${CYCLES:-10}
 SSH=tools/mxfs_sshpass.sh
 MNT=/mnt/shared
 PY=/src/mxfs/tests/dirshard_ioctl.py
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_dirshard_rmdir_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_dirshard_rmdir_$LABEL
 mkdir -p "$OUT"
 export MXFS_NODE_LIST=$N1,$N2
 fails=0

@@ -29,7 +29,7 @@
 #                  own I/O timeout)
 #   WALK_BUDGET    seconds for the walk of the mount (default 120)
 #
-# Evidence: tests/evidence/pve_ticket_pages/<UTC stamp>-<participant 0>/.
+# Evidence: /mxfs/evidence/pve_ticket_pages/<UTC stamp>-<participant 0>/.
 set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 SSHP="$REPO/tools/mxfs_sshpass.sh"
@@ -45,7 +45,7 @@ if python3 -I -c 'import ipaddress, sys; sys.exit(0 if ipaddress.ip_address(sys.
 else
     P0=${PAIR[1]}
 fi
-OUT=$REPO/tests/evidence/pve_ticket_pages/$(date -u +%Y%m%dT%H%M%SZ)-$P0
+OUT=/mxfs/evidence/pve_ticket_pages/$(date -u +%Y%m%dT%H%M%SZ)-$P0
 mkdir -p "$OUT" || exit 2
 T0=$(date +%s)
 say() { echo "[$(date +%H:%M:%S) +$(( $(date +%s) - T0 ))s] $*"; }

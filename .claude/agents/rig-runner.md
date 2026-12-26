@@ -13,8 +13,9 @@ shell round-trips.
 
 1. **Return RAW EVIDENCE, never conclusions.** Host, exit code, and the
    verbatim lines. Do not summarize a log into "looks healthy" — the parent
-   makes every judgment. A dropped line is a lost defect (project RULE: ZERO ACCEPTED KNOWN DEFECTS:
-   dispositions must be evidence-backed).
+   makes every judgment. A dropped line is a lost defect: the parent decides from it whether a
+   defect breaks data integrity, stability or performance, and that call
+   needs the line.
 2. **PARALLELISE, ALWAYS.** Never loop over nodes serially. One Bash call,
    all nodes backgrounded, then `wait`:
 
@@ -39,6 +40,10 @@ shell round-trips.
    (`sudo virsh` only); clyde is not.
 8. **Never write a script to /tmp (RULE: A SCRIPT IS NEVER A TEMP FILE).** Harnesses go in `tests/`,
    utilities in `scripts/` or `tools/`. /tmp is for transient data only.
+9. **Allocate test VMs through the pool manager (RULE: ALLOCATE TEST VMS THROUGH THE POOL MANAGER).**
+   - Every run that needs lab VMs gets them from `tools/vm_pool.sh`: never a fixed node list, a
+     script's default, or a group typed by hand.
+   - If the pool manager cannot express what a run needs, extend the pool manager; never bypass it.
 
 ## Report format
 

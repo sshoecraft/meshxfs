@@ -914,7 +914,7 @@ xfs_readdir(
 	 * /91 per-readdir poll regression must not come back).
 	 */
 	if (dp->i_mount->m_mxfs_dlm &&
-	    !mxfs_v5_dlm_is_single_node(dp->i_mount->m_mxfs_dlm)) {
+	    !mxfs_v5_dlm_alone_skips(dp->i_mount->m_mxfs_dlm, MXFS_SS_READDIR_RELOAD)) {
 		extern int mxfs_instr_enabled;
 		bool p_rl = xfs_iflags_test(dp, MXFS_IF_DIR_RELOAD);
 		/* P-RDDIAG (instrumented): observe the dir grant state at readdir time
@@ -1095,8 +1095,7 @@ xfs_readdir(
 			{
 				extern int mxfs_readdir_reload_retry_selfread;
 				bool selfread =
-					atomic_read(&dp->i_mxfs_ilk_rd_held) > 0 &&
-					dp->i_mxfs_ilk_rd_pid == current->pid;
+					mxfs_ilk_rd_held_by_current(dp);
 
 				if (selfread &&
 				    !mxfs_readdir_reload_retry_selfread) {
@@ -1185,8 +1184,21 @@ xfs_readdir(
 		}
 	}
 
-	if (dp->i_df.if_format == XFS_DINODE_FMT_LOCAL)
+	if (dp->i_df.if_format == XFS_DINODE_FMT_LOCAL) {
+		/* measurement only: see mxfs_note_stale_dir_op */
+		if (dp->i_mount->m_mxfs_dlm &&
+		    !mxfs_v5_dlm_is_single_node(dp->i_mount->m_mxfs_dlm) &&
+		    READ_ONCE(dp->i_dlm_stale)) {
+			extern void mxfs_note_stale_dir_op(struct xfs_inode *,
+				const char *, const unsigned char *, int, int,
+				xfs_ino_t, uint8_t, uint8_t, uint8_t);
+
+			mxfs_note_stale_dir_op(dp, "readdir-sf", NULL, 0, 0, 0,
+					       dp->i_dlm_mode, dp->i_dlm_state,
+					       dp->i_dlm_stale_src);
+		}
 		return xfs_dir2_sf_getdents(&args, ctx);
+	}
 
 	/*
 	 * 0.84.4: the listing's cluster acquire may be refused — the master
@@ -1203,6 +1215,14 @@ xfs_readdir(
 	} else {
 		lock_mode = xfs_ilock_data_map_shared(dp);
 	}
+	{
+	/* measurement only: see mxfs_note_stale_dir_op */
+	bool		stale_op = dp->i_mount->m_mxfs_dlm &&
+			    !mxfs_v5_dlm_is_single_node(dp->i_mount->m_mxfs_dlm) &&
+			    READ_ONCE(dp->i_dlm_stale);
+	uint8_t		so_mode = dp->i_dlm_mode, so_state = dp->i_dlm_state;
+	uint8_t		so_src = dp->i_dlm_stale_src;
+
 	switch (xfs_dir2_format(&args, &error)) {
 	case XFS_DIR2_FMT_BLOCK:
 		error = xfs_dir2_block_getdents(&args, ctx, &lock_mode);
@@ -1213,6 +1233,15 @@ xfs_readdir(
 		break;
 	default:
 		break;
+	}
+	if (unlikely(stale_op)) {
+		extern void mxfs_note_stale_dir_op(struct xfs_inode *,
+			const char *, const unsigned char *, int, int,
+			xfs_ino_t, uint8_t, uint8_t, uint8_t);
+
+		mxfs_note_stale_dir_op(dp, "readdir", NULL, 0, error, 0,
+				       so_mode, so_state, so_src);
+	}
 	}
 
 	/*

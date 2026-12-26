@@ -1,0 +1,3 @@
+# 0.90.135 regression: DLM waiter fixes (default on) + reserve-ahead 32, full 2-node suite
+export MXFS_EXTRA_MODARGS=resv_ahead=32
+./run.sh 2/disk/caw/direct --group g2c

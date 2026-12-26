@@ -26,16 +26,23 @@ WHAT IT CHECKS.  Derived from the data, never from a second list kept here:
   2. The README names the tree's VERSION as the current release, in the table's
      closing sentence and in its first news heading.
   3. The count in the README's "Released: <n> configurations" heading.
-  4. Every released platform's name is in the README.
+  4. Every released platform's name is in the README, and its kernel table names
+     exactly the kernels the released platforms were verified on.  (0.90.138's
+     listed 7.0.14-19-pve for Proxmox VE 9.1, whose rounds had all run on
+     7.0.14-24-pve.)
   5. No public file describes a released thing as unreleased: the phrases in
      STALE below.  Each is a statement that was true once.
   6. No public file gives the released cluster sizes as a list that stops
      short of the largest one.
   7. The files that state released cluster sizes name the largest one.
-  8. bench/README.md's results tables are what tools/bench_report.py writes from
-     the release boards.  Until 2026-10-19 that page held development notes from
-     May 2026 that no release refreshed, and readers took them for the current
-     numbers.
+  8. bench/RESULTS.md's release-board tables are what tools/bench_report.py writes
+     from the release boards.  Until 2026-10-19 the benchmark page held development
+     notes from May 2026 that no release refreshed, and readers took them for the
+     current numbers.  (The tables were in bench/README.md until 2026-11-04.)
+  9. The sentence that no write was lost, torn or out of date on this release
+     (NO_WRITE_LOST, in the README and the CHANGELOG section that becomes the
+     release notes) stands only while the integrity suite's runs on this build
+     counted none (integrity/release_gate.py --data).
 
 The README no longer states how many records the defect queue holds: a count
 written at release time was wrong again as soon as a record was added or
@@ -45,13 +52,12 @@ A phrase that is right where it stands (history that names its own version, a
 statement about something genuinely unreleased) is listed in ALLOWED with the
 reason, by file and by the exact text of its line.  Nothing else is exempt.
 
-WHERE IT RUNS.  Before a release candidate's packages are built, with
---before-build: checks 5-7, over the text the packages ship.  Checks 1-4 (the
-README's release claims) and 8 (the benchmark page) ship in no package and are
-written when the version is released, so they run at the candidate's sealing
-step and again when scripts/release.sh publishes it; both stop on a failure.
-tests/full_verify.sh records its result with the build's other audits.  It
-reads the tree only.
+WHERE IT RUNS.  scripts/release.sh runs it before it builds the packages and
+again before it publishes them, and stops on a failure.  With --before-build it
+runs checks 5-7 only, over the text the packages ship: checks 1-4 (the README's
+release claims), 8 (the benchmark page) and 9 (the release notes) ship in no
+package and are written once the version's verification has passed.  tests/full_verify.sh records its
+result with the build's other audits.  It reads the tree only.
 """
 from __future__ import annotations
 
@@ -114,6 +120,9 @@ STALE = [
     (r"\b(not in|outside) the release matrix\b", "places a configuration outside the release"),
 ]
 
+# What the release text says of the integrity suite (check 9), over any line breaks.
+NO_WRITE_LOST = r"On this release no (such )?write\b[^.]*\bwas lost, torn or out of date"
+
 # How prose names an attachment.  A public file must not call a RELEASED
 # attachment unverified, unsupported or unreleased; which ones are released
 # comes from the data.  DRBD was released in 0.90.41, withdrawn on 2026-10-06
@@ -172,18 +181,12 @@ def module_text(rel: str) -> list[tuple[int, str]]:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--list", action="store_true", help="print the files and the derived claims")
-    #: The packages are built from a frozen release candidate BEFORE anything is verified on them.
-    #: What they ship (the manual pages, the module-options file, the storage plugin, the module's
-    #: own text) is checked then: checks 5-7. The README's release claims (checks 1-4) and the
-    #: benchmark page (check 8) ship in no package; they are written when the version is
-    #: released, from what qualification found, and checked at sealing and at publication. Asking
-    #: for them before the build made every candidate fail until its README claimed a release
-    #: nothing had verified yet.
+    #: What the packages ship (the manual pages, the module-options file, the storage plugin, the
+    #: module's own text) is checks 5-7. The README's release claims (checks 1-4) and the
+    #: benchmark page (check 8) ship in no package; they are written once the version's
+    #: verification has passed, so a check before then asks only for 5-7.
     ap.add_argument("--before-build", action="store_true",
-                    help="checks 5-7 only: the text the packages ship (before a candidate's "
-                         "packages are built)")
-    ap.add_argument("--candidate", default="",
-                    help="check 8 against this release candidate's runs")
+                    help="checks 5-7 only: the text the packages ship")
     args = ap.parse_args()
 
     fails: list[str] = []
@@ -249,11 +252,23 @@ def main() -> int:
 
     # 8. the benchmark page holds the release boards' numbers
     if not args.before_build:
-        bench = subprocess.run([sys.executable, str(ROOT / "tools/bench_report.py"), "--check"]
-                               + (["--candidate", args.candidate] if args.candidate else []),
+        bench = subprocess.run([sys.executable, str(ROOT / "tools/bench_report.py"), "--check"],
                                capture_output=True, text=True)
         if bench.returncode != 0:
-            fails.append("bench/README.md: " + (bench.stdout + bench.stderr).strip().replace("\n", "; "))
+            fails.append("bench/RESULTS.md: " + (bench.stdout + bench.stderr).strip().replace("\n", "; "))
+
+    # 9. what the text says the integrity suite found is what its runs on this build counted
+    if not args.before_build:
+        section = re.split(r"^## ", read("CHANGELOG.md"), maxsplit=2, flags=re.M)[1]
+        says = [f for f, t in (("README.md", readme), ("CHANGELOG.md", section))
+                if re.search(NO_WRITE_LOST, re.sub(r"\s+(> )?\s*", " ", t))]
+        if says:
+            suite = subprocess.run([sys.executable, str(ROOT / "integrity/release_gate.py"), "--data"],
+                                   capture_output=True, text=True)
+            if suite.returncode != 0:
+                said = (suite.stdout + suite.stderr).strip().splitlines() or ["no answer"]
+                fails.append(f"{' and '.join(says)}: says no write was lost, torn or out of date on this release; "
+                             f"{said[-1]}" + (f" ({len(said) - 1} open, first: {said[0].strip()[:120]})" if len(said) > 1 else ""))
 
     if args.list:
         print("released:", " ".join(rel))
@@ -307,14 +322,25 @@ def readme_claims(readme: str, rel: list, version: str, fails: list) -> None:
         fails.append(f"README.md: the 'Released: <n> configurations' heading says "
                      f"{m.group(1) if m else 'nothing'}; the data has {len(rel)} ({want})")
 
-    # 4. released platforms
+    # 4. released platforms, and the kernels they were verified on
     plats = json.loads(read("data/platforms.json"))
     plats = plats.get("platforms", plats)
+    kernels: set[str] = set()
     for key, p in plats.items():
         if isinstance(p, dict) and p.get("status") == "released":
             name = re.split(r"\s*\(", p.get("name", key))[0].split(" / ")[0].strip()
             if name and name not in readme:
                 fails.append(f"README.md: released platform '{name}' ({key}) is not named")
+            #: kernel_releases, where a platform has it, is what its rounds boot; `kernels` leads
+            #: each entry with the release and explains it after a space
+            kernels |= set(p.get("kernel_releases") or [k.split()[0] for k in p.get("kernels", [])])
+    table = readme.split("| platform | kernel verified |", 1)
+    named = set(re.findall(r"\b\d+\.\d+\.\d+[-+.][\w.+~-]*\w", table[1].split("\n>\n", 1)[0])
+                if len(table) == 2 else [])
+    for k in sorted(kernels - named):
+        fails.append(f"README.md: the kernel table does not name {k}, which a released platform was verified on")
+    for k in sorted(named - kernels):
+        fails.append(f"README.md: the kernel table names {k}, which no released platform was verified on")
 
 
 if __name__ == "__main__":

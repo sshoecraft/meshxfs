@@ -66,6 +66,28 @@ MODULE_PARM_DESC(dl_inject_closure_mask,
 		 "REVALIDATIONS read, so the expected-vs-platter compare "
 		 "fails and the purge must stop -ESTALE (consumable; 0=off)");
 
+/*
+ * dl_inject_retire_auth_close (BEAT-SPLIT-3 verification of
+ * D-WITH-DL-HB-BEAT-THREAD-0-THE-SHIPPED-DEFAULT): close THIS node's authority
+ * at the next N retiring-slot settlements, right after the settlement has
+ * taken ctx->lock and before the authority re-check (hb_retire_auth_stop) and
+ * the WITHDRAWN or EMPTY compare-and-write.  That is the closure the re-check
+ * exists for, landing inside the context-lock wait, which no healthy rig times
+ * on demand.  The reason is AUTHORITY_LEASE_EXPIRED: a lease that ran out
+ * during the wait.  With dl_retire_auth_recheck=0 the write is then made after
+ * the closure (the control reproduces the defect: P304-RETIRE-EXPIRED-WITHDRAWN
+ * or P304-RETIRE-COMPLETED-BY-PEER after P-DBG-RETIRE-AUTH-CLOSE); with 1 it is
+ * not (P-HB-RETIRE-AUTH-STOP).  Consumable count; TEST ONLY.
+ */
+static int mxfs_dl_inject_retire_auth_close;
+module_param_named(dl_inject_retire_auth_close, mxfs_dl_inject_retire_auth_close,
+		   int, 0644);
+MODULE_PARM_DESC(dl_inject_retire_auth_close,
+		 "TEST ONLY: close this node's authority inside the next N "
+		 "retiring-slot settlements' context-lock hold, before the "
+		 "authority re-check and the WITHDRAWN/EMPTY compare-and-write "
+		 "(consumable; 0=off)");
+
 /* (D-FENCED-VICTIM-NONCONTAINMENT-498 verification): pause THIS
  * node's heartbeat thread ONCE for N ms while its data path keeps running —
  * the false-death shape.  > the 62 s expiry makes the peers fence a
@@ -78,6 +100,46 @@ module_param_named(dl_inject_hb_pause_ms, mxfs_dl_inject_hb_pause_ms,
 MODULE_PARM_DESC(dl_inject_hb_pause_ms,
 		 "TEST ONLY: pause the disklock heartbeat thread once for N "
 		 "ms (false-death injection; one-shot, 0=off)");
+
+/* D-BEAT-WAITS-ON-CTX-LOCK-ACROSS-DEAD-PATH-LIVE-NODE-SHUTS-DOWN verification:
+ * the next recovery fencing intent this node attempts holds the disklock
+ * context lock for N ms before its first read, from the recovery context
+ * (never the heartbeat thread: refused there, so the test cannot turn into a
+ * same-thread stall).  It stands in, deterministically, for the recovery
+ * holders measured holding the lock across seconds of disk I/O on a contended
+ * LUN, so every lap meets the mechanism: with dl_hb_beat_thread=0 the beat
+ * waits behind the hold; with 1 it must renew during it.  P-DL-INJECT-CTXLOCK-
+ * HOLD prints at the start and the end, the end with renewed_during=0|1.
+ * Changes timing only.  One-shot (consumed on use); TEST ONLY. */
+static int mxfs_dl_inject_ctxlock_hold_ms;
+module_param_named(dl_inject_ctxlock_hold_ms, mxfs_dl_inject_ctxlock_hold_ms,
+		   int, 0644);
+MODULE_PARM_DESC(dl_inject_ctxlock_hold_ms,
+		 "TEST ONLY: hold the disklock context lock for N ms once, "
+		 "inside the next recovery fencing intent, from the recovery "
+		 "context (one-shot, 0=off)");
+
+/* D-BEAT-WAITS-ON-CTX-LOCK-ACROSS-DEAD-PATH-LIVE-NODE-SHUTS-DOWN verification,
+ * the monitor fail-stop lap (lapq_bmf1): pause the heartbeat MONITOR once for
+ * N ms at the entry of its pass, after the progress stamp the beat holds it to
+ * and before any step that would move that stamp.  dl_inject_hb_pause_ms cannot
+ * do this under dl_hb_beat_thread=1: it pauses the beat thread, the opposite
+ * thread.  With the split, a pause past the step bound must make the beat
+ * withhold (P-HB-MON-STUCK), the lease run out one lease after the stamp, and
+ * the beat resume when the monitor does (P-HB-MON-RESUMED); a pause under the
+ * bound must change nothing.  With the switch off the one thread is beat and
+ * monitor both, so the pause sits where a long monitor pass sits, after a beat
+ * and before the next: the control's shape.  Refused on the beat thread
+ * (P-DL-INJECT-MON-PAUSE-SKIP, the knob stays armed).  P-DL-INJECT-MON-PAUSE
+ * prints at the start and the end.  Changes timing only.  One-shot (consumed on
+ * use); TEST ONLY. */
+static int mxfs_dl_inject_hb_mon_pause_ms;
+module_param_named(dl_inject_hb_mon_pause_ms, mxfs_dl_inject_hb_mon_pause_ms,
+		   int, 0644);
+MODULE_PARM_DESC(dl_inject_hb_mon_pause_ms,
+		 "TEST ONLY: pause the disklock heartbeat MONITOR once for N ms "
+		 "at its pass's entry, after its progress stamp (never the beat "
+		 "thread; one-shot, 0=off)");
 
 /* 0.89.20 TEST ONLY: skip the heartbeat's pre-issue AUTHORITY check for
  * exactly one cycle, so a beat issued after this node's authority lease had
@@ -138,6 +200,23 @@ MODULE_PARM_DESC(dl_fence_postintent_pause_ms,
 		 "durable and before the PREEMPT AND ABORT is issued (0=off)");
 
 /*
+ * TEST ONLY (measurement M1 of the lease-close design review, the forced
+ * race): hold the prover N ms after its read of the victim's record and its
+ * dl_death_cas_confirm check, before the intent's compare-and-write, so a
+ * victim whose storage returns inside the hold lands its beat first.  The
+ * intent must then miscompare, and the re-drive find the moved stamp and
+ * abandon the death; a victim that is still away loses the race.  One-shot:
+ * the knob goes back to 0 as it fires.  Armed on the prover's node only, at
+ * runtime through /sys/module/mxfs/parameters/.  0 (default): no hold.
+ */
+static int mxfs_dl_fence_preintent_hold_ms;
+module_param_named(dl_fence_preintent_hold_ms,
+		   mxfs_dl_fence_preintent_hold_ms, int, 0644);
+MODULE_PARM_DESC(dl_fence_preintent_hold_ms,
+		 "TEST ONLY: hold the prover N ms between its read of the victim's "
+		 "record and the fencing intent's compare-and-write, once (0=off)");
+
+/*
  * 0.89.16 TEST ONLY: stamp this fence KIND on the durable certificate instead
  * of the one the attempt actually proved.
  *
@@ -174,6 +253,33 @@ static inline bool dl_inject_take(int *knob)
 	return false;
 }
 
+/*
+ * dbg_hb_abandon_await_move_ms (TEST ONLY, default 0): forcing for
+ * D-BEAT-WAITS-ON-CTX-LOCK-ACROSS-DEAD-PATH-LIVE-NODE-SHUTS-DOWN's trigger.  The
+ * trigger is an abandoned heartbeat command meeting a path cache that a read's
+ * bound has already moved to the live path (lapq_pvd3/pvb11: then the abandon
+ * passes over the live path).  It was reached in about one row in three, because
+ * the abandon usually came before the move.  With this set, an abandoned command
+ * whose path cache still holds the path it was issued on waits up to this long
+ * for the cache to move to another path before the abandon passes a path over.
+ * TIMING ONLY: it never chooses or changes a path; what the abandon then passes
+ * over is decided exactly as without it (path_unanswered_idle_spare included).
+ * P-HB-FORCE-AWAIT-MOVE logs each wait, and dl_hb_force_moves counts those whose
+ * cache did move.
+ */
+static unsigned int mxfs_dbg_hb_abandon_await_move_ms;
+module_param_named(dbg_hb_abandon_await_move_ms, mxfs_dbg_hb_abandon_await_move_ms, uint, 0644);
+MODULE_PARM_DESC(dbg_hb_abandon_await_move_ms,
+		 "TEST: an abandoned heartbeat command waits up to this long (ms) "
+		 "for the path cache to move off the path it was issued on before "
+		 "the abandon passes a path over; timing only (0 = off, default)");
+static atomic_t mxfs_dl_hb_force_moves = ATOMIC_INIT(0);
+module_param_named(dl_hb_force_moves, mxfs_dl_hb_force_moves.counter, int, 0444);
+MODULE_PARM_DESC(dl_hb_force_moves,
+		 "abandoned heartbeat commands whose forced wait saw the path "
+		 "cache move off their issue path (dbg_hb_abandon_await_move_ms; "
+		 "read-only)");
+
 /* how long the heartbeat thread waits on one of its own I/Os before it goes
  * on without it and passes over the path it went to (see HEARTBEAT I/O THAT A
  * TARGET NEVER ANSWERS).  One heartbeat interval: an I/O unanswered for a whole
@@ -188,6 +294,20 @@ MODULE_PARM_DESC(hb_io_bound_ms,
 		 "one goes to another path of the LUN (2000, one heartbeat "
 		 "interval, default); 0 issues them synchronously on the "
 		 "heartbeat thread (same-build control)");
+
+/* P-HB-SLOW prints a beat whose issue-to-completion took longer than this.
+ * Beats under it print nothing, so at the default a peer's beat latency during
+ * another node's slow phase (the CAW dead-node purge's whole-table scan, whose
+ * extra readers on a contended LUN are the mechanism that would push beats
+ * toward lease expiry) reads as silence, not as a number.  0 prints every beat
+ * (one line a heartbeat interval), which is how a lap measures it.  Logging
+ * only: nothing the heartbeat does depends on it. */
+static unsigned int mxfs_hb_slow_log_ms = 2000;
+module_param_named(hb_slow_log_ms, mxfs_hb_slow_log_ms, uint, 0644);
+MODULE_PARM_DESC(hb_slow_log_ms,
+		 "P-HB-SLOW names a heartbeat beat that took longer than this "
+		 "(ms) from issue to completion (2000, default); 0 names every "
+		 "beat, for a lap that measures beat latency");
 
 /* A SCSI attachment's lease deadline suspends this node's authority instead of
  * closing it (disklock.h, MXFS_DISKLOCK_SCSI_LEASE_RESERVE_MS).  Read when the
@@ -218,18 +338,1263 @@ MODULE_PARM_DESC(dl_validate_lockrec,
 		 "at disklock init also check the first lock-record slot for the "
 		 "disklock magic, as before (1, same-build control); 0 checks the "
 		 "heartbeat slot only (default)");
+
+/*
+ * mxfs_disklock_purge_node does not scan the 65536 lock records: nothing
+ * writes one (mxfs_disklock_write_grant has no caller), so the scan's 512
+ * reads of 32 MiB found nothing in every death measured (P-PURGE-DONE
+ * purged=0) and cost 338 ms on an idle drive, 11-26 s on a contended one,
+ * all of it before the heartbeat publication the survivors wait for.
+ */
+static int mxfs_dl_purge_record_scan;
+module_param_named(dl_purge_record_scan, mxfs_dl_purge_record_scan, int, 0644);
+
+/*
+ * The voluntary WITHDRAWN stamp (mxfs_disklock_withdraw) is a COMPARE AND
+ * WRITE from this node's own last written slot image when that image is known
+ * (hb_img_valid), as every own-slot beat is (hb_cas_own_slot); only a miscompare
+ * or an indeterminate result falls back to reading the slot first.  The read it
+ * skips was there to refuse a recovery guard a survivor had laid on our slot,
+ * and the exact-image CAW refuses that guard just the same.  Under a busy drive
+ * that read cost up to ~3 s between the withdrawal decision and the stamp the
+ * survivors wait to see (lapq_rrc3w2 lap 11: P-DL-CTXLOCK-LONG held_ms=3079 in
+ * mxfs_disklock_withdraw).
+ */
+/*
+ * dl_hb_beat_thread (D-BEAT-WAITS-ON-CTX-LOCK-ACROSS-DEAD-PATH-LIVE-NODE-SHUTS-DOWN):
+ * the authority lease is renewed by a thread of its own that never takes the
+ * disklock context lock.  With 0 the heartbeat thread beats under ctx->lock and
+ * then runs the monitor pass, so any ctx->lock holder in slow disk I/O delays
+ * the beat: lapq_ewf1 lap 2 (4 nodes, TCP, no path fault) had every survivor's
+ * beat wait 4.2-4.3 s behind a recovery path holding ctx->lock 5.0 s across a
+ * read or CAS on the contended LUN (mxfs_disklock_recovery_read,
+ * mxfs_disklock_recovery_read_outcome, recov_cas_durable), the issue gap pass
+ * the 8 s lease, and all three survivors self-fence within 0.6 s.  With 1 the
+ * beat runs on disklock_beat_fn under hb_own_lock alone, the lock every write
+ * of this node's own record and its compare image (hb_img) takes, nested
+ * inside ctx->lock where the writer holds that; the heartbeat thread becomes
+ * the monitor.  Snapshotted per heartbeat start (ctx->beat_split).
+ *
+ * Default 1 since 2026-11-18.  What it rests on: with a non-beat holder made
+ * to keep ctx->lock 4 s, the one-thread beat could not land during the hold and
+ * the beat thread renewed through it, 6 holds of 6 in each arm on TCP and on
+ * CAW (lapq_bwc4, lapq_bwk4); the monitor's fail-stop withholds the lease when
+ * the monitor itself stalls (lapq_bmf2); clean departures, withdrawn
+ * retirements, takeover and the DRBD clean-release write ran under it with no
+ * lost own-record compare-and-write (lapq_bwk1, lapq_bwk3); 32 nodes claiming
+ * and departing together lost no lease (lapq_bwk5).  0 is the control.  The
+ * user-mode build's default stays 0: no lap ran the split there.
+ */
+static int mxfs_dl_hb_beat_thread = 1;
+module_param_named(dl_hb_beat_thread, mxfs_dl_hb_beat_thread, int, 0644);
+MODULE_PARM_DESC(dl_hb_beat_thread,
+		 "1 (default): the authority lease is renewed by a beat thread of its own "
+		 "that never takes the disklock context lock (only the own-record lock); "
+		 "the heartbeat thread runs the monitor pass alone; 0: beat and monitor on "
+		 "one thread, the beat under the context lock, as before (control)");
+/*
+ * dl_retire_auth_recheck (D-WITH-DL-HB-BEAT-THREAD-0-THE-SHIPPED-DEFAULT): the
+ * authority re-check before a peer's retiring-slot compare-and-write
+ * (hb_retire_auth_stop), on every configuration.  BEAT-SPLIT-2 ran it only
+ * under dl_hb_beat_thread, so with the shipped default the WITHDRAWN write in
+ * hb_retire_settle and the EMPTY write in mxfs_disklock_retire_cas_empty still
+ * ran after a context-lock wait of any length with nothing checked after it,
+ * and a node whose authority closed meanwhile (on DRBD nothing at the target
+ * refuses it) stamped a membership change.  The check is fail-closed: a closed
+ * authority skips the write and the slot stays RETIRE_PENDING for a node that
+ * holds authority.  Every closure is a self-fence (lease expiry, SAN isolation,
+ * PR conflict, slot takeover: the callers of mxfs_authority_close), and a
+ * mount's authority starts NOT_ADMITTED, which is not closed, so no clean-path
+ * settlement (the mount thread's P305 and admission settlements, the monitor,
+ * the settle worker) depends on the write running after a closure.
+ * 1 (default): the re-check runs; 0: none, as before BEAT-SPLIT-2 (the control
+ * arm that reproduces the write after closure).
+ */
+static int mxfs_dl_retire_auth_recheck = 1;
+module_param_named(dl_retire_auth_recheck, mxfs_dl_retire_auth_recheck, int, 0644);
+MODULE_PARM_DESC(dl_retire_auth_recheck,
+		 "1 (default): a peer's retiring-slot WITHDRAWN or EMPTY compare-and-write "
+		 "re-checks this node's authority under the context lock just before the "
+		 "write and skips it on a closed authority or self-fence, whatever "
+		 "dl_hb_beat_thread is; 0: no re-check, as before (control)");
+static int mxfs_dl_withdraw_cached;
+module_param_named(dl_withdraw_cached, mxfs_dl_withdraw_cached, int, 0644);
+MODULE_PARM_DESC(dl_withdraw_cached,
+		 "1: the WITHDRAWN stamp is a CAW from the own cached slot image when "
+		 "it is known, reading the slot only on a miscompare; 0 (default): "
+		 "read the slot first, then CAW, as before");
+MODULE_PARM_DESC(dl_purge_record_scan,
+		 "a dead node's purge also scans every lock record for ones it "
+		 "owned, as before (1, same-build control); 0 skips the scan and "
+		 "keeps the heartbeat gate and publication (default)");
+
+/*
+ * The fence-time manifest's two header writes (the invalidation and the seal,
+ * mxfs_disklock_recovery_manifest_write) are plain writes, each followed by
+ * the flush that already follows it, instead of FUA writes followed by that
+ * flush.  The flush makes every write completed before it durable on any
+ * target, whether or not it honours FUA, so the order and durability of
+ * invalidate -> entries -> seal -> pointer are unchanged; what goes is one
+ * durable operation per header.  On a write-back LUN whose target turns each
+ * FUA write and each SYNCHRONIZE CACHE into a sync of its backing file, that
+ * is two of the seven durable operations between the manifest collect and the
+ * FENCED seal, each 1-3 s behind a contended drive (lapq_rrc4w1 lap 7:
+ * collect done -> P-RMAN-SEALED 10.7 s while this node's FUA heartbeat writes
+ * took 2.0-2.9 s).  0 (default) keeps the FUA writes: the same-build control.
+ * 2 also skips the invalidation when the media preread shows no sealed-looking
+ * header.  3 writes the entries and the sealed header under ONE flush, with no
+ * invalidation at all: the only reader (the replay loader) reads a manifest
+ * only through a FENCED descriptor's pointer, published by the seal's CAS
+ * after this flush, and checks every header field against that pointer and the
+ * descriptor and the entries against its crc, so the order of the two writes
+ * inside the flush cannot be observed (safety argument on
+ * D-3PLUS-NODE-SURVIVOR-STALL-OVER-30S-WHEN-THE-REPLAYERS-STORAGE-IS-SLOW).
+ */
+static int mxfs_rman_seal_lean;
+module_param_named(rman_seal_lean, mxfs_rman_seal_lean, int, 0644);
+MODULE_PARM_DESC(rman_seal_lean,
+		 "1: the recovery manifest's header writes are plain writes made "
+		 "durable by the flush after each; 0 (default): FUA writes and the "
+		 "same flushes, as before");
+
+/* The monitor reads the whole heartbeat table in one command per pass, so a
+ * pass costs one wait in the device queue rather than one per slot. */
+static int mxfs_dl_hb_table_read = 1;
+module_param_named(dl_hb_table_read, mxfs_dl_hb_table_read, int, 0644);
+MODULE_PARM_DESC(dl_hb_table_read,
+		 "the heartbeat monitor reads all heartbeat records in one "
+		 "command per pass (1, default); 0 reads them one slot at a "
+		 "time, as before (same-build control)");
+
+/*
+ * ONE COMMAND PER SLOT.  The table read above is one READ(16) of all 64
+ * records.  A target that keeps SCSI atomicity per LBA range (SCST: a command
+ * that overlaps an earlier-admitted COMPARE AND WRITE waits for it, and a CAW
+ * waits for every earlier command it overlaps) sees that one command overlap
+ * every live node's beat, so each node's table read waited for the beats
+ * admitted before it and held up every beat admitted after it: the cluster's
+ * beats and table reads queued as one chain.  Under sustained_io at
+ * 8/net/mesh/direct an SCST block trace showed every heartbeat CAW blocked only
+ * by heartbeat table reads (median 438 ms, max 1880) and every table read
+ * blocked only by beats (median 569 ms, max 1831), and beats abandoned at the
+ * 2 s hb_io bound suspended the lease
+ * (D-2NETMESH-BOTH-NODES-WITHDRAW-HB-LEASE-EXPIRED-UNDER-SEQ-WRITE-0-90-132).
+ *
+ * With this on, the pass reads each other slot with its own 512-byte command,
+ * all issued at once on the heartbeat I/O pool and waited for together under
+ * the same hb_io bound (hb_io_read_many): each read overlaps one beat, and a
+ * beat waits only for the reads of its own slot.  Every slot is still read
+ * every pass, as the single-slot reads the table read replaced were, so every
+ * consumer of the pass sees the coverage it was written for; a slot whose read
+ * failed is unread this pass, exactly as a failed single-slot read left it.
+ * The fence-retry sweep's own table read, once a minute, is left as it is.
+ * 0 reads the table in one command, as before (the same-build control).
+ */
+static int mxfs_dl_hb_slot_reads = 1;
+module_param_named(dl_hb_slot_reads, mxfs_dl_hb_slot_reads, int, 0644);
+MODULE_PARM_DESC(dl_hb_slot_reads,
+		 "the heartbeat monitor reads each other slot with its own "
+		 "command, all at once, so no read overlaps two nodes' beats (1, "
+		 "default); 0 reads the whole table in one command, as before "
+		 "(same-build control)");
+/* the slot reads issued since load, and the largest heartbeat I/O pool any
+ * mount on this node has grown to: a lap shows with them which arm ran */
+static atomic_t mxfs_dl_hb_slot_reads_n = ATOMIC_INIT(0);
+module_param_named(dl_hb_slot_reads_n, mxfs_dl_hb_slot_reads_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_hb_slot_reads_n,
+		 "heartbeat monitor slot reads issued since load (dl_hb_slot_reads)");
+static atomic_t mxfs_dl_hb_io_workers_n = ATOMIC_INIT(0);
+module_param_named(dl_hb_io_workers_n, mxfs_dl_hb_io_workers_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_hb_io_workers_n,
+		 "the most heartbeat I/O workers one mount's pool has held since load");
+
+/* The fence-retry sweep's read of the whole heartbeat table
+ * (mxfs_disklock_read_hb_table) is one command that waits out the device queue
+ * like any other; it holds no context state while it waits, so it does not
+ * hold ctx->lock (see the function). */
+static int mxfs_dl_sweep_table_unlocked = 1;
+module_param_named(dl_sweep_table_unlocked, mxfs_dl_sweep_table_unlocked, int, 0644);
+MODULE_PARM_DESC(dl_sweep_table_unlocked,
+		 "the fence-retry sweep reads the heartbeat table without "
+		 "holding the disklock context lock (1, default); 0 holds it "
+		 "across the read, as before (same-build control)");
+/* how many of those reads were issued since load, in either setting: a lap
+ * that compares the settings shows with it that the sweep ran in each */
+static atomic_t mxfs_dl_sweep_table_reads_n = ATOMIC_INIT(0);
+module_param_named(dl_sweep_table_reads_n, mxfs_dl_sweep_table_reads_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_sweep_table_reads_n,
+		 "fence-retry sweep reads of the heartbeat table since load");
+
+/*
+ * THE FENCE-RETRY SWEEP, ONE COMMAND PER SLOT.  dl_hb_slot_reads took the
+ * monitor's whole-table read apart because, at a target that keeps SCSI
+ * atomicity per LBA range, a read of all 64 records overlaps every live node's
+ * beat (COMPARE AND WRITE) and chains them.  It left the sweep's own table read
+ * as it was, and that read has the same shape: once a minute, from the PR
+ * worker's start, which is the mount, so every node of a cluster mounted
+ * together issues it in the same second.  At 16/net/mesh/direct under
+ * sustained_io (D-16NODE-SUSTAINED-IO-AUTHORITY-LEASES-RUN-OUT-UNDER-FULL-DATA-LOAD,
+ * lapq_lds2) the target's own per-command timing showed 37 of the 39 slow
+ * beats held before execution (not executing, not queued, not sending), and
+ * beats of nodes whose slots do not overlap released in the same millisecond
+ * (9 at once), as only a command overlapping all of them can do; the guests'
+ * 32 KiB table read at the table's base took 3230 ms in that second, every
+ * node's beats hit the 2 s bound with it, and the clusters come 60 s apart.
+ *
+ * With this set the sweep reads each slot with its own command, all at once on
+ * the heartbeat I/O pool under the hb_io bound (hb_io_read_many), runs of slots
+ * the sweep last read empty sharing one, as the monitor's reads do; a slot
+ * whose read did not return in time is read on its own by the sweep, as it is
+ * when the table read fails.  Each slot is still read from the platter on each
+ * sweep.  0 (default until it is verified): one command, as before (the
+ * same-build control).  The other whole-table readers (the admission sweep,
+ * plock_find, the mount path's scans) are not changed by it.
+ */
+static int mxfs_dl_sweep_slot_reads;
+module_param_named(dl_sweep_slot_reads, mxfs_dl_sweep_slot_reads, int, 0644);
+MODULE_PARM_DESC(dl_sweep_slot_reads,
+		 "the fence-retry sweep reads each heartbeat slot with its own "
+		 "command, all at once, so no read overlaps two nodes' beats (1); "
+		 "0 (default) reads the whole table in one command, as before "
+		 "(same-build control)");
+/* the sweep's slot read commands issued since load: a lap shows with it, and
+ * with dl_sweep_table_reads_n (every sweep in either setting), which arm ran */
+static atomic_t mxfs_dl_sweep_slot_reads_n = ATOMIC_INIT(0);
+module_param_named(dl_sweep_slot_reads_n, mxfs_dl_sweep_slot_reads_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_sweep_slot_reads_n,
+		 "fence-retry sweep slot read commands issued since load "
+		 "(dl_sweep_slot_reads)");
+
+/* The mount admission sweep (mxfs_disklock_get_recovery_pending_slots) asks
+ * every peer slot's heartbeat record on each pass of the admission barrier.
+ * One command per slot is 63 serial reads a pass: measured on 2/disk/caw/
+ * direct4k with the host disk saturated (lapq_scd1 r1d1b), each pass took
+ * ~2.6 s and the barrier made two (wait_ms=5239).  With this set the sweep
+ * reads the whole table in one command (mxfs_disklock_read_hb_table, as the
+ * fence-retry sweep does) and judges every slot from that copy; a failed
+ * table read falls back to the per-slot reads.  On by default since lapq_adm2
+ * (the sweep 3.8-4.4 s -> 0.24 s at load, the same mask/retire decisions in
+ * every arm) and lapq_ort1 (the full mount-path candidate, both remounts under
+ * 30 s at load). */
+static int mxfs_dl_admit_sweep_table_read = 1;
+module_param_named(dl_admit_sweep_table_read, mxfs_dl_admit_sweep_table_read, int, 0644);
+MODULE_PARM_DESC(dl_admit_sweep_table_read,
+		 "the mount admission sweep reads all heartbeat records in one "
+		 "command (1, default); 0 reads them one slot at a time "
+		 "(same-build control)");
+/* admission sweeps since load, in either setting (P-ADMIT-SWEEP names each) */
+static atomic_t mxfs_dl_admit_sweep_n = ATOMIC_INIT(0);
+module_param_named(dl_admit_sweep_n, mxfs_dl_admit_sweep_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_admit_sweep_n,
+		 "mount admission sweeps of the heartbeat records since load");
+
+/* A clean release's recovery give-back (mxfs_disklock_recovery_relinquish_owned)
+ * asks all 64 heartbeat records whether this incarnation still owns a recovery
+ * descriptor, one command per slot, one after another.  On 2/disk/caw/mpath with
+ * the host disk saturated (lapq_rwl2) that took 3.5-4.6 s of each clean unmount,
+ * and 7.4 s when another lane's prep shared the disk.  With this set to N > 1
+ * the give-back first reads the 64 records on N threads, each a disjoint run of
+ * slots one command a slot, so the reads wait in the device queue together.
+ * Each command still covers one record, as before: not one table read, which on
+ * a target that keeps per-LBA atomicity (SCST) overlaps every live peer's beat
+ * CAW and has held peers' beats past their 2 s bound (see dl_hb_slot_reads).
+ * The reads take no context lock (the heartbeat is stopped and the DLM's
+ * workers joined by then; the per-slot fallback below takes it as before).
+ * Every slot is then judged from its copy exactly as from its own read: a
+ * descriptor this incarnation owns is given back by a CAS from that image, a
+ * CAS that loses re-reads that slot alone and judges once more, and a slot
+ * whose read failed is read again on its own.  32 (default, measured): in
+ * lapq_rwl3 (same forcing) the give-back took 2.3-4.7 s one slot at a time and
+ * 152-294 ms on 16 threads, all 64 slots judged from the threads' reads; but 16
+ * threads are 4 reads a thread, and under heavier contention one node took
+ * 616 ms (lapq_rwl4), so 32 (2 a thread).  The burst of 32 first attempts runs
+ * after the release-all has finished, well under the node's bounded FUA-read
+ * pool (224 first attempts).  0 or 1: one slot at a time, as before (the
+ * control); at most 64. */
+static int mxfs_dl_relinquish_read_threads = 32;
+module_param_named(dl_relinquish_read_threads, mxfs_dl_relinquish_read_threads, int, 0644);
+MODULE_PARM_DESC(dl_relinquish_read_threads,
+		 "threads a clean release's recovery give-back reads the heartbeat "
+		 "records on first, one command a slot (32, default; 0/1 = one slot "
+		 "at a time, as before; at most 64)");
+
+/*
+ * The rest of the mount path's whole-table scans, one switch per phase so each
+ * is measured alone (mxfs_disklock_hbscan_begin; P-HBSCAN names every scan in
+ * both settings).  Each scan asked the 64 heartbeat records one command at a
+ * time; with the host disk saturated on 2/disk/caw/direct4k (lapq_scd1 r1d1b,
+ * ~31 ms a command) each scan took ~2 s:
+ *   dl_prelude_table_read: the transport census, the same-boot predecessor
+ *     scan and the bootstrap survivor scan's baseline (three scans, ~6 s
+ *     between 'DLM init' and the claim);
+ *   dl_claim_table_read: the obligation registration scan and the protected
+ *     mask refresh (two scans, the 4.35 s before P-HB-AT-CLAIM-MONITOR);
+ *   dl_gate_table_read: the version join gate, the stale-slot snapshot and the
+ *     WITHDRAWN scan (three scans, the 6.1 s before discovery and
+ *     P-PLOCK-READY).
+ * With a switch set its scans read the whole table in one command
+ * (MXFS_DISKLOCK_HB_SIZE; four 64 KiB transfers on a 4K record region) and judge
+ * every slot from that copy with unchanged decisions.  A failed table read falls
+ * back to that scan's per-slot reads.  Re-reads of a few slots inside a scan's
+ * poll loop stay per slot.  All three are on by default since lapq_adm2 (each
+ * scan family 5.8-8.5 s -> 0.35-0.48 s per remount at load, P-HBSCAN
+ * table_rc=0 on every scan, the same decisions in every arm) and lapq_ort1
+ * (the full mount-path candidate, both remounts under 30 s at load).
+ */
+static int mxfs_dl_prelude_table_read = 1;
+module_param_named(dl_prelude_table_read, mxfs_dl_prelude_table_read, int, 0644);
+MODULE_PARM_DESC(dl_prelude_table_read,
+		 "the mount prelude's heartbeat scans (transport census, same-boot "
+		 "scan, bootstrap scan baseline) read the table in one command (1, "
+		 "default); 0 reads one slot at a time (same-build control)");
+static int mxfs_dl_claim_table_read = 1;
+module_param_named(dl_claim_table_read, mxfs_dl_claim_table_read, int, 0644);
+MODULE_PARM_DESC(dl_claim_table_read,
+		 "the obligation registration scan and the protected-mask refresh "
+		 "read the heartbeat table in one command (1, default); 0 reads one "
+		 "slot at a time (same-build control)");
+static int mxfs_dl_gate_table_read = 1;
+module_param_named(dl_gate_table_read, mxfs_dl_gate_table_read, int, 0644);
+MODULE_PARM_DESC(dl_gate_table_read,
+		 "the version join gate, the stale-slot snapshot and the WITHDRAWN "
+		 "scan read the heartbeat table in one command (1, default); 0 reads "
+		 "one slot at a time (same-build control)");
+/* those scans since load, in either setting (P-HBSCAN names each) */
+static atomic_t mxfs_dl_hbscan_n = ATOMIC_INIT(0);
+module_param_named(dl_hbscan_n, mxfs_dl_hbscan_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_hbscan_n,
+		 "mount-path heartbeat table scans since load (dl_*_table_read)");
+
+/*
+ * The heartbeat pass ends with a sleep before the next pass's beat.  A fixed
+ * MXFS_DISKLOCK_HB_INTERVAL_MS after the monitor's read returns puts that read's
+ * whole latency between two beats as well as the interval: under bulk I/O on an
+ * SCST LUN each node's table read waits behind the beats other nodes admitted
+ * before it (SCSI-atomic overlap with their COMPARE AND WRITE) and reaches the
+ * 2 s hb_io bound, the beat before it can too, and the gap between two beats'
+ * issue instants reached 7.4 s against an 8 s lease
+ * (D-2NETMESH-BOTH-NODES-WITHDRAW-HB-LEASE-EXPIRED-UNDER-SEQ-WRITE-0-90-132).
+ * Anchored, the sleep runs until the interval has passed since the pass's last
+ * monitor read was ISSUED, so a slow read stops adding its latency to the beat
+ * gap.  Checks then stand an interval apart issue to issue, not completion to
+ * issue, and the stale count alone no longer implies the window: the read that
+ * first saw a stamp can have been issued before the beat it saw.  The window is
+ * kept by the declaration's own check (dl_hb_decl_window_gate, THE STALE COUNT
+ * IS NOT THE WINDOW), never by this cadence.  A pass that issued no monitor
+ * read sleeps the full interval, as before.  0 sleeps the full interval after
+ * every pass, as before (the same-build control).
+ *
+ * MEASURED WORSE, SO OFF BY DEFAULT.  In the same-build A/B of lapq_hsa1
+ * (sustained_io at 8/net/mesh/direct, build A3240A7BAA6DD2126AE88DF) the
+ * anchored runs suspended on 8 of 8 and 3 of 8 nodes with 140-159 heartbeat
+ * I/Os abandoned at the hb_io bound per run, while the fixed-sleep runs
+ * suspended on none with 7-14 abandoned.  A shorter gap issues each node's
+ * beat straight after a slow table read, so the eight nodes' heartbeat I/O
+ * meets in the slot region back to back: the same result as pacing the
+ * heartbeat to a 2 s period, disproved on 2026-10-28 (dl_hb_paced: 73 beats
+ * abandoned against 3).  1 remains the A/B's test arm only.
+ */
+static int mxfs_dl_hb_read_anchored_sleep = 0;
+module_param_named(dl_hb_read_anchored_sleep, mxfs_dl_hb_read_anchored_sleep, int, 0644);
+MODULE_PARM_DESC(dl_hb_read_anchored_sleep,
+		 "the heartbeat pass sleeps until one interval after its last monitor "
+		 "read was issued (1, TEST ONLY: measured to multiply abandoned "
+		 "heartbeat I/O and suspend nodes); 0 sleeps a full interval after "
+		 "every pass (default)");
+/* passes whose sleep the anchor shortened, and the longest gap between two
+ * beats' issue instants on this node, since load (either setting) */
+static atomic_t mxfs_dl_hb_sleep_shortened_n = ATOMIC_INIT(0);
+module_param_named(dl_hb_sleep_shortened_n, mxfs_dl_hb_sleep_shortened_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_hb_sleep_shortened_n,
+		 "heartbeat passes whose sleep the read anchor shortened, since load");
+static atomic_t mxfs_dl_hb_issue_gap_max_ms = ATOMIC_INIT(0);
+module_param_named(dl_hb_issue_gap_max_ms, mxfs_dl_hb_issue_gap_max_ms.counter, int, 0444);
+MODULE_PARM_DESC(dl_hb_issue_gap_max_ms,
+		 "the longest gap between two consecutive beats' issue instants on this "
+		 "node, in ms, since load");
+/*
+ * dl_hb_nap_deadline_clamp (D-16NODE-SUSTAINED-IO-AUTHORITY-LEASES-RUN-OUT-UNDER-
+ * FULL-DATA-LOAD).  On one thread the cycle is beat, monitor pass, then a fixed
+ * interval's nap, so at a saturated target, where every command waits behind the
+ * bytes in flight (~1 s each with 16 nodes at queue depth 32, measured in
+ * lapq_qds1: the beat's latency followed the queue depth at constant throughput),
+ * the gap between two beats' issue instants reached 4.4-6.0 s and the gap plus
+ * the next beat's latency 8.6 s against an 8 s lease.  With the switch at 1 the
+ * nap ends early enough that the next beat is ISSUED no later than the current
+ * lease deadline less one heartbeat I/O bound and dl_hb_nap_clamp_safety_ms: a
+ * beat that takes the whole bound still lands that margin before the deadline.
+ * The nap only ever shortens; under light load the deadline lies far ahead and the
+ * nap stays one interval, so the extra heartbeat I/O is confined to the cycles that
+ * would otherwise run the lease thin.  Unlike dl_hb_read_anchored_sleep (always
+ * shortened, measured to bunch the fleet's beats), the nap never goes below
+ * dl_hb_nap_clamp_min_ms, so a cycle already past its due point (or after an
+ * abandoned beat, whose deadline is the previous landed one's) does not spin.
+ * What it cannot change: a renewal anchored at the issue instant extends the
+ * deadline and never moves it back, and a peer declares this node dead only from
+ * its own counts and the declaration window, which a sooner beat cannot shorten;
+ * this node's own declarations keep the window check (dl_hb_decl_window_gate)
+ * whatever its cadence.  Only the one-thread loop: with dl_hb_beat_thread the
+ * beat thread keeps its own issue-anchored cadence.  0: the fixed nap (control).
+ */
+static int mxfs_dl_hb_nap_deadline_clamp;
+module_param_named(dl_hb_nap_deadline_clamp, mxfs_dl_hb_nap_deadline_clamp, int, 0644);
+MODULE_PARM_DESC(dl_hb_nap_deadline_clamp,
+		 "1: the heartbeat's nap ends early enough that the next beat is issued "
+		 "by the lease deadline less hb_io_bound_ms and dl_hb_nap_clamp_safety_ms "
+		 "(never below dl_hb_nap_clamp_min_ms); 0: a fixed interval (default)");
+static unsigned int mxfs_dl_hb_nap_clamp_safety_ms = 1500;
+module_param_named(dl_hb_nap_clamp_safety_ms, mxfs_dl_hb_nap_clamp_safety_ms, uint, 0644);
+MODULE_PARM_DESC(dl_hb_nap_clamp_safety_ms,
+		 "dl_hb_nap_deadline_clamp: the margin a beat taking the whole I/O bound "
+		 "still lands before the lease deadline, in ms (default 1500)");
+static unsigned int mxfs_dl_hb_nap_clamp_min_ms = 250;
+module_param_named(dl_hb_nap_clamp_min_ms, mxfs_dl_hb_nap_clamp_min_ms, uint, 0644);
+MODULE_PARM_DESC(dl_hb_nap_clamp_min_ms,
+		 "dl_hb_nap_deadline_clamp: the shortest nap the clamp leaves, in ms "
+		 "(default 250)");
+static atomic_t mxfs_dl_hb_nap_clamped_n = ATOMIC_INIT(0);
+module_param_named(dl_hb_nap_clamped_n, mxfs_dl_hb_nap_clamped_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_hb_nap_clamped_n,
+		 "heartbeat naps dl_hb_nap_deadline_clamp shortened, since load");
+static atomic_t mxfs_dl_hb_nap_clamp_floor_n = ATOMIC_INIT(0);
+module_param_named(dl_hb_nap_clamp_floor_n, mxfs_dl_hb_nap_clamp_floor_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_hb_nap_clamp_floor_n,
+		 "of those, naps held at dl_hb_nap_clamp_min_ms because the cycle had "
+		 "already passed its due point, since load");
+/*
+ * dl_hb_beat_thread, the monitor's counted lines (read-only, since load):
+ * the longest monitor pass; passes slower than two heartbeat intervals
+ * (P-HB-MONSLOW); episodes in which the beat withheld renewal from a stuck
+ * monitor (P-HB-MON-STUCK); monitor passes that were longer than the bound the
+ * beat holds them to while the beat renewed past that bound
+ * (P-HB-MONPASS-OVER renewed_past_bound=1, which must stay 0); and monitor
+ * stops on a closed authority or a self-fence (P-HB-MON-AUTH-STOP).
+ */
+static atomic_t mxfs_dl_hb_mon_pass_max_ms = ATOMIC_INIT(0);
+module_param_named(dl_hb_mon_pass_max_ms, mxfs_dl_hb_mon_pass_max_ms.counter, int, 0444);
+MODULE_PARM_DESC(dl_hb_mon_pass_max_ms,
+		 "the longest heartbeat monitor pass on this node, in ms, since load");
+static atomic_t mxfs_dl_hb_monslow_n = ATOMIC_INIT(0);
+module_param_named(dl_hb_monslow_n, mxfs_dl_hb_monslow_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_hb_monslow_n,
+		 "heartbeat monitor passes longer than two heartbeat intervals "
+		 "(P-HB-MONSLOW), since load");
+static atomic_t mxfs_dl_hb_mon_stuck_n = ATOMIC_INIT(0);
+module_param_named(dl_hb_mon_stuck_n, mxfs_dl_hb_mon_stuck_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_hb_mon_stuck_n,
+		 "episodes in which the beat thread withheld the lease renewal from a "
+		 "monitor stuck past its bound (P-HB-MON-STUCK), since load");
+static atomic_t mxfs_dl_hb_mon_overrenew_n = ATOMIC_INIT(0);
+module_param_named(dl_hb_mon_overrenew_n, mxfs_dl_hb_mon_overrenew_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_hb_mon_overrenew_n,
+		 "monitor passes past their bound during which a beat was still issued "
+		 "after the bound ran out (must stay 0), since load");
+static atomic_t mxfs_dl_hb_ownlock_slow_n = ATOMIC_INIT(0);
+module_param_named(dl_hb_ownlock_slow_n, mxfs_dl_hb_ownlock_slow_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_hb_ownlock_slow_n,
+		 "beats of the beat thread that waited half a heartbeat interval or "
+		 "more on the own-record lock (P-HB-SLOW at WARN), since load");
+static atomic_t mxfs_dl_hb_mon_auth_stop_n = ATOMIC_INIT(0);
+module_param_named(dl_hb_mon_auth_stop_n, mxfs_dl_hb_mon_auth_stop_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_hb_mon_auth_stop_n,
+		 "heartbeat monitor passes stopped before a fencing, death or disk-"
+		 "writing step because this node's authority had closed or its beat "
+		 "had self-fenced (P-HB-MON-AUTH-STOP), since load");
+static atomic_t mxfs_dl_hb_retire_auth_stop_n = ATOMIC_INIT(0);
+module_param_named(dl_hb_retire_auth_stop_n, mxfs_dl_hb_retire_auth_stop_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_hb_retire_auth_stop_n,
+		 "retiring-slot settlements (WITHDRAWN or EMPTY compare-and-write of a "
+		 "peer's record) stopped under the context lock, just before the write, "
+		 "because this node's authority had closed or its beat had self-fenced "
+		 "meanwhile (P-HB-RETIRE-AUTH-STOP), since load");
+static atomic_t mxfs_dl_ctxlock_noio_reads_n = ATOMIC_INIT(0);
+module_param_named(dl_ctxlock_noio_reads_n, mxfs_dl_ctxlock_noio_reads_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_ctxlock_noio_reads_n,
+		 "with dl_hb_beat_thread=1: record and table reads into a caller's own "
+		 "buffer issued without the disklock context lock (DL_READ_NOLOCK), "
+		 "since load");
+
+/*
+ * THE STALE COUNT IS NOT THE WINDOW.  A death declared on the count needs the
+ * window (dead_k x interval) to have run, on this node's clock, from the moment
+ * the read that last saw the slot's stamp change had returned (last_change_ms,
+ * taken after that read completed: after the beat it saw landed, so after the
+ * victim anchored its deadline) to the issue of the declaring read (pass_t0,
+ * taken before the pass issues any read).  The victim's revalidation rests on
+ * exactly that bound (disklock.h, at MXFS_DISKLOCK_SCSI_LEASE_RESERVE_MS: the
+ * declaring read "is issued no earlier than the anchor plus the window";
+ * docs/rulings/silent-peer-death-under-the-stall-limit.md, "The count").
+ *
+ * A fixed sleep after each read made the count imply it.  A sleep anchored at
+ * the read's issue (dl_hb_read_anchored_sleep) does not: the read that first
+ * saw a stamp can have been issued before the beat it saw (it waited in a
+ * queue while the beat landed), so checks issued an interval apart can reach
+ * the count up to one read latency early, inside the victim's revalidation
+ * bound.  Neither does a baseline set outside this thread
+ * (mxfs_disklock_slot_tenancy_retire), which can fall just before a pass.  So
+ * every count-based declaration checks the window itself, whatever the
+ * cadence; with the fixed sleep and a baseline set by the monitor, the check
+ * passes whenever the count does.  A held declaration is decided again on the
+ * next pass.  0 declares on the count alone, as before (TEST ONLY: with the
+ * anchored sleep that can declare inside the bound).
+ */
+static int mxfs_dl_hb_decl_window_gate = 1;
+module_param_named(dl_hb_decl_window_gate, mxfs_dl_hb_decl_window_gate, int, 0644);
+MODULE_PARM_DESC(dl_hb_decl_window_gate,
+		 "a death declared on the stale count also needs the whole window to "
+		 "have run since the read that last saw the stamp change returned (1, "
+		 "default); 0 declares on the count alone, as before (TEST ONLY)");
+static atomic_t mxfs_dl_hb_decl_held_n = ATOMIC_INIT(0);
+module_param_named(dl_hb_decl_held_n, mxfs_dl_hb_decl_held_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_hb_decl_held_n,
+		 "count-based death declarations the window check held for a later "
+		 "pass, since load");
+
+/*
+ * A DEATH ON THE COUNT NEEDS A RECORD THAT WAS READ.  A monitor pass whose read
+ * of a slot failed (abandoned at the hb_io bound, or the heartbeat I/O worker
+ * still busy with the last one) counts as a pass that saw the stamp unchanged,
+ * so a node whose OWN reads time out reaches the count on every live peer at
+ * once.  The confirm read before the declaration was the only observation left,
+ * and every branch that cancels the eviction needs it to have succeeded: one
+ * that failed fell through to the death.  In lapq_hsa1 lap 12 (sustained_io at
+ * 8/net/mesh/direct) test14's table read was abandoned six passes running, its
+ * confirm read of test12's slot met test12's own compare-and-write in flight and
+ * was abandoned too, and test12, whose beats were landing every 4.7 s, was
+ * declared dead, fenced and shut down
+ * (D-HB-MONITOR-DECLARES-A-LIVE-PEER-DEAD-ON-ITS-OWN-TIMED-OUT-READS).
+ *
+ * With this on, a death declared on the stale count alone also needs its
+ * confirm read to have succeeded and shown the same image; a confirm read that
+ * failed holds the declaration, count kept, and the next pass decides again.
+ * That read and the one that last saw the stamp change bracket the whole window
+ * with no beat landing, whatever failed in between, so the declaration rests on
+ * two records actually read.  The early paths (a host corosync dropped, a node
+ * that announced its authority closed) fire only below the count and carry
+ * their own evidence; they are left as they were.  0 lets a failed confirm read
+ * fall through to the death, as before (the same-build control).
+ */
+static int mxfs_dl_hb_confirm_required = 1;
+module_param_named(dl_hb_confirm_required, mxfs_dl_hb_confirm_required, int, 0644);
+MODULE_PARM_DESC(dl_hb_confirm_required,
+		 "a death declared on the stale count needs its confirm read to "
+		 "succeed; a failed one holds the declaration to the next pass (1, "
+		 "default); 0 declares on a failed confirm read, as before "
+		 "(same-build control)");
+static atomic_t mxfs_dl_hb_confirm_held_n = ATOMIC_INIT(0);
+module_param_named(dl_hb_confirm_held_n, mxfs_dl_hb_confirm_held_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_hb_confirm_held_n,
+		 "count-based death declarations held because the confirm read "
+		 "failed, since load");
+
+/*
+ * TEST ONLY (the reproducer of the defect above): while nonzero, the monitor's
+ * table read and its death-confirm read on this node return -ETIMEDOUT without
+ * issuing a command, which is what an abandoned read returns.  The beat, the
+ * identity read and every other read are untouched, so the node goes on
+ * renewing its own lease while it can read no peer's record.  Level-triggered:
+ * the harness sets and clears it.  dbg_hb_monitor_unread_n counts the reads it
+ * failed, so a lap can show the injection ran.
+ */
+static int mxfs_dbg_hb_monitor_unread;
+module_param_named(dbg_hb_monitor_unread, mxfs_dbg_hb_monitor_unread, int, 0644);
+MODULE_PARM_DESC(dbg_hb_monitor_unread,
+		 "TEST ONLY: while nonzero, the heartbeat monitor's table read and "
+		 "death-confirm read fail as timed out, no command issued (0=off)");
+static atomic_t mxfs_dbg_hb_monitor_unread_n = ATOMIC_INIT(0);
+module_param_named(dbg_hb_monitor_unread_n, mxfs_dbg_hb_monitor_unread_n.counter, int, 0444);
+MODULE_PARM_DESC(dbg_hb_monitor_unread_n,
+		 "monitor reads failed by dbg_hb_monitor_unread, since load");
+
+/*
+ * TEST ONLY (the obligation-freeze proof's positive control,
+ * docs/rulings/obligation-freeze-scan-acknowledgment.md): while nonzero, this
+ * node's observer installs no OPEN or INVALID case it reads and its monitor
+ * passes earn no freeze-acknowledgment credit.  The node behaves as a live peer
+ * that has not yet installed a new case: its beats go on landing with a valid
+ * count that does not move.  The victim still leaves its membership view
+ * (dlm/v5_mount.c v5_obl_view_drop): held in it, the peer kept the custodian's
+ * acquire of every AG the peer masters in the settle gate (62 s per attempt,
+ * then -EAGAIN), so the control could never free anything there
+ * (/mxfs/evidence/20261104T031959Z_oblproof_ofpc1).  Level-triggered: the
+ * harness sets and clears it.
+ */
+static int mxfs_dbg_obl_observe_suppress;
+module_param_named(dbg_obl_observe_suppress, mxfs_dbg_obl_observe_suppress,
+		   int, 0644);
+MODULE_PARM_DESC(dbg_obl_observe_suppress,
+		 "TEST ONLY: while nonzero, install no obligation freeze read "
+		 "from the heartbeat table and earn no freeze-acknowledgment "
+		 "credit (0=off)");
+
+/*
+ * The registration scan (mxfs_disklock_set_recov_obl_cb) runs before the
+ * mount's first allocation; a slot it could not read may hold an OPEN case
+ * whose freeze this mount then never installs until its monitor reads the slot.
+ * 1, the default: an unreadable slot is reported INVALID, which freezes the
+ * whole filesystem for that slot on this node until a monitor pass reads it.
+ * 0 is the measurement control: the slot is skipped, as before.
+ */
+static int mxfs_dl_obl_reg_failclosed = 1;
+module_param_named(dl_obl_reg_failclosed, mxfs_dl_obl_reg_failclosed, int,
+		   0644);
+MODULE_PARM_DESC(dl_obl_reg_failclosed,
+		 "the obligation registration scan freezes the whole filesystem "
+		 "for a slot it could not read until a monitor pass reads it (1, "
+		 "default); 0 skips the slot (same-build control)");
+
+/*
+ * The admission hold's credit (mxfs_disklock_obl_admit_held).  1, the default:
+ * while this mount waits in its admission barrier, a monitor pass that began
+ * and ended inside the hold earns the freeze acknowledgment it could not earn
+ * by installing (no consumer is registered before xfs_mountfs returns), so a
+ * custodian's freeze proof does not wait on a mount held by that custodian's
+ * case.  0 is the measurement control: the held mount earns nothing, as
+ * before.  A joining node loads a fresh module, so it is set on the insmod
+ * line.
+ */
+static int mxfs_dl_obl_admit_credit = 1;
+module_param_named(dl_obl_admit_credit, mxfs_dl_obl_admit_credit, int, 0644);
+MODULE_PARM_DESC(dl_obl_admit_credit,
+		 "a mount held in its admission barrier acknowledges obligation "
+		 "freeze scans (1, default); 0 earns nothing while held "
+		 "(same-build control)");
+
+/* TEST ONLY: the registration scan treats this slot's read as failed (-1 off). */
+static int mxfs_dbg_obl_reg_read_fail_slot = -1;
+module_param_named(dbg_obl_reg_read_fail_slot, mxfs_dbg_obl_reg_read_fail_slot,
+		   int, 0644);
+MODULE_PARM_DESC(dbg_obl_reg_read_fail_slot,
+		 "TEST ONLY: the obligation registration scan treats this slot's "
+		 "read as failed (-1=off)");
+
+/*
+ * (D-NONCUSTODIAN-MASTER-KEEPS-VICTIM-LEDGER-EX-SO-OPEN-CASE-AG-NEVER-GRANTED)
+ * The settled-owner oracle answers settled for an incarnation whose slice is
+ * replayed with an OPEN obligation case (hb_replayed_obligation_open).  A
+ * survivor that is not the custodian otherwise keeps the dead node's ledger
+ * holders until the slot's recovery completes, and the custodian cannot
+ * complete the case without the EX of the case's AGs those holders block.
+ * 0 = 'present' until the recovery completes, as before: the same-build
+ * control.
+ */
+static int mxfs_dl_settle_obl_open = 1;
+module_param_named(dl_settle_obl_open, mxfs_dl_settle_obl_open, int, 0644);
+MODULE_PARM_DESC(dl_settle_obl_open,
+		 "a dead incarnation whose slice is replayed with an OPEN obligation "
+		 "case is a settled ledger holder (1, default); 0 = held until its "
+		 "recovery completes (same-build control)");
+
+/*
+ * (D-DEAD-SLOT-REMONITORED-FROM-STALE-RECORD-BLOCKS-BOOTSTRAP-TAKEOVER)
+ * The monitor's auto-monitor passes over a slot this node declared dead while
+ * the slot still shows that occupant's unchanged ACTIVE image (the node,
+ * incarnation and stamp the death was declared on; hb_dead_image_unchanged).
+ * Re-armed from it, the slot read "monitored, not live, recovery not
+ * resolved" for the whole of the victim's recovery, so this node refused the
+ * bootstrap role and no survivor could take over a page the dead node owned.
+ * 0 re-arms it, as before: the same-build control.
+ */
+/*
+ * (D-2TCP-BOTH-NODES-SELF-FENCE-ON-LEASE-EXPIRY-WHEN-HB-IO-HELD-11S-UNDER-STORM,
+ * D-2TCP-IDLE-MOUNTS-WITHDRAW-ON-ISCSI-SESSION-RESET; design review
+ * /mxfs/evidence/design_review_lease_close_1128.txt, conditions L1-L3)
+ * A death declared on the stale count is decided by the record a confirm read
+ * returned.  With this set, the fence intent for that death refuses when the
+ * victim's record shows the same incarnation with a stamp that moved since
+ * that read: the victim beat again, nothing irreversible has happened (the
+ * intent is the first durable step of a death), and the death is abandoned.
+ * Because the victim's beat and the intent are both compare-and-writes of the
+ * one record, exactly one of them lands first: a beat that lands first makes
+ * the intent miscompare and every re-drive then finds the moved stamp; an
+ * intent that lands first makes the beat miscompare and the victim fence
+ * itself.  The TCP death path drops the stamp: it fences a node that is still
+ * beating on disk, on purpose.  1 (default); 0: the intent is laid on a fresh
+ * read as before, the control.
+ */
+/*
+ * (same records, design review condition L8 and the broadened B(1)) The
+ * observer's own storage decides what its samples of a peer mean.  A read of
+ * the peer's record that failed showed nothing, and while this node's own
+ * beats are not landing (none for more than two intervals) the peer's stamp
+ * standing still says nothing either: in a stall the whole cluster shares, the
+ * first read after it would otherwise declare a peer that was as stalled as
+ * this node.  With this set a failed read is no sample, no death is declared
+ * in such a gap, and when this node's beats land again every peer's window
+ * starts over (P-HB-OBSERVER-GAP / -END).  A peer that really died in the gap
+ * is declared one window later.  1 (default); 0: as before, the control.
+ */
+static int mxfs_dl_observer_valid = 1;
+module_param_named(dl_observer_valid, mxfs_dl_observer_valid, int, 0444);
+MODULE_PARM_DESC(dl_observer_valid,
+		 "1 (default): a failed read of a peer's record is no sample, no death is "
+		 "declared while this node's own beats are not landing, and every peer's "
+		 "window restarts when they land again; 0: as before (the control)");
+
+static int mxfs_dl_death_cas_confirm = 1;
+module_param_named(dl_death_cas_confirm, mxfs_dl_death_cas_confirm, int, 0444);
+MODULE_PARM_DESC(dl_death_cas_confirm,
+		 "1 (default): a fence intent for a death declared on the stale count is "
+		 "refused, and the death abandoned, when the victim's record stamp moved "
+		 "since the confirm read that decided it; 0: intent on a fresh read, as "
+		 "before (the control)");
+
+/*
+ * dl_fence_horizon (same records, review of the deep-suspension change, finding
+ * 2): the prover does not seal a fence, the step that authorises replay
+ * (stage FENCED), until the victim's own trust in what it read has run out by
+ * this node's clock.  The victim trusts its reads to anchor + its window less
+ * the clock allowance (mxfs_authority_read_trusted), and its anchor is the
+ * issue of its last LANDED beat; that beat landed no later than the first read
+ * here that saw its stamp.  So the horizon is that read plus the window: the
+ * confirm read's first sight of the stamp (death_conf_seen_ms) on a death
+ * decided on the count, else the moment the intent landed (a TCP death, a
+ * member gone, a peer with dl_death_cas_confirm=0, which all lay the intent on
+ * a fresh read and so can find a victim that beat a moment earlier, under
+ * dl_auth_deep_suspend one just readmitted).  On the count the horizon has
+ * passed long before the seal, so it costs nothing there; on a fresh read it
+ * holds the seal to at most one window after the intent, while the manifest is
+ * collected.  1 (default): on.  0: seal as soon as the manifest is (the
+ * control).
+ */
+static int mxfs_dl_fence_horizon = 1;
+module_param_named(dl_fence_horizon, mxfs_dl_fence_horizon, int, 0444);
+/*
+ * dl_fence_horizon_unstarted: the horizon wait ends early on a stopped
+ * heartbeat (an unmount: the seal is re-driven by whoever owns the attempt
+ * next).  A bootstrap takeover seals from the mount path BEFORE this node's
+ * heartbeat has started, so "not running" there is not an unmount, and ending
+ * the wait at once returned -EINTR from the seal within microseconds; the
+ * takeover read the unsealed fence as unproven and refused the mount
+ * (D-DRBD-TAKEOVER-SELF-REFUSED-WHILE-FENCE-HORIZON-WAIT-PENDS-THE-SEAL).
+ * 1 (default): only a heartbeat that was running when the wait began and has
+ * stopped since ends it (a fatal signal still does, always).  0: any stopped
+ * heartbeat ends it (the control).
+ */
+static int mxfs_dl_fence_horizon_unstarted = 1;
+/*
+ * dl_fence_horizon_stopped: the horizon is the time a victim that is cut off
+ * from the LUN but still RUNNING may go on trusting what it read.  Some
+ * certificates prove more than the cut: the victim is not running at all.
+ * DRBD_STONITH_WITNESSED_V1 certifies the peer powered off and held off (and,
+ * on a two-host pair, any other incarnation is an earlier boot of this host);
+ * SELF_SUCCESSION_DONE and BOOT_SUCCESSION_ABSENT certify the victim is an
+ * earlier boot of a host now running a later one.  A stopped victim trusts
+ * nothing, so its seal does not wait.  Measured on the DRBD pair: a bootstrap
+ * after a pair outage watched both victims' records frozen for 62 s, then
+ * waited 61 s more per victim, one after the other, before replay (the release
+ * verification's takeover step ran out its hold budget on it).  Every other
+ * kind -- the PR preempts, a replica excluded or demoted, manual, quorum,
+ * vCenter -- waits its horizon as before.  1 (default): on.  0: every kind
+ * waits (the control).
+ */
+static int mxfs_dl_fence_horizon_stopped = 1;
+module_param_named(dl_fence_horizon_stopped, mxfs_dl_fence_horizon_stopped,
+		   int, 0644);
+MODULE_PARM_DESC(dl_fence_horizon_stopped,
+		 "1 (default): a fence whose certificate proves the victim is not "
+		 "running (DRBD STONITH witnessed, a later boot of its host) seals "
+		 "without the horizon wait; 0: every fence kind waits (the control)");
+module_param_named(dl_fence_horizon_unstarted, mxfs_dl_fence_horizon_unstarted,
+		   int, 0644);
+MODULE_PARM_DESC(dl_fence_horizon_unstarted,
+		 "1 (default): the fence-horizon wait ends early only when a heartbeat "
+		 "that was running at its start has stopped, so a bootstrap seal made "
+		 "before the heartbeat starts waits its horizon out; 0: any stopped "
+		 "heartbeat ends it (the control)");
+MODULE_PARM_DESC(dl_fence_horizon,
+		 "1 (default): a fence is sealed (replay authorised) only once the "
+		 "victim's read trust has run out by this node's clock, counted from the "
+		 "first read here that saw the stamp the intent expected; 0: seal at "
+		 "once (the control)");
+static atomic_t mxfs_dl_fence_horizon_wait_n = ATOMIC_INIT(0);
+module_param_named(dl_fence_horizon_wait_n, mxfs_dl_fence_horizon_wait_n.counter,
+		   int, 0444);
+MODULE_PARM_DESC(dl_fence_horizon_wait_n,
+		 "fence seals that waited for the victim's read-trust horizon");
+static atomic_t mxfs_dl_fence_horizon_max_ms = ATOMIC_INIT(0);
+module_param_named(dl_fence_horizon_max_ms, mxfs_dl_fence_horizon_max_ms.counter,
+		   int, 0444);
+MODULE_PARM_DESC(dl_fence_horizon_max_ms,
+		 "the longest such wait, ms");
+
+/*
+ * (same records, design review shape C, the victim side: conditions L4 and L7)
+ * A storage stall every node shares used to close every node's authority at
+ * revalidate_by_ms, and every filesystem shut down with no peer declared dead.
+ * With this set a SCSI attachment's suspended authority does not close there:
+ * it stays SUSPENDED (deep), nothing is admitted and nothing read past the
+ * point is trusted, and the heartbeat goes on beating.  The first beat whose
+ * compare-and-write of this node's own record lands readmits the same
+ * incarnation, whenever it lands.  That is sound because a peer's death of
+ * this node commits by a compare-and-write of the same record, expecting the
+ * image its deciding confirm read saw (dl_death_cas_confirm): the target
+ * orders the two, so either this node's beat lands first and the peer's
+ * intent miscompares and the death is abandoned, or the intent lands first
+ * and this node's beat miscompares and it fences itself (-EPERM) before it
+ * admits anything.  It therefore takes effect only with dl_death_cas_confirm
+ * and dl_observer_valid set as well (every node of a cluster loads the same
+ * switches); without them the authority closes as before.  A beat landing
+ * past revalidate_by_ms proves nothing about the peers' declarations, only
+ * that none of them committed, and that is what readmission needs.
+ * dl_auth_deep_cap_ms > 0 closes after that long past revalidate_by_ms
+ * (availability policy, not safety); 0, the default, waits as native XFS
+ * waits on its storage.  1 (default); 0: close at revalidate_by_ms (the control).
+ */
+static int mxfs_dl_auth_deep_suspend = 1;
+module_param_named(dl_auth_deep_suspend, mxfs_dl_auth_deep_suspend, int, 0644);
+MODULE_PARM_DESC(dl_auth_deep_suspend,
+		 "1 (default): a suspended SCSI authority stays suspended past "
+		 "revalidate_by and the next landed beat readmits it (needs "
+		 "dl_death_cas_confirm and dl_observer_valid); 0: it closes there (the "
+		 "control)");
+static unsigned int mxfs_dl_auth_deep_cap_ms;
+module_param_named(dl_auth_deep_cap_ms, mxfs_dl_auth_deep_cap_ms, uint, 0644);
+MODULE_PARM_DESC(dl_auth_deep_cap_ms,
+		 "with dl_auth_deep_suspend, close a suspension this many ms past "
+		 "revalidate_by; 0 (default): no cap");
+/*
+ * (same records, condition L7, its own switch so its hazard can be shown)
+ * Under dl_auth_deep_suspend a peer may win the race and replay this node's
+ * slice while this node is still suspended, and loads through resident
+ * MAP_SHARED mappings ask no gate.  With this set, the suspension's start (the
+ * lease deadline, a reserve's worth of time before any peer may declare) asks
+ * the mount to zap every file mapping, and faults wait at the gate until the
+ * authority is readmitted or closed instead of mapping cached folios.  Only
+ * consulted with dl_auth_deep_suspend in effect.  0: no zap (the control).
+ */
+static int mxfs_dl_auth_suspend_readstop = 1;
+module_param_named(dl_auth_suspend_readstop, mxfs_dl_auth_suspend_readstop, int, 0644);
+MODULE_PARM_DESC(dl_auth_suspend_readstop,
+		 "with dl_auth_deep_suspend, a suspension zaps the mount's file mappings "
+		 "and holds faults until readmission (1, default); 0: no zap (the control)");
+/*
+ * (same records, the third review of the deep-suspension change, finding M1)
+ * A beat landing past revalidate_by_ms readmits on the peers' STALL_RIDE as
+ * last read, before a stall in which this node read nothing; a peer that
+ * mounted in the stall with another build or the horizon off is not in that
+ * answer.  With this set the readmission waits for a monitor pass begun after
+ * the landing that read every slot: every peer advertising the bit admits, one
+ * that does not closes.  0: readmit on the landing (the control).
+ */
+static int mxfs_dl_auth_ride_verify = 1;
+module_param_named(dl_auth_ride_verify, mxfs_dl_auth_ride_verify, int, 0644);
+MODULE_PARM_DESC(dl_auth_ride_verify,
+		 "with dl_auth_deep_suspend, a beat landing past revalidate_by readmits "
+		 "only after a full monitor pass since finds every peer advertising "
+		 "STALL_RIDE (1, default); 0: readmit on the landing (the control)");
+static atomic_t mxfs_dl_auth_deep_n = ATOMIC_INIT(0);
+module_param_named(dl_auth_deep_n, mxfs_dl_auth_deep_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_auth_deep_n,
+		 "suspensions that passed revalidate_by without closing (dl_auth_deep_suspend)");
+static atomic_t mxfs_dl_auth_deep_resumed_n = ATOMIC_INIT(0);
+module_param_named(dl_auth_deep_resumed_n, mxfs_dl_auth_deep_resumed_n.counter, int, 0444);
+MODULE_PARM_DESC(dl_auth_deep_resumed_n,
+		 "deep suspensions a landed beat readmitted (dl_auth_deep_suspend)");
+
+static int mxfs_dl_automon_dead_skip = 1;
+module_param_named(dl_automon_dead_skip, mxfs_dl_automon_dead_skip, int, 0644);
+MODULE_PARM_DESC(dl_automon_dead_skip,
+		 "the heartbeat monitor does not re-arm a slot declared dead from its "
+		 "occupant's unchanged image (1, default); 0 re-arms it (same-build "
+		 "control)");
+
+/*
+ * (D-FENCE-TAKEOVER-LIFTS-BLOCKED-VERDICT-NEW-PROVER-NEVER-REDECLARES)
+ * A fencing-attempt takeover keeps the dead prover's durable RECOVERY_BLOCKED
+ * verdict (MXFS_RECOV_F_FENCE_BLOCKED) and the new prover adopts it as its own
+ * (dlm/v5_mount.c, v5_fence_block_adopt); only the certify that proves the
+ * victim excluded clears it.  0 clears it at the takeover and adopts nothing,
+ * as before: the same-build control.  Read by v5_mount.c as well.
+ */
+int mxfs_dl_tko_keep_blocked = 1;
+module_param_named(dl_tko_keep_blocked, mxfs_dl_tko_keep_blocked, int, 0644);
+MODULE_PARM_DESC(dl_tko_keep_blocked,
+		 "a fencing-attempt takeover keeps the dead prover's blocked verdict "
+		 "and the new prover adopts it (1, default); 0 clears it at the "
+		 "takeover (same-build control)");
+/*
+ * A fencing-attempt takeover (mxfs_disklock_recovery_fence_takeover) skips its
+ * MXFS_RECOV_ABANDON_MS observation of an unchanged descriptor.  Its one caller
+ * (dlm/v5_mount.c, the claim path) reaches it only after judging the holder's
+ * incarnation REVOKED, and every REVOKED verdict is a proof that incarnation
+ * can never write again (a certified fence, its slot zeroed or released, a
+ * later claim of our own, a durable certificate in its slot), so six seconds
+ * of no change adds nothing to it; a third survivor's concurrent takeover is
+ * settled by the compare-and-write either way.  Measured: in the second of two
+ * deaths in a row the interval was 6.3 s of the survivors' 34.4 s stall after
+ * that death (lapq_pds2b4 lap 2, 4/net/mesh/direct).  1 (default): no
+ * interval; 0: the interval, as before (the same-build control).
+ */
+int mxfs_dl_tko_proven_nowait = 1;
+module_param_named(dl_tko_proven_nowait, mxfs_dl_tko_proven_nowait, int, 0644);
+MODULE_PARM_DESC(dl_tko_proven_nowait,
+		 "1 (default): a fencing-attempt takeover of a holder proved revoked "
+		 "skips the 6 s abandonment interval; 0: waits it, as before (control)");
+
+/* D-AUTH-GATE-REFUSES-A-WRITE-WHEN-THE-LEASE-RESUMES-BETWEEN-ITS-TWO-STATE-READS:
+ * the write gate decides from one verdict (disklock.h, mxfs_authority_check). */
+int mxfs_auth_gate_one_read = 1;
+module_param_named(auth_gate_one_read, mxfs_auth_gate_one_read, int, 0644);
+MODULE_PARM_DESC(auth_gate_one_read,
+		 "the write gate and its wait decide admit/wait/refuse from one "
+		 "evaluation of the lease (1, default); 0 reads the state a second "
+		 "time to tell a suspension from a close, the pre-fix decision "
+		 "(same-build control)");
+
+/*
+ * D-AUTH-GATE-SUSPENDS-A-LEASE-A-RACING-BEAT-JUST-RENEWED-UNTIL-THE-NEXT-BEAT.
+ * The gate reads the deadline without wait_lock and suspends by compare-and-
+ * swap; a renewal under wait_lock reads the state, then extends the deadline.
+ * A gate that read the deadline before the renewal wrote it can suspend a
+ * lease whose deadline now lies ahead, and nothing readmits it until the next
+ * beat.  With auth_suspend_recheck=1 each side looks again after its own
+ * write, behind a full barrier: the gate re-reads the deadline after its
+ * winning compare-and-swap and reverts the suspension if the deadline lies
+ * ahead; the renewal re-reads the state after writing the deadline and
+ * readmits a suspension it finds.  One of the two always sees the other.  0 is
+ * the same-build control.  auth_suspend_stale_n counts the suspensions whose
+ * deadline, re-read just after the winning compare-and-swap, lay ahead
+ * (P290-AUTH-SUSPENDED-STALE), in either arm.
+ */
+static int mxfs_auth_suspend_recheck = 1;
+module_param_named(auth_suspend_recheck, mxfs_auth_suspend_recheck, int, 0644);
+MODULE_PARM_DESC(auth_suspend_recheck,
+		 "after suspending a lease the gate re-reads the deadline and "
+		 "reverts the suspension if a racing renewal moved it ahead, and the "
+		 "renewal re-reads the state after writing the deadline (1, "
+		 "default); 0 = neither looks again (same-build control)");
+static atomic_t mxfs_auth_suspend_stale_n = ATOMIC_INIT(0);
+module_param_named(auth_suspend_stale_n, mxfs_auth_suspend_stale_n.counter,
+		   int, 0444);
+MODULE_PARM_DESC(auth_suspend_stale_n,
+		 "suspensions whose deadline, re-read just after the winning "
+		 "compare-and-swap, lay ahead of now (P290-AUTH-SUSPENDED-STALE)");
+/*
+ * TEST: hold the next gate caller that found the lease past its deadline,
+ * between its read of the deadline and its suspending compare-and-swap, until
+ * the deadline moves (a beat renewed it) or this many ms pass.  Only a caller
+ * that may sleep is held (1 ms slices).  It makes the race certain: the caller
+ * then suspends a lease the renewal has just extended.  One-shot (the caller
+ * that takes it clears it); P290-AUTH-SUSPEND-GAP / -GAP-END.  0 = off.
+ */
+static int mxfs_dbg_auth_suspend_gap_ms;
+module_param_named(dbg_auth_suspend_gap_ms, mxfs_dbg_auth_suspend_gap_ms,
+		   int, 0644);
+MODULE_PARM_DESC(dbg_auth_suspend_gap_ms,
+		 "TEST: hold the next gate caller that found the lease expired "
+		 "between its deadline read and its suspend, until a renewal moves "
+		 "the deadline or N ms pass (one-shot, 0=off)");
+/*
+ * D-AUTHORITY-CLOSE-LOST-WHEN-A-SUSPENSION-IS-READMITTED-BETWEEN-ITS-THREE-
+ * SWAPS.  mxfs_authority_close closed with three compare-and-swaps in a row
+ * (NOT_ADMITTED, ADMITTED, SUSPENDED -> CLOSED) and no lock; a readmission
+ * between the second and the third (the bounded renewal, or the gate's stale-
+ * suspension revert) made every one miss, and the close was silently lost.
+ * With auth_close_loop=1 the close re-reads the state and swaps from what it
+ * read until the state is CLOSED.  0 is the three-swap close, the same-build
+ * control; a three-swap close that misses logs P290-AUTH-CLOSE-LOST.
+ */
+static int mxfs_auth_close_loop = 1;
+module_param_named(auth_close_loop, mxfs_auth_close_loop, int, 0644);
+MODULE_PARM_DESC(auth_close_loop,
+		 "closing the authority re-reads the state and swaps from it until "
+		 "the state is CLOSED (1, default); 0 = three fixed compare-and-swaps "
+		 "that a readmission between them makes all miss (same-build control)");
+/*
+ * TEST: the next gate evaluation that answers SUSPENDED requests a close of
+ * this node's authority itself, and that close is held between reading the
+ * state SUSPENDED and its swap, until the state leaves SUSPENDED (a beat
+ * readmits it) or this many ms pass: the readmission lands inside the close
+ * every time.  Only a caller that may sleep takes it (1 ms slices).  One-shot;
+ * P290-AUTH-CLOSE-RACE / -CLOSE-GAP / -CLOSE-GAP-END.  0 = off.
+ */
+static int mxfs_dbg_auth_close_race_ms;
+module_param_named(dbg_auth_close_race_ms, mxfs_dbg_auth_close_race_ms, int,
+		   0644);
+MODULE_PARM_DESC(dbg_auth_close_race_ms,
+		 "TEST: the next gate evaluation that finds the lease suspended "
+		 "closes the authority, holding the close between its SUSPENDED read "
+		 "and its swap until the lease leaves SUSPENDED or N ms pass "
+		 "(one-shot, 0=off)");
 #else
 static int mxfs_dl_peer_window = 1;
 static int mxfs_dl_validate_lockrec;
+static int mxfs_dl_purge_record_scan;
+static int mxfs_dl_hb_beat_thread;
+static int mxfs_dl_retire_auth_recheck = 1;
+static int mxfs_dl_withdraw_cached;
+static int mxfs_rman_seal_lean;
+static int mxfs_dl_hb_table_read = 1;
+static int mxfs_dl_hb_slot_reads = 1;
+static atomic_t mxfs_dl_hb_slot_reads_n;
+static atomic_t mxfs_dl_hb_io_workers_n;
+static int mxfs_dl_sweep_table_unlocked = 1;
+static atomic_t mxfs_dl_sweep_table_reads_n;
+static int mxfs_dl_sweep_slot_reads;
+static atomic_t mxfs_dl_sweep_slot_reads_n;
+static int mxfs_dl_admit_sweep_table_read = 1;
+static atomic_t mxfs_dl_admit_sweep_n;
+static int mxfs_dl_relinquish_read_threads = 32;
+static int mxfs_dl_prelude_table_read = 1;
+static int mxfs_dl_claim_table_read = 1;
+static int mxfs_dl_gate_table_read = 1;
+static atomic_t mxfs_dl_hbscan_n;
+static int mxfs_dl_hb_read_anchored_sleep = 0;
+static atomic_t mxfs_dl_hb_sleep_shortened_n;
+static atomic_t mxfs_dl_hb_issue_gap_max_ms;
+static int mxfs_dl_hb_nap_deadline_clamp;
+static unsigned int mxfs_dl_hb_nap_clamp_safety_ms = 1500;
+static unsigned int mxfs_dl_hb_nap_clamp_min_ms = 250;
+static atomic_t mxfs_dl_hb_nap_clamped_n;
+static atomic_t mxfs_dl_hb_nap_clamp_floor_n;
+static atomic_t mxfs_dl_hb_mon_pass_max_ms;
+static atomic_t mxfs_dl_hb_monslow_n;
+static atomic_t mxfs_dl_hb_mon_stuck_n;
+static atomic_t mxfs_dl_hb_mon_overrenew_n;
+static atomic_t mxfs_dl_hb_ownlock_slow_n;
+static atomic_t mxfs_dl_hb_mon_auth_stop_n;
+static atomic_t mxfs_dl_hb_retire_auth_stop_n;
+static atomic_t mxfs_dl_ctxlock_noio_reads_n;
+static int mxfs_dl_hb_decl_window_gate = 1;
+static atomic_t mxfs_dl_hb_decl_held_n;
+static int mxfs_dl_hb_confirm_required = 1;
+static atomic_t mxfs_dl_hb_confirm_held_n;
+static int mxfs_dbg_hb_monitor_unread;	/* user-mode: never armed */
+static atomic_t mxfs_dbg_hb_monitor_unread_n;
 #define dl_instr_on() (0)
 #define dl_inject_take(k) (false)
 static int mxfs_dl_auth_suspend = 1;
 static unsigned int mxfs_hb_io_bound_ms = MXFS_DISKLOCK_HB_INTERVAL_MS;
 static int mxfs_dl_inject_hb_pause_ms;	/* user-mode: never armed */
+static int mxfs_dl_inject_ctxlock_hold_ms;	/* user-mode: never armed */
+static int mxfs_dl_inject_hb_mon_pause_ms;	/* user-mode: never armed */
 static int mxfs_dbg_hb_skip_auth_check;	/* user-mode: never armed */
 static int mxfs_dbg_hb_completion_delay_ms;	/* user-mode: never armed */
 static int mxfs_dl_fence_cert_kind_inject;	/* user-mode: never armed */
+static int mxfs_dbg_obl_observe_suppress;	/* user-mode: never armed */
+static int mxfs_dl_obl_reg_failclosed = 1;
+static int mxfs_dl_obl_admit_credit = 1;
+static int mxfs_dbg_obl_reg_read_fail_slot = -1;	/* user-mode: never armed */
+static int mxfs_dl_settle_obl_open = 1;
+static int mxfs_dl_observer_valid = 1;
+static int mxfs_dl_death_cas_confirm = 1;
+static int mxfs_dl_fence_horizon = 1;
+static int mxfs_dl_fence_horizon_unstarted = 1;
+static int mxfs_dl_fence_horizon_stopped = 1;
+static atomic_t mxfs_dl_fence_horizon_wait_n;
+static atomic_t mxfs_dl_fence_horizon_max_ms;
+static int mxfs_dl_auth_deep_suspend = 1;
+static unsigned int mxfs_dl_auth_deep_cap_ms;
+static int mxfs_dl_auth_suspend_readstop = 1;
+static int mxfs_dl_auth_ride_verify = 1;
+static atomic_t mxfs_dl_auth_deep_n;
+static atomic_t mxfs_dl_auth_deep_resumed_n;
+static int mxfs_dl_automon_dead_skip = 1;
+int mxfs_dl_tko_keep_blocked = 1;
+int mxfs_dl_tko_proven_nowait = 1;
+int mxfs_auth_gate_one_read = 1;
+static int mxfs_auth_suspend_recheck = 1;
+static atomic_t mxfs_auth_suspend_stale_n;
+static int mxfs_dbg_auth_suspend_gap_ms;	/* user-mode: never armed */
+static int mxfs_auth_close_loop = 1;
+static int mxfs_dbg_auth_close_race_ms;	/* user-mode: never armed */
 #endif
+
+/*
+ * ctx->lock, taken and given back with its holder named (disklock.h, lock_fn):
+ * the heartbeat watchdog prints the holder when the heartbeat thread waits on
+ * it, and a hold of MXFS_CTXLOCK_LONG_MS or more is logged at its release with
+ * the place it was taken.  hb_pid is the heartbeat thread's: with
+ * dl_hb_beat_thread that thread is the MONITOR, and the beat (its own thread)
+ * never takes ctx->lock, so every wait counted here is the monitor's.  The
+ * monitor's current wait is published (hb_mon_lockwait_since_ms) for the beat's
+ * P-HB-MON-STUCK line, which names the holder it is stuck behind.
+ */
+#define MXFS_CTXLOCK_LONG_MS	2000
+
+static void dl_ctx_lock_at(struct mxfs_disklock_ctx *ctx, const char *fn,
+			   int line)
+{
+	bool hb_self = mxfs_pal_current_pid() == ctx->hb_pid;
+
+	if (hb_self && ctx->hb_pid && ctx->beat_split) {
+		WRITE_ONCE(ctx->hb_mon_lockwait_since_ms, mxfs_pal_time_ms());
+		if (!ctx->hb_mon_active) {
+			mxfs_pal_mutex_lock(ctx->lock);
+			WRITE_ONCE(ctx->hb_mon_lockwait_since_ms, 0);
+			goto taken;
+		}
+	}
+	if (ctx->hb_mon_active && hb_self) {
+		uint64_t t = mxfs_pal_time_ms(), w;
+		const char *hfn;
+		int hline;
+
+		mxfs_pal_mutex_lock(ctx->lock);
+		WRITE_ONCE(ctx->hb_mon_lockwait_since_ms, 0);
+		/* the last holder, still named until this take overwrites it: the
+		 * one this wait ended behind (read at the start of the wait, the
+		 * name was the previous taker's, before a queued waiter had set
+		 * its own) */
+		hfn = ctx->lock_fn;
+		hline = ctx->lock_line;
+		w = mxfs_pal_time_ms() - t;
+		ctx->hb_mon_lockwait_ms += w;
+		if (w) {
+			ctx->hb_mon_lockwaits++;
+			if (w > ctx->hb_mon_lockwait_max_ms) {
+				ctx->hb_mon_lockwait_max_ms = w;
+				ctx->hb_mon_lockwait_fn = hfn;
+				ctx->hb_mon_lockwait_line = hline;
+			}
+		}
+	} else {
+		mxfs_pal_mutex_lock(ctx->lock);
+	}
+taken:
+	ctx->lock_fn = fn;
+	ctx->lock_line = line;
+	ctx->lock_pid = mxfs_pal_current_pid();
+	ctx->lock_ms = mxfs_pal_time_ms();
+	/* BEAT-SPLIT-2 (C2b): the monitor got the lock, so the wait it was in
+	 * ended and its step stamp moves (see hb_mon_bound) */
+	if (hb_self && ctx->hb_pid && ctx->beat_split)
+		WRITE_ONCE(ctx->hb_mon_progress_ms, ctx->lock_ms);
+}
+
+static void dl_ctx_unlock_at(struct mxfs_disklock_ctx *ctx, const char *fn,
+			     int line)
+{
+	uint64_t t = ctx->lock_ms;
+	uint64_t held = t ? mxfs_pal_time_ms() - t : 0;
+	const char *took_fn = ctx->lock_fn;
+	int took_line = ctx->lock_line;
+
+	ctx->lock_ms = 0;
+	mxfs_pal_mutex_unlock(ctx->lock);
+	if (held >= MXFS_CTXLOCK_LONG_MS) {
+		static int logged;
+
+		if (logged < 200) {
+			logged++;
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P-DL-CTXLOCK-LONG node %u slot %d "
+				     "held_ms=%llu taken=%s:%d released=%s:%d "
+				     "pid=%d split=%d -- the disklock context lock "
+				     "was held this long; %s",
+				     ctx->local_node, ctx->local_slot,
+				     (unsigned long long)held,
+				     took_fn ? took_fn : "?", took_line, fn, line,
+				     mxfs_pal_current_pid(), ctx->beat_split,
+				     ctx->beat_split ?
+				     "the heartbeat monitor waited on it if it needed "
+				     "it meanwhile (the beat, on its own thread, does "
+				     "not take it)" :
+				     "a beat due meanwhile waited on it");
+		}
+	}
+}
+
+#define dl_ctx_lock(ctx)	dl_ctx_lock_at((ctx), __func__, __LINE__)
+#define dl_ctx_unlock(ctx)	dl_ctx_unlock_at((ctx), __func__, __LINE__)
+
+/*
+ * BEAT-SPLIT-2 (C2a): NO CONTEXT-LOCK HOLDER WAITS ON A READ.  The review of the
+ * beat split found the defect it was opened for still present: ctx->lock held
+ * across seconds of disk I/O (lapq_ewf1 lap 2: mxfs_disklock_recovery_read_outcome
+ * held it ~5 s across one read on the contended LUN).  The beat no longer waits
+ * on that lock, but the monitor does, and a holder in a device-queue wait delays
+ * the monitor's pass by the whole wait.
+ *
+ * DL_READ_NOLOCK(ctx, stmt) runs stmt, a read into a buffer the caller owns,
+ * under ctx->lock with dl_hb_beat_thread off (exactly the old code) and without
+ * it with the switch on (ctx->beat_split).  It is used only where the lock was
+ * held around that read and nothing else, so the transformation changes nothing
+ * a caller can observe:
+ *   - the read touches no context field (the PAL read, or the heartbeat I/O
+ *     pool, which has its own lock), so the lock protected no state across it;
+ *   - the caller evaluated the copy after giving the lock back, so a local
+ *     write to the same record could already land between the read and the
+ *     evaluation; the lock only kept a local write from being CONCURRENT with
+ *     the read, and every record is one 512-byte sector that a local writer
+ *     changes only by a single-sector compare-and-write, which the target
+ *     executes atomically, so a concurrent read returns either the image before
+ *     that write or the one after it, the same two images the serialized order
+ *     could return.  Multi-record reads (the heartbeat table, a batch of lock
+ *     slots) are many such sectors, each judged on its own, as the unlocked
+ *     table read already is (mxfs_dl_sweep_table_unlocked).
+ * The holds that pair I/O with context state (a compare-and-write whose
+ * compare image or outcome is context state, a read followed under the same
+ * hold by an update) are not changed here; the audit and its answer for each
+ * are in CHANGELOG 'BEAT-SPLIT-2'.  The beat_split snapshot is taken once, so
+ * the lock and unlock always pair.  Counted: dl_ctxlock_noio_reads_n.
+ *
+ * A read taken out from under the lock that runs MXFS_CTXLOCK_LONG_MS or more
+ * prints P-DL-NOLOCK-READ-LONG, naming the site as P-DL-CTXLOCK-LONG names a
+ * holder: it is the hold the lock no longer makes, so a lap still sees the
+ * contended-LUN exposure that used to show as a long holder.
+ */
+static void dl_read_nolock_note(const struct mxfs_disklock_ctx *ctx,
+				uint64_t t0, const char *fn, int line)
+{
+	static int logged;
+	uint64_t ms = mxfs_pal_time_ms() - t0;
+
+	if (ms < MXFS_CTXLOCK_LONG_MS || logged >= 200)
+		return;
+	logged++;
+	mxfs_pal_log(MXFS_LOG_WARN,
+		     "mxfs: P-DL-NOLOCK-READ-LONG node %u slot %d read_ms=%llu "
+		     "at=%s:%d pid=%d -- a read (or recov_cas_durable's exact-"
+		     "image compare-and-write) made without the disklock context "
+		     "lock (dl_hb_beat_thread=1) took this long; with the switch "
+		     "off it held the lock for it",
+		     ctx->local_node, ctx->local_slot, (unsigned long long)ms,
+		     fn, line, mxfs_pal_current_pid());
+}
+
+#define DL_READ_NOLOCK(ctx, stmt)					\
+	do {								\
+		bool dl_rd_locked = !READ_ONCE((ctx)->beat_split);	\
+		uint64_t dl_rd_t0 = 0;					\
+									\
+		if (dl_rd_locked) {					\
+			dl_ctx_lock(ctx);				\
+		} else {						\
+			(void)atomic_inc_return(			\
+				&mxfs_dl_ctxlock_noio_reads_n);		\
+			dl_rd_t0 = mxfs_pal_time_ms();			\
+		}							\
+		stmt;							\
+		if (dl_rd_locked)					\
+			dl_ctx_unlock(ctx);				\
+		else							\
+			dl_read_nolock_note((ctx), dl_rd_t0, __func__,	\
+					    __LINE__);			\
+	} while (0)
+
+/*
+ * dl_hb_beat_thread: the own-record lock.  A writer of this node's own record or
+ * of hb_img takes it around that write when the beat runs on its own thread
+ * (ctx->beat_split), after ctx->lock if it holds that.  Returns whether it was
+ * taken, for the matching unlock: beat_split cannot change under a writer (it is
+ * written only while no heartbeat thread runs), but the pair stays correct even
+ * if it did.
+ */
+static bool dl_own_lock(struct mxfs_disklock_ctx *ctx)
+{
+	if (!ctx->hb_own_lock || !READ_ONCE(ctx->beat_split))
+		return false;
+	mxfs_pal_mutex_lock(ctx->hb_own_lock);
+	return true;
+}
+
+static void dl_own_unlock(struct mxfs_disklock_ctx *ctx, bool taken)
+{
+	if (taken)
+		mxfs_pal_mutex_unlock(ctx->hb_own_lock);
+}
 
 /*
  * ROOT FIX of the 32/caw budget-timeout family
@@ -509,6 +1874,14 @@ static uint32_t hb_feature_crc(uint32_t fs_gen, mxfs_node_id_t node_id,
  * takes the ctx so ctx->snlocal is carried in feat_flags on EVERY
  * record this incarnation writes — the marker is write-time provenance and
  * must be uniform across the tenure (ruling item 1). */
+/* MXFS_HB_FEAT_STALL_RIDE: this node's death path, as its switches are now */
+static bool hb_stall_ride_advert(void)
+{
+	return READ_ONCE(mxfs_dl_observer_valid) &&
+	       READ_ONCE(mxfs_dl_death_cas_confirm) &&
+	       READ_ONCE(mxfs_dl_fence_horizon);
+}
+
 static void hb_feature_fill(const struct mxfs_disklock_ctx *ctx,
 			    struct mxfs_disklock_heartbeat *hb)
 {
@@ -520,9 +1893,69 @@ static void hb_feature_fill(const struct mxfs_disklock_ctx *ctx,
 				   MXFS_HB_FEAT_BOOTSTRAP_PENDING : 0) |  /* */
 						  (ctx->transport_tcp ? MXFS_HB_FEAT_TCP : 0) | /* 0.75.0 */
 			      (ctx->attach_drbd ? MXFS_HB_FEAT_DRBD : 0) |
-			      (ctx->boot_adopted ? MXFS_HB_FEAT_BOOT_ADOPTED : 0);
+			      (ctx->boot_adopted ? MXFS_HB_FEAT_BOOT_ADOPTED : 0) |
+			      (ctx->app_locks & MXFS_HB_FEAT_APP_LOCKS) |
+			      (hb_stall_ride_advert() ? MXFS_HB_FEAT_STALL_RIDE : 0);
 	hb->feat.crc32c     = hb_feature_crc(hb->fs_gen, hb->node_id,
 					     hb->epoch, &hb->feat);
+}
+
+/*
+ * The obligation-freeze acknowledgment (disklock.h, mxfs_hb_oblack): its crc
+ * binds the count to the record's incarnation and slot, little-endian into a
+ * packed scratch like the feature block, so a block copied next to another
+ * incarnation or into another slot never validates.
+ */
+static uint32_t hb_oblack_crc(uint32_t slot, uint32_t fs_gen,
+			      mxfs_node_id_t node_id, mxfs_epoch_t epoch,
+			      const struct mxfs_hb_oblack *ob)
+{
+	struct {
+		uint32_t magic;
+		uint32_t slot;
+		uint64_t scan_gen;
+		uint32_t fs_gen;
+		uint32_t node_id;
+		uint64_t epoch;
+	} __attribute__((packed)) b;
+
+	b.magic    = ob->magic;
+	b.slot     = slot;
+	b.scan_gen = ob->scan_gen;
+	b.fs_gen   = fs_gen;
+	b.node_id  = (uint32_t)node_id;
+	b.epoch    = (uint64_t)epoch;
+	return mxfs_pal_crc32c(~0U, &b, sizeof(b));
+}
+
+/* Stamp an outgoing ACTIVE record's acknowledgment with the current count.
+ * Called under the ctx lock right before the compare-and-write, so the counts
+ * this incarnation publishes never go backwards whichever thread beats. */
+static void hb_oblack_fill(const struct mxfs_disklock_ctx *ctx,
+			   struct mxfs_disklock_heartbeat *hb, uint32_t slot)
+{
+	hb->oblack.magic    = MXFS_HB_OBLACK_MAGIC;
+	/* READ_ONCE: with dl_hb_beat_thread the beat stamps it under hb_own_lock
+	 * while the monitor bumps it under ctx->lock; one word, only ever
+	 * incremented, so each stamp is a value the counter held, and stamps
+	 * taken in hb_own_lock order never go backwards */
+	hb->oblack.scan_gen = READ_ONCE(ctx->obl_scan_gen);
+	hb->oblack.crc32c   = hb_oblack_crc(slot, hb->fs_gen, hb->node_id,
+					    hb->epoch, &hb->oblack);
+}
+
+/* An ACTIVE record's acknowledged count, or false when it carries no valid
+ * block (an older build, or a record no beat has stamped yet): unproven. */
+static bool hb_oblack_read(const struct mxfs_disklock_heartbeat *hb,
+			   uint32_t slot, uint64_t *scan_gen)
+{
+	if (hb->flags != MXFS_DISKLOCK_FLAG_ACTIVE ||
+	    hb->oblack.magic != MXFS_HB_OBLACK_MAGIC ||
+	    hb->oblack.crc32c != hb_oblack_crc(slot, hb->fs_gen, hb->node_id,
+					       hb->epoch, &hb->oblack))
+		return false;
+	*scan_gen = hb->oblack.scan_gen;
+	return true;
 }
 
 /*
@@ -593,6 +2026,11 @@ static uint32_t hb_published_window(const struct mxfs_disklock_heartbeat *hb)
 	return hb->ident.window_ms;
 }
 
+uint32_t mxfs_hb_published_window(const struct mxfs_disklock_heartbeat *hb)
+{
+	return hb_published_window(hb);
+}
+
 bool mxfs_hb_identity_valid(const struct mxfs_disklock_heartbeat *hb,
 			    uint32_t slot)
 {
@@ -648,6 +2086,14 @@ bool mxfs_hb_guard_identity_valid(const struct mxfs_disklock_heartbeat *hb,
  * protocol violation and poisons the tuple: no fence by key will ever be
  * issued for it from this node.
  */
+#define MXFS_HBFEAT_OK        0
+#define MXFS_HBFEAT_LEGACY    1   /* pre-gate writer: all-zero tail */
+#define MXFS_HBFEAT_MISMATCH  2   /* gate-aware, different proto_gen */
+#define MXFS_HBFEAT_CORRUPT   3   /* bad magic or crc */
+#define MXFS_HBFEAT_TRANSPORT 4   /* 0.75.0: valid block, other DLM transport */
+
+static int hb_feature_state(const struct mxfs_disklock_heartbeat *hb);
+
 static void hb_ident_observe(struct mxfs_disklock_ctx *ctx, uint32_t slot,
 			     const struct mxfs_disklock_heartbeat *rhb)
 {
@@ -665,6 +2111,9 @@ static void hb_ident_observe(struct mxfs_disklock_ctx *ctx, uint32_t slot,
 		hb_gen_foreign(ctx, rhb) || !inc_valid(rhb->epoch) ||
 		!mxfs_hb_identity_valid(rhb, slot))
 		return;
+	/* MXFS_HB_FEAT_STALL_RIDE follows the peer's switches as they are now */
+	o->feat_ok = hb_feature_state(rhb) == MXFS_HBFEAT_OK;
+	o->feat_flags = rhb->feat.feat_flags;
 	if (o->valid && o->node == rhb->node_id && inc_eq(o->epoch, rhb->epoch)) {
 		/* a published window only ever lengthens what this node waits */
 		if (hb_published_window(rhb) > o->window_ms)
@@ -706,6 +2155,31 @@ static void hb_ident_freeze_victim(struct mxfs_disklock_ctx *ctx,
 	bool match = o->valid && !o->conflict && o->node == node &&
 		     inc_eq(o->epoch, epoch);
 
+	/*
+	 * TCP-DEATH-HAZARD H3: a key already frozen for exactly this tuple (the
+	 * TCP-death freeze, mxfs_disklock_freeze_victim_tcp, got there first) is
+	 * KEPT when the observation no longer names the tuple (the monitor rebased
+	 * onto a successor, or the record went unreadable): that key came from the
+	 * victim's own identity block for this incarnation, and a prover may already
+	 * have laid its intent with it.  Only an observation of exactly this tuple
+	 * that is now CONFLICTED (one incarnation, two keys: a protocol violation)
+	 * still zeroes it, the fail-closed direction it always had.
+	 */
+	if (!match && ctx->pending_key_node[slot] == node &&
+	    inc_eq(ctx->pending_key_epoch[slot], epoch) && ctx->pending_key[slot] &&
+	    !(o->valid && o->conflict && o->node == node && inc_eq(o->epoch, epoch))) {
+		ctx->pending_key_retired[slot] = false;
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-TCPDEATH-KEY-KEPT slot=%u node=%u inc=%llu key=0x%llx "
+			     "obs{valid=%d node=%u inc=%llu} -- the key frozen for this "
+			     "exact incarnation at its TCP death stands; the observation no "
+			     "longer names it",
+			     slot, node, (unsigned long long)epoch,
+			     (unsigned long long)ctx->pending_key[slot], o->valid, o->node,
+			     (unsigned long long)o->epoch);
+		return;
+	}
+	ctx->pending_key_retired[slot] = false;
 	ctx->pending_key_node[slot]  = node;
 	ctx->pending_key_epoch[slot] = epoch;
 	ctx->pending_key[slot]       = match ? o->key : 0;
@@ -728,6 +2202,35 @@ static void hb_ident_freeze_victim(struct mxfs_disklock_ctx *ctx,
 }
 
 /*
+ * (D-DEAD-SLOT-REMONITORED-FROM-STALE-RECORD-BLOCKS-BOOTSTRAP-TAKEOVER) Is
+ * `rhb` the image this node declared dead in `slot`, unchanged since: the
+ * occupant and incarnation frozen at the death (hb_ident_freeze_victim) and
+ * the stamp the death was declared on?  A dead slot keeps that image until a
+ * recovery guard, a successor's claim or the zeroing at recovery completion
+ * replaces it, and it carries nothing new.  Re-armed from it, the slot read
+ * "monitored, not live, recovery not resolved" (v5_bootstrap_ready) for the
+ * whole of the victim's recovery.  A successor (another incarnation), a stamp
+ * that moved, or an incarnation never named answers no and is classified as
+ * before.  A statement taken outside dl_ctx_lock.
+ */
+static bool hb_dead_image_unchanged(struct mxfs_disklock_ctx *ctx, uint32_t slot,
+				    const struct mxfs_disklock_node_track *nt,
+				    const struct mxfs_disklock_heartbeat *rhb)
+{
+	bool same;
+
+	if (!READ_ONCE(mxfs_dl_automon_dead_skip) || !inc_valid(rhb->epoch) ||
+	    !nt->last_timestamp || rhb->timestamp_ms != nt->last_timestamp)
+		return false;
+	dl_ctx_lock(ctx);
+	same = ctx->pending_key_node[slot] != 0 &&
+	       ctx->pending_key_node[slot] == rhb->node_id &&
+	       inc_eq(ctx->pending_key_epoch[slot], rhb->epoch);
+	dl_ctx_unlock(ctx);
+	return same;
+}
+
+/*
  * THE DEAD WINDOW IS THE LONGER OF THE TWO NODES'.  A node's lease is derived
  * from its own window (disklock_auth_lease_update), and the window outlasts the
  * lease so that a node whose beats stopped landing has stopped writing before a
@@ -741,7 +2244,8 @@ static void hb_ident_freeze_victim(struct mxfs_disklock_ctx *ctx,
  * publishes none runs a module from before publication, whose SCSI window was
  * 17 checks, so it is held to that (MXFS_DISKLOCK_SCSI_LEGACY_DEAD_THRESHOLD),
  * not to this module's shorter default; on DRBD or shared, to the 31 checks
- * every module has used there.
+ * every module used there before the shared attachment took 6 (0.90.138; a
+ * module from then on publishes its window, so only an older one falls here).
  * dl_peer_window=0 holds every peer to this node's own window, as before: the
  * same-build control.
  */
@@ -875,7 +2379,7 @@ bool mxfs_disklock_victim_identity(struct mxfs_disklock_ctx *ctx, int slot,
 
 	if (!ctx || slot < 0 || slot >= MXFS_DISKLOCK_HB_SLOTS)
 		return false;
-	mxfs_pal_mutex_lock(ctx->lock);
+	dl_ctx_lock(ctx);
 	if (ctx->pending_key_node[slot] == node &&
 	    inc_eq(ctx->pending_key_epoch[slot], epoch) &&
 	    ctx->pending_key[slot]) {
@@ -885,7 +2389,7 @@ bool mxfs_disklock_victim_identity(struct mxfs_disklock_ctx *ctx, int slot,
 			memcpy(boot_uuid, ctx->pending_boot[slot], 16);
 		ok = true;
 	}
-	mxfs_pal_mutex_unlock(ctx->lock);
+	dl_ctx_unlock(ctx);
 	return ok;
 }
 
@@ -900,7 +2404,7 @@ bool mxfs_disklock_host_live_other_boot(struct mxfs_disklock_ctx *ctx,
 
 	if (!ctx || !host_uuid || !boot_uuid)
 		return false;
-	mxfs_pal_mutex_lock(ctx->lock);
+	dl_ctx_lock(ctx);
 	if (ctx->own_ident_set &&
 	    memcmp(ctx->own_ident.host_uuid, host_uuid, 16) == 0 &&
 	    memcmp(ctx->own_ident.boot_uuid, boot_uuid, 16) != 0) {
@@ -926,7 +2430,7 @@ bool mxfs_disklock_host_live_other_boot(struct mxfs_disklock_ctx *ctx,
 			found = true;
 		}
 	}
-	mxfs_pal_mutex_unlock(ctx->lock);
+	dl_ctx_unlock(ctx);
 	return found;
 }
 
@@ -941,7 +2445,7 @@ int mxfs_disklock_key_live_elsewhere(struct mxfs_disklock_ctx *ctx,
 	if (!ctx || !key)
 		return -EINVAL;
 
-	mxfs_pal_mutex_lock(ctx->lock);
+	dl_ctx_lock(ctx);
 
 	/*
 	 * This node's own registration first.  A fencer preempting a key equal to
@@ -986,7 +2490,7 @@ int mxfs_disklock_key_live_elsewhere(struct mxfs_disklock_ctx *ctx,
 		found = 1;
 	}
 
-	mxfs_pal_mutex_unlock(ctx->lock);
+	dl_ctx_unlock(ctx);
 	return found;
 }
 
@@ -1011,9 +2515,8 @@ int mxfs_disklock_boot_advancing(struct mxfs_disklock_ctx *ctx,
 		uint64_t off = ctx->base_offset +
 			       (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
 
-		mxfs_pal_mutex_lock(ctx->lock);
-		rc = mxfs_pal_bdev_read_prio(ctx->dev, off, &a[slot], sizeof(a[slot]));
-		mxfs_pal_mutex_unlock(ctx->lock);
+		DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev, off,
+							 &a[slot], sizeof(a[slot])));
 		if (rc < 0)
 			goto out;
 	}
@@ -1031,9 +2534,8 @@ int mxfs_disklock_boot_advancing(struct mxfs_disklock_ctx *ctx,
 			memcmp(r->ident.boot_uuid, boot_uuid, 16) != 0)
 			continue;
 		n++;
-		mxfs_pal_mutex_lock(ctx->lock);
-		rc = mxfs_pal_bdev_read_prio(ctx->dev, off, b, sizeof(*b));
-		mxfs_pal_mutex_unlock(ctx->lock);
+		DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev, off,
+							 b, sizeof(*b)));
 		if (rc < 0)
 			goto out;
 		if (b->magic == MXFS_DISKLOCK_MAGIC && b->node_id == r->node_id &&
@@ -1067,7 +2569,7 @@ int mxfs_disklock_deaths_undeclared(struct mxfs_disklock_ctx *ctx,
 		*window_ms = 0;
 	if (!ctx)
 		return 0;
-	mxfs_pal_mutex_lock(ctx->lock);
+	dl_ctx_lock(ctx);
 	for (slot = 0; slot < MXFS_DISKLOCK_HB_SLOTS; slot++) {
 		const struct mxfs_disklock_node_track *nt = &ctx->node_track[slot];
 
@@ -1080,7 +2582,7 @@ int mxfs_disklock_deaths_undeclared(struct mxfs_disklock_ctx *ctx,
 	if (window_ms)
 		*window_ms = (unsigned int)ctx->dead_threshold *
 			     MXFS_DISKLOCK_HB_INTERVAL_MS;
-	mxfs_pal_mutex_unlock(ctx->lock);
+	dl_ctx_unlock(ctx);
 	return n;
 }
 
@@ -1094,15 +2596,93 @@ uint64_t mxfs_disklock_victim_key(struct mxfs_disklock_ctx *ctx, int slot,
 		*key_gen = 0;
 	if (!ctx || slot < 0 || slot >= MXFS_DISKLOCK_HB_SLOTS)
 		return 0;
-	mxfs_pal_mutex_lock(ctx->lock);
+	dl_ctx_lock(ctx);
 	if (ctx->pending_key_node[slot] == node &&
 	    inc_eq(ctx->pending_key_epoch[slot], epoch)) {
 		key = ctx->pending_key[slot];
 		if (key_gen)
 			*key_gen = ctx->pending_key_gen[slot];
 	}
-	mxfs_pal_mutex_unlock(ctx->lock);
+	dl_ctx_unlock(ctx);
 	return key;
+}
+
+/*
+ * D-2NETMESH-PASS-KILLED-PEER-FENCE-NEVER-CERTIFIES-SURVIVOR-EIO, tcp_death_prove: freeze the victim's PR key for
+ * exactly (slot, node, epoch) at the lock network's death declaration, ~10 s before the heartbeat monitor's own
+ * expiry would, so the prover (v5_pr_fence_prove) can name it.  The same act as fire_dead's freeze
+ * (hb_ident_freeze_victim): the key comes from this node's observation of the victim's own identity block, and only
+ * when that observation is of exactly this incarnation and not conflicted; otherwise the snapshot freezes key 0 and
+ * the fence of it is REFUSED (NO_VICTIM_KEY), the fail-closed direction.  A snapshot that already holds this tuple
+ * with a key (the monitor got there first) is kept.  A snapshot naming ANOTHER tuple is overwritten here only once
+ * that tuple's recovery has completed on this node and none is pending for the slot (pending_key_retired); before
+ * that it may serve an older incarnation's recovery still in flight, so this answers false and the caller takes its
+ * ordinary path.  The slot stays monitored (only fire_dead clears that), so the dead-image test
+ * (hb_dead_image_unchanged, which needs an unmonitored slot) does not change meaning.  True iff the snapshot now
+ * holds a non-zero key for exactly this tuple.
+ */
+bool mxfs_disklock_freeze_victim_tcp(struct mxfs_disklock_ctx *ctx, int slot,
+				     mxfs_node_id_t node, mxfs_epoch_t epoch)
+{
+	bool have;
+
+	if (!ctx || slot < 0 || slot >= MXFS_DISKLOCK_HB_SLOTS || !node || !inc_valid(epoch))
+		return false;
+	dl_ctx_lock(ctx);
+	have = ctx->pending_key_node[slot] == node &&
+	       inc_eq(ctx->pending_key_epoch[slot], epoch) && ctx->pending_key[slot];
+	/*
+	 * TCP-DEATH-HAZARD H2: a snapshot naming another tuple is re-keyed when
+	 * that tuple's recovery has completed on this node (pending_key_retired,
+	 * set by mxfs_disklock_clear_recovery_pending for exactly that tuple, and
+	 * cleared by every write of a snapshot) and no recovery is still pending
+	 * for the slot.  No stale key can be reused: every reader of the snapshot
+	 * (victim_key, victim_identity, the dead-image test, this function) matches
+	 * the exact (node, incarnation), a node id is minted per mount and an
+	 * incarnation per claim, and the new key comes from this node's own
+	 * observation of the new tuple's identity block (hb_ident_freeze_victim).
+	 *
+	 * TCP-DEATH-BOUND N3: retired is not the only way a snapshot stops serving
+	 * anything.  A snapshot frozen at a TCP death that never became a completed
+	 * recovery HERE -- the victim survived and later left cleanly, or the prove
+	 * ended SUPERSEDED or INC-MISMATCH, or another node recovered it -- was never
+	 * retired, and the slot's next incarnation fell back to the bare fence.  So a
+	 * snapshot naming another tuple is also re-keyed once a NEW incarnation has
+	 * been admitted to the slot: the monitor tracks exactly the caller's
+	 * incarnation there now (node_track last_epoch), which differs from the
+	 * snapshot's, and no recovery is pending for the slot.  The snapshot's own
+	 * tuple then no longer occupies the slot, and its slice was replayed or
+	 * released before the slot could be claimed again, so nothing it could serve
+	 * is left; a prover still queued for that tuple asks victim_key for it by the
+	 * exact tuple, finds key 0 and refuses (NO_VICTIM_KEY), fail-closed.
+	 */
+	if (!have && ctx->pending_key_node[slot] != 0 &&
+	    !(ctx->pending_key_node[slot] == node &&
+	      inc_eq(ctx->pending_key_epoch[slot], epoch)) &&
+	    !ctx->recovery_pending[slot] &&
+	    (ctx->pending_key_retired[slot] ||
+	     (inc_eq(READ_ONCE(ctx->node_track[slot].last_epoch), epoch) &&
+	      !inc_eq(ctx->pending_key_epoch[slot], epoch)))) {
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-TCPDEATH-KEY-REKEY slot=%d node=%u inc=%llu "
+			     "was{node=%u inc=%llu} why=%s -- the slot's snapshot named "
+			     "a victim it can no longer serve; re-keyed for this incarnation",
+			     slot, node, (unsigned long long)epoch,
+			     ctx->pending_key_node[slot],
+			     (unsigned long long)ctx->pending_key_epoch[slot],
+			     ctx->pending_key_retired[slot] ?
+			     "its recovery completed here" :
+			     "a new incarnation was admitted to the slot");
+		hb_ident_freeze_victim(ctx, (uint32_t)slot, node, epoch);
+		have = ctx->pending_key[slot] != 0;
+	} else if (!have && (ctx->pending_key_node[slot] == 0 ||
+			     (ctx->pending_key_node[slot] == node &&
+			      inc_eq(ctx->pending_key_epoch[slot], epoch)))) {
+		hb_ident_freeze_victim(ctx, (uint32_t)slot, node, epoch);
+		have = ctx->pending_key[slot] != 0;
+	}
+	dl_ctx_unlock(ctx);
+	return have;
 }
 
 int mxfs_disklock_set_identity(struct mxfs_disklock_ctx *ctx,
@@ -1127,11 +2707,39 @@ int mxfs_disklock_set_identity(struct mxfs_disklock_ctx *ctx,
 	return 0;
 }
 
-#define MXFS_HBFEAT_OK        0
-#define MXFS_HBFEAT_LEGACY    1   /* pre-gate writer: all-zero tail */
-#define MXFS_HBFEAT_MISMATCH  2   /* gate-aware, different proto_gen */
-#define MXFS_HBFEAT_CORRUPT   3   /* bad magic or crc */
-#define MXFS_HBFEAT_TRANSPORT 4   /* 0.75.0: valid block, other DLM transport */
+/* own_ident_key_fn (disklock.h): make the derived identity key name the
+ * incarnation ctx->epoch holds now.  Only before the slot is held: once it
+ * is, every record of the tenure carries one key. */
+static void hb_ident_key_follow_epoch(struct mxfs_disklock_ctx *ctx, const char *at)
+{
+	uint64_t key;
+
+	if (!ctx->own_ident_set || !ctx->own_ident_key_fn || ctx->local_slot >= 0 ||
+	    !inc_valid(ctx->epoch))
+		return;
+	key = ctx->own_ident_key_fn(ctx->local_node, ctx->epoch);
+	if (!key || key == ctx->own_ident.pr_key)
+		return;
+	mxfs_pal_log(MXFS_LOG_WARN,
+		     "disklock: P-IDENT-KEY-FOLLOWS-EPOCH node=%u epoch=%llu key=0x%llx "
+		     "was=0x%llx at=%s -- the identity block's derived key now names the "
+		     "incarnation this node's records will carry",
+		     ctx->local_node, (unsigned long long)ctx->epoch,
+		     (unsigned long long)key,
+		     (unsigned long long)ctx->own_ident.pr_key, at);
+	ctx->own_ident.pr_key = key;
+}
+
+void mxfs_disklock_set_ident_key_fn(struct mxfs_disklock_ctx *ctx,
+				    uint64_t (*fn)(mxfs_node_id_t node,
+						   mxfs_epoch_t epoch))
+{
+	if (!ctx)
+		return;
+	ctx->own_ident_key_fn = fn;
+	hb_ident_key_follow_epoch(ctx, "set");
+}
+
 
 static int hb_feature_state(const struct mxfs_disklock_heartbeat *hb)
 {
@@ -1184,13 +2792,30 @@ static bool hb_victim_drbd(const struct mxfs_disklock_heartbeat *hb)
  * 0.75.0: does this record's VALID feature block name the other DLM
  * transport?  A record that cannot vote (LEGACY / CORRUPT / other proto_gen)
  * is not a mismatch here — the version gate already owns those.
+ *
+ * It also names a different application-lock regime when its
+ * MXFS_HB_FEAT_APP_LOCKS bits differ from this incarnation's: a node keeping
+ * flock or POSIX locks node-local excludes nothing for one taking them
+ * cluster-wide, exactly as two lock managers exclude nothing from each other,
+ * so it is refused and fenced the same way (state 4).
  */
 static bool hb_transport_mismatch(const struct mxfs_disklock_ctx *ctx,
 				  const struct mxfs_disklock_heartbeat *hb)
 {
 	if (hb_feature_state(hb) != MXFS_HBFEAT_OK)
 		return false;
+	if ((hb->feat.feat_flags & MXFS_HB_FEAT_APP_LOCKS) !=
+	    (ctx->app_locks & MXFS_HB_FEAT_APP_LOCKS))
+		return true;
 	return !!(hb->feat.feat_flags & MXFS_HB_FEAT_TCP) != ctx->transport_tcp;
+}
+
+/* this incarnation's feature word as its own records carry it, for the
+ * refusal lines' "ours" (the record's own word is beside it) */
+static uint16_t hb_own_feat_flags(const struct mxfs_disklock_ctx *ctx)
+{
+	return (ctx->transport_tcp ? MXFS_HB_FEAT_TCP : 0) |
+	       (ctx->app_locks & MXFS_HB_FEAT_APP_LOCKS);
 }
 
 int mxfs_disklock_scan_transport(mxfs_bdev_t *dev, uint64_t base_offset,
@@ -1198,6 +2823,7 @@ int mxfs_disklock_scan_transport(mxfs_bdev_t *dev, uint64_t base_offset,
 				 struct mxfs_disklock_transport_census *c)
 {
 	struct mxfs_disklock_heartbeat *hb;
+	struct mxfs_disklock_hbscan scan;
 	uint32_t slot;
 	int rc = 0;
 
@@ -1209,11 +2835,19 @@ int mxfs_disklock_scan_transport(mxfs_bdev_t *dev, uint64_t base_offset,
 	hb = mxfs_pal_alloc(sizeof(*hb));
 	if (!hb)
 		return -ENOMEM;
+	mxfs_disklock_hbscan_begin(&scan, dev, base_offset, MXFS_HBSCAN_PRELUDE,
+				   "transport");
 	for (slot = 0; slot < MXFS_DISKLOCK_HB_SLOTS; slot++) {
 		uint64_t off = base_offset +
 			       (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
 
-		rc = mxfs_pal_bdev_read(dev, off, hb, sizeof(*hb));
+		if (scan.tbl) {
+			memcpy(hb, mxfs_disklock_hbscan_rec(&scan, slot), sizeof(*hb));
+			rc = 0;
+		} else {
+			rc = mxfs_pal_bdev_read(dev, off, hb, sizeof(*hb));
+			scan.slot_reads++;
+		}
 		if (rc < 0)
 			break;          /* fail closed: the caller refuses on an unread table */
 		if (hb->magic != MXFS_DISKLOCK_MAGIC)
@@ -1237,6 +2871,7 @@ int mxfs_disklock_scan_transport(mxfs_bdev_t *dev, uint64_t base_offset,
 			c->n_caw++;
 		}
 	}
+	mxfs_disklock_hbscan_end(&scan);
 	mxfs_pal_free(hb);
 	return rc < 0 ? rc : 0;
 }
@@ -1385,9 +3020,9 @@ static void hb_cas_nocaw_locked(struct mxfs_disklock_ctx *ctx, uint32_t slot,
 static void hb_cas_nocaw(struct mxfs_disklock_ctx *ctx, uint32_t slot,
 			 const char *what)
 {
-	mxfs_pal_mutex_lock(ctx->lock);
+	dl_ctx_lock(ctx);
 	hb_cas_nocaw_locked(ctx, slot, what);
-	mxfs_pal_mutex_unlock(ctx->lock);
+	dl_ctx_unlock(ctx);
 }
 
 /*
@@ -1458,14 +3093,20 @@ static int hb_caw(struct mxfs_disklock_ctx *ctx, unsigned int op,
  * Recovery and fence compare-and-writes stay synchronous: their callers
  * reason from "it did not land", which a late landing would contradict.
  *
- * At most MXFS_HB_IO_WORKERS commands are outstanding; a request that finds
- * every worker holding one is refused at once (-EBUSY) and the lease decides.
- * Outside the heartbeat's lifetime (pool stopped or never started) the same
- * calls run synchronously on the caller.  Stopping joins every worker: a
- * worker may still own an in-flight command, and module text must outlive its
- * completion.
+ * The pool starts with MXFS_HB_IO_WORKERS workers.  The monitor's slot reads
+ * (dl_hb_slot_reads, hb_io_read_many) issue one command per slot at once, so
+ * the pool grows to hold them, to MXFS_HB_IO_WORKERS_MAX at most, and a batch
+ * always leaves MXFS_HB_IO_RESERVE workers free for the beat and the identity
+ * read.  No more commands than workers are ever outstanding, abandoned ones
+ * included: a request that finds every worker holding one is refused at once
+ * (-EBUSY) and the lease decides.  Outside the heartbeat's lifetime (pool
+ * stopped or never started) the same calls run synchronously on the caller.
+ * Stopping joins every worker: a worker may still own an in-flight command,
+ * and module text must outlive its completion.
  */
 #define MXFS_HB_IO_WORKERS	4
+#define MXFS_HB_IO_WORKERS_MAX	(MXFS_DISKLOCK_HB_SLOTS + MXFS_HB_IO_WORKERS)
+#define MXFS_HB_IO_RESERVE	2
 
 /*
  * Every heartbeat I/O is a passthrough command on the path the PAL resolved,
@@ -1489,6 +3130,7 @@ struct hb_io {
 	void            *want;          /* the beat's new image */
 	uint64_t        anchor_ms;      /* the beat's issue instant */
 	uint64_t        queued_ms;
+	unsigned long   issue_path;     /* the cached path when a worker sent it (mxfs_pal_bdev_cached_path), 0 until then */
 	int             rc;
 	bool            done;
 	bool            abandoned;
@@ -1502,7 +3144,7 @@ struct mxfs_disklock_hbio {
 	int             outstanding;    /* queued + running, abandoned included */
 	bool            stop;
 	int             nthreads;
-	mxfs_thread_t   *thread[MXFS_HB_IO_WORKERS];
+	mxfs_thread_t   *thread[MXFS_HB_IO_WORKERS_MAX];
 	struct mxfs_disklock_ctx *ctx;
 	uint64_t        abandoned;      /* waits given up, lifetime of the context */
 	uint64_t        late_beats;     /* of those, beats that landed afterwards */
@@ -1550,6 +3192,9 @@ static void hb_io_worker_fn(void *arg)
 		p->head = r->next;
 		if (!p->head)
 			p->tail = NULL;
+		/* the path this command goes down, read under p->lock so an
+		 * abandon that holds it sees either 0 (not sent yet) or this */
+		r->issue_path = mxfs_pal_bdev_cached_path(ctx->dev);
 		mxfs_pal_mutex_unlock(p->lock);
 
 		r->rc = hb_io_exec(ctx, r->op, r->off, r->buf, r->want, r->len);
@@ -1585,6 +3230,8 @@ static void hb_io_worker_fn(void *arg)
 	}
 }
 
+static int hbio_grow_locked(struct mxfs_disklock_hbio *p, int want);
+
 static int hbio_start(struct mxfs_disklock_ctx *ctx)
 {
 	struct mxfs_disklock_hbio *p = ctx->hbio;
@@ -1609,25 +3256,51 @@ static int hbio_start(struct mxfs_disklock_ctx *ctx)
 			return -ENOMEM;
 		}
 		p->ctx = ctx;
+		p->stop = true;         /* not running until its workers exist */
 		ctx->hbio = p;
 	}
+	/*
+	 * The first workers start under p->lock, through the same path a batch
+	 * grows the pool by: the fence-retry sweep (dl_sweep_slot_reads) runs on
+	 * the PR worker, which can start before the heartbeat, and the moment
+	 * stop reads false it may grow the pool itself.  Written outside the
+	 * lock, p->thread[] and p->nthreads could lose a worker's handle, and
+	 * hbio_stop would never join that worker before hbio_free.
+	 */
 	mxfs_pal_mutex_lock(p->lock);
 	p->stop = false;
-	mxfs_pal_mutex_unlock(p->lock);
-	for (i = 0; i < MXFS_HB_IO_WORKERS; i++) {
-		p->thread[i] = mxfs_pal_thread_create(hb_io_worker_fn, p);
-		if (!p->thread[i])
-			break;
-	}
-	p->nthreads = i;
+	i = hbio_grow_locked(p, MXFS_HB_IO_WORKERS);
 	if (!i) {
 		/* no worker: every call runs on its caller, as before */
-		mxfs_pal_mutex_lock(p->lock);
 		p->stop = true;
 		mxfs_pal_mutex_unlock(p->lock);
 		return -ENOMEM;
 	}
+	mxfs_pal_mutex_unlock(p->lock);
 	return 0;
+}
+
+/*
+ * With p->lock held: start workers until the pool holds `want` of them,
+ * MXFS_HB_IO_WORKERS_MAX at most.  A new worker's first act is to take
+ * p->lock, so it waits for the caller to let go (the PAL completes a thread's
+ * start before its function runs).  Never after hbio_stop has set stop: the
+ * workers it joins are the ones counted when it did.  Returns the pool's size.
+ */
+static int hbio_grow_locked(struct mxfs_disklock_hbio *p, int want)
+{
+	if (want > MXFS_HB_IO_WORKERS_MAX)
+		want = MXFS_HB_IO_WORKERS_MAX;
+	while (!p->stop && p->nthreads < want) {
+		mxfs_thread_t *t = mxfs_pal_thread_create(hb_io_worker_fn, p);
+
+		if (!t)
+			break;
+		p->thread[p->nthreads++] = t;
+	}
+	if (p->nthreads > atomic_read(&mxfs_dl_hb_io_workers_n))
+		atomic_set(&mxfs_dl_hb_io_workers_n, p->nthreads);
+	return p->nthreads;
 }
 
 static void hbio_stop(struct mxfs_disklock_ctx *ctx)
@@ -1686,9 +3359,25 @@ static int hb_io_run(struct mxfs_disklock_ctx *ctx, int op, uint64_t off,
 	struct hb_io *r;
 	uint64_t t0, waited;
 	int rc, outstanding;
+	unsigned long issued_path;
 
+	/*
+	 * dl_hb_beat_thread: the beat holds hb_own_lock across its command, and
+	 * every writer of this node's own record (release, withdrawal, restamp,
+	 * ctx->lock holders among them) waits on that lock.  An unbounded
+	 * synchronous command there would hand a dead path's whole SCSI timeout to
+	 * each of them.  So with the split on, hb_io_bound_ms=0 written after the
+	 * heartbeat started does not unbound the wait: it stays at one heartbeat
+	 * interval, the default bound.  (The split is never started without the
+	 * workers; see mxfs_disklock_start_heartbeat.)
+	 */
+	if (!bound && p && READ_ONCE(ctx->beat_split))
+		bound = MXFS_DISKLOCK_HB_INTERVAL_MS;
 	if (!p || !bound)
 		return hb_io_exec(ctx, op, off, buf, want, len);
+	/* the path this command's passthrough goes to, for the test-only forcing
+	 * below (dbg_hb_abandon_await_move_ms); read before it is queued */
+	issued_path = mxfs_pal_bdev_cached_path(ctx->dev);
 
 	r = mxfs_pal_alloc(sizeof(*r));
 	if (!r)
@@ -1751,10 +3440,38 @@ static int hb_io_run(struct mxfs_disklock_ctx *ctx, int op, uint64_t off,
 	}
 	if (r->abandoned) {
 		int moved;
+		/* r stays allocated until its worker sees it done; read under p->lock */
+		unsigned long sent_on = r->issue_path;
 
 		outstanding = p->outstanding;
 		mxfs_pal_mutex_unlock(p->lock);
-		moved = mxfs_pal_bdev_path_unanswered(ctx->dev);
+		{
+			unsigned int fw = READ_ONCE(mxfs_dbg_hb_abandon_await_move_ms);
+
+			if (fw && issued_path &&
+			    mxfs_pal_bdev_cached_path(ctx->dev) == issued_path) {
+				uint64_t f0 = mxfs_pal_time_ms();
+				unsigned long cur = issued_path;
+
+				while (mxfs_pal_time_ms() - f0 < fw) {
+					mxfs_pal_sleep_ms(10);
+					cur = mxfs_pal_bdev_cached_path(ctx->dev);
+					if (cur && cur != issued_path)
+						break;
+				}
+				if (cur && cur != issued_path)
+					atomic_inc(&mxfs_dl_hb_force_moves);
+				mxfs_pal_log(MXFS_LOG_WARN,
+					     "mxfs: P-HB-FORCE-AWAIT-MOVE node %u slot %d op=%s "
+					     "waited_ms=%llu moved=%d -- test-only: the abandon "
+					     "waited for the path cache to move off this "
+					     "command's issue path (dbg_hb_abandon_await_move_ms)",
+					     ctx->local_node, ctx->local_slot, hb_io_op_name(op),
+					     (unsigned long long)(mxfs_pal_time_ms() - f0),
+					     (cur && cur != issued_path) ? 1 : 0);
+			}
+		}
+		moved = mxfs_pal_bdev_path_unanswered(ctx->dev, sent_on);
 		mxfs_pal_log(MXFS_LOG_WARN,
 			     "mxfs: P-HB-IO-ABANDON node %u slot %d op=%s off=%llu "
 			     "bound_ms=%u outstanding=%d path_passed_over=%d -- no "
@@ -1788,7 +3505,236 @@ int mxfs_disklock_beats_unresolved(struct mxfs_disklock_ctx *ctx)
 static int hb_read_prio(struct mxfs_disklock_ctx *ctx, uint64_t off,
 			void *buf, uint32_t len)
 {
-	return hb_io_run(ctx, HB_IO_READ_PRIO, off, buf, NULL, len, 0);
+	uint64_t t;
+	int rc;
+	bool mon = ctx->hb_pid && mxfs_pal_current_pid() == ctx->hb_pid;
+
+	if (!ctx->hb_mon_active || !mon) {
+		rc = hb_io_run(ctx, HB_IO_READ_PRIO, off, buf, NULL, len, 0);
+		/* BEAT-SPLIT-2 (C2b): a read of the monitor's that returned
+		 * is a step of progress.  BEAT-SPLIT-3 (3b): only one that
+		 * completed; -ETIMEDOUT abandoned at hb_io_bound_ms, an -EBUSY
+		 * pool refusal or an I/O error is no step forward */
+		if (mon && ctx->beat_split && rc == 0)
+			WRITE_ONCE(ctx->hb_mon_progress_ms, mxfs_pal_time_ms());
+		return rc;
+	}
+	t = mxfs_pal_time_ms();
+	rc = hb_io_run(ctx, HB_IO_READ_PRIO, off, buf, NULL, len, 0);
+	ctx->hb_mon_reads++;
+	ctx->hb_mon_read_ms += mxfs_pal_time_ms() - t;
+	if (ctx->beat_split && rc == 0)
+		WRITE_ONCE(ctx->hb_mon_progress_ms, mxfs_pal_time_ms());
+	return rc;
+}
+
+/*
+ * n heartbeat reads at once (dl_hb_slot_reads), each its own command of
+ * lens[i] bytes at offs[i], waited for together for at most hb_io_bound_ms
+ * from their issue.  rcs[i] is read i's outcome: 0 with bufs[i] filled;
+ * -ETIMEDOUT for one not answered in time
+ * (a worker waits it out and frees what it owns, as hb_io_run's does); -EBUSY
+ * for one not issued because the pool is full; -ENOMEM; or the command's own
+ * error.  The pool grows to hold the batch and leaves MXFS_HB_IO_RESERVE
+ * workers free (see MXFS_HB_IO_WORKERS).  Outside the heartbeat's lifetime, or
+ * with hb_io_bound_ms 0, the reads run synchronously on the caller one after
+ * another, as single-slot reads always did.  One P-HB-IO-ABANDON line per
+ * batch names how many were given up.  Returns how many returned 0.
+ *
+ * sweep: the batch is the fence-retry sweep's (dl_sweep_slot_reads), not the
+ * monitor's: its commands count in dl_sweep_slot_reads_n, and a late or busy
+ * batch is named P-SWEEP-IO-ABANDON / P-SWEEP-IO-BUSY, so the heartbeat's own
+ * counts and the graders that read them see only the heartbeat.
+ */
+static int hb_io_read_many(struct mxfs_disklock_ctx *ctx, int n,
+			   const uint64_t *offs, const uint32_t *lens,
+			   uint8_t **bufs, int *rcs, bool sweep)
+{
+	struct mxfs_disklock_hbio *p = ctx->hbio;
+	unsigned int bound = mxfs_hb_io_bound_ms;
+	struct hb_io **rq;
+	uint64_t t0, waited;
+	int i, ok = 0, issued = 0, busy = 0, late = 0, room, outstanding;
+	int moved;
+	unsigned long sent_on = 0;
+
+	if (n <= 0)
+		return 0;
+	if (!p || !bound) {
+		for (i = 0; i < n; i++) {
+			rcs[i] = hb_io_exec(ctx, HB_IO_READ_PRIO, offs[i], bufs[i],
+					    NULL, lens[i]);
+			if (rcs[i] == 0)
+				ok++;
+		}
+		return ok;
+	}
+	rq = mxfs_pal_alloc((size_t)n * sizeof(*rq));
+	if (!rq) {
+		for (i = 0; i < n; i++)
+			rcs[i] = -ENOMEM;
+		return 0;
+	}
+	for (i = 0; i < n; i++) {
+		struct hb_io *r = mxfs_pal_alloc(sizeof(*r));
+
+		rq[i] = NULL;
+		rcs[i] = -ENOMEM;
+		if (!r)
+			continue;
+		memset(r, 0, sizeof(*r));
+		r->buf = mxfs_pal_alloc_io(lens[i]);
+		if (!r->buf) {
+			mxfs_pal_free(r);
+			continue;
+		}
+		r->op = HB_IO_READ_PRIO;
+		r->off = offs[i];
+		r->len = lens[i];
+		rq[i] = r;
+	}
+
+	t0 = mxfs_pal_time_ms();
+	mxfs_pal_mutex_lock(p->lock);
+	if (p->stop) {
+		/* the pool is stopping: on the caller, as hb_io_run does */
+		mxfs_pal_mutex_unlock(p->lock);
+		for (i = 0; i < n; i++) {
+			if (!rq[i])
+				continue;
+			hb_io_free(rq[i]);
+			rcs[i] = hb_io_exec(ctx, HB_IO_READ_PRIO, offs[i], bufs[i],
+					    NULL, lens[i]);
+			if (rcs[i] == 0)
+				ok++;
+		}
+		mxfs_pal_free(rq);
+		return ok;
+	}
+	hbio_grow_locked(p, p->outstanding + n + MXFS_HB_IO_RESERVE);
+	room = p->nthreads - MXFS_HB_IO_RESERVE - p->outstanding;
+	for (i = 0; i < n; i++) {
+		struct hb_io *r = rq[i];
+
+		if (!r)
+			continue;
+		if (room <= 0) {
+			rcs[i] = -EBUSY;
+			busy++;
+			hb_io_free(r);
+			rq[i] = NULL;
+			continue;
+		}
+		r->queued_ms = t0;
+		if (p->tail)
+			p->tail->next = r;
+		else
+			p->head = r;
+		p->tail = r;
+		p->outstanding++;
+		room--;
+		issued++;
+	}
+	if (issued)
+		mxfs_pal_cond_broadcast(p->work);
+	for (;;) {
+		bool all = true;
+
+		for (i = 0; i < n; i++) {
+			if (rq[i] && !rq[i]->done) {
+				all = false;
+				break;
+			}
+		}
+		if (all)
+			break;
+		waited = mxfs_pal_time_ms() - t0;
+		if (waited >= bound || p->stop)
+			break;
+		mxfs_pal_cond_timedwait(p->done, p->lock, bound - waited);
+	}
+	for (i = 0; i < n; i++) {
+		struct hb_io *r = rq[i];
+
+		if (!r)
+			continue;
+		if (r->done) {
+			rcs[i] = r->rc;         /* copied and freed below */
+			continue;
+		}
+		/* the worker frees it when its command returns; its issue
+		 * path is read before that, under p->lock.  One path for the
+		 * whole batch when every late read went down the same one,
+		 * else 0 (not known: passed over as without it). */
+		if (!late)
+			sent_on = r->issue_path;
+		else if (sent_on != r->issue_path)
+			sent_on = 0;
+		r->abandoned = true;
+		if (!sweep)     /* P-HB-IO-STATS counts the heartbeat's own */
+			p->abandoned++;
+		rcs[i] = -ETIMEDOUT;
+		rq[i] = NULL;
+		late++;
+	}
+	outstanding = p->outstanding;
+	mxfs_pal_mutex_unlock(p->lock);
+
+	for (i = 0; i < n; i++) {
+		struct hb_io *r = rq[i];
+
+		if (!r)
+			continue;
+		if (rcs[i] == 0) {
+			memcpy(bufs[i], r->buf, lens[i]);
+			ok++;
+		}
+		hb_io_free(r);
+	}
+	mxfs_pal_free(rq);
+	atomic_add(issued, sweep ? &mxfs_dl_sweep_slot_reads_n :
+				   &mxfs_dl_hb_slot_reads_n);
+
+	if (sweep) {
+		if (late) {
+			moved = mxfs_pal_bdev_path_unanswered(ctx->dev, sent_on);
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P-SWEEP-IO-ABANDON node %u slot %d "
+				     "batch=%d late=%d busy=%d bound_ms=%u "
+				     "outstanding=%d path_passed_over=%d -- no answer "
+				     "in time to %d of the fence-retry sweep's slot "
+				     "reads; those slots are read again unlocked",
+				     ctx->local_node, ctx->local_slot, n, late, busy,
+				     bound, outstanding, moved, late);
+		} else if (busy) {
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P-SWEEP-IO-BUSY node %u slot %d batch=%d "
+				     "busy=%d outstanding=%d -- the heartbeat I/O pool "
+				     "is full; those sweep slot reads are read again "
+				     "unlocked",
+				     ctx->local_node, ctx->local_slot, n, busy,
+				     outstanding);
+		}
+		return ok;
+	}
+	if (late) {
+		moved = mxfs_pal_bdev_path_unanswered(ctx->dev, sent_on);
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-HB-IO-ABANDON node %u slot %d op=read_prio "
+			     "batch=%d late=%d busy=%d bound_ms=%u outstanding=%d "
+			     "path_passed_over=%d -- no answer in time to %d of a "
+			     "batch of slot reads; the heartbeat goes on without them "
+			     "and workers wait the commands out",
+			     ctx->local_node, ctx->local_slot, n, late, busy, bound,
+			     outstanding, moved, late);
+	} else if (busy) {
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-HB-IO-BUSY node %u slot %d op=read_prio "
+			     "batch=%d busy=%d outstanding=%d -- the heartbeat I/O "
+			     "pool is full; those slot reads are not issued",
+			     ctx->local_node, ctx->local_slot, n, busy, outstanding);
+	}
+	return ok;
 }
 
 /* the settlement vocabulary is exported (disklock.h) so the mount
@@ -1813,9 +3759,7 @@ static int hb_retire_reread(struct mxfs_disklock_ctx *ctx, uint64_t off,
 {
 	int rc;
 
-	mxfs_pal_mutex_lock(ctx->lock);
-	rc = hb_read_prio(ctx, off, rhb, sizeof(*rhb));
-	mxfs_pal_mutex_unlock(ctx->lock);
+	DL_READ_NOLOCK(ctx, rc = hb_read_prio(ctx, off, rhb, sizeof(*rhb)));
 	return rc ? rc : HB_RETIRE_CHANGED;
 }
 
@@ -1826,6 +3770,80 @@ static const char *hb_key_state_name(int st)
 	case MXFS_DISKLOCK_KEY_PRESENT: return "PRESENT";
 	default:                        return "UNKNOWN";
 	}
+}
+
+/*
+ * BEAT-SPLIT-2 (A2): STALE AUTHORITY BEFORE A RETIRING-SLOT WRITE.  The monitor
+ * checks its authority before it calls hb_retire_settle (hb_mon_gate), but the
+ * settlement then waits on ctx->lock, possibly for seconds, and compare-and-
+ * writes a peer's retiring slot WITHDRAWN (or EMPTY, through
+ * mxfs_disklock_retire_cas_empty, from the DRBD clean-release arm and the
+ * settle worker) with nothing checked after the wait.  A node whose authority
+ * closed meanwhile then stamps a membership change.  On SCSI the PREEMPT that
+ * fenced it refuses the write at the target; on DRBD nothing does, and it lands.
+ * So under the beat split the authority is checked again with ctx->lock held,
+ * immediately before the write, on the same three conditions hb_mon_gate uses:
+ * the authority closed, the beat self-fenced, or the beat thread gone while
+ * the heartbeat still runs.  A stopped settlement is left RETIRE_PENDING
+ * (WAITING): a live node settles it.  A SUSPENDED authority passes, as it
+ * passes hb_mon_gate (its own beat is what readmits it, and no peer can have
+ * declared it dead before revalidate_by_ms).
+ *
+ * BEAT-SPLIT-3: the check runs on every configuration, not only under the
+ * split, behind its own switch dl_retire_auth_recheck (default 1; see its
+ * comment for why no default-path caller needs the write after a closure).
+ * The one thread's top-of-cycle authority check does not cover it: the
+ * settlement's context-lock wait comes after that check either way, and the
+ * mount thread and the settle worker never pass it.  Off the split the beat
+ * thread does not exist, so beat_gone is false and the check is the closed
+ * authority or the one thread's self-fence.
+ * Caller holds ctx->lock.
+ */
+static bool hb_retire_auth_stop(struct mxfs_disklock_ctx *ctx, uint32_t slot,
+				const char *step)
+{
+	bool closed, fenced, beat_gone;
+	int n;
+
+	/* TEST ONLY (dl_inject_retire_auth_close): the closure lands here,
+	 * inside the hold and ahead of the check, in either arm */
+	if (dl_inject_take(&mxfs_dl_inject_retire_auth_close)) {
+		mxfs_pal_log(MXFS_LOG_ERR,
+			     "mxfs: P-DBG-RETIRE-AUTH-CLOSE node %u slot %d "
+			     "peer_slot=%u step=%s recheck=%d split=%d -- TEST: "
+			     "this node's authority is closed now, inside the "
+			     "settlement's context-lock hold, before the re-check "
+			     "and the compare-and-write",
+			     ctx->local_node, ctx->local_slot, slot, step,
+			     (int)READ_ONCE(mxfs_dl_retire_auth_recheck),
+			     (int)READ_ONCE(ctx->beat_split));
+		mxfs_authority_close(ctx->auth,
+				     MXFS_SELF_FENCE_AUTHORITY_LEASE_EXPIRED,
+				     "TEST injection (dl_inject_retire_auth_close): "
+				     "closed inside a retiring-slot settlement's "
+				     "context-lock hold");
+	}
+	if (!READ_ONCE(mxfs_dl_retire_auth_recheck))
+		return false;
+	fenced = READ_ONCE(ctx->fenced);
+	beat_gone = READ_ONCE(ctx->hb_beat_exited) && ctx->running;
+	closed = mxfs_authority_closed(ctx->auth);
+	if (!closed && !fenced && !beat_gone)
+		return false;
+	n = atomic_inc_return(&mxfs_dl_hb_retire_auth_stop_n);
+	if (!ctx->hb_retire_auth_logged) {
+		ctx->hb_retire_auth_logged = true;
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-HB-RETIRE-AUTH-STOP node %u slot %d peer_slot=%u "
+			     "step=%s closed=%d fenced=%d beat_exited=%d split=%d n=%d -- this "
+			     "node's authority closed or its beat self-fenced while "
+			     "the settlement waited on the context lock; the peer's "
+			     "retiring slot is NOT written and stays RETIRE_PENDING "
+			     "for a live node to settle",
+			     ctx->local_node, ctx->local_slot, slot, step, closed,
+			     fenced, beat_gone, (int)READ_ONCE(ctx->beat_split), n);
+	}
+	return true;
 }
 
 /*
@@ -1867,9 +3885,7 @@ static int hb_retire_settle(struct mxfs_disklock_ctx *ctx, uint32_t slot,
 	int rc;
 
 	/* FUA confirm: the plain monitor read is cacheable. */
-	mxfs_pal_mutex_lock(ctx->lock);
-	rc = hb_read_prio(ctx, off, rhb, sizeof(*rhb));
-	mxfs_pal_mutex_unlock(ctx->lock);
+	DL_READ_NOLOCK(ctx, rc = hb_read_prio(ctx, off, rhb, sizeof(*rhb)));
 	if (rc)
 		return rc;
 	if (!hb_retire_pending(ctx, rhb))
@@ -1886,9 +3902,10 @@ static int hb_retire_settle(struct mxfs_disklock_ctx *ctx, uint32_t slot,
 		rc = mxfs_disklock_retire_cas_empty(ctx, slot, rhb, NULL, NULL);
 		mxfs_pal_log(rc == HB_RETIRE_EMPTY ? MXFS_LOG_INFO : MXFS_LOG_WARN,
 			     "mxfs: P304-RETIRE-DRBD-CLEAN slot=%u node=%u inc=%llu "
-			     "rc=%d -- a DRBD incarnation's clean release (written "
-			     "after its durable unmount record)%s",
+			     "rc=%d split=%d -- a DRBD incarnation's clean release "
+			     "(written after its durable unmount record)%s",
 			     slot, rhb->node_id, (unsigned long long)rhb->epoch, rc,
+			     (int)READ_ONCE(ctx->beat_split),
 			     rc == HB_RETIRE_EMPTY ? "; slot published EMPTY" :
 			     "; not settled this pass");
 		return rc;
@@ -1899,7 +3916,7 @@ static int hb_retire_settle(struct mxfs_disklock_ctx *ctx, uint32_t slot,
 		bool ident_ok = mxfs_hb_identity_valid(rhb, slot);
 		bool obs_ok;
 
-		mxfs_pal_mutex_lock(ctx->lock);
+		dl_ctx_lock(ctx);
 		obs_ok = o->valid && !o->conflict && o->node == rhb->node_id &&
 			 inc_eq(o->epoch, rhb->epoch);
 		if (ident_ok && obs_ok && o->key != rhb->ident.pr_key) {
@@ -1925,7 +3942,7 @@ static int hb_retire_settle(struct mxfs_disklock_ctx *ctx, uint32_t slot,
 		} else {
 			kreason = "unnamed";
 		}
-		mxfs_pal_mutex_unlock(ctx->lock);
+		dl_ctx_unlock(ctx);
 	}
 	if (key_known && key == 0) {
 		/* (blocker 2): the record's identity names key 0.  A
@@ -1955,7 +3972,7 @@ static int hb_retire_settle(struct mxfs_disklock_ctx *ctx, uint32_t slot,
 	*want = *rhb;
 
 	now = mxfs_pal_time_ms();
-	mxfs_pal_mutex_lock(ctx->lock);
+	dl_ctx_lock(ctx);
 	first_sight = ctx->retire_seen_ms[slot] == 0 ||
 		      ctx->retire_seen_node[slot] != rhb->node_id ||
 		      !inc_eq(ctx->retire_seen_epoch[slot], rhb->epoch);
@@ -1966,7 +3983,7 @@ static int hb_retire_settle(struct mxfs_disklock_ctx *ctx, uint32_t slot,
 		ctx->retire_unknown_log_ms[slot] = 0;
 	}
 	seen = ctx->retire_seen_ms[slot];
-	mxfs_pal_mutex_unlock(ctx->lock);
+	dl_ctx_unlock(ctx);
 	if (first_sight)
 		mxfs_pal_log(MXFS_LOG_DEBUG,
 			     "mxfs: P304-RETIRE-PENDING-SEEN slot=%u node=%u inc=%llu "
@@ -2092,9 +4109,16 @@ static int hb_retire_settle(struct mxfs_disklock_ctx *ctx, uint32_t slot,
 	 * (clean) slice, purge the slot.  Only `flags` moves. */
 	want->flags = MXFS_DISKLOCK_FLAG_WITHDRAWN;
 	hb_ident_rebind(want, slot);
-	mxfs_pal_mutex_lock(ctx->lock);
+	dl_ctx_lock(ctx);
+	/* the authority again, after the lock wait and just before the write
+	 * (BEAT-SPLIT-2, A2) */
+	if (hb_retire_auth_stop(ctx, slot, "withdrawn")) {
+		dl_ctx_unlock(ctx);
+		rc = HB_RETIRE_WAITING;
+		goto out;
+	}
 	rc = hb_caw(ctx, HB_CAW_OP_WITHDRAWN, "withdrawn", off, rhb, want);
-	mxfs_pal_mutex_unlock(ctx->lock);
+	dl_ctx_unlock(ctx);
 	if (rc == -EOPNOTSUPP) {
 		hb_cas_nocaw(ctx, slot, "withdrawn");
 		rc = HB_RETIRE_WAITING;
@@ -2135,9 +4159,8 @@ int mxfs_disklock_retire_settle_slot(struct mxfs_disklock_ctx *ctx,
 	if (!rhb)
 		return -ENOMEM;
 	off = ctx->base_offset + (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
-	mxfs_pal_mutex_lock(ctx->lock);
-	rc = mxfs_pal_bdev_read_prio(ctx->dev, off, rhb, sizeof(*rhb));
-	mxfs_pal_mutex_unlock(ctx->lock);
+	DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev, off, rhb,
+							 sizeof(*rhb)));
 	if (rc == 0 && !hb_retire_pending(ctx, rhb))
 		rc = -ENOENT;
 	if (rc == 0)
@@ -2450,8 +4473,13 @@ static bool recov_obl_present(const struct mxfs_disklock_heartbeat *hb)
 }
 
 /* 0.85.0: the OPEN-obligation observer (defined with the proof code). */
-static void recov_obl_observe(struct mxfs_disklock_ctx *ctx, int slot,
-			      const struct mxfs_disklock_heartbeat *hb);
+static bool recov_obl_observe(struct mxfs_disklock_ctx *ctx, int slot,
+			      const struct mxfs_disklock_heartbeat *hb,
+			      uint64_t obs_ms);
+/* the freeze proof's view of one read slot (defined with the proof code) */
+static void oblp_view_fill(const struct mxfs_disklock_ctx *ctx, uint32_t slot,
+			   const struct mxfs_disklock_heartbeat *hb,
+			   struct mxfs_disklock_oblp_view *v);
 
 /*
  * (design-consult ruling Q2/Q5.1): the STRUCTURAL verdict of one already-read
@@ -2961,6 +4989,25 @@ static void disklock_hb_watchdog_fn(void *arg)
 				    (unsigned long long)(now - entered), ctx->hb_pid);
 				if (mxfs_pal_stall_stacks())
 					mxfs_pal_dump_task_stack(ctx->hb_pid);
+				if (stage == MXFS_HB_STAGE_LOCKWAIT) {
+					/* racy reads: a holder that just let go
+					 * prints its place with held 0 */
+					uint64_t t = ctx->lock_ms;
+					int hpid = ctx->lock_pid;
+					const char *hfn = ctx->lock_fn;
+
+					mxfs_pal_log(MXFS_LOG_ERR,
+					    "mxfs: P278-HB-STALL-HOLDER node %u slot %d "
+					    "taken=%s:%d pid=%d held_ms=%llu -- the "
+					    "context lock the beat waits on",
+					    ctx->local_node, ctx->local_slot,
+					    hfn ? hfn : "?", ctx->lock_line, hpid,
+					    (unsigned long long)(t && now > t ? now - t : 0));
+					/* where the holder is blocked, captured
+					 * while it is: the cause this exists for */
+					if (t && hpid > 0 && hpid != ctx->hb_pid)
+						mxfs_pal_dump_task_stack(hpid);
+				}
 			}
 		} else {
 			stall_entered = 0;
@@ -3032,6 +5079,8 @@ struct mxfs_authority *mxfs_authority_alloc(void)
 	memset(auth, 0, sizeof(*auth));
 	mxfs_atomic32_set(&auth->state, MXFS_AUTH_NOT_ADMITTED);
 	mxfs_atomic32_set(&auth->refcnt, 1);
+	/* no monitor pass yet: no peer is known to advertise STALL_RIDE */
+	mxfs_atomic32_set(&auth->peers_ride_refused, -1);
 	auth->lease_ms = MXFS_DISKLOCK_AUTH_LEASE_MS;
 	auth->slot = -1;
 	/* without them a gate waiter polls on a short sleep instead */
@@ -3105,19 +5154,270 @@ static void auth_note_closed(struct mxfs_authority *auth, int reason,
  * have declared this node dead.  Close, exactly as an expired lease did before
  * suspension existed.  Exactly one caller wins the transition and logs.
  */
-static void auth_suspension_expire(struct mxfs_authority *auth, uint64_t now)
+/*
+ * Returns the verdict for a SUSPENDED authority: SUSPENDED while the window is
+ * open, CLOSED once this call or another closed it.  A lost transition to
+ * anything but CLOSED (a beat readmitted it meanwhile) answers SUSPENDED: not
+ * admitted by this reading, so a caller that may sleep asks again.
+ */
+/*
+ * dl_auth_deep_suspend in effect for this authority: a SCSI attachment (its
+ * deadline suspends), and the peer side's two switches set as well, without
+ * which a beat landing past revalidate_by_ms proves nothing (see the switch).
+ */
+static bool auth_deep_on(const struct mxfs_authority *auth)
 {
-	if (now < auth->revalidate_by_ms)
-		return;
-	if (mxfs_atomic32_cmpxchg(&auth->state, MXFS_AUTH_SUSPENDED,
-				  MXFS_AUTH_CLOSED) == MXFS_AUTH_SUSPENDED)
-		auth_note_closed(auth, MXFS_SELF_FENCE_AUTHORITY_LEASE_EXPIRED,
-				 "no beat landed inside the peers' dead window after "
-				 "the lease suspended, so a peer may now declare this "
-				 "node dead", now, auth->deadline_ms);
+	static bool refused_logged;
+
+	if (!READ_ONCE(mxfs_dl_auth_deep_suspend) || !auth->suspend_ok)
+		return false;
+	/* a rider past revalidate_by_ms must have stopped its mapped reads
+	 * (dl_auth_suspend_readstop): without the stop, resident page-table
+	 * entries keep serving cached bytes after a peer has replayed */
+	if (!READ_ONCE(mxfs_dl_auth_suspend_readstop))
+		return false;
+	/* every live peer's death path must be the one a rider is safe
+	 * against, as its record says (MXFS_HB_FEAT_STALL_RIDE); logged by the
+	 * monitor pass that found it */
+	if (mxfs_atomic32_get((mxfs_atomic32_t *)&auth->peers_ride_refused) != 0)
+		return false;
+	if (hb_stall_ride_advert())
+		return true;
+	if (!refused_logged) {
+		refused_logged = true;
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P290-AUTH-DEEP-REFUSED node %u slot %d "
+			     "dl_death_cas_confirm=%d dl_observer_valid=%d "
+			     "dl_fence_horizon=%d -- dl_auth_deep_suspend is set but "
+			     "the peer side it rests on is not, so a suspension still "
+			     "closes at revalidate_by_ms",
+			     auth->node, auth->slot,
+			     READ_ONCE(mxfs_dl_death_cas_confirm),
+			     READ_ONCE(mxfs_dl_observer_valid),
+			     READ_ONCE(mxfs_dl_fence_horizon));
+	}
+	return false;
 }
 
+bool mxfs_authority_deep_on(struct mxfs_authority *auth)
+{
+	return auth && auth_deep_on(auth);
+}
+
+static bool auth_readstop_on(const struct mxfs_authority *auth)
+{
+	return READ_ONCE(mxfs_dl_auth_suspend_readstop) && auth_deep_on(auth);
+}
+
+/*
+ * A SUSPENDED authority past revalidate_by_ms under dl_auth_deep_suspend: it
+ * stays suspended.  The first caller to see it past the point logs once per
+ * suspension.  A readmission between this caller's read of the state and the
+ * mark leaves a stale mark, which the next suspension's start clears.
+ */
+static void auth_deep_mark(struct mxfs_authority *auth, uint64_t now)
+{
+	if (mxfs_atomic32_get(&auth->deep) ||
+	    mxfs_atomic32_cmpxchg(&auth->deep, 0, 1) != 0)
+		return;
+	/*
+	 * The caller read revalidate_by_ms without wait_lock.  A renewal that
+	 * readmitted the incarnation since then clears the mark under the lock
+	 * before or after this swap: re-read the state behind the swap's full
+	 * barrier, and a mark made on an admitted authority is taken back with
+	 * no line and no count.
+	 */
+	if (mxfs_atomic32_get(&auth->state) != MXFS_AUTH_SUSPENDED) {
+		mxfs_atomic32_set(&auth->deep, 0);
+		return;
+	}
+	(void)atomic_inc_return(&mxfs_dl_auth_deep_n);
+	mxfs_pal_log(MXFS_LOG_WARN,
+		     "mxfs: P290-AUTH-DEEP-SUSPENDED node %u slot %d "
+		     "incarnation=%llu revalidate_by_ms=%llu now_ms=%llu "
+		     "suspended_ms=%llu last_ok_ms=%llu cap_ms=%u -- no beat has "
+		     "landed inside the peers' dead window, so a peer may declare "
+		     "this node dead; it stays suspended instead of closing, and "
+		     "the first beat of its own record to land readmits it, unless "
+		     "a peer's fence of this record lands first",
+		     auth->node, auth->slot,
+		     (unsigned long long)auth->incarnation,
+		     (unsigned long long)auth->revalidate_by_ms,
+		     (unsigned long long)now,
+		     (unsigned long long)(now - auth->suspended_at_ms),
+		     (unsigned long long)auth->last_ok_ms,
+		     READ_ONCE(mxfs_dl_auth_deep_cap_ms));
+}
+
+static int auth_suspension_expire(struct mxfs_authority *auth, uint64_t now)
+{
+	const char *why = "no beat landed inside the peers' dead window after "
+			  "the lease suspended, so a peer may now declare this "
+			  "node dead";
+	uint32_t cap;
+	int32_t was;
+
+	if (now < auth->revalidate_by_ms)
+		return MXFS_AUTH_SUSPENDED;
+	if (auth_deep_on(auth)) {
+		cap = READ_ONCE(mxfs_dl_auth_deep_cap_ms);
+		if (mxfs_atomic32_get(&auth->readstop_done) !=
+		    mxfs_atomic32_get(&auth->suspends)) {
+			/*
+			 * This suspension's read stop never ran to its end (it
+			 * was not asked at the suspension's start, it gave up,
+			 * or the thread running it is held): mappings it did not
+			 * zap would serve cached bytes after a peer replays, so
+			 * the suspension does not go deep.
+			 */
+			why = "the suspension's mapping read stop had not run to its "
+			      "end when the peers' dead window ran out, so this node "
+			      "cannot ride the stall (dl_auth_suspend_readstop)";
+		} else if (!cap || now < auth->revalidate_by_ms + cap) {
+			auth_deep_mark(auth, now);
+			return MXFS_AUTH_SUSPENDED;
+		} else {
+			why = "the suspension outlasted dl_auth_deep_cap_ms past the "
+			      "peers' dead window (dl_auth_deep_suspend's availability cap)";
+		}
+	}
+	was = mxfs_atomic32_cmpxchg(&auth->state, MXFS_AUTH_SUSPENDED,
+				    MXFS_AUTH_CLOSED);
+	if (was == MXFS_AUTH_SUSPENDED) {
+		auth_note_closed(auth, MXFS_SELF_FENCE_AUTHORITY_LEASE_EXPIRED,
+				 why, now, auth->deadline_ms);
+		return MXFS_AUTH_CLOSED;
+	}
+	return was == MXFS_AUTH_CLOSED ? MXFS_AUTH_CLOSED : MXFS_AUTH_SUSPENDED;
+}
+
+/* The deadline as it is now, never a value the compiler kept from before a
+ * barrier: renewals write it under wait_lock, the gate reads it without. */
+static uint64_t auth_deadline_now(struct mxfs_authority *auth)
+{
+	return *(volatile uint64_t *)&auth->deadline_ms;
+}
+
+/*
+ * TEST (dbg_auth_suspend_gap_ms): hold this gate caller between its read of
+ * the deadline and its suspending compare-and-swap until a renewal moves the
+ * deadline or the hold runs out.  Reached only from the first evaluation of the
+ * write gate and the read-side gate (mxfs_authority_check_gate), never from the
+ * heartbeat's own path, whose renewal is what the hold waits for.
+ */
+static void auth_suspend_gap(struct mxfs_authority *auth, uint64_t read_deadline)
+{
+	uint64_t t0, now;
+	int hold;
+
+	if (!mxfs_pal_may_sleep())
+		return;
+	hold = __atomic_exchange_n(&mxfs_dbg_auth_suspend_gap_ms, 0,
+				   __ATOMIC_SEQ_CST);
+	if (hold <= 0)
+		return;
+	t0 = now = mxfs_pal_time_ms();
+	mxfs_pal_log(MXFS_LOG_WARN,
+		     "mxfs: P290-AUTH-SUSPEND-GAP node %u slot %d read_deadline_ms=%llu "
+		     "now_ms=%llu ms=%d -- TEST: this gate found the lease past its "
+		     "deadline and is held before it suspends it, until a renewal "
+		     "moves the deadline",
+		     auth->node, auth->slot, (unsigned long long)read_deadline,
+		     (unsigned long long)now, hold);
+	while (auth_deadline_now(auth) == read_deadline &&
+	       now - t0 < (uint64_t)hold) {
+		mxfs_pal_sleep_ms(1);
+		now = mxfs_pal_time_ms();
+	}
+	/* the renewal writes the deadline, then decides under wait_lock whether
+	 * to readmit: let that decision finish, so the swap below always comes
+	 * after the whole renewal */
+	if (auth_deadline_now(auth) != read_deadline && auth->wait_lock) {
+		mxfs_pal_mutex_lock(auth->wait_lock);
+		mxfs_pal_mutex_unlock(auth->wait_lock);
+	}
+	mxfs_pal_log(MXFS_LOG_WARN,
+		     "mxfs: P290-AUTH-SUSPEND-GAP-END node %u slot %d held_ms=%llu "
+		     "renewed=%d deadline_ms=%llu state=%d auth_suspend_recheck=%d -- "
+		     "TEST: the held gate now suspends with the deadline it read "
+		     "before the hold",
+		     auth->node, auth->slot, (unsigned long long)(now - t0),
+		     auth_deadline_now(auth) != read_deadline ? 1 : 0,
+		     (unsigned long long)auth_deadline_now(auth),
+		     mxfs_atomic32_get(&auth->state), mxfs_auth_suspend_recheck);
+}
+
+/*
+ * Called by the gate that has just won ADMITTED->SUSPENDED, with the deadline
+ * it read before the swap.  Returns 1 when the lease is admitted after all (the
+ * suspension reverted, or a renewal readmitted it in the meantime), 0 when the
+ * suspension stands.
+ */
+static int auth_suspend_stale(struct mxfs_authority *auth, uint64_t read_deadline)
+{
+	uint64_t fresh = auth_deadline_now(auth);
+	uint64_t now = mxfs_pal_time_ms();
+	int32_t was = MXFS_AUTH_SUSPENDED;
+	int admitted = 0;
+
+	if (now > fresh)
+		return 0;               /* the lease really is over */
+	(void)atomic_inc_return(&mxfs_auth_suspend_stale_n);
+	if (mxfs_auth_suspend_recheck) {
+		was = mxfs_atomic32_cmpxchg(&auth->state, MXFS_AUTH_SUSPENDED,
+					    MXFS_AUTH_ADMITTED);
+		/* SUSPENDED: reverted here; ADMITTED: a renewal readmitted it */
+		admitted = (was == MXFS_AUTH_SUSPENDED ||
+			    was == MXFS_AUTH_ADMITTED);
+	}
+	mxfs_pal_log(MXFS_LOG_WARN,
+		     "mxfs: P290-AUTH-SUSPENDED-STALE node %u slot %d "
+		     "incarnation=%llu read_deadline_ms=%llu deadline_ms=%llu "
+		     "now_ms=%llu revalidate_by_ms=%llu reverted=%d state_was=%d -- "
+		     "a beat renewed the lease between this gate's read of the "
+		     "deadline and its suspension, so the lease it suspended is not "
+		     "over; %s",
+		     auth->node, auth->slot,
+		     (unsigned long long)auth->incarnation,
+		     (unsigned long long)read_deadline,
+		     (unsigned long long)fresh, (unsigned long long)now,
+		     (unsigned long long)auth->revalidate_by_ms,
+		     (was == MXFS_AUTH_SUSPENDED && mxfs_auth_suspend_recheck) ? 1 : 0,
+		     was,
+		     admitted ? "it is admitted again" :
+		     mxfs_auth_suspend_recheck ? "it closed meanwhile" :
+		     "auth_suspend_recheck=0 keeps the suspension until the next beat "
+		     "(control)");
+	if (admitted && mxfs_pal_may_sleep())
+		auth_wake(auth);
+	return admitted;
+}
+
+static int auth_check(struct mxfs_authority *auth, bool gate);
+
 bool mxfs_authority_ok(struct mxfs_authority *auth)
+{
+	return auth_check(auth, false) == MXFS_AUTH_ADMITTED;
+}
+
+int mxfs_authority_check(struct mxfs_authority *auth)
+{
+	return auth_check(auth, false);
+}
+
+static int auth_close_race(struct mxfs_authority *auth);
+
+int mxfs_authority_check_gate(struct mxfs_authority *auth)
+{
+	int verdict = auth_check(auth, true);
+
+	if (unlikely(verdict == MXFS_AUTH_SUSPENDED &&
+		     mxfs_dbg_auth_close_race_ms > 0))
+		verdict = auth_close_race(auth);
+	return verdict;
+}
+
+static int auth_check(struct mxfs_authority *auth, bool gate)
 {
 	uint64_t deadline, now;
 	int32_t was;
@@ -3128,7 +5428,7 @@ bool mxfs_authority_ok(struct mxfs_authority *auth)
 	 * writing for, and there is no safe answer to that but no.
 	 */
 	if (!auth)
-		return false;
+		return MXFS_AUTH_CLOSED;
 
 	/*
 	 * The fast path is the whole point: this runs on every mutating
@@ -3137,7 +5437,7 @@ bool mxfs_authority_ok(struct mxfs_authority *auth)
 	 */
 	switch (mxfs_atomic32_get(&auth->state)) {
 	case MXFS_AUTH_CLOSED:
-		return false;
+		return MXFS_AUTH_CLOSED;
 	case MXFS_AUTH_NOT_ADMITTED:
 		/*
 		 * Mount is still establishing itself and no beat has landed yet.
@@ -3146,10 +5446,9 @@ bool mxfs_authority_ok(struct mxfs_authority *auth)
 		 * NOT the "unknown timestamp reads as fresh" case the ruling warns
 		 * about: once a beat has landed this state is never returned to.
 		 */
-		return true;
+		return MXFS_AUTH_ADMITTED;
 	case MXFS_AUTH_SUSPENDED:
-		auth_suspension_expire(auth, mxfs_pal_time_ms());
-		return false;
+		return auth_suspension_expire(auth, mxfs_pal_time_ms());
 	default:
 		break;
 	}
@@ -3157,7 +5456,7 @@ bool mxfs_authority_ok(struct mxfs_authority *auth)
 	deadline = auth->deadline_ms;
 	now = mxfs_pal_time_ms();
 	if (now <= deadline)
-		return true;
+		return MXFS_AUTH_ADMITTED;
 
 	/*
 	 * EXPIRED, AND THE CALLER IS THE ONE WHO FOUND OUT.  Correctness must not
@@ -3166,11 +5465,25 @@ bool mxfs_authority_ok(struct mxfs_authority *auth)
 	 * gate exists for.  So suspend or close it here, from whatever context
 	 * noticed.  Exactly one caller wins the transition and logs.
 	 */
-	if (auth->suspend_ok && now < auth->revalidate_by_ms) {
+	if (auth->suspend_ok &&
+	    (now < auth->revalidate_by_ms || auth_deep_on(auth))) {
+		if (unlikely(gate && mxfs_dbg_auth_suspend_gap_ms > 0))
+			auth_suspend_gap(auth, deadline);
 		was = mxfs_atomic32_cmpxchg(&auth->state, MXFS_AUTH_ADMITTED,
 					    MXFS_AUTH_SUSPENDED);
 		if (was == MXFS_AUTH_ADMITTED) {
 			auth->suspended_at_ms = now;
+			/* a fresh suspension: any deep mark is a stale one */
+			mxfs_atomic32_set(&auth->deep, 0);
+			/*
+			 * The winning compare-and-swap is a full barrier, so this
+			 * reads any deadline a renewal wrote before it.  A renewal
+			 * that read the state before the swap (ADMITTED) extended the
+			 * deadline and readmits nothing; if the deadline now lies
+			 * ahead, this suspension is of a lease that is not over.
+			 */
+			if (auth_suspend_stale(auth, deadline))
+				return MXFS_AUTH_ADMITTED;
 			mxfs_atomic32_inc(&auth->suspends);
 			mxfs_pal_log(MXFS_LOG_WARN,
 				     "mxfs: P290-AUTH-SUSPENDED node %u slot %d "
@@ -3188,18 +5501,41 @@ bool mxfs_authority_ok(struct mxfs_authority *auth)
 				     (unsigned long long)auth->revalidate_by_ms,
 				     (unsigned long long)auth->last_ok_ms,
 				     mxfs_atomic32_get(&auth->suspends));
+			/*
+			 * dl_auth_suspend_readstop: loads through mappings end
+			 * now, a reserve's worth of time before any peer may
+			 * declare this node; the withdraw thread takes the
+			 * request (mxfs_authority_take_readstop).
+			 */
+			/*
+			 * Asked whenever this suspension could go deep at all,
+			 * not only when the peers' advertisement allows it now:
+			 * the advertisement can change before revalidate_by_ms,
+			 * and a deep mark needs this suspension's stop to have
+			 * run (auth_suspension_expire).
+			 */
+			if (READ_ONCE(mxfs_dl_auth_deep_suspend) &&
+			    READ_ONCE(mxfs_dl_auth_suspend_readstop))
+				mxfs_atomic32_set(&auth->readstop_pending, 1);
+			/* found already past the point (a stalled caller) */
+			if (now >= auth->revalidate_by_ms)
+				return auth_suspension_expire(auth, now);
 		}
-		return false;
+		/* lost: another caller suspended it (SUSPENDED) or closed it */
+		return was == MXFS_AUTH_CLOSED ? MXFS_AUTH_CLOSED
+					       : MXFS_AUTH_SUSPENDED;
 	}
 	was = mxfs_atomic32_cmpxchg(&auth->state, MXFS_AUTH_ADMITTED,
 				    MXFS_AUTH_CLOSED);
-	if (was == MXFS_AUTH_ADMITTED)
+	if (was == MXFS_AUTH_ADMITTED) {
 		auth_note_closed(auth, MXFS_SELF_FENCE_AUTHORITY_LEASE_EXPIRED,
 				 "the authority lease expired before this operation "
 				 "reached the device", now, deadline);
-	else if (was == MXFS_AUTH_SUSPENDED)
-		auth_suspension_expire(auth, now);
-	return false;
+		return MXFS_AUTH_CLOSED;
+	}
+	if (was == MXFS_AUTH_SUSPENDED)
+		return auth_suspension_expire(auth, now);
+	return MXFS_AUTH_CLOSED;
 }
 
 bool mxfs_authority_suspended(struct mxfs_authority *auth)
@@ -3221,9 +5557,11 @@ bool mxfs_authority_closed(struct mxfs_authority *auth)
 bool mxfs_authority_wait(struct mxfs_authority *auth, const char *site)
 {
 	uint64_t t0 = 0, now, by, wait;
+	int verdict;
 
 	for (;;) {
-		if (mxfs_authority_ok(auth)) {
+		verdict = mxfs_authority_check(auth);
+		if (verdict == MXFS_AUTH_ADMITTED) {
 			if (t0)
 				mxfs_pal_log(MXFS_LOG_DEBUG,
 					     "mxfs: P290-AUTH-GATE-RESUMED node %u "
@@ -3233,15 +5571,28 @@ bool mxfs_authority_wait(struct mxfs_authority *auth, const char *site)
 					     (unsigned long long)(mxfs_pal_time_ms() - t0));
 			return true;
 		}
-		if (!auth || mxfs_atomic32_get(&auth->state) != MXFS_AUTH_SUSPENDED)
+		/*
+		 * Only the verdict says closed.  The pre-fix wait read the state a
+		 * second time and took anything but SUSPENDED as closed, so a beat
+		 * readmitting the incarnation between the two reads ended the wait
+		 * with a refusal (auth_gate_one_read=0 keeps that, as the control).
+		 */
+		if (mxfs_auth_gate_one_read) {
+			if (verdict == MXFS_AUTH_CLOSED)
+				return false;
+		} else if (!auth ||
+			   mxfs_atomic32_get(&auth->state) != MXFS_AUTH_SUSPENDED) {
 			return false;           /* closed */
+		}
 		if (mxfs_pal_fatal_signal_pending())
 			return false;
 		now = mxfs_pal_time_ms();
 		if (!t0)
 			t0 = now;
 		by = auth->revalidate_by_ms;
-		wait = by > now ? by - now : 1;
+		/* past the point a deep suspension (dl_auth_deep_suspend) waits
+		 * for the readmitting beat's broadcast, polling at the cap */
+		wait = by > now ? by - now : (auth_deep_on(auth) ? 250 : 1);
 		if (wait > 250)
 			wait = 250;
 		if (auth->wait_lock && auth->wait_cond) {
@@ -3274,6 +5625,122 @@ uint64_t mxfs_authority_fence_earliest_ms(struct mxfs_authority *auth)
 	return auth->revalidate_by_ms;
 }
 
+bool mxfs_authority_read_trusted(struct mxfs_authority *auth)
+{
+	int32_t state;
+
+	if (!auth)
+		return false;
+	state = mxfs_atomic32_get(&auth->state);
+	if (state == MXFS_AUTH_NOT_ADMITTED)
+		return true;
+	if (state != MXFS_AUTH_ADMITTED && state != MXFS_AUTH_SUSPENDED)
+		return false;
+	/*
+	 * Past the deadline the lease has run out, but no peer can declare this
+	 * node dead before revalidate_by_ms: what arrived before then was on
+	 * the LUN before any recovery of this node could have started.  A
+	 * renewal racing this read only moves it later.
+	 */
+	return mxfs_pal_time_ms() < auth->revalidate_by_ms;
+}
+
+bool mxfs_authority_mmap_held(struct mxfs_authority *auth)
+{
+	if (!auth || !auth_readstop_on(auth))
+		return false;
+	/* evaluates the deadline, so a lease past it suspends here */
+	return auth_check(auth, false) == MXFS_AUTH_SUSPENDED;
+}
+
+/*
+ * The same question as mxfs_authority_mmap_held, asked without evaluating the
+ * deadline: one atomic read of the state and one of the deadline, no
+ * transition, no log, no lock.  For fault-around, which runs ->map_pages under
+ * rcu_read_lock (mm/memory.c do_fault_around), where the evaluating check's
+ * close (dl_auth_deep_cap_ms) would take wait_lock and sleep.  A lease past its
+ * deadline that nothing has suspended yet reads as held here, so fault-around
+ * maps nothing and the fault goes on to ->fault, which evaluates it.
+ */
+bool mxfs_authority_mmap_held_now(struct mxfs_authority *auth)
+{
+	int32_t state;
+
+	if (!auth || !auth_readstop_on(auth))
+		return false;
+	state = mxfs_atomic32_get(&auth->state);
+	if (state == MXFS_AUTH_SUSPENDED)
+		return true;
+	return state == MXFS_AUTH_ADMITTED &&
+	       mxfs_pal_time_ms() > auth_deadline_now(auth);
+}
+
+/*
+ * A CLOSED authority refuses reads of what this node has cached as a shut-down
+ * mount does.  Under dl_auth_deep_suspend a close can come after a peer fenced
+ * this node and replayed (the beat that returns miscompares against the peer's
+ * intent), and the shutdown the close raises is asynchronous (the withdraw
+ * thread's tick).  It answers for every CLOSED authority, not only while deep
+ * suspension is in effect: whether it was in effect when the authority closed
+ * is not what the switches say now (a peer's advertisement, or a switch, may
+ * have changed since), and a closed incarnation's shutdown follows in any case.
+ * CLOSED is sticky, so one atomic read answers, from any context.
+ */
+bool mxfs_authority_closed_refuses(struct mxfs_authority *auth)
+{
+	return auth && mxfs_atomic32_get(&auth->state) == MXFS_AUTH_CLOSED;
+}
+
+/* what one more run of the suspension's read stop needs: every wait in it ends
+ * by one deadline, its drain's 1 s (MXFS_WITHDRAW_FAULT_DRAIN_MS,
+ * pal/linux/xfs_file.c), then the 20 ms map grace and the zap passes, which
+ * walk the mount's inode list on the CPU; 2 s leaves the passes most of a
+ * second */
+#define MXFS_AUTH_READSTOP_RUN_MS	2000
+
+void mxfs_authority_readstop_incomplete(struct mxfs_authority *auth)
+{
+	uint64_t now;
+	int32_t was;
+
+	if (!auth || mxfs_atomic32_get(&auth->state) != MXFS_AUTH_SUSPENDED)
+		return;
+	now = mxfs_pal_time_ms();
+	if (now + MXFS_AUTH_READSTOP_RUN_MS < auth->revalidate_by_ms) {
+		mxfs_atomic32_set(&auth->readstop_pending, 1);
+		return;
+	}
+	was = mxfs_atomic32_cmpxchg(&auth->state, MXFS_AUTH_SUSPENDED,
+				    MXFS_AUTH_CLOSED);
+	if (was == MXFS_AUTH_SUSPENDED)
+		auth_note_closed(auth, MXFS_SELF_FENCE_AUTHORITY_LEASE_EXPIRED,
+				 "the suspension's read stop could not see every "
+				 "fault carrying a folio to a mapping end before the "
+				 "peers' dead window would run out, so this node "
+				 "gives up riding the stall and withdraws",
+				 now, auth->deadline_ms);
+}
+
+void mxfs_authority_readstop_done(struct mxfs_authority *auth)
+{
+	if (!auth || mxfs_atomic32_get(&auth->state) != MXFS_AUTH_SUSPENDED)
+		return;
+	/* the suspension in progress: a readmission since only makes the mark
+	 * name a suspension that is over, which the next one's count replaces */
+	mxfs_atomic32_set(&auth->readstop_done, mxfs_atomic32_get(&auth->suspends));
+}
+
+bool mxfs_authority_take_readstop(struct mxfs_authority *auth)
+{
+	if (!auth)
+		return false;
+	/* the withdraw thread asks every 100 ms: let it be what notices a
+	 * lease past its deadline, so the request does not wait for a gate */
+	if (auth_readstop_on(auth))
+		(void)auth_check(auth, false);
+	return mxfs_atomic32_xchg(&auth->readstop_pending, 0) != 0;
+}
+
 /*
  * A landed beat on an attachment whose deadline suspends (disklock.h,
  * MXFS_DISKLOCK_SCSI_LEASE_RESERVE_MS).  It renews only if it completed before
@@ -3285,16 +5752,24 @@ uint64_t mxfs_authority_fence_earliest_ms(struct mxfs_authority *auth)
  */
 static void auth_renew_bounded(struct mxfs_authority *auth, uint64_t anchor_ms)
 {
-	uint64_t deadline, now;
+	uint64_t deadline, now, old_by;
 	int32_t state;
 
 	if (auth->wait_lock)
 		mxfs_pal_mutex_lock(auth->wait_lock);
 	state = mxfs_atomic32_get(&auth->state);
 	now = mxfs_pal_time_ms();
+	old_by = auth->revalidate_by_ms;
 	if (state == MXFS_AUTH_CLOSED)
 		goto out;
-	if (now >= auth->revalidate_by_ms) {
+	/*
+	 * dl_auth_deep_suspend: this beat is a compare-and-write of this node's
+	 * own record that LANDED, so no peer's fence of that record had landed
+	 * before it, and a peer's fence that comes after it expects an image it
+	 * no longer finds (dl_death_cas_confirm) and is abandoned.  It renews,
+	 * past revalidate_by_ms too.
+	 */
+	if (now >= auth->revalidate_by_ms && !auth_deep_on(auth)) {
 		if (mxfs_atomic32_cmpxchg(&auth->state, state,
 					  MXFS_AUTH_CLOSED) == state) {
 			if (auth->wait_lock)
@@ -3317,8 +5792,50 @@ static void auth_renew_bounded(struct mxfs_authority *auth, uint64_t anchor_ms)
 		auth->anchor_ms = anchor_ms;
 		auth->revalidate_by_ms = anchor_ms + auth_window_eff_ms(auth);
 	}
+	/*
+	 * The state was read before the deadline was written.  A gate that read
+	 * the old deadline may have suspended the lease since; it re-reads the
+	 * deadline after its swap, and this re-reads the state after the write,
+	 * each behind a full barrier (the increment here, the winning swap
+	 * there), so at least one of the two sees the other
+	 * (auth_suspend_recheck; 0 keeps the first read, the control).
+	 */
+	mxfs_atomic32_inc(&auth->renew_seq);
+	if (mxfs_auth_suspend_recheck) {
+		state = mxfs_atomic32_get(&auth->state);
+		if (state == MXFS_AUTH_CLOSED)
+			goto out;
+	}
 	if (state != MXFS_AUTH_SUSPENDED)
 		goto out;
+	/*
+	 * dl_auth_ride_verify: a beat landing past revalidate_by_ms readmits on
+	 * the peers' STALL_RIDE as this node last read it, before a stall in
+	 * which it read nothing.  A peer that mounted meanwhile with another
+	 * build or the horizon off can declare this node on the count and seal
+	 * at once, while this node trusts what it reads.  So the readmission
+	 * waits for a monitor pass begun after this landing that read every
+	 * slot (mxfs_authority_ride_verdict); later beats renew meanwhile but
+	 * do not readmit.
+	 */
+	if (mxfs_atomic32_get(&auth->ride_verify))
+		goto out;
+	if (READ_ONCE(mxfs_dl_auth_ride_verify) &&
+	    (mxfs_atomic32_get(&auth->deep) || now >= old_by)) {
+		auth->ride_verify_after_ms = now;
+		mxfs_atomic32_set(&auth->ride_verify, 1);
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P290-AUTH-DEEP-VERIFY node %u slot %d "
+			     "incarnation=%llu past_revalidate_ms=%lld -- a beat of "
+			     "this node's own record landed after the peers' dead "
+			     "window; it is readmitted once a monitor pass begun from "
+			     "now reads every slot and finds every peer advertising "
+			     "STALL_RIDE (dl_auth_ride_verify)",
+			     auth->node, auth->slot,
+			     (unsigned long long)auth->incarnation,
+			     (long long)now - (long long)old_by);
+		goto out;
+	}
 	if (auth->deadline_ms <= now) {
 		mxfs_pal_log(MXFS_LOG_WARN,
 			     "mxfs: P290-AUTH-SUSPENDED-BEAT node %u slot %d "
@@ -3338,6 +5855,27 @@ static void auth_renew_bounded(struct mxfs_authority *auth, uint64_t anchor_ms)
 	if (mxfs_atomic32_cmpxchg(&auth->state, MXFS_AUTH_SUSPENDED,
 				  MXFS_AUTH_ADMITTED) == MXFS_AUTH_SUSPENDED) {
 		mxfs_atomic32_inc(&auth->resumes);
+		/* the deep mark, or this beat past the bound: a beat that landed
+		 * past it but bought a lease already over renewed the bound
+		 * without readmitting, so the bound alone misses that case */
+		if (mxfs_atomic32_get(&auth->deep) || now >= old_by) {
+			(void)atomic_inc_return(&mxfs_dl_auth_deep_resumed_n);
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P290-AUTH-DEEP-RESUMED node %u slot %d "
+				     "incarnation=%llu past_revalidate_ms=%llu "
+				     "suspended_ms=%llu anchor_ms=%llu deadline_ms=%llu -- "
+				     "a beat of this node's own record landed after the "
+				     "peers' dead window had run out; no peer's fence of "
+				     "the record had landed before it, so the same "
+				     "incarnation is admitted again (dl_auth_deep_suspend)",
+				     auth->node, auth->slot,
+				     (unsigned long long)auth->incarnation,
+				     (unsigned long long)(now - old_by),
+				     (unsigned long long)(now - auth->suspended_at_ms),
+				     (unsigned long long)anchor_ms,
+				     (unsigned long long)auth->deadline_ms);
+		}
+		mxfs_atomic32_set(&auth->deep, 0);
 		mxfs_pal_log(MXFS_LOG_WARN,
 			     "mxfs: P290-AUTH-RESUMED node %u slot %d "
 			     "incarnation=%llu suspended_ms=%llu anchor_ms=%llu "
@@ -3351,6 +5889,76 @@ static void auth_renew_bounded(struct mxfs_authority *auth, uint64_t anchor_ms)
 			     (unsigned long long)auth->deadline_ms,
 			     (unsigned long long)auth->revalidate_by_ms,
 			     mxfs_atomic32_get(&auth->resumes));
+		if (auth->wait_cond)
+			mxfs_pal_cond_broadcast(auth->wait_cond);
+	}
+out:
+	if (auth->wait_lock)
+		mxfs_pal_mutex_unlock(auth->wait_lock);
+}
+
+/*
+ * dl_auth_ride_verify, the monitor's half: after a pass begun at pass_t0.  A
+ * deep readmission waiting on it is admitted when the pass began after the
+ * landing, read every slot (complete) and found every peer advertising
+ * STALL_RIDE (refused == 0); a complete such pass that finds one that does not
+ * closes the authority, since a peer that may seal without the horizon could
+ * already have declared this node.  An incomplete pass decides nothing.
+ */
+static void auth_ride_verdict(struct mxfs_authority *auth, uint64_t pass_t0,
+			      bool complete, int32_t refused)
+{
+	uint64_t now;
+	int32_t was;
+
+	if (!auth || !mxfs_atomic32_get(&auth->ride_verify) || !complete ||
+	    pass_t0 <= auth->ride_verify_after_ms)
+		return;
+	if (auth->wait_lock)
+		mxfs_pal_mutex_lock(auth->wait_lock);
+	now = mxfs_pal_time_ms();
+	if (!mxfs_atomic32_get(&auth->ride_verify) ||
+	    mxfs_atomic32_get(&auth->state) != MXFS_AUTH_SUSPENDED) {
+		mxfs_atomic32_set(&auth->ride_verify, 0);
+		goto out;
+	}
+	if (refused) {
+		mxfs_atomic32_set(&auth->ride_verify, 0);
+		was = mxfs_atomic32_cmpxchg(&auth->state, MXFS_AUTH_SUSPENDED,
+					    MXFS_AUTH_CLOSED);
+		if (auth->wait_lock)
+			mxfs_pal_mutex_unlock(auth->wait_lock);
+		if (was == MXFS_AUTH_SUSPENDED)
+			auth_note_closed(auth, MXFS_SELF_FENCE_AUTHORITY_LEASE_EXPIRED,
+					 "a beat landed after the peers' dead window, but "
+					 "the first full monitor pass after it found a peer "
+					 "that does not advertise STALL_RIDE, which may have "
+					 "declared this node and sealed without waiting out "
+					 "its reads (dl_auth_ride_verify)",
+					 now, auth->deadline_ms);
+		return;
+	}
+	if (auth->deadline_ms <= now)
+		goto out;       /* the lease it renewed is over: the next beat */
+	if (mxfs_atomic32_cmpxchg(&auth->state, MXFS_AUTH_SUSPENDED,
+				  MXFS_AUTH_ADMITTED) == MXFS_AUTH_SUSPENDED) {
+		mxfs_atomic32_set(&auth->ride_verify, 0);
+		mxfs_atomic32_inc(&auth->resumes);
+		mxfs_atomic32_set(&auth->deep, 0);
+		(void)atomic_inc_return(&mxfs_dl_auth_deep_resumed_n);
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P290-AUTH-DEEP-RESUMED node %u slot %d "
+			     "incarnation=%llu verify_ms=%llu suspended_ms=%llu "
+			     "deadline_ms=%llu -- a beat of this node's own record "
+			     "landed after the peers' dead window and a full monitor "
+			     "pass since found every peer advertising STALL_RIDE; the "
+			     "same incarnation is admitted again (dl_auth_deep_suspend, "
+			     "dl_auth_ride_verify)",
+			     auth->node, auth->slot,
+			     (unsigned long long)auth->incarnation,
+			     (unsigned long long)(now - auth->ride_verify_after_ms),
+			     (unsigned long long)(now - auth->suspended_at_ms),
+			     (unsigned long long)auth->deadline_ms);
 		if (auth->wait_cond)
 			mxfs_pal_cond_broadcast(auth->wait_cond);
 	}
@@ -3423,19 +6031,174 @@ void mxfs_authority_renew(struct mxfs_authority *auth, uint64_t anchor_ms,
 			     (unsigned long long)deadline);
 }
 
+/*
+ * TEST (dbg_auth_close_race_ms): hold a close that read the state SUSPENDED,
+ * before its swap from SUSPENDED, until the state leaves SUSPENDED or the hold
+ * runs out.
+ */
+static void auth_close_hold(struct mxfs_authority *auth, int hold)
+{
+	uint64_t t0, now;
+
+	t0 = now = mxfs_pal_time_ms();
+	mxfs_pal_log(MXFS_LOG_WARN,
+		     "mxfs: P290-AUTH-CLOSE-GAP node %u slot %d state=%d ms=%d "
+		     "auth_close_loop=%d -- TEST: this close read the state "
+		     "SUSPENDED and is held before its swap, until the state leaves "
+		     "SUSPENDED",
+		     auth->node, auth->slot, mxfs_atomic32_get(&auth->state), hold,
+		     mxfs_auth_close_loop);
+	while (mxfs_atomic32_get(&auth->state) == MXFS_AUTH_SUSPENDED &&
+	       now - t0 < (uint64_t)hold) {
+		mxfs_pal_sleep_ms(1);
+		now = mxfs_pal_time_ms();
+	}
+	mxfs_pal_log(MXFS_LOG_WARN,
+		     "mxfs: P290-AUTH-CLOSE-GAP-END node %u slot %d held_ms=%llu "
+		     "state=%s -- TEST: the held close now swaps",
+		     auth->node, auth->slot, (unsigned long long)(now - t0),
+		     mxfs_atomic32_get(&auth->state) == MXFS_AUTH_ADMITTED ?
+		     "ADMITTED" :
+		     mxfs_atomic32_get(&auth->state) == MXFS_AUTH_CLOSED ?
+		     "CLOSED" :
+		     mxfs_atomic32_get(&auth->state) == MXFS_AUTH_SUSPENDED ?
+		     "SUSPENDED" : "NOT_ADMITTED");
+}
+
+/*
+ * Close this incarnation's authority: one decision that cannot miss.  A
+ * readmission (auth_renew_bounded's SUSPENDED->ADMITTED under wait_lock, or
+ * auth_suspend_stale's lockless revert) can change the state at any moment, and
+ * a close takes neither, so it swaps from the state it just read and reads
+ * again when that swap loses, until the state is CLOSED.  Exactly one caller
+ * wins the transition and logs.  hold > 0 is the TEST hold above.
+ */
+static void auth_close(struct mxfs_authority *auth, int reason,
+		       const char *why, int hold)
+{
+	int32_t s;
+
+	if (!auth)
+		return;
+	if (!mxfs_auth_close_loop) {
+		/* the three-swap close (the control) */
+		if (mxfs_atomic32_cmpxchg(&auth->state, MXFS_AUTH_NOT_ADMITTED,
+					  MXFS_AUTH_CLOSED) == MXFS_AUTH_NOT_ADMITTED ||
+		    mxfs_atomic32_cmpxchg(&auth->state, MXFS_AUTH_ADMITTED,
+					  MXFS_AUTH_CLOSED) == MXFS_AUTH_ADMITTED)
+			goto closed;
+		if (hold > 0 &&
+		    mxfs_atomic32_get(&auth->state) == MXFS_AUTH_SUSPENDED)
+			auth_close_hold(auth, hold);
+		if (mxfs_atomic32_cmpxchg(&auth->state, MXFS_AUTH_SUSPENDED,
+					  MXFS_AUTH_CLOSED) == MXFS_AUTH_SUSPENDED)
+			goto closed;
+		s = mxfs_atomic32_get(&auth->state);
+		if (s != MXFS_AUTH_CLOSED)
+			mxfs_pal_log(MXFS_LOG_ERR,
+				     "mxfs: P290-AUTH-CLOSE-LOST node %u slot %d "
+				     "incarnation=%llu state=%d reason=%s -- every "
+				     "one of this close's three swaps missed (the "
+				     "state changed between them), so the authority "
+				     "is NOT closed: %s",
+				     auth->node, auth->slot,
+				     (unsigned long long)auth->incarnation, s,
+				     mxfs_self_fence_reason_name(reason), why);
+		return;
+	}
+	for (;;) {
+		s = mxfs_atomic32_get(&auth->state);
+		if (s == MXFS_AUTH_CLOSED) {
+			/* closed by the mount's own shutdown, which had no reason:
+			 * this one is recorded as if it had closed it (the PR
+			 * surrender reads the reason) */
+			if (mxfs_atomic32_xchg(&auth->shutdown_closed, 0))
+				goto closed;
+			return;                 /* another caller closed it */
+		}
+		if (hold > 0 && s == MXFS_AUTH_SUSPENDED) {
+			auth_close_hold(auth, hold);
+			hold = 0;
+		}
+		if (mxfs_atomic32_cmpxchg(&auth->state, s, MXFS_AUTH_CLOSED) == s)
+			goto closed;
+	}
+closed:
+	auth_note_closed(auth, reason, why, mxfs_pal_time_ms(),
+			 auth->deadline_ms);
+}
+
 void mxfs_authority_close(struct mxfs_authority *auth, int reason,
 			  const char *why)
 {
+	auth_close(auth, reason, why, 0);
+}
+
+/*
+ * The close of a mount that has shut down and is about to stop beating.  A
+ * suspension under dl_auth_deep_suspend ends with a beat of this node's record
+ * or with a close, and a withdrawn mount sends no beat again: without this one
+ * an operation waiting at the gate waited for good, holding the mount busy, when
+ * the shutdown did not come from a close (the PR self-check finding this node's
+ * key preempted, or any shutdown that is not a fence).  It raises no withdrawal:
+ * that is what is running, and its notice would report a fence to userspace for
+ * a shutdown that was none.
+ */
+void mxfs_authority_close_shutdown(struct mxfs_authority *auth)
+{
+	int32_t s;
+
 	if (!auth)
 		return;
-	if (mxfs_atomic32_cmpxchg(&auth->state, MXFS_AUTH_NOT_ADMITTED,
-				  MXFS_AUTH_CLOSED) == MXFS_AUTH_NOT_ADMITTED ||
-		mxfs_atomic32_cmpxchg(&auth->state, MXFS_AUTH_ADMITTED,
-				      MXFS_AUTH_CLOSED) == MXFS_AUTH_ADMITTED ||
-		mxfs_atomic32_cmpxchg(&auth->state, MXFS_AUTH_SUSPENDED,
-				      MXFS_AUTH_CLOSED) == MXFS_AUTH_SUSPENDED)
-		auth_note_closed(auth, reason, why, mxfs_pal_time_ms(),
-				 auth->deadline_ms);
+	for (;;) {
+		s = mxfs_atomic32_get(&auth->state);
+		if (s == MXFS_AUTH_CLOSED)
+			return;
+		/* published before the state, so a close that finds it CLOSED
+		 * finds this too */
+		mxfs_atomic32_set(&auth->shutdown_closed, 1);
+		if (mxfs_atomic32_cmpxchg(&auth->state, s, MXFS_AUTH_CLOSED) == s)
+			break;
+		mxfs_atomic32_set(&auth->shutdown_closed, 0);
+	}
+	auth->closed_at_ms = mxfs_pal_time_ms();
+	mxfs_pal_log(MXFS_LOG_WARN,
+		     "mxfs: P290-AUTH-CLOSED-SHUTDOWN node %u slot %d "
+		     "incarnation=%llu state_was=%d -- this mount has shut down and "
+		     "stops beating, so nothing can readmit it; every operation "
+		     "waiting on its lease ends now",
+		     auth->node, auth->slot,
+		     (unsigned long long)auth->incarnation, s);
+	auth_wake(auth);
+}
+
+/*
+ * TEST (dbg_auth_close_race_ms), from a gate evaluation that answered
+ * SUSPENDED: close this node's authority now, with the close held across the
+ * readmission.  Returns the verdict after the close: CLOSED when it landed,
+ * ADMITTED when it was lost and the beat readmitted the lease.
+ */
+static int auth_close_race(struct mxfs_authority *auth)
+{
+	int hold;
+
+	if (!mxfs_pal_may_sleep())
+		return MXFS_AUTH_SUSPENDED;
+	hold = __atomic_exchange_n(&mxfs_dbg_auth_close_race_ms, 0,
+				   __ATOMIC_SEQ_CST);
+	if (hold <= 0)
+		return MXFS_AUTH_SUSPENDED;
+	mxfs_pal_log(MXFS_LOG_WARN,
+		     "mxfs: P290-AUTH-CLOSE-RACE node %u slot %d state=%d ms=%d "
+		     "auth_close_loop=%d -- TEST: a gate found the lease suspended "
+		     "and closes this node's authority now, holding the close across "
+		     "the readmission",
+		     auth->node, auth->slot, mxfs_atomic32_get(&auth->state), hold,
+		     mxfs_auth_close_loop);
+	auth_close(auth, MXFS_SELF_FENCE_AUTHORITY_LEASE_EXPIRED,
+		   "TEST injection (dbg_auth_close_race_ms): a close requested "
+		   "while the lease was suspended", hold);
+	return auth_check(auth, false);
 }
 
 bool mxfs_authority_take_withdraw(struct mxfs_authority *auth, int *reason_out)
@@ -3685,9 +6448,27 @@ int mxfs_disklock_beat_now(struct mxfs_disklock_ctx *ctx)
 		return -EPERM;
 	}
 
-	mxfs_pal_mutex_lock(ctx->lock);
-	rc = hb_cas_own_slot(ctx, offset, hb, rhb, t0);
-	mxfs_pal_mutex_unlock(ctx->lock);
+	/* dl_hb_beat_thread: the own-record lock alone, as the beat thread takes
+	 * it, so a direct beat does not wait behind a ctx->lock holder either */
+	if (READ_ONCE(ctx->beat_split) && ctx->hb_own_lock) {
+		mxfs_pal_mutex_lock(ctx->hb_own_lock);
+		hb_oblack_fill(ctx, hb, (uint32_t)ctx->local_slot);
+		rc = hb_cas_own_slot(ctx, offset, hb, rhb, t0);
+		if (rc == 0) {
+			WRITE_ONCE(ctx->obl_scan_pub, hb->oblack.scan_gen);
+			WRITE_ONCE(ctx->obl_scan_pub_valid, true);
+		}
+		mxfs_pal_mutex_unlock(ctx->hb_own_lock);
+	} else {
+		dl_ctx_lock(ctx);
+		hb_oblack_fill(ctx, hb, (uint32_t)ctx->local_slot);
+		rc = hb_cas_own_slot(ctx, offset, hb, rhb, t0);
+		if (rc == 0) {
+			ctx->obl_scan_pub = hb->oblack.scan_gen;
+			ctx->obl_scan_pub_valid = true;
+		}
+		dl_ctx_unlock(ctx);
+	}
 
 	if (rc == 0) {
 		ctx->hb_last_ok_ms = mxfs_pal_time_ms();
@@ -3710,16 +6491,433 @@ int mxfs_disklock_beat_now(struct mxfs_disklock_ctx *ctx)
 	return rc;
 }
 
+/*
+ * One monitor pass's slot reads (dl_hb_slot_reads): the commands, and each
+ * slot's outcome.  Kept off the heartbeat thread's stack (its frame is held
+ * under the 1024-byte limit), and kept across passes for `empty`.
+ */
+struct hb_slot_reads {
+	uint64_t off[MXFS_DISKLOCK_HB_SLOTS];
+	uint8_t  *buf[MXFS_DISKLOCK_HB_SLOTS];
+	uint32_t len[MXFS_DISKLOCK_HB_SLOTS];
+	int      krc[MXFS_DISKLOCK_HB_SLOTS];    /* by command */
+	int      first[MXFS_DISKLOCK_HB_SLOTS];  /* each command's first slot */
+	int      nslots[MXFS_DISKLOCK_HB_SLOTS]; /* and how many it reads */
+	int      rc[MXFS_DISKLOCK_HB_SLOTS];     /* by slot: 0 read into the table */
+	/*
+	 * Slots this node last read holding no heartbeat record (no disklock
+	 * magic).  No node beats in one, so consecutive ones share a command:
+	 * the only compare-and-write such a command can meet is a joiner's claim
+	 * of one of them, once.  Every slot that holds a record, live or dead,
+	 * is read on its own; a slot not yet read, or whose read failed the first
+	 * time, is too.  A failed read leaves the bits as they were.
+	 */
+	uint64_t empty;
+	int      n, runs, ok, late, busy;        /* this pass, in commands */
+};
+
+/*
+ * Read every slot but this node's own into its place in tbl, all at once
+ * (hb_io_read_many): one command per slot that holds a record, one per run of
+ * slots read empty last time.  Held under ctx->lock for the wait, as the one
+ * table read it replaces is.
+ */
+static void hb_slot_reads_run(struct mxfs_disklock_ctx *ctx,
+			      struct hb_slot_reads *sr, uint8_t *tbl)
+{
+	int s, c, k = 0;
+
+	for (s = 0; s < MXFS_DISKLOCK_HB_SLOTS; s++) {
+		sr->rc[s] = -ENODATA;
+		if (s == ctx->local_slot)
+			continue;
+		/* an empty slot right after a run of empty ones joins it */
+		if (k && (sr->empty & (1ULL << s)) &&
+		    (sr->empty & (1ULL << sr->first[k - 1])) &&
+		    sr->first[k - 1] + sr->nslots[k - 1] == s) {
+			sr->nslots[k - 1]++;
+			sr->len[k - 1] += MXFS_DISKLOCK_RECORD_SIZE;
+			continue;
+		}
+		sr->first[k] = s;
+		sr->nslots[k] = 1;
+		sr->off[k] = ctx->base_offset +
+			     (uint64_t)s * MXFS_DISKLOCK_RECORD_SIZE;
+		sr->buf[k] = tbl + (size_t)s * MXFS_DISKLOCK_RECORD_SIZE;
+		sr->len[k] = MXFS_DISKLOCK_RECORD_SIZE;
+		k++;
+	}
+	sr->n = k;
+	/* into the monitor's own table; without ctx->lock under the beat split
+	 * (DL_READ_NOLOCK), and the reads' return is the monitor's progress:
+	 * BEAT-SPLIT-3 (3b), only when at least one of them completed */
+	DL_READ_NOLOCK(ctx, sr->ok = hb_io_read_many(ctx, k, sr->off, sr->len,
+						     sr->buf, sr->krc, false));
+	if (ctx->beat_split && sr->ok > 0)
+		WRITE_ONCE(ctx->hb_mon_progress_ms, mxfs_pal_time_ms());
+	sr->runs = 0;
+	sr->late = 0;
+	sr->busy = 0;
+	for (c = 0; c < k; c++) {
+		if (sr->nslots[c] > 1)
+			sr->runs++;
+		if (sr->krc[c] == -ETIMEDOUT)
+			sr->late++;
+		else if (sr->krc[c] == -EBUSY)
+			sr->busy++;
+		for (s = sr->first[c]; s < sr->first[c] + sr->nslots[c]; s++) {
+			const struct mxfs_disklock_heartbeat *h;
+
+			sr->rc[s] = sr->krc[c];
+			if (sr->krc[c] != 0)
+				continue;
+			h = (const void *)(tbl + (size_t)s * MXFS_DISKLOCK_RECORD_SIZE);
+			if (h->magic != MXFS_DISKLOCK_MAGIC)
+				sr->empty |= 1ULL << s;
+			else
+				sr->empty &= ~(1ULL << s);
+		}
+	}
+	/* the fence-retry sweep cuts its slot reads by the same knowledge, so
+	 * even its first batch is a command per record, not one per slot of 64
+	 * (mxfs_disklock_read_hb_table_slots); this node's own slot is never
+	 * marked empty here, so it stays a command of its own */
+	WRITE_ONCE(ctx->sweep_empty, sr->empty);
+}
+
+/*
+ * dl_hb_beat_thread: the monitor's authority gate.  On one thread the heartbeat
+ * checked mxfs_authority_closed at the top of every cycle and broke before the
+ * monitor pass, and broke before it again on its own beat's self-fence (-EPERM,
+ * or a reformatted device), so no monitor pass and none of its callbacks ever
+ * ran after this node's authority had closed.  On its own thread the monitor
+ * learned of either only once the beat thread had exited, up to a 2 s nap plus
+ * the beat's I/O bound later, and a pass already under way ran on.
+ *
+ * None of the v5 callbacks gates on authority itself (read 2026-11-13):
+ * v5_disklock_expire_cb is v5_handle_node_death, which hands a slotted death to
+ * the PR worker (fence prover, recovery election) and bare-fences a slotless
+ * one inline (v5_pr_fence_dead_node) then purges it; v5_clean_depart_cb and
+ * v5_recovered_cb unregister the node and queue the departure purge and ledger
+ * takeover; v5_recov_outcome_cb runs the XFS quarantine; v5_excl_seen_cb starts
+ * a stability proof; v5_vergate_cb fences a protocol-incompatible member.
+ * hb_retire_settle writes this LUN (CAW of a peer's retiring slot).  So the
+ * gate is here: at the top of every pass, every slot, and before each of
+ * those steps.  A SUSPENDED authority passes, as it passed the one thread's
+ * check (its beat is what readmits it).
+ */
+static bool hb_mon_gate(struct mxfs_disklock_ctx *ctx, const char *where)
+{
+	bool closed, fenced, beat_gone;
+
+	if (!ctx->beat_split)
+		return false;
+	fenced = READ_ONCE(ctx->fenced);
+	beat_gone = READ_ONCE(ctx->hb_beat_exited);
+	closed = mxfs_authority_closed(ctx->auth);
+	if (!closed && !fenced && !beat_gone)
+		return false;
+	(void)atomic_inc_return(&mxfs_dl_hb_mon_auth_stop_n);
+	if (!ctx->hb_mon_gate_logged) {
+		ctx->hb_mon_gate_logged = true;
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-HB-MON-AUTH-STOP node %u slot %d at=%s "
+			     "closed=%d fenced=%d beat_exited=%d -- this node's "
+			     "authority is closed or its beat self-fenced; the "
+			     "monitor stops before this step, as the one heartbeat "
+			     "thread stopped before its pass",
+			     ctx->local_node, ctx->local_slot, where, closed, fenced,
+			     beat_gone);
+	}
+	return true;
+}
+
+/*
+ * dl_hb_beat_thread: how old the monitor's progress stamp may get before the
+ * beat withholds the lease renewal (P-HB-MON-STUCK).
+ *
+ * On one thread the beat after a pass could not be issued before that pass
+ * ended, and the lease ran out when beat + pass + nap between two beats'
+ * issue instants exceeded it.  So the one thread survived a pass of at most
+ * lease - interval with a full nap in the cycle, and at most the lease itself
+ * with no nap and an instant beat; a pass longer than that cost the lease and
+ * fail-stopped the node.  That is the property the split must keep: a monitor
+ * stuck in a ctx->lock wait or a callback must not hold its lease while it
+ * stops consuming evict rings, declaring deaths and advancing the freeze ack.
+ *
+ * The stamp is written at the top of every monitor iteration and at the end of
+ * every pass, so a healthy monitor's stamp is at most one pass, or one nap (one
+ * interval), old.  The bound is twice the monitor's measured average pass
+ * (a decaying mean of completed passes, hb_mon_pass_avg_ms), held inside
+ * [lease - interval, lease]: a monitor whose healthy passes are long (a
+ * contended LUN) is not taken for a stuck one before the one thread would
+ * have lost the lease to the same pass, and none is allowed longer than the
+ * one thread ever could.  A stuck pass never completes, so it never raises the
+ * average it is judged by.  At the 8 s lease and 2 s interval: 6-8 s.
+ *
+ * Withholding is the old fail-stop, not a new one: the lease runs out from the
+ * last renewal exactly as when a pass sat between two beats, the authority
+ * closes (or suspends, on a SCSI attachment), and a monitor that progresses
+ * again before that lets the next beat land, as a late beat did before.
+ *
+ * BEAT-SPLIT-2, what the stamp measures (C2b).  The second review found the
+ * pass-wide stamp tripped a healthy node: a pass takes ctx->lock at ~20 sites,
+ * and one legitimate 5 s hold plus a 2 s read aged the stamp past the 6 s bound
+ * (P-HB-MON-STUCK), two such holds in one pass suspended the node's writes at
+ * ~12 s.  The stamp is now a STEP stamp: it also moves each time the monitor
+ * gets ctx->lock (dl_ctx_lock_at) and each time one of its reads returns
+ * (hb_read_prio, the pass's table and slot reads), and the nap between passes
+ * counts as progress (hb_mon_nap_until_ms, inside the nap's own deadline
+ * only: BEAT-SPLIT-3).  Why that is the right test: what a
+ * stuck monitor must not keep is a lease while it CANNOT act.  A monitor that
+ * gets the lock after a wait has seen the holder release it, and one whose
+ * read returned has seen the device answer; each is a monitor whose next step
+ * can run.  A wedge is one step that never ends: a lock wait behind a holder
+ * that never releases, a read nothing answers (the I/O pool bounds those at
+ * hb_io_bound_ms, so this cannot be one), or a callback that never returns.
+ * That step's stamp ages past the bound and the beat withholds, as before.
+ * What peers wait on from this monitor waits explicitly (the freeze
+ * acknowledgment needs the count to move by two, a death needs this node's own
+ * declaration or another's), so a long but progressing pass delays those and
+ * does not make them unsafe.  A monitor that progresses step by step but never
+ * finishes a pass (a livelock) is caught by the pass backstop (hb_mon_pass_cap).
+ * The bound stays in [lease - interval, lease]: it now bounds a single step.
+ *
+ * BEAT-SPLIT-2, how long a wedged monitor keeps the lease (C3, corrected).
+ * The CHANGELOG said 6-8 s at the 8 s lease; that is the bound, not the hold.
+ * Beats land until the stamp's age passes the bound, and the lease runs from
+ * the last landed beat's anchor, so with the anchor at the issue instant a
+ * wedged monitor kept its lease up to bound + lease after its last progress:
+ * 14-16 s on SCSI (8 s lease) and up to 120 s on DRBD (60 s lease), against
+ * at most one lease after the last beat on one thread (the beat preceded the
+ * pass's every step).  So the beat now renews from the EARLIER of its issue
+ * instant and the monitor's last progress (disklock_beat_fn, hb_renew_anchor):
+ * the lease never outlives the monitor's last progress by more than one lease,
+ * 8 s on SCSI and 60 s on DRBD, which is the one thread's own bound.  An
+ * earlier anchor only moves this node's deadline earlier than its peers' view
+ * of it, never later.  A healthy monitor between steps is at most one step
+ * old, so its lease is at most one step shorter than before.
+ */
+static uint32_t hb_mon_bound(const struct mxfs_disklock_ctx *ctx,
+			     uint32_t pass_avg)
+{
+	uint32_t lease = ctx->auth ? ctx->auth->lease_ms :
+				     MXFS_DISKLOCK_AUTH_LEASE_MS;
+	uint32_t lo = lease > MXFS_DISKLOCK_HB_INTERVAL_MS ?
+		      lease - MXFS_DISKLOCK_HB_INTERVAL_MS : lease;
+	uint64_t b = 2ULL * pass_avg;
+
+	if (b < lo)
+		b = lo;
+	if (b > lease)
+		b = lease;
+	return (uint32_t)b;
+}
+
+/*
+ * BEAT-SPLIT-2: the pass backstop.  With the step stamp a monitor that keeps
+ * taking the lock and getting reads back is never stuck however long its pass
+ * runs, so a livelock (a step that loops without finishing the pass) would
+ * keep the lease.  A pass older than four step bounds, and never less than two
+ * leases, is taken as stuck too: 32 s at the 8 s lease, 240 s at DRBD's 60 s.
+ * The slow healthy passes the review derived (one or two 5 s holds plus a 2 s
+ * read: 7-14 s) are well inside it; lapq_bwc2 reports each node's largest.
+ *
+ * BEAT-SPLIT-3 (3b): the cap is now two leases, flat: 16 s at the 8 s lease,
+ * 120 s at DRBD's 60 s.  The third review found that only this backstop
+ * catches a livelock, and that the renewal anchor (the monitor's last
+ * progress) keeps moving through one, so a livelocked monitor held its lease
+ * for cap + lease: 40 s on SCSI, 300 s on DRBD.  The derivation of the new
+ * cap: the longest pass the one thread survived was one lease (the beat came
+ * before every step, and a pass past the lease lost it); the split exists so a
+ * pass a little longer than that, which keeps progressing, does not fail-stop
+ * a healthy node; the slowest such pass derived is two legitimate 5 s
+ * context-lock holds plus a 2 s read after each, 14 s, which is inside two
+ * leases at the 8 s lease with 2 s (one interval) to spare.  Nothing derived
+ * needs four bounds (24-32 s).  A livelock now keeps the lease at most
+ * cap + lease after its pass started: 24 s on SCSI, 180 s on DRBD.  Two other
+ * changes narrow what counts as progress inside a pass: a monitor read stamps
+ * only when it completed (hb_read_prio, hb_slot_reads_run), and the nap only
+ * inside its own deadline (hb_mon_nap_until_ms).  Taking ctx->lock still
+ * stamps: it proves the holder released the lock, which is the progress the
+ * step stamp is for, and a loop that only re-takes the lock is what this cap
+ * ends.
+ */
+static uint64_t hb_mon_pass_cap(const struct mxfs_disklock_ctx *ctx,
+				uint32_t bound)
+{
+	uint32_t lease = ctx->auth ? ctx->auth->lease_ms :
+				     MXFS_DISKLOCK_AUTH_LEASE_MS;
+
+	(void)bound;
+	return 2ULL * lease;
+}
+
+/*
+ * dl_inject_hb_mon_pause_ms: pause the monitor once, at its pass's entry, with
+ * nothing stamped meanwhile, so the beat sees exactly a monitor that stopped
+ * making progress.  The beat thread is refused and the knob stays armed: a
+ * pause there is dl_inject_hb_pause_ms's false death, not a stuck monitor.  The
+ * end line reports, relative to the pause's start, when the last beat landed
+ * (last_ok_rel_ms) and the authority deadline it left (deadline_rel_ms): under
+ * the split a pause past the bound must leave both within one lease of the
+ * start, however long the pause.
+ */
+static void hb_inject_mon_pause(struct mxfs_disklock_ctx *ctx)
+{
+	int ms = mxfs_dl_inject_hb_mon_pause_ms;
+	int pid, beat_pid, left;
+	uint64_t t0, t1, ok0, ok1, stamp;
+	struct mxfs_authority *auth = ctx->auth;
+
+	if (ms <= 0)
+		return;
+	pid = mxfs_pal_current_pid();
+	beat_pid = ctx->hb_beat_thread ?
+		   mxfs_pal_thread_pid(ctx->hb_beat_thread) : -1;
+	if (READ_ONCE(ctx->beat_split) && pid == beat_pid) {
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-DL-INJECT-MON-PAUSE-SKIP node %u slot %d "
+			     "pid=%d -- reached on the beat thread; not pausing "
+			     "here (still armed)", ctx->local_node, ctx->local_slot,
+			     pid);
+		return;
+	}
+	mxfs_dl_inject_hb_mon_pause_ms = 0;	/* one-shot */
+	t0 = mxfs_pal_time_ms();
+	ok0 = READ_ONCE(ctx->hb_last_ok_ms);
+	stamp = READ_ONCE(ctx->hb_mon_progress_ms);
+	mxfs_pal_log(MXFS_LOG_ERR,
+		     "mxfs: P-DL-INJECT-MON-PAUSE node %u slot %d phase=start "
+		     "ms=%d beat_split=%d bound_ms=%u lease_ms=%u window_ms=%u "
+		     "suspend_ok=%d stamp_age_ms=%llu last_ok_age_ms=%llu "
+		     "deadline_rel_ms=%lld pid=%d hb_pid=%d beat_pid=%d -- "
+		     "pausing the heartbeat monitor at its pass's entry "
+		     "(TEST ONLY)",
+		     ctx->local_node, ctx->local_slot, ms,
+		     READ_ONCE(ctx->beat_split) ? 1 : 0,
+		     READ_ONCE(ctx->hb_mon_bound_ms),
+		     auth ? auth->lease_ms : MXFS_DISKLOCK_AUTH_LEASE_MS,
+		     auth ? auth->window_ms : 0, auth && auth->suspend_ok ? 1 : 0,
+		     (unsigned long long)(t0 > stamp ? t0 - stamp : 0),
+		     (unsigned long long)(ok0 && t0 > ok0 ? t0 - ok0 : 0),
+		     auth ? (long long)auth->deadline_ms - (long long)t0 : 0LL,
+		     pid, ctx->hb_pid, beat_pid);
+	for (left = ms; left > 0 && ctx->running; left -= 1000)
+		mxfs_pal_sleep_ms(left > 1000 ? 1000 : left);
+	t1 = mxfs_pal_time_ms();
+	ok1 = READ_ONCE(ctx->hb_last_ok_ms);
+	mxfs_pal_log(MXFS_LOG_ERR,
+		     "mxfs: P-DL-INJECT-MON-PAUSE node %u slot %d phase=end "
+		     "paused_ms=%llu beat_split=%d renewed_during=%d "
+		     "last_ok_rel_ms=%lld deadline_rel_ms=%lld auth_state=%d "
+		     "mon_stuck=%d running=%d -- the monitor resumes; the rel "
+		     "fields are from the pause's start",
+		     ctx->local_node, ctx->local_slot,
+		     (unsigned long long)(t1 - t0),
+		     READ_ONCE(ctx->beat_split) ? 1 : 0, ok1 > ok0 ? 1 : 0,
+		     ok1 ? (long long)ok1 - (long long)t0 : 0LL,
+		     auth ? (long long)auth->deadline_ms - (long long)t0 : 0LL,
+		     auth ? (int)mxfs_atomic32_get(&auth->state) : -1,
+		     READ_ONCE(ctx->hb_mon_stuck) ? 1 : 0, ctx->running ? 1 : 0);
+}
+
+/* inside disklock_hb_fn's slot loop: a closed authority or a self-fence ends
+ * the pass here, with nothing credited and nothing published (hb_mon_gate) */
+#define HB_MON_GATE(where)						\
+	do {								\
+		if (hb_mon_gate(ctx, (where))) {			\
+			prot_complete = false;				\
+			pass_done = false;				\
+			mon_stop = true;				\
+			goto hb_mon_stop;				\
+		}							\
+	} while (0)
+
+/*
+ * MXFS_HB_FEAT_STALL_RIDE, after each monitor pass: whether every live peer
+ * this node tracks advertises it in the record last read from it.  The
+ * authority's deep suspension (auth_deep_on) rides a stall only on 0.  A
+ * transition is logged once each way.
+ */
+static void hb_peers_ride_update(struct mxfs_disklock_ctx *ctx,
+				 uint64_t pass_t0, bool complete)
+{
+	int32_t refused = 0, was;
+	uint32_t slot;
+
+	if (!ctx->auth)
+		return;
+	for (slot = 0; slot < MXFS_DISKLOCK_HB_SLOTS; slot++) {
+		const struct mxfs_disklock_node_track *nt = &ctx->node_track[slot];
+		const struct mxfs_disklock_ident_obs *o = &ctx->ident_obs[slot];
+
+		/* every slot the monitor tracks, live or not yet: a peer still
+		 * joining, or first seen while this node was away, can declare
+		 * and fence it as well as a live one */
+		if ((int)slot == ctx->local_slot || !ctx->monitored[slot])
+			continue;
+		if (!nt->live && !o->valid)
+			continue;       /* nothing observed of it: no writer to ask */
+		if (!o->valid || (nt->live && !inc_eq(o->epoch, nt->last_epoch)) ||
+		    !o->feat_ok || !(o->feat_flags & MXFS_HB_FEAT_STALL_RIDE)) {
+			refused = (int32_t)slot + 1;
+			break;
+		}
+	}
+	was = mxfs_atomic32_xchg(&ctx->auth->peers_ride_refused, refused);
+	/* dl_auth_ride_verify: a readmission waiting on a full pass */
+	auth_ride_verdict(ctx->auth, pass_t0, complete, refused);
+	if (was == refused)
+		return;
+	if (refused)
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P290-AUTH-RIDE-PEER-REFUSED node %u slot %d "
+			     "peer_slot=%d peer_node=%u feat_ok=%d feat=0x%x -- a live "
+			     "peer does not advertise STALL_RIDE (an older build, or one "
+			     "of dl_observer_valid, dl_death_cas_confirm, "
+			     "dl_fence_horizon off), so a suspension here closes at "
+			     "revalidate_by_ms as before instead of riding the stall",
+			     ctx->local_node, ctx->local_slot, refused - 1,
+			     ctx->ident_obs[refused - 1].node,
+			     ctx->ident_obs[refused - 1].feat_ok ? 1 : 0,
+			     ctx->ident_obs[refused - 1].feat_flags);
+	else
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P290-AUTH-RIDE-PEERS-OK node %u slot %d -- every "
+			     "live peer advertises STALL_RIDE; dl_auth_deep_suspend may "
+			     "ride a stall",
+			     ctx->local_node, ctx->local_slot);
+}
+
 static void disklock_hb_fn(void *arg)
 {
 	struct mxfs_disklock_ctx *ctx = arg;
+	/* hb_mon_gate stopped this pass: the thread leaves after it */
+	bool mon_stop = false;
 	struct mxfs_disklock_heartbeat *hb;
 	struct mxfs_disklock_heartbeat *rhb;
+	/* the whole heartbeat table, read once per monitor pass */
+	uint8_t *hb_tbl;
+	/* the pass's slot reads (dl_hb_slot_reads); NULL reads the table whole */
+	struct hb_slot_reads *sr;
+	/* this pass's records came from slot reads, each slot's outcome in sr */
+	bool hb_split = false;
 	uint64_t offset;
 	int rc;
 	/* P-HB-SLOW cycle clocks (persist across loop iterations) */
 	uint64_t hb_t0 = 0, hb_tlock = 0, hb_t1 = 0;
 	uint64_t hb_last_ok_ms = 0, hb_mon_ms = 0;
+	uint64_t hb_tbl_ms = 0, hb_monslow_logged_ms = 0;
+	int hb_tbl_rc = 0;
+	/* dl_hb_read_anchored_sleep: when this pass last issued a monitor read
+	 * (0 = none this pass), and the previous beat's issue instant for the
+	 * issue-gap counter */
+	uint64_t pass_read_issue_ms = 0, prev_beat_t0 = 0, hb_gap_logged_ms = 0;
+	/* dl_auth_ride_verify: the last monitor pass's start, and whether it
+	 * read every slot (reset after each verdict) */
+	uint64_t ride_pass_t0 = 0;
+	bool ride_pass_full = false;
 
 	mxfs_pal_log(MXFS_LOG_DEBUG, "disklock: heartbeat thread started");
 
@@ -3740,8 +6938,49 @@ static void disklock_hb_fn(void *arg)
 		return;
 	}
 
+	/* the I/O allocator: the read can go straight to a SCSI passthrough
+	 * when the heartbeat I/O worker is off, and that maps the buffer */
+	hb_tbl = mxfs_pal_alloc_io(MXFS_DISKLOCK_HB_SIZE);
+	if (!hb_tbl) {
+		mxfs_pal_log(MXFS_LOG_ERR,
+			     "disklock: failed to alloc heartbeat table buffer");
+		mxfs_pal_free(rhb);
+		mxfs_pal_free(hb);
+		return;
+	}
+	sr = mxfs_pal_alloc(sizeof(*sr));
+	if (sr)
+		memset(sr, 0, sizeof(*sr));     /* no slot known empty yet */
+	else
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "disklock: no memory for the monitor's slot reads; it "
+			     "reads the heartbeat table in one command this mount");
+
 	while (ctx->running) {
+		ctx->hb_mon_active = false;
+		pass_read_issue_ms = 0;
 		hb_stage_set(ctx, MXFS_HB_STAGE_IDCHECK);
+		/*
+		 * dl_hb_beat_thread: the beat is disklock_beat_fn's; this thread is
+		 * the monitor.  It stops when the beat thread has stopped (a
+		 * self-fence, a closed authority, a reformatted device), as the one
+		 * thread stopped at those breaks before.  The blind gate reads the
+		 * last beat's result.
+		 */
+		if (ctx->beat_split) {
+			/* the progress stamp the beat holds this thread to
+			 * (hb_mon_bound), taken before anything here can block */
+			hb_t1 = mxfs_pal_time_ms();     /* the pass's own clock */
+			WRITE_ONCE(ctx->hb_mon_progress_ms, hb_t1);
+			/* the livelock backstop's clock (hb_mon_pass_cap) */
+			WRITE_ONCE(ctx->hb_mon_pass_start_ms, hb_t1);
+			/* closed authority or self-fence: stop before the pass,
+			 * as the one thread did (hb_mon_gate) */
+			if (hb_mon_gate(ctx, "pass"))
+				break;
+			rc = READ_ONCE(ctx->hb_beat_rc);
+			goto hb_monitor_pass;
+		}
 		if (unlikely(mxfs_dl_inject_hb_pause_ms > 0)) {
 			int ms = mxfs_dl_inject_hb_pause_ms;
 
@@ -3848,13 +7087,44 @@ static void disklock_hb_fn(void *arg)
 			break;
 		}
 		hb_stage_set(ctx, MXFS_HB_STAGE_LOCKWAIT);
-		mxfs_pal_mutex_lock(ctx->lock);
+		dl_ctx_lock(ctx);
 		hb_stage_set(ctx, MXFS_HB_STAGE_CASWRITE);
 		hb_tlock = mxfs_pal_time_ms();
+		/* the freeze acknowledgment is stamped under the lock the write
+		 * takes, so the published count never goes backwards */
+		hb_oblack_fill(ctx, hb, (uint32_t)ctx->local_slot);
 		/* CAS, never a blind write — see hb_cas_own_slot.  rhb is
 		 * free again here (the identity check above finished with it). */
 		rc = hb_cas_own_slot(ctx, offset, hb, rhb, hb_t0);
-		mxfs_pal_mutex_unlock(ctx->lock);
+		if (rc == 0) {
+			ctx->obl_scan_pub = hb->oblack.scan_gen;
+			ctx->obl_scan_pub_valid = true;
+		}
+		dl_ctx_unlock(ctx);
+		/* the gap between this beat's issue instant and the previous
+		 * one's, which the lease has to span (dl_hb_issue_gap_max_ms) */
+		if (prev_beat_t0 && hb_t0 > prev_beat_t0) {
+			uint64_t gap = hb_t0 - prev_beat_t0;
+			uint32_t lease = ctx->auth ? ctx->auth->lease_ms :
+						     MXFS_DISKLOCK_AUTH_LEASE_MS;
+
+			if (gap > (uint64_t)atomic_read(&mxfs_dl_hb_issue_gap_max_ms))
+				atomic_set(&mxfs_dl_hb_issue_gap_max_ms,
+					   gap > 0x7fffffff ? 0x7fffffff : (int)gap);
+			if (gap > lease / 2 && hb_t0 - hb_gap_logged_ms >= 10000) {
+				hb_gap_logged_ms = hb_t0;
+				mxfs_pal_log(MXFS_LOG_WARN,
+					     "mxfs: P-HB-ISSUE-GAP slot=%d gap_ms=%llu "
+					     "lease_ms=%u anchored=%d max_ms=%d -- this "
+					     "beat was issued more than half a lease "
+					     "after the previous one",
+					     ctx->local_slot, (unsigned long long)gap,
+					     lease,
+					     READ_ONCE(mxfs_dl_hb_read_anchored_sleep),
+					     atomic_read(&mxfs_dl_hb_issue_gap_max_ms));
+			}
+		}
+		prev_beat_t0 = hb_t0;
 		/*
 		 * TEST ONLY, one-shot: the beat REACHED THE TARGET and its completion
 		 * is then delayed.  This is the ordering the issue-time anchor exists
@@ -3941,7 +7211,8 @@ static void disklock_hb_fn(void *arg)
 			 * the one this node's peers are able to observe. */
 			mxfs_disklock_authority_renew(ctx, hb_t0);
 		}
-		if (hb_t1 - hb_t0 > 2000 ||
+		if (mxfs_hb_slow_log_ms == 0 ||
+		    hb_t1 - hb_t0 > mxfs_hb_slow_log_ms ||
 		    (hb_last_ok_ms && hb_t1 - hb_last_ok_ms >
 		     2 * MXFS_DISKLOCK_HB_INTERVAL_MS))
 			mxfs_pal_log(MXFS_LOG_DEBUG,
@@ -3953,8 +7224,20 @@ static void disklock_hb_fn(void *arg)
 				hb_t1 - hb_last_ok_ms : 0),
 				(unsigned long long)hb_mon_ms);
 
+hb_monitor_pass:
 		/* Bug 99: check running after each I/O call so
 		 * stop_heartbeat is not blocked behind N disk reads */
+		if (!ctx->running)
+			break;
+
+		/* the unmount tail's heartbeat watches no peer: its callbacks'
+		 * data is the mount being torn down (mxfs_disklock_start_beat_only) */
+		if (ctx->beat_only)
+			goto hb_blind_sleep;
+
+		/* TEST ONLY: the monitor stops progressing here, its stamp
+		 * aging from the pass's entry (hb_inject_mon_pause) */
+		hb_inject_mon_pause(ctx);
 		if (!ctx->running)
 			break;
 
@@ -3975,19 +7258,146 @@ static void disklock_hb_fn(void *arg)
 			mxfs_node_id_t excl_node;
 			uint64_t excl_seq;
 			bool excl_used = false, pass_done = true;
+			/*
+			 * The freeze acknowledgment (disklock.h, mxfs_hb_oblack).  This
+			 * pass earns a scan only if a beat carrying the current count
+			 * landed before it began (so a failed beat never lets the count
+			 * run ahead of what peers have seen), it reads every other slot,
+			 * and every OPEN case it sees is installed here.  pass_t0 is
+			 * taken before the pass's first read is issued.
+			 */
+			uint64_t obl_gen0, pass_t0, tbl_obs_ms = 0;
+			/* dl_observer_valid: this node's own beats land, so its samples
+			 * of the peers mean something this pass */
+			bool obs_ok = true;
+			bool obl_scan_ok;
+			/*
+			 * The admission hold (mxfs_disklock_obl_admit_held): a mount
+			 * waiting in its barrier installs nothing (its consumer is not
+			 * registered yet) and allocates nothing.  A pass that began
+			 * inside a hold and ends inside the same one earns the scan in
+			 * place of rule 3; rule 1 (obl_pub_ok) and a complete read
+			 * (obl_all_read) are still required.
+			 */
+			uint64_t obl_hgen0;
+			bool obl_pub_ok, obl_held0, obl_all_read = true;
+			bool obl_held_credit = false;
 
 			mxfs_pal_mutex_lock(ctx->prot_lock);
 			prot_gen0 = ctx->protected_gen;
 			mxfs_pal_mutex_unlock(ctx->prot_lock);
-			mxfs_pal_mutex_lock(ctx->lock);
+			dl_ctx_lock(ctx);
 			excl_node = ctx->excl_post_node;
 			excl_seq = ctx->excl_post_seq;
-			mxfs_pal_mutex_unlock(ctx->lock);
+			obl_gen0 = ctx->obl_scan_gen;
+			/* captured here, at the pass's entry: with dl_hb_beat_thread a
+			 * beat that lands during the pass publishes after this read
+			 * and earns nothing for this pass, only for the next */
+			obl_scan_ok = READ_ONCE(ctx->obl_scan_pub_valid) &&
+				      READ_ONCE(ctx->obl_scan_pub) == obl_gen0 &&
+				      !READ_ONCE(mxfs_dbg_obl_observe_suppress);
+			obl_pub_ok = obl_scan_ok;
+			obl_held0 = ctx->obl_admit_held &&
+				    READ_ONCE(mxfs_dl_obl_admit_credit);
+			obl_hgen0 = ctx->obl_admit_gen;
+			dl_ctx_unlock(ctx);
+			pass_t0 = mxfs_pal_time_ms();
+			if (READ_ONCE(mxfs_dl_observer_valid)) {
+				uint64_t own = READ_ONCE(ctx->hb_last_ok_ms);
+				bool gap = !own || (pass_t0 > own &&
+					pass_t0 - own > 2 * MXFS_DISKLOCK_HB_INTERVAL_MS);
+
+				if (gap) {
+					obs_ok = false;
+					if (!ctx->obs_gap)
+						mxfs_pal_log(MXFS_LOG_WARN,
+						    "mxfs: P-HB-OBSERVER-GAP own_beat_age_ms=%llu -- "
+						    "this node's own beats are not landing, so the "
+						    "peers' standing stamps say nothing: no death is "
+						    "declared until they land again (dl_observer_valid)",
+						    (unsigned long long)(own ? pass_t0 - own : 0));
+					ctx->obs_gap = true;
+				} else if (ctx->obs_gap) {
+					uint32_t s, n = 0;
+
+					for (s = 0; s < MXFS_DISKLOCK_HB_SLOTS; s++) {
+						if (!ctx->monitored[s])
+							continue;
+						ctx->node_track[s].equal_samples = 0;
+						ctx->node_track[s].last_change_ms = pass_t0;
+						n++;
+					}
+					ctx->obs_gap = false;
+					mxfs_pal_log(MXFS_LOG_WARN,
+					    "mxfs: P-HB-OBSERVER-GAP-END restarted=%u -- this "
+					    "node's own beats land again; every monitored peer's "
+					    "dead window starts over now (dl_observer_valid)", n);
+				}
+			}
+
+			/*
+			 * One read of the whole table per pass.  Under sustained bulk
+			 * I/O every request waits out the device queue (0.3-0.5 s
+			 * measured on an SCST LUN and a 1 GbE iSCSI NAS); 63 serial
+			 * single-slot reads put 63 of those waits between two beats,
+			 * and the 30 s lease expired with nothing stalled
+			 * (D-2NETMESH-BOTH-NODES-WITHDRAW-HB-LEASE-EXPIRED-UNDER-SEQ-WRITE-0-90-132).
+			 * Each 512-byte record is still read whole.  A timeout or a
+			 * busy worker leaves every slot unread this pass, exactly as a
+			 * timed-out single-slot read leaves that slot; any other error
+			 * falls back to single-slot reads, so one bad sector cannot
+			 * blind this monitor to every peer.
+			 */
+			hb_split = false;
+			if (mxfs_dl_hb_table_read) {
+				uint64_t t = mxfs_pal_time_ms();
+
+				tbl_obs_ms = t;
+				pass_read_issue_ms = t;
+				if (READ_ONCE(mxfs_dbg_hb_monitor_unread)) {
+					/* TEST ONLY: as an abandoned read returns */
+					hb_tbl_rc = -ETIMEDOUT;
+					(void)atomic_inc_return(&mxfs_dbg_hb_monitor_unread_n);
+				} else if (sr && READ_ONCE(mxfs_dl_hb_slot_reads)) {
+					/* ONE COMMAND PER SLOT (dl_hb_slot_reads):
+					 * each slot's outcome is in sr->rc */
+					hb_slot_reads_run(ctx, sr, hb_tbl);
+					hb_split = true;
+					hb_tbl_rc = 0;
+				} else {
+					/* on the PAL's path, never through the map
+					 * (see HB_IO_READ_PRIO); into the monitor's
+					 * own table (DL_READ_NOLOCK) */
+					DL_READ_NOLOCK(ctx,
+					    hb_tbl_rc = hb_read_prio(ctx,
+							ctx->base_offset, hb_tbl,
+							MXFS_DISKLOCK_HB_SIZE));
+				}
+				hb_tbl_ms = mxfs_pal_time_ms() - t;
+			} else {
+				/* the control: every slot takes the single-slot read */
+				hb_tbl_rc = -EOPNOTSUPP;
+				hb_tbl_ms = 0;
+			}
+
+			/* what the per-slot work costs beyond the table read */
+			ctx->hb_mon_reads = 0;
+			ctx->hb_mon_read_ms = 0;
+			ctx->hb_mon_lockwait_ms = 0;
+			ctx->hb_mon_lockwaits = 0;
+			ctx->hb_mon_lockwait_max_ms = 0;
+			ctx->hb_mon_lockwait_fn = NULL;
+			ctx->hb_mon_lockwait_line = 0;
+			ctx->hb_mon_active = true;
 
 			for (slot = 0; slot < MXFS_DISKLOCK_HB_SLOTS; slot++) {
 				struct mxfs_disklock_node_track *nt;
 				uint64_t off;
+				uint64_t obs_ms = 0;	/* when this slot's read was issued */
 				int rr;
+				int trc;	/* this slot's outcome in the pass's read */
+				/* this slot's own read made before ctx->lock (beat split) */
+				bool slot_read_early;
 				int crr;	/* confirm-before-evict re-read rc */
 				/*
 				 * the death that fire_dead declares is named
@@ -4002,6 +7412,12 @@ static void disklock_hb_fn(void *arg)
 				mxfs_node_id_t victim_node;
 				mxfs_epoch_t victim_epoch = 0;
 				int dead_k = (int)ctx->dead_threshold;
+				/* the stale count reached AND its window run (check_dead) */
+				bool count_due = false;
+				/* dl_death_cas_confirm: the death below is on the count and
+				 * its confirm read showed the victim's live record, stamp
+				 * unchanged (set only on the fall-through into fire_dead) */
+				bool conf_seen = false;
 				/* Rebase state: the successor incarnation to resume tracking
 				 * once the predecessor's death has been dispatched. */
 				bool rebase_inc = false;
@@ -4014,6 +7430,7 @@ static void disklock_hb_fn(void *arg)
 					pass_done = false;
 					break;
 				}
+				HB_MON_GATE("slot");
 
 				if ((int)slot == ctx->local_slot)
 					continue;
@@ -4022,15 +7439,54 @@ static void disklock_hb_fn(void *arg)
 				victim_node = ctx->slot_node_id[slot];
 				off = ctx->base_offset + (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
 
-				mxfs_pal_mutex_lock(ctx->lock);
-				/* on the PAL's path, never through the map (see
-				 * HB_IO_READ_PRIO) */
-				rr = hb_read_prio(ctx, off, rhb, sizeof(*rhb));
+				/* the pass's read of this slot: the table's, or
+				 * this slot's own command (dl_hb_slot_reads) */
+				trc = hb_split ? sr->rc[slot] : hb_tbl_rc;
+				/*
+				 * BEAT-SPLIT-2 (C2a): a slot the pass's read left
+				 * unread for an error is read again on its own.  Under
+				 * the beat split that read is made before ctx->lock,
+				 * into the monitor's own buffer, and observed under the
+				 * lock below exactly as the table's copy is: that copy
+				 * was read without the lock too (DL_READ_NOLOCK).
+				 */
+				slot_read_early = ctx->beat_split && trc != 0 &&
+						  trc != -ETIMEDOUT && trc != -EBUSY;
+				rr = -ENODATA;
+				if (slot_read_early) {
+					obs_ms = mxfs_pal_time_ms();
+					pass_read_issue_ms = obs_ms;
+					(void)atomic_inc_return(&mxfs_dl_ctxlock_noio_reads_n);
+					rr = hb_read_prio(ctx, off, rhb, sizeof(*rhb));
+				}
+				dl_ctx_lock(ctx);
+				if (trc == 0) {
+					memcpy(rhb, hb_tbl + (size_t)slot * MXFS_DISKLOCK_RECORD_SIZE,
+					       sizeof(*rhb));
+					obs_ms = tbl_obs_ms;
+					rr = 0;
+				} else if (trc == -ETIMEDOUT || trc == -EBUSY) {
+					rr = trc;
+				} else if (slot_read_early) {
+					/* read above, before the lock */
+				} else {
+					obs_ms = mxfs_pal_time_ms();
+					pass_read_issue_ms = obs_ms;
+					/* on the PAL's path, never through the map (see
+					 * HB_IO_READ_PRIO) */
+					rr = hb_read_prio(ctx, off, rhb, sizeof(*rhb));
+				}
 				/* observe the writer's PR key while the record is
 				 * fresh; frozen per exact incarnation (see hb_ident_observe). */
 				if (rr == 0)
 					hb_ident_observe(ctx, slot, rhb);
-				mxfs_pal_mutex_unlock(ctx->lock);
+				/* the freeze proof's view of this slot, this pass */
+				if (rr == 0)
+					oblp_view_fill(ctx, slot, rhb, &ctx->oblp_cur[slot]);
+				else
+					memset(&ctx->oblp_cur[slot], 0,
+					       sizeof(ctx->oblp_cur[slot]));
+				dl_ctx_unlock(ctx);
 
 				/*
 				 * protected-victim mask.  Any validated descriptor
@@ -4043,10 +7499,14 @@ static void disklock_hb_fn(void *arg)
 					if (pdsc && pdsc->stage >= MXFS_RECOV_STAGE_FENCING)
 						prot_mask |= 1ULL << slot;
 					/* 0.85.0: the OPEN-obligation observer sees every
-					 * readable sector every pass (see recov_obl_observe) */
-					recov_obl_observe(ctx, (int)slot, rhb);
+					 * readable sector every pass (see recov_obl_observe);
+					 * a case it could not install here earns no scan */
+					if (!recov_obl_observe(ctx, (int)slot, rhb, obs_ms))
+						obl_scan_ok = false;
 				} else {
 					prot_mask |= ctx->protected_mask & (1ULL << slot);
+					obl_scan_ok = false;	/* unread is unscanned */
+					obl_all_read = false;
 				}
 
 				/*
@@ -4065,11 +7525,11 @@ static void disklock_hb_fn(void *arg)
 					mxfs_node_id_t pn;
 					mxfs_epoch_t pe;
 
-					mxfs_pal_mutex_lock(ctx->lock);
+					dl_ctx_lock(ctx);
 					pend = ctx->recovery_pending[slot];
 					pn = ctx->pending_node[slot];
 					pe = ctx->pending_epoch[slot];
-					mxfs_pal_mutex_unlock(ctx->lock);
+					dl_ctx_unlock(ctx);
 
 					if (pend) {
 						/*
@@ -4084,6 +7544,45 @@ static void disklock_hb_fn(void *arg)
 						    hb_still_dead_stamp(rhb, pn, pe);
 
 						/*
+						 * view_follow_released: the elected replayer
+						 * has written GRANTS_RELEASED for exactly this
+						 * incarnation and dropped it from its view
+						 * (v5_dead_grants_retire); follow it now, not when
+						 * the slot reads zeroed (see the typedef).  The
+						 * descriptor is the strict reader's (crc bound to
+						 * the victim's identity), and stages only move
+						 * forward, so a lagging read can only be late.
+						 * Once per incarnation; the deferred local purge
+						 * still waits for the zeroed slot below.
+						 */
+						if (still_dead_stamp && ctx->released_seen_cb) {
+							const struct mxfs_recov_desc *gd =
+							    recov_desc_of(rhb);
+							bool first = false;
+
+							if (gd && !hb_gen_foreign(ctx, rhb) &&
+							    gd->stage >=
+								MXFS_RECOV_STAGE_GRANTS_RELEASED &&
+							    gd->victim_node == pn &&
+							    gd->victim_slot == slot &&
+							    inc_eq(gd->victim_epoch, pe)) {
+								dl_ctx_lock(ctx);
+								first = !inc_eq(
+								    ctx->released_seen_epoch[slot], pe);
+								if (first)
+									ctx->released_seen_epoch[slot] = pe;
+								dl_ctx_unlock(ctx);
+							}
+							if (first)
+								HB_MON_GATE("released-seen");
+							if (first)
+								ctx->released_seen_cb(
+								    ctx->released_seen_cb_data,
+								    (int)slot, pn, pe,
+								    gd->owner_node);
+						}
+
+						/*
 						 * (#92, ruling item 4): the pending victim's
 						 * slot reads as its OWN CLEAN RELEASE STAMP — the
 						 * death was declared from a stale read that raced
@@ -4096,9 +7595,12 @@ static void disklock_hb_fn(void *arg)
 						 * P238-FENCE-NOINTENT rc=-116 livelock).  FUA-confirm,
 						 * then run the DEDICATED unlatch: clear the pending
 						 * marker and fire the clean-departure callback —
-						 * NOT recovered_cb (there was no recovery; the P163
-						 * purge path retires the identity, which a cleanly
-						 * departed node must keep).
+						 * NOT recovered_cb (there was no recovery, and the
+						 * P163 purge path's death machinery -- fence, replay,
+						 * dead_nodes, which also drops the departer's queued
+						 * messages -- does not apply; the clean-departure
+						 * callback only marks the id departed so it is not
+						 * admitted again, see clean_depart_retire_id).
 						 */
 						/*
 						 * the pending victim's slot reads as its
@@ -4113,8 +7615,11 @@ static void disklock_hb_fn(void *arg)
 						if (rr == 0 && still_dead_stamp &&
 						    hb_retire_pending(ctx, rhb) &&
 						    rhb->node_id == pn) {
-							int rs = hb_retire_settle(ctx, slot, off, rhb,
-										  false);
+							int rs;
+
+							HB_MON_GATE("retire-settle-pend");
+							rs = hb_retire_settle(ctx, slot, off, rhb,
+									      false);
 
 							/* anything but EMPTY (WAITING,
 							 * WITHDRAWN, CHANGED, error) is left for the
@@ -4127,12 +7632,12 @@ static void disklock_hb_fn(void *arg)
 
 						if (rr == 0 && still_dead_stamp &&
 						    hb_clean_empty_match(ctx, rhb, pn, pe)) {
-							mxfs_pal_mutex_lock(ctx->lock);
-							crr = hb_read_prio(ctx, off,
-										      rhb, sizeof(*rhb));
-							mxfs_pal_mutex_unlock(ctx->lock);
+							DL_READ_NOLOCK(ctx,
+							    crr = hb_read_prio(ctx, off, rhb,
+									       sizeof(*rhb)));
 							if (crr == 0 &&
 							    hb_clean_empty_match(ctx, rhb, pn, pe)) {
+								HB_MON_GATE("clean-depart-pend");
 								mxfs_disklock_clear_recovery_pending(
 								    ctx, (int)slot, pn, pe);
 								mxfs_pal_log(MXFS_LOG_WARN,
@@ -4145,7 +7650,7 @@ static void disklock_hb_fn(void *arg)
 									ctx->clean_depart_cb(
 									    ctx->clean_depart_cb_data,
 									    (int)slot, pn, pe);
-								mxfs_pal_mutex_lock(ctx->lock);
+								dl_ctx_lock(ctx);
 								nt->last_epoch      = 0;
 								nt->last_timestamp  = 0;
 								nt->live            = false;
@@ -4154,7 +7659,7 @@ static void disklock_hb_fn(void *arg)
 								nt->evict_seen      = false;
 								nt->seq_seen        = false;
 								ctx->monitored[slot] = false;
-								mxfs_pal_mutex_unlock(ctx->lock);
+								dl_ctx_unlock(ctx);
 							}
 							continue;
 						}
@@ -4193,7 +7698,7 @@ static void disklock_hb_fn(void *arg)
 							if (src == 0) {
 								bool fresh;
 
-								mxfs_pal_mutex_lock(ctx->lock);
+								dl_ctx_lock(ctx);
 								fresh = !inc_eq(
 									ctx->outcome_seen_epoch[slot],
 									oc->victim_epoch) ||
@@ -4205,8 +7710,14 @@ static void disklock_hb_fn(void *arg)
 									ctx->outcome_seen_seq[slot] =
 									    oc->publish_seq;
 								}
-								mxfs_pal_mutex_unlock(ctx->lock);
+								dl_ctx_unlock(ctx);
 
+								/* before the import, not before the
+								 * dedup above: a pass the gate ends
+								 * leaves this verdict to no one, and
+								 * this node is stopping */
+								if (fresh)
+									HB_MON_GATE("recov-outcome");
 								if (fresh) {
 									mxfs_pal_log(MXFS_LOG_ERR,
 									    "mxfs: P241-RECOV-TERMINAL-IMPORT "
@@ -4253,10 +7764,10 @@ static void disklock_hb_fn(void *arg)
 							if (src == -EBADMSG || src == -EPROTO) {
 								bool first;
 
-								mxfs_pal_mutex_lock(ctx->lock);
+								dl_ctx_lock(ctx);
 								first = !ctx->outcome_badcrc_alerted[slot];
 								ctx->outcome_badcrc_alerted[slot] = true;
-								mxfs_pal_mutex_unlock(ctx->lock);
+								dl_ctx_unlock(ctx);
 
 								if (first)
 									mxfs_pal_log(MXFS_LOG_ERR,
@@ -4267,6 +7778,7 @@ static void disklock_hb_fn(void *arg)
 									    "evidence exists, failing closed "
 									    "FSWIDE until operator action",
 									    slot, qd ? qd->victim_node : 0, src);
+								HB_MON_GATE("recov-outcome-unreadable");
 								if (ctx->recov_outcome_cb)
 									ctx->recov_outcome_cb(
 									    ctx->recov_outcome_cb_data,
@@ -4275,10 +7787,9 @@ static void disklock_hb_fn(void *arg)
 						}
 
 						if (rr == 0 && !still_dead_stamp) {
-							mxfs_pal_mutex_lock(ctx->lock);
-							crr = hb_read_prio(ctx, off,
-										      rhb, sizeof(*rhb));
-							mxfs_pal_mutex_unlock(ctx->lock);
+							DL_READ_NOLOCK(ctx,
+							    crr = hb_read_prio(ctx, off, rhb,
+									       sizeof(*rhb)));
 							if (crr == 0 &&
 							    !hb_still_dead_stamp(rhb, pn, pe)) {
 								bool successor =
@@ -4287,6 +7798,7 @@ static void disklock_hb_fn(void *arg)
 									MXFS_DISKLOCK_FLAG_ACTIVE &&
 									!hb_gen_foreign(ctx, rhb);
 
+								HB_MON_GATE("recovered");
 								mxfs_disklock_clear_recovery_pending(
 								    ctx, (int)slot, pn, pe);
 								mxfs_pal_log(MXFS_LOG_WARN,
@@ -4314,11 +7826,13 @@ static void disklock_hb_fn(void *arg)
 								 * entirely and let the auto-monitor
 								 * re-baseline on whoever claims it next.
 								 */
-								mxfs_pal_mutex_lock(ctx->lock);
+								dl_ctx_lock(ctx);
 								nt->changed_samples = 0;
 								nt->equal_samples   = 0;
 								nt->evict_seen      = false;
 								nt->seq_seen        = false; /* #92 */
+								/* a new tenancy: no beat bound yet */
+								WRITE_ONCE(nt->beat_lb_ms, 0);
 								if (successor) {
 									nt->last_epoch     = rhb->epoch;
 									nt->last_timestamp = rhb->timestamp_ms;
@@ -4332,7 +7846,7 @@ static void disklock_hb_fn(void *arg)
 									nt->live           = false;
 									ctx->monitored[slot]    = false;
 								}
-								mxfs_pal_mutex_unlock(ctx->lock);
+								dl_ctx_unlock(ctx);
 							}
 						}
 						continue;
@@ -4371,7 +7885,10 @@ static void disklock_hb_fn(void *arg)
 				 * window: the release stopped the heartbeat on purpose).
 				 */
 				if (rr == 0 && hb_retire_pending(ctx, rhb)) {
-					int rs = hb_retire_settle(ctx, slot, off, rhb, false);
+					int rs;
+
+					HB_MON_GATE("retire-settle");
+					rs = hb_retire_settle(ctx, slot, off, rhb, false);
 
 					if (rs < 0 || rs == HB_RETIRE_WAITING)
 						continue;
@@ -4384,10 +7901,9 @@ static void disklock_hb_fn(void *arg)
 				if (rr == 0 && rhb->magic == MXFS_DISKLOCK_MAGIC &&
 				    rhb->flags == MXFS_DISKLOCK_FLAG_WITHDRAWN &&
 				    !hb_gen_foreign(ctx, rhb)) {
-					mxfs_pal_mutex_lock(ctx->lock);
-					crr = hb_read_prio(ctx, off, rhb,
-								      sizeof(*rhb));
-					mxfs_pal_mutex_unlock(ctx->lock);
+					DL_READ_NOLOCK(ctx,
+					    crr = hb_read_prio(ctx, off, rhb,
+							       sizeof(*rhb)));
 					if (crr == 0 && rhb->magic == MXFS_DISKLOCK_MAGIC &&
 					    rhb->flags == MXFS_DISKLOCK_FLAG_WITHDRAWN) {
 						mxfs_pal_log(MXFS_LOG_WARN,
@@ -4435,20 +7951,41 @@ static void disklock_hb_fn(void *arg)
 					const struct mxfs_recov_desc *fd = recov_desc_of(rhb);
 					bool fresh = false;
 
+					/* fr_stab_cert_arm: a certified exclusion is durable
+					 * at SNAPSHOTTING, before the seal FENCED-SEEN waits
+					 * for; tell v5 once per incarnation (it re-validates) */
+					if (ctx->excl_seen_cb && fd &&
+					    fd->stage >= MXFS_RECOV_STAGE_SNAPSHOTTING &&
+					    fd->victim_node && fd->victim_slot == slot &&
+					    inc_valid(fd->victim_epoch)) {
+						bool first;
+
+						dl_ctx_lock(ctx);
+						first = !inc_eq(ctx->excl_seen_epoch[slot],
+								fd->victim_epoch);
+						if (first)
+							ctx->excl_seen_epoch[slot] = fd->victim_epoch;
+						dl_ctx_unlock(ctx);
+						if (first)
+							HB_MON_GATE("excl-seen");
+						if (first)
+							ctx->excl_seen_cb(ctx->excl_seen_cb_data,
+									  (int)slot, fd->victim_node,
+									  fd->victim_epoch);
+					}
 					if (fd && fd->stage >= MXFS_RECOV_STAGE_FENCED &&
 					    fd->victim_node && fd->victim_slot == slot &&
 					    inc_valid(fd->victim_epoch)) {
-						mxfs_pal_mutex_lock(ctx->lock);
+						dl_ctx_lock(ctx);
 						fresh = ctx->fenced_seen_node[slot] != fd->victim_node ||
 							!inc_eq(ctx->fenced_seen_epoch[slot],
 								fd->victim_epoch);
-						mxfs_pal_mutex_unlock(ctx->lock);
+						dl_ctx_unlock(ctx);
 					}
 					if (fresh) {
-						mxfs_pal_mutex_lock(ctx->lock);
-						crr = hb_read_prio(ctx, off, rhb,
-									      sizeof(*rhb));
-						mxfs_pal_mutex_unlock(ctx->lock);
+						DL_READ_NOLOCK(ctx,
+						    crr = hb_read_prio(ctx, off, rhb,
+								       sizeof(*rhb)));
 						fd = crr == 0 ? recov_desc_of(rhb) : NULL;
 						if (fd && fd->stage >= MXFS_RECOV_STAGE_FENCED &&
 						    fd->victim_node && fd->victim_slot == slot &&
@@ -4456,10 +7993,10 @@ static void disklock_hb_fn(void *arg)
 							mxfs_node_id_t vn = fd->victim_node;
 							mxfs_epoch_t ve = fd->victim_epoch;
 
-							mxfs_pal_mutex_lock(ctx->lock);
+							dl_ctx_lock(ctx);
 							ctx->fenced_seen_node[slot]  = vn;
 							ctx->fenced_seen_epoch[slot] = ve;
-							mxfs_pal_mutex_unlock(ctx->lock);
+							dl_ctx_unlock(ctx);
 							mxfs_pal_log(MXFS_LOG_WARN,
 							    "mxfs: P163-FENCED-SEEN slot=%u node=%u inc=%llu "
 							    "prover=%u stage=%u -- a peer certified this "
@@ -4499,10 +8036,9 @@ static void disklock_hb_fn(void *arg)
 				if (rr == 0 && ctx->monitored[slot] &&
 				    hb_clean_empty_match(ctx, rhb, victim_node,
 							 nt->last_epoch)) {
-					mxfs_pal_mutex_lock(ctx->lock);
-					crr = hb_read_prio(ctx, off, rhb,
-								      sizeof(*rhb));
-					mxfs_pal_mutex_unlock(ctx->lock);
+					DL_READ_NOLOCK(ctx,
+					    crr = hb_read_prio(ctx, off, rhb,
+							       sizeof(*rhb)));
 					if (crr == 0 &&
 					    hb_clean_empty_match(ctx, rhb, victim_node,
 								 nt->last_epoch)) {
@@ -4512,6 +8048,7 @@ static void disklock_hb_fn(void *arg)
 						    "confirmed); retiring tracking WITHOUT recovery",
 						    slot, victim_node,
 						    (unsigned long long)nt->last_epoch);
+						HB_MON_GATE("clean-depart");
 						if (ctx->clean_depart_cb)
 							ctx->clean_depart_cb(ctx->clean_depart_cb_data,
 									     (int)slot, victim_node,
@@ -4544,6 +8081,10 @@ static void disklock_hb_fn(void *arg)
 					 */
 					if (!ctx->monitored[slot])
 						continue;
+					/* dl_observer_valid: a read that failed showed
+					 * nothing, so it is no sample */
+					if (rr < 0 && READ_ONCE(mxfs_dl_observer_valid))
+						continue;
 					nt->equal_samples++;
 					nt->changed_samples = 0;
 					goto check_dead;
@@ -4562,6 +8103,33 @@ static void disklock_hb_fn(void *arg)
 				 * dead-detection state in node_track was zeroed at create and
 				 * is driven below.
 				 */
+				/*
+				 * (D-DEAD-SLOT-REMONITORED-FROM-STALE-RECORD-BLOCKS-BOOTSTRAP-TAKEOVER)
+				 * ...but not a slot this node declared dead that still
+				 * shows its occupant's unchanged image: re-armed, it read
+				 * "monitored, not live, recovery not resolved" until the
+				 * victim's recovery completed, this node refused the
+				 * bootstrap role meanwhile, and nobody could take over a page
+				 * the dead node owned (an OPEN obligation case needing one
+				 * never completed).  The slot is classified again as soon as
+				 * its record changes.
+				 */
+				if (!ctx->monitored[slot] &&
+				    hb_dead_image_unchanged(ctx, slot, nt, rhb)) {
+					if (ctx->automon_skip_logged[slot] != rhb->epoch) {
+						ctx->automon_skip_logged[slot] = rhb->epoch;
+						mxfs_pal_log(MXFS_LOG_WARN,
+						    "mxfs: P-AUTOMON-DEAD-SKIP slot=%u node=%u "
+						    "inc=%llu stamp=%llu -- the slot shows the "
+						    "unchanged image of the incarnation this node "
+						    "declared dead; not re-armed until its record "
+						    "changes",
+						    slot, rhb->node_id,
+						    (unsigned long long)rhb->epoch,
+						    (unsigned long long)rhb->timestamp_ms);
+					}
+					continue;
+				}
 				if (!ctx->monitored[slot]) {
 					ctx->monitored[slot] = true;
 					ctx->slot_node_id[slot] = rhb->node_id;
@@ -4688,11 +8256,11 @@ static void disklock_hb_fn(void *arg)
 					rebase_ts    = rhb->timestamp_ms;
 					rebase_node  = rhb->node_id;
 
-					mxfs_pal_mutex_lock(ctx->lock);
+					dl_ctx_lock(ctx);
 					already = ctx->recovery_pending[slot] &&
 						  ctx->pending_node[slot] == victim_node &&
 						  inc_eq(ctx->pending_epoch[slot], victim_epoch);
-					mxfs_pal_mutex_unlock(ctx->lock);
+					dl_ctx_unlock(ctx);
 
 					if (already) {
 						/*
@@ -4750,6 +8318,7 @@ static void disklock_hb_fn(void *arg)
 							    (unsigned long long)rebase_epoch,
 							    (unsigned long long)rhb->prov.slot_seq,
 							    rhb->prov.chain_len);
+							HB_MON_GATE("clean-depart-lineage");
 							if (ctx->clean_depart_cb)
 								ctx->clean_depart_cb(
 								    ctx->clean_depart_cb_data,
@@ -4797,10 +8366,9 @@ static void disklock_hb_fn(void *arg)
 				if (excl_node && victim_node == excl_node &&
 				    rhb->node_id == excl_node && ctx->monitored[slot] &&
 				    inc_eq(rhb->epoch, nt->last_epoch)) {
-					mxfs_pal_mutex_lock(ctx->lock);
-					crr = hb_read_prio(ctx, off, rhb,
-								      sizeof(*rhb));
-					mxfs_pal_mutex_unlock(ctx->lock);
+					DL_READ_NOLOCK(ctx,
+					    crr = hb_read_prio(ctx, off, rhb,
+							       sizeof(*rhb)));
 					if (crr == 0 &&
 					    rhb->magic == MXFS_DISKLOCK_MAGIC &&
 					    rhb->flags == MXFS_DISKLOCK_FLAG_ACTIVE &&
@@ -4829,6 +8397,10 @@ static void disklock_hb_fn(void *arg)
 					nt->equal_samples = 0;
 					nt->last_timestamp = rhb->timestamp_ms;
 					nt->last_change_ms = mxfs_pal_time_ms();
+					/* the beat-evidence bounds: the previous
+					 * compared read held the old stamp */
+					WRITE_ONCE(nt->beat_lb_ms, nt->good_issue_ms);
+					WRITE_ONCE(nt->good_issue_ms, obs_ms);
 					hb_rebase_epoch(ctx, nt, slot, rhb, "fresh");
 					/* #92: record the occupant's slot_seq once per
 					 * tenancy (provenance is constant per incarnation, so
@@ -4850,6 +8422,7 @@ static void disklock_hb_fn(void *arg)
 					/* Heartbeat is stale */
 					nt->equal_samples++;
 					nt->changed_samples = 0;
+					WRITE_ONCE(nt->good_issue_ms, obs_ms);
 				}
 
 				/*
@@ -4876,10 +8449,9 @@ static void disklock_hb_fn(void *arg)
 					  ctx->vergate_fenced_epoch[slot] == rhb->epoch)) {
 					int vfst;
 
-					mxfs_pal_mutex_lock(ctx->lock);
-					crr = hb_read_prio(ctx, off, rhb,
-								      sizeof(*rhb));
-					mxfs_pal_mutex_unlock(ctx->lock);
+					DL_READ_NOLOCK(ctx,
+					    crr = hb_read_prio(ctx, off, rhb,
+							       sizeof(*rhb)));
 					vfst = (crr == 0) ? hb_feature_state(rhb) : MXFS_HBFEAT_OK;
 					/* 0.75.0: a valid block on the other DLM transport is
 					 * as incompatible as a foreign proto_gen — the two lock
@@ -4892,17 +8464,23 @@ static void disklock_hb_fn(void *arg)
 					    rhb->flags == MXFS_DISKLOCK_FLAG_ACTIVE &&
 					    !hb_gen_foreign(ctx, rhb) &&
 					    rhb->epoch == nt->last_epoch) {
+						HB_MON_GATE("vergate");
 						ctx->vergate_fenced[slot] = true;
 						ctx->vergate_fenced_epoch[slot] = rhb->epoch;
 						mxfs_pal_log(MXFS_LOG_ERR,
 						    "mxfs: P-VERGATE slot=%u node=%u epoch=%llu "
 						    "state=%d (1=legacy 2=mismatch 3=corrupt "
-						    "4=transport) "
-						    "proto_gen=%u ours=%u -- live protocol-"
+						    "4=transport or flock/POSIX lock switches) "
+						    "proto_gen=%u ours=%u feat=0x%x ours=0x%x "
+						    "(0x8 tcp, 0x40 cluster_flock, 0x80 "
+						    "cluster_plock) -- live protocol-"
 						    "incompatible member, fencing",
 						    slot, rhb->node_id,
 						    (unsigned long long)rhb->epoch, vfst,
-						    rhb->feat.proto_gen, (unsigned)MXFS_PROTO_GEN);
+						    rhb->feat.proto_gen, (unsigned)MXFS_PROTO_GEN,
+						    rhb->feat.feat_flags &
+						    (MXFS_HB_FEAT_TCP | MXFS_HB_FEAT_APP_LOCKS),
+						    hb_own_feat_flags(ctx));
 						ctx->vergate_cb(ctx->vergate_cb_data, (int)slot,
 								rhb->node_id, rhb->epoch, vfst);
 					}
@@ -4912,6 +8490,11 @@ check_dead:
 				/* Reached by fall-through or by the inactive/garbage goto:
 				 * the occupant we were tracking simply stopped.  No successor
 				 * is in play, so the victim IS what node_track still holds. */
+				/* dl_observer_valid: no death on samples taken while this
+				 * node's own beats were not landing (the window restarts
+				 * when they land again) */
+				if (!obs_ok)
+					continue;
 				victim_epoch = nt->last_epoch;
 				/*
 				 * 0.75.70: a record that was ALREADY frozen when this mount
@@ -4919,7 +8502,7 @@ check_dead:
 				 * require live — so a crash leftover found at mount was
 				 * monitored forever and never declared dead.  Measured on the
 				 * two-node TCP rig after both nodes were reset with their
-				 * mounts in flight (tests/evidence/20260908T232151Z_restart_s558,
+				 * mounts in flight (/mxfs/evidence/20260908T232151Z_restart_s558,
 				 * boot journals): four stale ACTIVE records auto-monitored at
 				 * mount, 'slot N stale ... will purge' for each, and 21
 				 * minutes later zero deaths, zero fences, no recovery, no
@@ -4931,6 +8514,34 @@ check_dead:
 				 */
 				dead_k = hb_dead_threshold_for(ctx, slot, nt,
 							       victim_node);
+				/* THE STALE COUNT IS NOT THE WINDOW: see
+				 * dl_hb_decl_window_gate.  pass_t0 was taken before
+				 * this pass issued any read of this slot. */
+				count_due = nt->equal_samples >= dead_k;
+				if (count_due &&
+				    READ_ONCE(mxfs_dl_hb_decl_window_gate) &&
+				    nt->last_change_ms &&
+				    pass_t0 < nt->last_change_ms +
+					      (uint64_t)dead_k *
+					      MXFS_DISKLOCK_HB_INTERVAL_MS) {
+					count_due = false;
+					(void)atomic_inc_return(&mxfs_dl_hb_decl_held_n);
+					mxfs_pal_log(MXFS_LOG_WARN,
+					    "mxfs: P-HB-DECL-HELD slot=%u node=%u inc=%llu "
+					    "eq=%d threshold=%d since_change_ms=%llu "
+					    "window_ms=%llu anchored=%d -- the stale count "
+					    "is reached but the window since the read that "
+					    "last saw the stamp change returned has not run; "
+					    "deciding again next pass",
+					    slot, victim_node,
+					    (unsigned long long)victim_epoch,
+					    nt->equal_samples, dead_k,
+					    (unsigned long long)(pass_t0 > nt->last_change_ms ?
+						pass_t0 - nt->last_change_ms : 0),
+					    (unsigned long long)dead_k *
+						MXFS_DISKLOCK_HB_INTERVAL_MS,
+					    READ_ONCE(mxfs_dl_hb_read_anchored_sleep));
+				}
 				if (nt->equal_samples == (int)ctx->dead_threshold &&
 				    dead_k > (int)ctx->dead_threshold)
 					mxfs_pal_log(MXFS_LOG_WARN,
@@ -4944,7 +8555,7 @@ check_dead:
 					    (unsigned long long)victim_epoch,
 					    nt->equal_samples, ctx->dead_threshold, dead_k,
 					    ctx->ident_obs[slot].window_ms);
-				if (nt->equal_samples >= dead_k &&
+				if (count_due &&
 				    !nt->live && nt->last_timestamp != 0)
 					mxfs_pal_log(MXFS_LOG_WARN,
 					    "mxfs: P-HB-GHOST-DEAD slot=%u node=%u inc=%llu eq=%d -- "
@@ -4952,7 +8563,7 @@ check_dead:
 					    "death on the ordinary path",
 					    slot, victim_node, (unsigned long long)victim_epoch,
 					    nt->equal_samples);
-				if ((nt->equal_samples >= dead_k ||
+				if ((count_due ||
 				     hb_member_gone(ctx, slot, nt, victim_node) ||
 				     hb_peer_closed(ctx, slot, nt, victim_node)) &&
 				    (nt->live || nt->last_timestamp != 0)) {
@@ -4970,10 +8581,47 @@ check_dead:
 					 * Epoch-change reboots reach fire_dead via goto and skip
 					 * this confirm (definite restart, no false positive).
 					 */
-					mxfs_pal_mutex_lock(ctx->lock);
-					crr = hb_read_prio(ctx, off, rhb,
-								      sizeof(*rhb));
-					mxfs_pal_mutex_unlock(ctx->lock);
+					if (READ_ONCE(mxfs_dbg_hb_monitor_unread)) {
+						/* TEST ONLY: as an abandoned read returns */
+						crr = -ETIMEDOUT;
+						(void)atomic_inc_return(&mxfs_dbg_hb_monitor_unread_n);
+					} else {
+						/* into the monitor's own buffer
+						 * (DL_READ_NOLOCK) */
+						DL_READ_NOLOCK(ctx,
+						    crr = hb_read_prio(ctx, off, rhb,
+								       sizeof(*rhb)));
+					}
+					/*
+					 * A DEATH ON THE COUNT NEEDS A RECORD THAT WAS READ
+					 * (dl_hb_confirm_required).  count_due means the
+					 * block was entered on the count alone: the early
+					 * paths return false once the count is reached.
+					 */
+					if (crr != 0 && count_due &&
+					    READ_ONCE(mxfs_dl_hb_confirm_required)) {
+						int held = atomic_inc_return(
+							&mxfs_dl_hb_confirm_held_n);
+
+						if (held <= 64 || (held & 255) == 0)
+							mxfs_pal_log(MXFS_LOG_WARN,
+							    "mxfs: P-HB-CONFIRM-UNREAD slot=%u "
+							    "node=%u inc=%llu eq=%d threshold=%d "
+							    "crr=%d since_change_ms=%llu held=%d "
+							    "-- the stale count is due but the "
+							    "confirm read of the record failed, "
+							    "so it shows nothing; the "
+							    "declaration is held and decided "
+							    "again next pass",
+							    slot, victim_node,
+							    (unsigned long long)victim_epoch,
+							    nt->equal_samples, dead_k, crr,
+							    (unsigned long long)(pass_t0 >
+								nt->last_change_ms ?
+								pass_t0 - nt->last_change_ms : 0),
+							    held);
+						continue;
+					}
 					if (crr == 0 &&
 					    rhb->magic == MXFS_DISKLOCK_MAGIC &&
 					    rhb->flags == MXFS_DISKLOCK_FLAG_ACTIVE &&
@@ -4990,6 +8638,9 @@ check_dead:
 						nt->changed_samples++;
 						nt->last_timestamp = rhb->timestamp_ms;
 						nt->last_change_ms = mxfs_pal_time_ms();
+						/* this pass's compared read held the old
+						 * stamp (good_issue_ms, the stale branch) */
+						WRITE_ONCE(nt->beat_lb_ms, nt->good_issue_ms);
 						hb_rebase_epoch(ctx, nt, slot, rhb, "fua-confirm");
 						continue;
 					}
@@ -5010,8 +8661,11 @@ check_dead:
 					 * WITHDRAWN → fall through to fire_dead. */
 					if (crr == 0 && hb_retire_pending(ctx, rhb) &&
 					    rhb->node_id == victim_node) {
-						int rs = hb_retire_settle(ctx, slot, off, rhb,
-									  false);
+						int rs;
+
+						HB_MON_GATE("retire-settle-confirm");
+						rs = hb_retire_settle(ctx, slot, off, rhb,
+								      false);
 
 						/* (blocker 1): CHANGED means the sector
 						 * moved under us — a peer settled it or a claimant
@@ -5038,6 +8692,7 @@ check_dead:
 						    "recovery",
 						    slot, victim_node,
 						    (unsigned long long)victim_epoch);
+						HB_MON_GATE("clean-depart-confirm");
 						if (ctx->clean_depart_cb)
 							ctx->clean_depart_cb(ctx->clean_depart_cb_data,
 									     (int)slot, victim_node,
@@ -5052,7 +8707,16 @@ check_dead:
 						ctx->monitored[slot] = false;
 						continue;
 					}
+					conf_seen = count_due && crr == 0 &&
+					    rhb->magic == MXFS_DISKLOCK_MAGIC &&
+					    rhb->flags == MXFS_DISKLOCK_FLAG_ACTIVE &&
+					    rhb->node_id == victim_node &&
+					    inc_eq(rhb->epoch, victim_epoch) &&
+					    rhb->timestamp_ms == nt->last_timestamp;
 fire_dead:
+					/* before the death's teardown, freeze and expire_cb:
+					 * a node whose authority closed declares no death */
+					HB_MON_GATE("expire");
 					/*
 					 * 0.89.66: the three clocks of the death, so the window
 					 * is measured rather than assumed.  last_stamp_ms is the
@@ -5098,10 +8762,25 @@ fire_dead:
 					/* freeze the victim's PR key into the death
 					 * snapshot for exactly this tuple BEFORE the callback
 					 * (and before rebase_only may adopt a successor). */
-					mxfs_pal_mutex_lock(ctx->lock);
+					dl_ctx_lock(ctx);
 					hb_ident_freeze_victim(ctx, slot, victim_node,
 							       victim_epoch);
-					mxfs_pal_mutex_unlock(ctx->lock);
+					/* dl_death_cas_confirm: what the deciding read saw,
+					 * for this tuple only (any other path: none) */
+					ctx->death_conf_valid[slot] = conf_seen;
+					ctx->death_conf_node[slot]  = victim_node;
+					ctx->death_conf_epoch[slot] = victim_epoch;
+					ctx->death_conf_ts[slot]    = conf_seen ?
+						nt->last_timestamp : 0;
+					/* dl_fence_horizon: when this node first
+					 * saw that stamp (every writer of
+					 * last_change_ms writes a time after a read
+					 * that had already seen it) */
+					ctx->death_conf_seen_ms[slot] = conf_seen ?
+						nt->last_change_ms : 0;
+					dl_ctx_unlock(ctx);
+					/* again: the freeze waited on ctx->lock */
+					HB_MON_GATE("expire-cb");
 					if (ctx->expire_cb)
 						ctx->expire_cb(ctx->expire_cb_data, victim_node,
 							       (int)slot, victim_epoch);
@@ -5132,6 +8811,8 @@ rebase_only:
 					nt->last_epoch     = rebase_epoch;
 					nt->last_timestamp = rebase_ts;
 					nt->last_change_ms = mxfs_pal_time_ms();
+					/* a new incarnation: no beat bound yet */
+					WRITE_ONCE(nt->beat_lb_ms, 0);
 					nt->equal_samples  = 0;
 					nt->changed_samples = 0;
 					nt->live           = true;
@@ -5141,7 +8822,50 @@ rebase_only:
 				}
 				continue;  /* after check_dead/fire_dead/rebase_only labels */
 			}
+hb_mon_stop:
 
+			/*
+			 * A pass that finished publishes what it read to the freeze proof
+			 * and, when it qualified (see obl_scan_ok above), earns one scan:
+			 * the next beat carries the new count.  The count moves only here,
+			 * on this thread, and never by more than one per pass.
+			 */
+			if (pass_done) {
+				uint64_t credited = 0;
+
+				dl_ctx_lock(ctx);
+				memcpy(ctx->oblp_done, ctx->oblp_cur, sizeof(ctx->oblp_done));
+				ctx->oblp_pass_t0 = pass_t0;
+				ctx->oblp_pass_seq++;
+				/* the hold spanned the whole pass: set at its start and
+				 * still set, with no clear in between */
+				obl_held_credit = !obl_scan_ok && obl_held0 && obl_pub_ok &&
+						  obl_all_read && ctx->obl_admit_held &&
+						  ctx->obl_admit_gen == obl_hgen0;
+				if ((obl_scan_ok || obl_held_credit) &&
+				    ctx->obl_scan_gen == obl_gen0) {
+					ctx->obl_scan_gen = obl_gen0 + 1;
+					if (obl_held_credit && !ctx->obl_admit_credit_logged) {
+						ctx->obl_admit_credit_logged = true;
+						credited = obl_gen0 + 1;
+					}
+				}
+				dl_ctx_unlock(ctx);
+				if (credited)
+					mxfs_pal_log(MXFS_LOG_INFO,
+						     "disklock: P-OBL-ADMIT-CREDIT slot=%d "
+						     "count=%llu gen=%llu -- a pass inside "
+						     "the admission hold earned the freeze "
+						     "acknowledgment (first of this hold)",
+						     ctx->local_slot,
+						     (unsigned long long)credited,
+						     (unsigned long long)obl_hgen0);
+			}
+
+			if (prot_complete && hb_mon_gate(ctx, "protect")) {
+				prot_complete = false;
+				mon_stop = true;
+			}
 			if (prot_complete) {
 				/* commit under prot_lock.  An out-of-pass
 				 * publication (local proof / sync refresh) that landed while
@@ -5166,15 +8890,20 @@ rebase_only:
 				mxfs_pal_mutex_unlock(ctx->prot_lock);
 			}
 
+			ctx->hb_mon_active = false;
+			/* dl_auth_ride_verify: this pass read every slot */
+			ride_pass_t0 = pass_t0;
+			ride_pass_full = pass_done && obl_all_read;
+
 			/* A whole pass acted on the excluded-peer posting: it is
 			 * spent, whether a slot fired on it or none tracks that
 			 * node any more (already dead, recovering, or departed —
 			 * each has its own arm).  A newer posting stays. */
 			if (excl_node && pass_done) {
-				mxfs_pal_mutex_lock(ctx->lock);
+				dl_ctx_lock(ctx);
 				if (ctx->excl_post_seq == excl_seq)
 					ctx->excl_post_node = 0;
-				mxfs_pal_mutex_unlock(ctx->lock);
+				dl_ctx_unlock(ctx);
 				if (!excl_used)
 					mxfs_pal_log(MXFS_LOG_WARN,
 					    "mxfs: P163-EXCLUDED-NOSLOT node=%u -- "
@@ -5186,23 +8915,210 @@ rebase_only:
 		}
 
 		/* monitor-pass duration for the same P-HB-SLOW attribution
-		 * (32 peer reads share ctx->lock with the hb write). */
+		 * (the table read shares ctx->lock with the hb write).  The
+		 * next beat waits for this pass, so a pass past a quarter of
+		 * the lease is reported where it is seen, not only once the
+		 * lease has run out. */
+		/* MXFS_HB_FEAT_STALL_RIDE: what the peers read this pass say */
+		if (!mon_stop)
+			hb_peers_ride_update(ctx, ride_pass_t0, ride_pass_full);
+		ride_pass_full = false;
 		hb_mon_ms = mxfs_pal_time_ms() - hb_t1;
-		if (hb_mon_ms > 2 * MXFS_DISKLOCK_HB_INTERVAL_MS)
-			mxfs_pal_log(MXFS_LOG_DEBUG,
-			    "mxfs: P-HB-MONSLOW slot=%d monitor_ms=%llu",
-			    ctx->local_slot, (unsigned long long)hb_mon_ms);
+		if (hb_mon_ms > (uint64_t)atomic_read(&mxfs_dl_hb_mon_pass_max_ms))
+			atomic_set(&mxfs_dl_hb_mon_pass_max_ms,
+				   hb_mon_ms > 0x7fffffff ? 0x7fffffff : (int)hb_mon_ms);
+		/* a gated pass: nothing more is credited or published, and the
+		 * thread leaves as the one thread did on a closed authority */
+		if (mon_stop)
+			break;
+		if (ctx->beat_split) {
+			/*
+			 * dl_hb_beat_thread: the pass against the bound it ran under
+			 * (hb_mon_bound).  A beat issued after the stamp this pass
+			 * began with had aged past that bound is a renewal the beat
+			 * should have withheld; the beat checks before every issue, so
+			 * this must never count.  Then fold the pass into the measured
+			 * average, republish the bound, and stamp the pass's end.
+			 */
+			uint32_t bound = READ_ONCE(ctx->hb_mon_bound_ms);
+			uint64_t issued = READ_ONCE(ctx->hb_beat_issue_ms);
+			uint32_t avg = READ_ONCE(ctx->hb_mon_pass_avg_ms);
+			uint64_t pass_ms = hb_mon_ms > 0xffffffffULL ? 0xffffffffULL :
+					   hb_mon_ms;
+			/* BEAT-SPLIT-2: the bound now holds one STEP, so a pass
+			 * past it with beats still issued is a long progressing
+			 * pass, not an over-renewal; what must never happen is a
+			 * beat issued after the pass backstop ran out */
+			uint64_t pcap = hb_mon_pass_cap(ctx, bound);
+
+			if (bound && hb_mon_ms > bound) {
+				bool over = issued > hb_t1 + pcap;
+				int n = over ? atomic_inc_return(
+					&mxfs_dl_hb_mon_overrenew_n) :
+					atomic_read(&mxfs_dl_hb_mon_overrenew_n);
+
+				mxfs_pal_log(over ? MXFS_LOG_ERR : MXFS_LOG_WARN,
+					     "mxfs: P-HB-MONPASS-OVER node %u slot %d "
+					     "monitor_ms=%llu bound_ms=%u pass_cap_ms=%llu "
+					     "pass_avg_ms=%u "
+					     "stuck=%d stuck_n=%d renewed_past_bound=%d "
+					     "overrenew_n=%d last_issue_after_ms=%lld -- "
+					     "a monitor pass ran past the step bound "
+					     "(renewed_past_bound judges the pass "
+					     "backstop pass_cap_ms)%s",
+					     ctx->local_node, ctx->local_slot,
+					     (unsigned long long)hb_mon_ms, bound,
+					     (unsigned long long)pcap, avg,
+					     READ_ONCE(ctx->hb_mon_stuck),
+					     atomic_read(&mxfs_dl_hb_mon_stuck_n), over, n,
+					     (long long)(issued ? (int64_t)(issued - hb_t1) :
+						 -1),
+					     over ? "; a beat was ISSUED after the pass "
+						    "backstop ran out (the lease outlived a "
+						    "stuck monitor)" :
+						    "; no beat was issued after the pass "
+						    "backstop ran out");
+			}
+			avg = avg ? (uint32_t)((7ULL * avg + pass_ms) / 8) :
+				    (uint32_t)pass_ms;
+			WRITE_ONCE(ctx->hb_mon_pass_avg_ms, avg);
+			WRITE_ONCE(ctx->hb_mon_bound_ms, hb_mon_bound(ctx, avg));
+			WRITE_ONCE(ctx->hb_mon_progress_ms, mxfs_pal_time_ms());
+			WRITE_ONCE(ctx->hb_mon_pass_start_ms, 0);
+		}
+		{
+			uint32_t lease = ctx->auth ? ctx->auth->lease_ms :
+						     MXFS_DISKLOCK_AUTH_LEASE_MS;
+			uint64_t now = mxfs_pal_time_ms();
+			int slow_n = hb_mon_ms > 2 * MXFS_DISKLOCK_HB_INTERVAL_MS ?
+				     atomic_inc_return(&mxfs_dl_hb_monslow_n) : 0;
+
+			if (hb_mon_ms > lease / 4 &&
+			    now - hb_monslow_logged_ms >= 60000) {
+				hb_monslow_logged_ms = now;
+				mxfs_pal_log(MXFS_LOG_WARN,
+				    "mxfs: P-HB-MONSLOW slot=%d monitor_ms=%llu "
+				    "table_read_ms=%llu table_rc=%d slot_reads=%u "
+				    "slot_read_ms=%llu lockwait_ms=%llu lockwaits=%u "
+				    "lockwait_max_ms=%llu max_holder=%s:%d lease_ms=%u "
+				    "split=%d split_n=%d split_runs=%d split_ok=%d "
+				    "split_late=%d split_busy=%d beat_thread=%d n=%d -- "
+				    "one monitor pass took over a quarter of the "
+				    "authority lease; %s",
+				    ctx->local_slot, (unsigned long long)hb_mon_ms,
+				    (unsigned long long)hb_tbl_ms, hb_tbl_rc,
+				    ctx->hb_mon_reads,
+				    (unsigned long long)ctx->hb_mon_read_ms,
+				    (unsigned long long)ctx->hb_mon_lockwait_ms,
+				    ctx->hb_mon_lockwaits,
+				    (unsigned long long)ctx->hb_mon_lockwait_max_ms,
+				    ctx->hb_mon_lockwait_fn ? ctx->hb_mon_lockwait_fn : "-",
+				    ctx->hb_mon_lockwait_line, lease, hb_split,
+				    hb_split ? sr->n : 0, hb_split ? sr->runs : 0,
+				    hb_split ? sr->ok : 0,
+				    hb_split ? sr->late : 0, hb_split ? sr->busy : 0,
+				    ctx->beat_split, slow_n,
+				    ctx->beat_split ?
+				    "the beat runs on its own thread and holds this "
+				    "monitor to its progress bound (P-HB-MON-STUCK)" :
+				    "the next beat waits for it");
+			} else if (slow_n &&
+				   (slow_n <= 200 || (slow_n & 63) == 0)) {
+				/* counted (dl_hb_monslow_n): every pass slower
+				 * than two intervals, the first 200 lines then
+				 * every 64th, so a lap reads the count and the
+				 * slowest from the counters, not the ring */
+				mxfs_pal_log(MXFS_LOG_WARN,
+				    "mxfs: P-HB-MONSLOW slot=%d monitor_ms=%llu "
+				    "table_read_ms=%llu table_rc=%d slot_reads=%u "
+				    "slot_read_ms=%llu lockwait_ms=%llu split=%d "
+				    "split_n=%d split_runs=%d split_ok=%d split_late=%d "
+				    "split_busy=%d beat_thread=%d bound_ms=%u n=%d "
+				    "max_ms=%d",
+				    ctx->local_slot, (unsigned long long)hb_mon_ms,
+				    (unsigned long long)hb_tbl_ms, hb_tbl_rc,
+				    ctx->hb_mon_reads,
+				    (unsigned long long)ctx->hb_mon_read_ms,
+				    (unsigned long long)ctx->hb_mon_lockwait_ms, hb_split,
+				    hb_split ? sr->n : 0, hb_split ? sr->runs : 0,
+				    hb_split ? sr->ok : 0,
+				    hb_split ? sr->late : 0, hb_split ? sr->busy : 0,
+				    ctx->beat_split, READ_ONCE(ctx->hb_mon_bound_ms),
+				    slow_n, atomic_read(&mxfs_dl_hb_mon_pass_max_ms));
+			}
+		}
 
 		/* Use condvar timed wait so mxfs_disklock_stop_heartbeat()
 		 * can wake us immediately instead of waiting up to 2s */
 hb_blind_sleep:
 		hb_stage_set(ctx, MXFS_HB_STAGE_SLEEP);
-		mxfs_pal_mutex_lock(ctx->shutdown_lock);
-		if (ctx->running)
-			mxfs_pal_cond_timedwait(ctx->shutdown_cond,
-						ctx->shutdown_lock,
-						MXFS_DISKLOCK_HB_INTERVAL_MS);
-		mxfs_pal_mutex_unlock(ctx->shutdown_lock);
+		{
+			/* dl_hb_read_anchored_sleep: see its declaration */
+			uint32_t nap = MXFS_DISKLOCK_HB_INTERVAL_MS;
+
+			if (READ_ONCE(mxfs_dl_hb_read_anchored_sleep) &&
+			    pass_read_issue_ms) {
+				uint64_t now = mxfs_pal_time_ms();
+				uint64_t due = pass_read_issue_ms +
+					       MXFS_DISKLOCK_HB_INTERVAL_MS;
+
+				nap = due > now ? (uint32_t)(due - now) : 0;
+				if (nap > MXFS_DISKLOCK_HB_INTERVAL_MS)
+					nap = MXFS_DISKLOCK_HB_INTERVAL_MS;
+				/* shortened by more than a quarter interval:
+				 * the read and the pass's own work took that */
+				if (nap < MXFS_DISKLOCK_HB_INTERVAL_MS -
+					  MXFS_DISKLOCK_HB_INTERVAL_MS / 4)
+					(void)atomic_inc_return(&mxfs_dl_hb_sleep_shortened_n);
+			}
+			/* dl_hb_nap_deadline_clamp: see its declaration */
+			if (READ_ONCE(mxfs_dl_hb_nap_deadline_clamp) &&
+			    !ctx->beat_split && ctx->auth) {
+				uint64_t dl = READ_ONCE(ctx->auth->deadline_ms);
+				uint64_t reserve =
+				    (uint64_t)READ_ONCE(mxfs_hb_io_bound_ms) +
+				    READ_ONCE(mxfs_dl_hb_nap_clamp_safety_ms);
+				uint32_t floor = READ_ONCE(mxfs_dl_hb_nap_clamp_min_ms);
+				uint64_t now = mxfs_pal_time_ms();
+				uint64_t due = dl > reserve ? dl - reserve : 0;
+				uint32_t want;
+
+				/* no deadline yet (not admitted): the fixed nap */
+				if (dl) {
+					want = due > now ?
+					    (due - now < nap ? (uint32_t)(due - now) :
+					     nap) : 0;
+					if (want < floor)
+						want = floor;
+					if (want < nap) {
+						nap = want;
+						(void)atomic_inc_return(
+						    &mxfs_dl_hb_nap_clamped_n);
+						if (want == floor)
+							(void)atomic_inc_return(
+							    &mxfs_dl_hb_nap_clamp_floor_n);
+					}
+				}
+			}
+			/* BEAT-SPLIT-2: the nap between passes is no stuck step.
+			 * BEAT-SPLIT-3 (3a): published only once shutdown_lock is
+			 * held and the timed wait is next, and only as a deadline
+			 * (now + nap), so a monitor wedged on the mutex take, or on
+			 * its re-take inside the wait, is not read as napping */
+			mxfs_pal_mutex_lock(ctx->shutdown_lock);
+			if (ctx->running && nap > 0) {
+				if (ctx->beat_split)
+					WRITE_ONCE(ctx->hb_mon_nap_until_ms,
+						   mxfs_pal_time_ms() + nap);
+				mxfs_pal_cond_timedwait(ctx->shutdown_cond,
+							ctx->shutdown_lock, nap);
+			}
+			mxfs_pal_mutex_unlock(ctx->shutdown_lock);
+			if (ctx->beat_split) {
+				WRITE_ONCE(ctx->hb_mon_progress_ms, mxfs_pal_time_ms());
+				WRITE_ONCE(ctx->hb_mon_nap_until_ms, 0);
+			}
+		}
 	}
 
 	/* Fence-path breaks leave ctx->running true with this thread gone —
@@ -5213,11 +9129,352 @@ hb_blind_sleep:
 	if (hb_blind.active)
 		hb_blind_clear("shutdown");
 
+	mxfs_pal_free_io(hb_tbl);
+	if (sr)
+		mxfs_pal_free(sr);
 	mxfs_pal_free(rhb);
 	mxfs_pal_free(hb);
 
 	mxfs_pal_log(MXFS_LOG_DEBUG, "disklock: heartbeat thread exiting");
-	ctx->hb_exited = true;
+	if (ctx->beat_split) {
+		/* dl_hb_beat_thread: no beat can still be issued only once the
+		 * beat thread has returned too; whichever returns last says so,
+		 * and this one tells the beat thread to stop if it has not */
+		mxfs_pal_mutex_lock(ctx->shutdown_lock);
+		ctx->hb_mon_exited = true;
+		if (ctx->hb_beat_exited)
+			ctx->hb_exited = true;
+		mxfs_pal_cond_broadcast(ctx->shutdown_cond);
+		mxfs_pal_mutex_unlock(ctx->shutdown_lock);
+	} else {
+		ctx->hb_exited = true;
+	}
+}
+
+/*
+ * dl_hb_beat_thread: the beat on a thread of its own.  The same beat the
+ * heartbeat thread makes with the switch off, and the same verdicts on it: the
+ * reformatted-device check, the pre-issue authority check, the exact-image CAS
+ * of this node's own record (hb_cas_own_slot), a self-fence on a foreign image
+ * (a recovery guard laid on this slot), the RESERVATION CONFLICT relay, and the
+ * renewal anchored at the issue instant.  What differs is the lock: the CAS runs
+ * under hb_own_lock alone, never ctx->lock, so a ctx->lock holder in slow disk
+ * I/O (a recovery read or CAS, a dead-path read) no longer delays the renewal;
+ * and the monitor's pass no longer sits between two beats.  The beat stops when
+ * the monitor thread has stopped, and the monitor stops when this has.
+ *
+ * Not carried over: the stall watchdog's stages (they stay the monitor's;
+ * P-HB-SLOW and the lease's own lines report a slow beat here) and the
+ * completion-delay and skip-auth-check test arms; the one-shot pause injection
+ * pauses this thread, the one whose silence it exists to produce.
+ * hb_cas_nocaw_locked's once-per-slot log flag is set here without ctx->lock: a
+ * race on it costs at most a repeated log line.
+ */
+static void disklock_beat_fn(void *arg)
+{
+	struct mxfs_disklock_ctx *ctx = arg;
+	struct mxfs_disklock_heartbeat *hb, *rhb;
+	uint64_t offset, t0, tlock, t1, last_ok = 0, prev_t0 = 0, gap_logged = 0;
+	/* the renewal's anchor: t0, or the monitor's last progress if earlier */
+	uint64_t renew_anchor;
+	int rc;
+
+	hb = mxfs_pal_alloc(sizeof(*hb));
+	rhb = mxfs_pal_alloc(sizeof(*rhb));
+	if (!hb || !rhb) {
+		mxfs_pal_log(MXFS_LOG_ERR,
+			     "disklock: P-HB-BEAT-THREAD-NOMEM slot %d -- the beat thread "
+			     "could not allocate its buffers; stopping it, so the "
+			     "monitor stops too and the lease runs out",
+			     ctx->local_slot);
+		goto out;
+	}
+	mxfs_pal_log(MXFS_LOG_INFO,
+		     "disklock: P-HB-BEAT-THREAD node %u slot %d -- the authority lease "
+		     "is renewed by a beat thread of its own, under the own-record lock "
+		     "only (dl_hb_beat_thread=1)", ctx->local_node, ctx->local_slot);
+
+	while (ctx->running && !READ_ONCE(ctx->hb_mon_exited)) {
+		if (unlikely(mxfs_dl_inject_hb_pause_ms > 0)) {
+			int ms = mxfs_dl_inject_hb_pause_ms;
+
+			mxfs_dl_inject_hb_pause_ms = 0;     /* one-shot */
+			mxfs_pal_log(MXFS_LOG_ERR,
+				     "mxfs: P-HB-INJECT-PAUSE node %u slot %d ms=%d "
+				     "deadline_ms=%llu last_ok_ms=%llu -- "
+				     "beat thread pausing (TEST ONLY, false-death "
+				     "injection)", ctx->local_node, ctx->local_slot, ms,
+				     (unsigned long long)(ctx->auth ? ctx->auth->deadline_ms : 0),
+				     (unsigned long long)(ctx->auth ? ctx->auth->last_ok_ms : 0));
+			while (ms > 0 && ctx->running) {
+				mxfs_pal_sleep_ms(ms > 1000 ? 1000 : ms);
+				ms -= 1000;
+			}
+			mxfs_pal_log(MXFS_LOG_ERR,
+				     "mxfs: P-HB-INJECT-PAUSE node %u slot %d resumed",
+				     ctx->local_node, ctx->local_slot);
+		}
+		if (ctx->have_fs_identity && !ctx->fenced) {
+			rc = fs_identity_changed(ctx, rhb);
+			if (rc == 1) {
+				ctx->fenced = true;
+				mxfs_pal_log(MXFS_LOG_ERR,
+					     "mxfs: P131-SELF-FENCE node %u slot %d: device "
+					     "reformatted under live mount (super fs_uuid "
+					     "mismatch) -- stopping heartbeat, forcing "
+					     "shutdown",
+					     ctx->local_node, ctx->local_slot);
+				if (ctx->fence_cb)
+					ctx->fence_cb(ctx->fence_cb_data,
+						      MXFS_SELF_FENCE_FS_IDENTITY);
+				break;
+			}
+		}
+
+		hb_payload_fill(ctx, hb);
+		offset = ctx->base_offset +
+			 (uint64_t)ctx->local_slot * MXFS_DISKLOCK_RECORD_SIZE;
+		/* the anchor, before the lock and the issue: see disklock_hb_fn */
+		t0 = mxfs_pal_time_ms();
+		if (mxfs_authority_closed(ctx->auth)) {
+			mxfs_pal_log(MXFS_LOG_ERR,
+				     "mxfs: P290-AUTH-HB-STOP node %u slot %d -- authority "
+				     "is closed; stopping the heartbeat rather than "
+				     "refreshing a slot this node no longer owns",
+				     ctx->local_node, ctx->local_slot);
+			break;
+		}
+		/*
+		 * The monitor's liveness (hb_mon_bound).  A monitor whose progress
+		 * stamp has aged past its bound is stuck — in a ctx->lock wait or a
+		 * callback — and this beat would keep its lease while it declares
+		 * no death, consumes no evict ring and acknowledges no freeze.  On
+		 * one thread such a pass sat between two beats and the lease ran
+		 * out; so here no beat is issued until the monitor progresses, and
+		 * the lease runs out from the last one the same way.
+		 */
+		{
+			uint64_t stamp = READ_ONCE(ctx->hb_mon_progress_ms);
+			uint64_t pstart = READ_ONCE(ctx->hb_mon_pass_start_ms);
+			uint32_t bound = READ_ONCE(ctx->hb_mon_bound_ms);
+			uint64_t age, page, cap;
+
+			/* BEAT-SPLIT-2: a monitor napping between passes is
+			 * progressing now (hb_mon_bound, C2b); BEAT-SPLIT-3 (3a):
+			 * only inside the nap's own deadline */
+			{
+				uint64_t nap_until = READ_ONCE(ctx->hb_mon_nap_until_ms);
+
+				if (nap_until && t0 <= nap_until)
+					stamp = t0;
+			}
+			age = t0 > stamp ? t0 - stamp : 0;
+			page = pstart && t0 > pstart ? t0 - pstart : 0;
+			cap = hb_mon_pass_cap(ctx, bound);
+			/*
+			 * BEAT-SPLIT-2 (C3): the renewal runs from the earlier of
+			 * this issue instant and the monitor's last progress, so
+			 * the lease never outlives that progress by more than one
+			 * lease (hb_mon_bound).  Except where the issue instant
+			 * already lies past a deadline that closes rather than
+			 * suspends: then the renewal keeps t0, so authority_renew's
+			 * issued-after-lapse guard still sees when it was issued.
+			 */
+			renew_anchor = t0;
+			if (stamp < t0 && ctx->auth &&
+			    (ctx->auth->suspend_ok ||
+			     t0 <= READ_ONCE(ctx->auth->deadline_ms)))
+				renew_anchor = stamp;
+
+			if (bound && (age > bound || page > cap)) {
+				if (!ctx->hb_mon_stuck) {
+					uint64_t ws = READ_ONCE(ctx->hb_mon_lockwait_since_ms);
+					uint64_t lt = ctx->lock_ms;
+					const char *hfn = ctx->lock_fn;
+					int hpid = ctx->lock_pid;
+
+					WRITE_ONCE(ctx->hb_mon_stuck, true);
+					mxfs_pal_log(MXFS_LOG_ERR,
+						     "mxfs: P-HB-MON-STUCK node %u slot %d "
+						     "age_ms=%llu bound_ms=%u pass_age_ms=%llu "
+						     "pass_cap_ms=%llu why=%s pass_avg_ms=%u "
+						     "lease_ms=%u stage=%s last_ok_age_ms=%llu "
+						     "mon_lockwait_ms=%llu holder=%s:%d "
+						     "holder_pid=%d holder_held_ms=%llu "
+						     "mon_pid=%d n=%d -- the heartbeat monitor "
+						     "has made no progress for longer than its "
+						     "bound (one step: a lock wait, a read or a "
+						     "callback), or its pass has run past the "
+						     "backstop; the beat withholds the lease "
+						     "renewal, so this node fail-stops as it "
+						     "did when the monitor shared the beat's "
+						     "thread, unless the monitor progresses "
+						     "before the lease runs out",
+						     ctx->local_node, ctx->local_slot,
+						     (unsigned long long)age, bound,
+						     (unsigned long long)page,
+						     (unsigned long long)cap,
+						     age > bound ? "step" : "pass",
+						     READ_ONCE(ctx->hb_mon_pass_avg_ms),
+						     ctx->auth ? ctx->auth->lease_ms :
+								 MXFS_DISKLOCK_AUTH_LEASE_MS,
+						     hb_stage_name(ctx->hb_stage),
+						     (unsigned long long)(last_ok && t0 > last_ok ?
+							 t0 - last_ok : 0),
+						     (unsigned long long)(ws && t0 > ws ?
+							 t0 - ws : 0),
+						     hfn ? hfn : "-", ctx->lock_line, hpid,
+						     (unsigned long long)(lt && t0 > lt ?
+							 t0 - lt : 0),
+						     ctx->hb_pid,
+						     atomic_inc_return(&mxfs_dl_hb_mon_stuck_n));
+					if (mxfs_pal_stall_stacks()) {
+						mxfs_pal_dump_task_stack(ctx->hb_pid);
+						if (ws && lt && hpid > 0 &&
+						    hpid != ctx->hb_pid)
+							mxfs_pal_dump_task_stack(hpid);
+					}
+				}
+				goto beat_nap;
+			}
+			if (ctx->hb_mon_stuck) {
+				WRITE_ONCE(ctx->hb_mon_stuck, false);
+				mxfs_pal_log(MXFS_LOG_WARN,
+					     "mxfs: P-HB-MON-RESUMED node %u slot %d "
+					     "age_ms=%llu bound_ms=%u last_ok_age_ms=%llu "
+					     "-- the heartbeat monitor progressed again; "
+					     "the beat resumes (the authority check above "
+					     "has already stopped it if the lease ran out)",
+					     ctx->local_node, ctx->local_slot,
+					     (unsigned long long)age, bound,
+					     (unsigned long long)(last_ok && t0 > last_ok ?
+						 t0 - last_ok : 0));
+			}
+		}
+		WRITE_ONCE(ctx->hb_beat_issue_ms, t0);
+		mxfs_pal_mutex_lock(ctx->hb_own_lock);
+		tlock = mxfs_pal_time_ms();
+		hb_oblack_fill(ctx, hb, (uint32_t)ctx->local_slot);
+		/* the renewal's anchor, for a beat that lands after its wait
+		 * was given up as well (BEAT-SPLIT-2, C3) */
+		rc = hb_cas_own_slot(ctx, offset, hb, rhb, renew_anchor);
+		if (rc == 0) {
+			/* exactly the count this beat carried, published only once it
+			 * landed; the monitor reads it at its pass's entry */
+			WRITE_ONCE(ctx->obl_scan_pub, hb->oblack.scan_gen);
+			WRITE_ONCE(ctx->obl_scan_pub_valid, true);
+		}
+		mxfs_pal_mutex_unlock(ctx->hb_own_lock);
+		WRITE_ONCE(ctx->hb_beat_rc, rc);
+
+		if (prev_t0 && t0 > prev_t0) {
+			uint64_t gap = t0 - prev_t0;
+			uint32_t lease = ctx->auth ? ctx->auth->lease_ms :
+						     MXFS_DISKLOCK_AUTH_LEASE_MS;
+
+			if (gap > (uint64_t)atomic_read(&mxfs_dl_hb_issue_gap_max_ms))
+				atomic_set(&mxfs_dl_hb_issue_gap_max_ms,
+					   gap > 0x7fffffff ? 0x7fffffff : (int)gap);
+			if (gap > lease / 2 && t0 - gap_logged >= 10000) {
+				gap_logged = t0;
+				mxfs_pal_log(MXFS_LOG_WARN,
+					     "mxfs: P-HB-ISSUE-GAP slot=%d gap_ms=%llu "
+					     "lease_ms=%u beat_thread=1 max_ms=%d -- this "
+					     "beat was issued more than half a lease "
+					     "after the previous one",
+					     ctx->local_slot, (unsigned long long)gap,
+					     lease, atomic_read(&mxfs_dl_hb_issue_gap_max_ms));
+			}
+		}
+		prev_t0 = t0;
+		t1 = mxfs_pal_time_ms();
+
+		if (rc == -EPERM) {
+			ctx->fenced = true;
+			mxfs_disklock_authority_close(ctx, MXFS_SELF_FENCE_SLOT_TAKEOVER,
+			    "a survivor laid a recovery guard on this node's own "
+			    "heartbeat slot");
+			mxfs_pal_log(MXFS_LOG_ERR,
+				     "mxfs: P236-SELF-FENCE node %u slot %d: our heartbeat "
+				     "slot was taken over by a recovery -- stopping "
+				     "heartbeat, forcing shutdown",
+				     ctx->local_node, ctx->local_slot);
+			if (ctx->fence_cb)
+				ctx->fence_cb(ctx->fence_cb_data,
+					      MXFS_SELF_FENCE_SLOT_TAKEOVER);
+			break;
+		}
+		if (rc == -EBADE && ctx->conflict_cb)
+			ctx->conflict_cb(ctx->conflict_cb_data);
+		if (rc < 0) {
+			mxfs_pal_log(MXFS_LOG_ERR,
+				     "disklock: heartbeat write failed: %d "
+				     "(age_since_last_ok_ms=%llu, beat thread)", rc,
+				     (unsigned long long)(last_ok ? t1 - last_ok : 0));
+		} else {
+			last_ok = ctx->hb_last_ok_ms = t1;
+			mxfs_disklock_authority_renew(ctx, renew_anchor);
+		}
+		/*
+		 * A wait on the own-record lock of half an interval or more (a
+		 * writer of this node's record held it across its I/O) made this
+		 * beat that late: printed at WARN and counted (dl_hb_ownlock_slow_n)
+		 * whatever hb_slow_log_ms says, so a lap sees every such hold
+		 * without the debug log.  Other slow beats stay at DEBUG.
+		 */
+		if (tlock - t0 >= MXFS_DISKLOCK_HB_INTERVAL_MS / 2)
+			mxfs_pal_log(MXFS_LOG_WARN,
+			    "mxfs: P-HB-SLOW slot=%d write_ms=%llu lockwait_ms=%llu rc=%d age_since_last_ok_ms=%llu beat_thread=1 ownlock_slow_n=%d",
+			    ctx->local_slot, (unsigned long long)(t1 - tlock),
+			    (unsigned long long)(tlock - t0), rc,
+			    (unsigned long long)(last_ok ? t1 - last_ok : 0),
+			    atomic_inc_return(&mxfs_dl_hb_ownlock_slow_n));
+		else if (mxfs_hb_slow_log_ms == 0 || t1 - t0 > mxfs_hb_slow_log_ms ||
+		    (last_ok && t1 - last_ok > 2 * MXFS_DISKLOCK_HB_INTERVAL_MS))
+			mxfs_pal_log(MXFS_LOG_DEBUG,
+			    "mxfs: P-HB-SLOW slot=%d write_ms=%llu lockwait_ms=%llu rc=%d age_since_last_ok_ms=%llu beat_thread=1",
+			    ctx->local_slot, (unsigned long long)(t1 - tlock),
+			    (unsigned long long)(tlock - t0), rc,
+			    (unsigned long long)(last_ok ? t1 - last_ok : 0));
+
+		/* the next beat is due one interval after this one's ISSUE */
+beat_nap:
+		{
+			uint64_t now = mxfs_pal_time_ms();
+			uint64_t due = t0 + MXFS_DISKLOCK_HB_INTERVAL_MS;
+			uint64_t stamp = READ_ONCE(ctx->hb_mon_progress_ms);
+			uint32_t bound = READ_ONCE(ctx->hb_mon_bound_ms);
+			uint32_t nap;
+
+			/* wake when the monitor's stamp would pass its bound, if
+			 * that comes first, so a stuck monitor is caught at the
+			 * bound and not up to an interval after it */
+			if (!ctx->hb_mon_stuck && bound && stamp + bound + 1 < due &&
+			    stamp + bound + 1 > now)
+				due = stamp + bound + 1;
+			nap = due > now ? (uint32_t)(due - now) : 0;
+			if (nap > MXFS_DISKLOCK_HB_INTERVAL_MS)
+				nap = MXFS_DISKLOCK_HB_INTERVAL_MS;
+			mxfs_pal_mutex_lock(ctx->shutdown_lock);
+			if (ctx->running && !ctx->hb_mon_exited && nap > 0)
+				mxfs_pal_cond_timedwait(ctx->shutdown_cond,
+							ctx->shutdown_lock, nap);
+			mxfs_pal_mutex_unlock(ctx->shutdown_lock);
+		}
+	}
+out:
+	mxfs_pal_free(rhb);
+	mxfs_pal_free(hb);
+	mxfs_pal_log(MXFS_LOG_DEBUG, "disklock: beat thread exiting");
+	mxfs_pal_mutex_lock(ctx->shutdown_lock);
+	ctx->hb_beat_exited = true;
+	if (ctx->hb_mon_exited)
+		ctx->hb_exited = true;
+	mxfs_pal_mutex_unlock(ctx->shutdown_lock);
+	/* the monitor sleeps on the same condition between passes */
+	mxfs_pal_mutex_lock(ctx->shutdown_lock);
+	mxfs_pal_cond_broadcast(ctx->shutdown_cond);
+	mxfs_pal_mutex_unlock(ctx->shutdown_lock);
 }
 
 /*
@@ -5423,6 +9680,22 @@ void mxfs_disklock_set_transport_tcp(struct mxfs_disklock_ctx *ctx, bool tcp)
 	ctx->transport_tcp = tcp;
 }
 
+void mxfs_disklock_set_app_locks(struct mxfs_disklock_ctx *ctx, uint16_t bits)
+{
+	if (!ctx)
+		return;
+	/* write-time provenance like the transport: uniform across the tenure */
+	if (ctx->local_slot >= 0) {
+		mxfs_pal_log(MXFS_LOG_ERR,
+			     "disklock: set_app_locks(0x%x) REFUSED -- slot %d "
+			     "already claimed; the flock/POSIX lock markers are "
+			     "write-time provenance and cannot change mid-tenure",
+			     bits, ctx->local_slot);
+		return;
+	}
+	ctx->app_locks = bits & MXFS_HB_FEAT_APP_LOCKS;
+}
+
 /*
  * The authority lease this context's attachment allows: the death window less
  * one heartbeat interval on DRBD, never shorter than MXFS_DISKLOCK_AUTH_LEASE_MS
@@ -5435,10 +9708,26 @@ void mxfs_disklock_set_transport_tcp(struct mxfs_disklock_ctx *ctx, bool tcp)
  * MXFS_DISKLOCK_DEAD_THRESHOLD): on DRBD or shared the lease is derived from
  * the window, on SCSI the window from the lease.
  */
+/*
+ * The shared attachment (attach_drbd with a node-stopped fence: manual,
+ * vcenter, quorum) takes the SCSI window too, 6 checks (12 s): a peer replays
+ * its slice only after a certificate that the node is stopped, so the window
+ * decides how long a survivor waits, not whether a live node can be replayed
+ * over.  With the 31-check window a survivor waited 72-76 s for a silently
+ * dead peer, over the 30 s stall limit; at 6 checks the same laps resumed in
+ * 18.8-24.6 s and an 1800 s soak declared no live node dead (lapq_vsw3,
+ * D-SILENT-PEER-DEATH-SURVIVOR-STALL-AT-PASS-OR-SHARED-NEVER-OBSERVED).
+ * DRBD keeps 31.
+ */
 static uint32_t disklock_default_dead_threshold(const struct mxfs_disklock_ctx *ctx)
 {
-	return ctx->attach_drbd ? MXFS_DISKLOCK_DEAD_THRESHOLD :
-				  MXFS_DISKLOCK_SCSI_DEAD_THRESHOLD;
+	if (!ctx->attach_drbd)
+		return MXFS_DISKLOCK_SCSI_DEAD_THRESHOLD;
+	if (ctx->fence_method == MXFS_DISKLOCK_FENCE_MANUAL ||
+	    ctx->fence_method == MXFS_DISKLOCK_FENCE_VCENTER ||
+	    ctx->fence_method == MXFS_DISKLOCK_FENCE_QUORUM)
+		return MXFS_DISKLOCK_SCSI_DEAD_THRESHOLD;
+	return MXFS_DISKLOCK_DEAD_THRESHOLD;
 }
 
 static void disklock_auth_lease_update(struct mxfs_disklock_ctx *ctx)
@@ -5500,14 +9789,23 @@ static uint8_t cert_basis_of_kind(uint16_t kind)
 {
 	return kind == MXFS_FENCE_KIND_SHARED_MANUAL_V1 ||
 	       kind == MXFS_FENCE_KIND_SHARED_VCENTER_V1 ||
-	       kind == MXFS_FENCE_KIND_SHARED_QUORUM_V1 ?
+	       kind == MXFS_FENCE_KIND_SHARED_QUORUM_V1 ||
+	       kind == MXFS_FENCE_KIND_SHARED_VCENTER_STRICT_V1 ?
 	       MXFS_RETIRE_BASIS_NODE_STOPPED : MXFS_RETIRE_BASIS_TARGET_OP;
 }
 
 void mxfs_disklock_set_fence_method(struct mxfs_disklock_ctx *ctx, int method)
 {
-	if (ctx)
-		ctx->fence_method = method;
+	if (!ctx)
+		return;
+	ctx->fence_method = method;
+	/* the default window depends on the method (shared vs DRBD), and the
+	 * mount sets the method after the attachment and the configured window:
+	 * re-derive an unconfigured window, before the claim like the attachment */
+	if (!ctx->dead_window_set && ctx->local_slot < 0) {
+		ctx->dead_threshold = disklock_default_dead_threshold(ctx);
+		disklock_auth_lease_update(ctx);
+	}
 }
 
 bool mxfs_disklock_cert_method_ok(const struct mxfs_disklock_ctx *ctx,
@@ -5515,12 +9813,20 @@ bool mxfs_disklock_cert_method_ok(const struct mxfs_disklock_ctx *ctx,
 {
 	const char *reason = NULL;
 	int want = -1;
+	/* fence=vcenter's two certificates: 31 only where this module runs the
+	 * strict rule, 29 (which may stand on a warm reboot's tag) only where it
+	 * runs the control; the switch is fixed for the module's load (0444) */
+	int strict_want = -1;
 
 	if (kind == MXFS_FENCE_KIND_SHARED_MANUAL_V1)
 		want = MXFS_DISKLOCK_FENCE_MANUAL;
-	else if (kind == MXFS_FENCE_KIND_SHARED_VCENTER_V1)
+	else if (kind == MXFS_FENCE_KIND_SHARED_VCENTER_V1) {
 		want = MXFS_DISKLOCK_FENCE_VCENTER;
-	else if (kind == MXFS_FENCE_KIND_SHARED_QUORUM_V1)
+		strict_want = 0;
+	} else if (kind == MXFS_FENCE_KIND_SHARED_VCENTER_STRICT_V1) {
+		want = MXFS_DISKLOCK_FENCE_VCENTER;
+		strict_want = 1;
+	} else if (kind == MXFS_FENCE_KIND_SHARED_QUORUM_V1)
 		want = MXFS_DISKLOCK_FENCE_QUORUM;
 	if (want < 0) {
 		if (basis == MXFS_RETIRE_BASIS_NODE_STOPPED)
@@ -5531,6 +9837,14 @@ bool mxfs_disklock_cert_method_ok(const struct mxfs_disklock_ctx *ctx,
 	} else if (!ctx || ctx->fence_method != want) {
 		reason = "a shared-attachment kind minted under another fence "
 			 "method than this mount's";
+	} else if (strict_want >= 0 &&
+		   (READ_ONCE(mxfs_vcenter_fence_reset_only) != 0) != (strict_want != 0)) {
+		reason = strict_want ?
+			 "a strict vCenter certificate (kind 31) on a module at "
+			 "vcenter_fence_reset_only=0" :
+			 "a vCenter certificate minted at vcenter_fence_reset_only=0 "
+			 "(kind 29, which may stand on a warm reboot's tag) on a "
+			 "module at 1";
 	}
 	if (why)
 		*why = reason;
@@ -5576,6 +9890,8 @@ void mxfs_disklock_destroy(struct mxfs_disklock_ctx *ctx)
 		mxfs_pal_mutex_destroy(ctx->purge_lock);
 	if (ctx->prot_lock)
 		mxfs_pal_mutex_destroy(ctx->prot_lock);
+	if (ctx->hb_own_lock)
+		mxfs_pal_mutex_destroy(ctx->hb_own_lock);
 	mxfs_pal_mutex_destroy(ctx->lock);
 	/*
 	 * The authority object is NOT freed with the context.  The mount holds
@@ -5590,6 +9906,8 @@ void mxfs_disklock_destroy(struct mxfs_disklock_ctx *ctx)
 
 int mxfs_disklock_start_heartbeat(struct mxfs_disklock_ctx *ctx)
 {
+	int hbio_rc;
+
 	if (!ctx || !ctx->dev)
 		return -EINVAL;
 
@@ -5610,14 +9928,75 @@ int mxfs_disklock_start_heartbeat(struct mxfs_disklock_ctx *ctx)
 
 	/* before the first beat; without workers the heartbeat's I/O runs on its
 	 * own thread as it always did, so a failure here is reported, not fatal */
-	if (hbio_start(ctx))
+	hbio_rc = hbio_start(ctx);
+	if (hbio_rc)
 		mxfs_pal_log(MXFS_LOG_WARN,
 			     "disklock: heartbeat I/O workers failed to start; the "
 			     "heartbeat thread issues its own I/O this mount");
 
 	ctx->hb_exited = false;
+	/*
+	 * dl_hb_beat_thread: decided here, before either thread exists.  The beat
+	 * thread starts first, so the monitor never runs a pass with no beat
+	 * behind it; if it cannot start, this mount beats on the one thread as
+	 * with the switch off.  The unmount tail's beat-only heartbeat splits too:
+	 * its one thread beat under ctx->lock, and the lock-manager teardown and
+	 * slot release it runs beside take ctx->lock across disk I/O as any mount
+	 * does, so the tail's lease had the same exposure.  There the heartbeat
+	 * thread watches no peer and only sleeps between its gate checks.
+	 */
+	ctx->beat_split = false;
+	ctx->hb_beat_exited = false;
+	ctx->hb_mon_exited = false;
+	ctx->hb_beat_rc = 0;
+	ctx->hb_mon_pass_avg_ms = 0;
+	ctx->hb_mon_bound_ms = hb_mon_bound(ctx, 0);
+	ctx->hb_mon_progress_ms = mxfs_pal_time_ms();
+	ctx->hb_mon_stuck = false;
+	ctx->hb_beat_issue_ms = 0;
+	ctx->hb_mon_gate_logged = false;
+	ctx->hb_retire_auth_logged = false;
+	ctx->hb_mon_pass_start_ms = 0;
+	ctx->hb_mon_nap_until_ms = 0;
+	ctx->hb_mon_lockwait_since_ms = 0;
+	/* not without the heartbeat I/O workers or with hb_io_bound_ms=0: then
+	 * hb_io_run issues the beat synchronously, and the beat would hold
+	 * hb_own_lock across a command nothing bounds */
+	if (READ_ONCE(mxfs_dl_hb_beat_thread) &&
+	    (hbio_rc || !ctx->hbio || !READ_ONCE(mxfs_hb_io_bound_ms))) {
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "disklock: P-HB-BEAT-THREAD-REFUSED slot %d workers=%d "
+			     "hb_io_bound_ms=%u -- the beat thread needs bounded "
+			     "heartbeat I/O; this mount beats on the heartbeat thread "
+			     "under the context lock", ctx->local_slot,
+			     !hbio_rc && ctx->hbio, READ_ONCE(mxfs_hb_io_bound_ms));
+	} else if (READ_ONCE(mxfs_dl_hb_beat_thread)) {
+		if (!ctx->hb_own_lock)
+			ctx->hb_own_lock = mxfs_pal_mutex_create();
+		if (ctx->hb_own_lock) {
+			ctx->beat_split = true;
+			ctx->hb_beat_thread = mxfs_pal_thread_create(disklock_beat_fn, ctx);
+			if (!ctx->hb_beat_thread)
+				ctx->beat_split = false;
+		}
+		if (!ctx->beat_split)
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "disklock: P-HB-BEAT-THREAD-FAILED slot %d -- the beat "
+				     "thread could not start; this mount beats on the "
+				     "heartbeat thread under the context lock",
+				     ctx->local_slot);
+	}
 	ctx->hb_thread = mxfs_pal_thread_create(disklock_hb_fn, ctx);
 	if (!ctx->hb_thread) {
+		if (ctx->hb_beat_thread) {
+			/* the monitor never ran: stop the beat thread as it would */
+			mxfs_pal_mutex_lock(ctx->shutdown_lock);
+			ctx->hb_mon_exited = true;
+			mxfs_pal_cond_broadcast(ctx->shutdown_cond);
+			mxfs_pal_mutex_unlock(ctx->shutdown_lock);
+			mxfs_pal_thread_join(ctx->hb_beat_thread);
+			ctx->hb_beat_thread = NULL;
+		}
 		hbio_stop(ctx);
 		ctx->running = false;
 		mxfs_pal_log(MXFS_LOG_ERR,
@@ -5639,6 +10018,35 @@ int mxfs_disklock_start_heartbeat(struct mxfs_disklock_ctx *ctx)
 		     MXFS_DISKLOCK_HB_INTERVAL_MS);
 
 	return 0;
+}
+
+/*
+ * The unmount tail's heartbeat.  A clean departure hands this context out for
+ * the deferred slot release after the mount's heartbeat thread is joined, since
+ * that thread's monitor calls back into the mount being freed.  But the unmount
+ * record is written after the whole lock-manager teardown, and with nothing
+ * renewing the authority lease a tail longer than the lease (8 s at the default
+ * 6-check window) had its log write refused and shut the filesystem down at
+ * unmount, leaving the slot for the peers to fence and recover
+ * (D-UNMOUNT-FINAL-LOG-WRITE-REFUSED-AFTER-LEASE-EXPIRES-SHUTS-NODE-DOWN).
+ * This thread beats and renews and does nothing else: no monitor, and no
+ * fence or conflict callback, whose data is that mount.  (With
+ * dl_hb_beat_thread the beat is on the beat thread, under the own-record lock
+ * only, and the heartbeat thread only sleeps between its gate checks.)  A beat refused or a
+ * closed authority still stops it, as on the mount's own heartbeat.  The slot
+ * release commit stops it before the slot is released or left to the peers.
+ * Called with the mount's heartbeat stopped (joined).
+ */
+int mxfs_disklock_start_beat_only(struct mxfs_disklock_ctx *ctx)
+{
+	if (!ctx || ctx->running || ctx->fenced)
+		return -EINVAL;
+	ctx->fence_cb = NULL;
+	ctx->fence_cb_data = NULL;
+	ctx->conflict_cb = NULL;
+	ctx->conflict_cb_data = NULL;
+	ctx->beat_only = true;
+	return mxfs_disklock_start_heartbeat(ctx);
 }
 
 void mxfs_disklock_stop_heartbeat(struct mxfs_disklock_ctx *ctx)
@@ -5679,6 +10087,19 @@ void mxfs_disklock_stop_heartbeat(struct mxfs_disklock_ctx *ctx)
 		ctx->hb_thread = NULL;
 	}
 
+	/* dl_hb_beat_thread: the beat thread, with the same never-abandon rule
+	 * (an abandoned thread still owns its in-flight beat) */
+	if (ctx->hb_beat_thread) {
+		if (mxfs_pal_thread_join_timeout(ctx->hb_beat_thread, 5000)) {
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "disklock: beat thread still in disk I/O after 5s -- "
+				     "waiting it out (bounded by the SCSI command "
+				     "timeout; do NOT abandon)");
+			mxfs_pal_thread_join(ctx->hb_beat_thread);
+		}
+		ctx->hb_beat_thread = NULL;
+	}
+
 	/* part D: the watchdog wakes from its 2s poll sleep and sees
 	 * running==false; its whole loop body is log-only, so a blocking join
 	 * is bounded at one poll interval. */
@@ -5698,6 +10119,7 @@ int mxfs_disklock_release_slot(struct mxfs_disklock_ctx *ctx)
 	struct mxfs_disklock_heartbeat *cur, *want;
 	uint64_t off;
 	int rc;
+	bool own;
 
 	if (!ctx || !ctx->dev || ctx->local_slot < 0) {
 		mxfs_pal_log(MXFS_LOG_DEBUG,
@@ -5789,15 +10211,17 @@ int mxfs_disklock_release_slot(struct mxfs_disklock_ctx *ctx)
 	*want = *cur;
 	want->flags = MXFS_DISKLOCK_FLAG_RETIRE_PENDING;
 	hb_ident_fill(ctx, want, (uint32_t)ctx->local_slot);
-
-	mxfs_pal_mutex_lock(ctx->lock);
+	dl_ctx_lock(ctx);
+	own = dl_own_lock(ctx);
 	rc = hb_caw(ctx, HB_CAW_OP_RELEASE, "release", off, cur, want);
 	if (rc == -EOPNOTSUPP)          /* (0.60.0, D7): fail closed */
 		hb_cas_nocaw_locked(ctx, (uint32_t)ctx->local_slot, "release");
-	mxfs_pal_mutex_unlock(ctx->lock);
+	if (rc == 0)
+		ctx->hb_img_valid = false;      /* the slot is no longer ours */
+	dl_own_unlock(ctx, own);
+	dl_ctx_unlock(ctx);
 
 	if (rc == 0) {
-		ctx->hb_img_valid = false;      /* the slot is no longer ours */
 		mxfs_pal_log(MXFS_LOG_DEBUG,
 			     "disklock: P304-RETIRE-PENDING-RELEASED heartbeat slot %d "
 			     "(clean teardown; consumable once the PR key is proven "
@@ -5836,7 +10260,7 @@ int mxfs_disklock_write_grant(struct mxfs_disklock_ctx *ctx,
 	if (!ctx || !resource || !ctx->dev)
 		return -EINVAL;
 
-	mxfs_pal_mutex_lock(ctx->lock);
+	dl_ctx_lock(ctx);
 
 	existing = find_lock_slot(ctx, resource, owner, &empty_slot);
 
@@ -5871,7 +10295,7 @@ int mxfs_disklock_write_grant(struct mxfs_disklock_ctx *ctx,
 		}
 		if (!found) {
 			mxfs_pal_log(MXFS_LOG_ERR, "disklock: no free lock slots");
-			mxfs_pal_mutex_unlock(ctx->lock);
+			dl_ctx_unlock(ctx);
 			return -ENOSPC;
 		}
 	}
@@ -5891,7 +10315,7 @@ int mxfs_disklock_write_grant(struct mxfs_disklock_ctx *ctx,
 	offset = lock_slot_offset(ctx, (uint32_t)target_slot);
 	rc = write_sector(ctx, offset, buf);
 
-	mxfs_pal_mutex_unlock(ctx->lock);
+	dl_ctx_unlock(ctx);
 
 	if (rc < 0) {
 		mxfs_pal_log(MXFS_LOG_ERR,
@@ -5922,7 +10346,7 @@ int mxfs_disklock_clear_grant(struct mxfs_disklock_ctx *ctx,
 	if (!ctx || !resource || !ctx->dev)
 		return -EINVAL;
 
-	mxfs_pal_mutex_lock(ctx->lock);
+	dl_ctx_lock(ctx);
 
 	slot = find_lock_slot(ctx, resource, owner, NULL);
 	if (slot < 0) {
@@ -5932,7 +10356,7 @@ int mxfs_disklock_clear_grant(struct mxfs_disklock_ctx *ctx,
 			     (unsigned long long)resource->volume,
 			     (unsigned long long)resource->ino,
 			     owner);
-		mxfs_pal_mutex_unlock(ctx->lock);
+		dl_ctx_unlock(ctx);
 		return -ENOENT;
 	}
 
@@ -5941,7 +10365,7 @@ int mxfs_disklock_clear_grant(struct mxfs_disklock_ctx *ctx,
 	offset = lock_slot_offset(ctx, (uint32_t)slot);
 	rc = write_sector(ctx, offset, buf);
 
-	mxfs_pal_mutex_unlock(ctx->lock);
+	dl_ctx_unlock(ctx);
 
 	if (rc < 0) {
 		mxfs_pal_log(MXFS_LOG_ERR,
@@ -6186,9 +10610,8 @@ int mxfs_disklock_purge_node(struct mxfs_disklock_ctx *ctx,
 					  (uint64_t)s * MXFS_DISKLOCK_RECORD_SIZE;
 			struct mxfs_disklock_heartbeat *chb;
 
-			mxfs_pal_mutex_lock(ctx->lock);
-			rc = read_sector(ctx, hb_off, buf);
-			mxfs_pal_mutex_unlock(ctx->lock);
+			/* BEAT-SPLIT-3: the lock only around the read, as below */
+			DL_READ_NOLOCK(ctx, rc = read_sector(ctx, hb_off, buf));
 			if (rc < 0)
 				continue;       /* counted for real in the zeroing pass */
 			chb = (struct mxfs_disklock_heartbeat *)buf;
@@ -6225,7 +10648,10 @@ int mxfs_disklock_purge_node(struct mxfs_disklock_ctx *ctx,
 		ctx->dbg_purge_hook(ctx->dbg_purge_hook_data, 1, gate_slot);
 
 	t_scan0 = mxfs_pal_time_ms();
-	for (slot = 0; slot < MXFS_DISKLOCK_MAX_SLOTS; slot++) {
+	/* the record scan runs only under the control (dl_purge_record_scan=1):
+	 * no lock record is ever written, see the knob */
+	for (slot = 0; mxfs_dl_purge_record_scan && slot < MXFS_DISKLOCK_MAX_SLOTS;
+	     slot++) {
 		uint64_t offset = lock_slot_offset(ctx, slot);
 		struct mxfs_disklock_record *rec;
 
@@ -6246,9 +10672,7 @@ int mxfs_disklock_purge_node(struct mxfs_disklock_ctx *ctx,
 		if (gate_found &&
 		    mxfs_pal_time_ms() - gate_check_ms > 2000) {
 			gate_check_ms = mxfs_pal_time_ms();
-			mxfs_pal_mutex_lock(ctx->lock);
-			rc = read_sector(ctx, gate_off, buf);
-			mxfs_pal_mutex_unlock(ctx->lock);
+			DL_READ_NOLOCK(ctx, rc = read_sector(ctx, gate_off, buf));
 			if (rc == 0) {
 				rc = purge_recov_gate(ctx,
 					(const struct mxfs_disklock_heartbeat *)buf, node_id);
@@ -6281,20 +10705,17 @@ int mxfs_disklock_purge_node(struct mxfs_disklock_ctx *ctx,
 			bslot = slot;
 			bvalid = MXFS_DISKLOCK_MAX_SLOTS - slot < PURGE_BATCH ?
 				 MXFS_DISKLOCK_MAX_SLOTS - slot : PURGE_BATCH;
-			mxfs_pal_mutex_lock(ctx->lock);
-			batch_rc = mxfs_pal_bdev_read(ctx->dev, lock_slot_offset(ctx, bslot),
+			DL_READ_NOLOCK(ctx, batch_rc = mxfs_pal_bdev_read(ctx->dev,
+						      lock_slot_offset(ctx, bslot),
 						      batch,
-						      bvalid * MXFS_DISKLOCK_RECORD_SIZE);
-			mxfs_pal_mutex_unlock(ctx->lock);
+						      bvalid * MXFS_DISKLOCK_RECORD_SIZE));
 		}
 		if (batch && batch_rc == 0) {
 			memcpy(buf, batch + (size_t)(slot - bslot) * MXFS_DISKLOCK_RECORD_SIZE,
 			       MXFS_DISKLOCK_RECORD_SIZE);
 			rc = 0;
 		} else {
-			mxfs_pal_mutex_lock(ctx->lock);
-			rc = read_sector(ctx, offset, buf);
-			mxfs_pal_mutex_unlock(ctx->lock);
+			DL_READ_NOLOCK(ctx, rc = read_sector(ctx, offset, buf));
 		}
 		if (rc < 0) {
 			/* Unreadable: may be an ACTIVE grant owned by the dead
@@ -6320,9 +10741,9 @@ int mxfs_disklock_purge_node(struct mxfs_disklock_ctx *ctx,
 			 * the sector changed under us — re-read and re-decide, because
 			 * the new occupant may be a LIVE node (see purge_cas_zero). */
 			for (tries = 0; ; tries++) {
-				mxfs_pal_mutex_lock(ctx->lock);
+				dl_ctx_lock(ctx);
 				rc = purge_cas_zero(ctx, offset, buf, zerobuf, &nonatomic);
-				mxfs_pal_mutex_unlock(ctx->lock);
+				dl_ctx_unlock(ctx);
 				if (rc == 0) {
 					purged++;
 					break;
@@ -6344,9 +10765,7 @@ int mxfs_disklock_purge_node(struct mxfs_disklock_ctx *ctx,
 					wr_fail++;
 					break;
 				}
-				mxfs_pal_mutex_lock(ctx->lock);
-				rc = read_sector(ctx, offset, buf);
-				mxfs_pal_mutex_unlock(ctx->lock);
+				DL_READ_NOLOCK(ctx, rc = read_sector(ctx, offset, buf));
 				if (rc < 0) {
 					/* Cannot prove the sector is not still the dead node's. */
 					if (!rd_fail) {
@@ -6378,9 +10797,7 @@ int mxfs_disklock_purge_node(struct mxfs_disklock_ctx *ctx,
 		for (hb_slot = 0; hb_slot < MXFS_DISKLOCK_HB_SLOTS; hb_slot++) {
 			uint64_t hb_off = ctx->base_offset +
 					  (uint64_t)hb_slot * MXFS_DISKLOCK_RECORD_SIZE;
-			mxfs_pal_mutex_lock(ctx->lock);
-			rc = read_sector(ctx, hb_off, buf);
-			mxfs_pal_mutex_unlock(ctx->lock);
+			DL_READ_NOLOCK(ctx, rc = read_sector(ctx, hb_off, buf));
 			if (rc < 0) {
 				/* An unread HB sector could be this node's — we cannot
 				 * claim the broadcast was made. */
@@ -6422,9 +10839,9 @@ int mxfs_disklock_purge_node(struct mxfs_disklock_ctx *ctx,
 
 				hb_found = 1;
 				for (tries = 0; ; tries++) {
-					mxfs_pal_mutex_lock(ctx->lock);
+					dl_ctx_lock(ctx);
 					rc = purge_cas_zero(ctx, hb_off, buf, zerobuf, &nonatomic);
-					mxfs_pal_mutex_unlock(ctx->lock);
+					dl_ctx_unlock(ctx);
 					if (rc == 0)
 						break;
 					if (rc != -EAGAIN) {
@@ -6445,9 +10862,7 @@ int mxfs_disklock_purge_node(struct mxfs_disklock_ctx *ctx,
 						hb_wr_fail = -EAGAIN;
 						break;
 					}
-					mxfs_pal_mutex_lock(ctx->lock);
-					rc = read_sector(ctx, hb_off, buf);
-					mxfs_pal_mutex_unlock(ctx->lock);
+					DL_READ_NOLOCK(ctx, rc = read_sector(ctx, hb_off, buf));
 					if (rc < 0) {
 						hb_rd_fail++;
 						hb_wr_fail = rc;
@@ -6480,11 +10895,11 @@ purge_done:
 	mxfs_pal_free(batch);
 	mxfs_pal_log(MXFS_LOG_DEBUG,
 		     "disklock: P-PURGE-DONE node=%u purged=%d scan_ms=%llu "
-		     "total_ms=%llu batched=%d rec_unread=%d",
+		     "total_ms=%llu batched=%d rec_unread=%d record_scan=%d",
 		     node_id, purged,
 		     (unsigned long long)(t_scan1 ? t_scan1 - t_scan0 : 0),
 		     (unsigned long long)(mxfs_pal_time_ms() - t_start),
-		     batch ? 1 : 0, rd_fail);
+		     batch ? 1 : 0, rd_fail, mxfs_dl_purge_record_scan ? 1 : 0);
 
 	if (rd_fail || wr_fail || hb_wr_fail || (!hb_found && hb_rd_fail)) {
 		mxfs_pal_log(MXFS_LOG_ERR,
@@ -6535,9 +10950,9 @@ int mxfs_disklock_read_all(struct mxfs_disklock_ctx *ctx,
 		struct mxfs_disklock_record *rec;
 		int rc;
 
-		mxfs_pal_mutex_lock(ctx->lock);
-		rc = read_sector(ctx, offset, buf);
-		mxfs_pal_mutex_unlock(ctx->lock);
+		/* BEAT-SPLIT-3: with the beat split, no lock around the read
+		 * either (DL_READ_NOLOCK): the copy is judged after unlock */
+		DL_READ_NOLOCK(ctx, rc = read_sector(ctx, offset, buf));
 		if (rc < 0)
 			continue;
 
@@ -6580,6 +10995,7 @@ void mxfs_disklock_withdraw(struct mxfs_disklock_ctx *ctx)
 	struct mxfs_disklock_heartbeat *hb, *cur;
 	uint64_t off;
 	int rc;
+	bool own;
 
 	if (!ctx || !ctx->dev || ctx->local_slot < 0)
 		return;
@@ -6599,6 +11015,51 @@ void mxfs_disklock_withdraw(struct mxfs_disklock_ctx *ctx)
 
 	off = ctx->base_offset +
 	      (uint64_t)ctx->local_slot * MXFS_DISKLOCK_RECORD_SIZE;
+
+	memset(hb, 0, sizeof(*hb));
+	hb->magic = MXFS_DISKLOCK_MAGIC;
+	hb->flags = MXFS_DISKLOCK_FLAG_WITHDRAWN;
+	hb->node_id = ctx->local_node;
+	hb->fs_gen = ctx->fs_gen;
+	hb->timestamp_ms = mxfs_pal_time_ms();
+	hb->epoch = ctx->epoch;
+	hb_feature_fill(ctx, hb);       /* C7 */
+	hb->prov = ctx->own_prov;
+	hb_ident_fill(ctx, hb, (uint32_t)ctx->local_slot);   /* the
+									 * WITHDRAWN record may be the only one a
+									 * late monitor sees; it must carry the key */
+
+	/*
+	 * dl_withdraw_cached: one CAW from the own last written image when it is
+	 * known.  A guard a survivor laid on our slot makes it miscompare (the
+	 * refusal the read below gave), and a miscompare or an indeterminate
+	 * result falls through to that read-then-CAW path unchanged.
+	 */
+	if (READ_ONCE(mxfs_dl_withdraw_cached)) {
+		dl_ctx_lock(ctx);
+		own = dl_own_lock(ctx);
+		if (ctx->hb_img_valid) {
+			rc = hb_caw(ctx, HB_CAW_OP_WITHDRAW, "withdraw", off,
+				    &ctx->hb_img, hb);
+			if (rc == 0) {
+				ctx->hb_img_valid = false;
+				dl_own_unlock(ctx, own);
+				dl_ctx_unlock(ctx);
+				mxfs_pal_free(cur);
+				mxfs_pal_log(MXFS_LOG_WARN,
+					     "mxfs: P163-WITHDRAW-STAMP slot=%d node=%u rc=0 "
+					     "via=cached-image -- voluntary death declared; "
+					     "peers will fence, replay our slice, then purge",
+					     ctx->local_slot, ctx->local_node);
+				mxfs_pal_free(hb);
+				return;
+			}
+			/* miscompare or indeterminate: the image is unknown now */
+			ctx->hb_img_valid = false;
+		}
+		dl_own_unlock(ctx, own);
+		dl_ctx_unlock(ctx);
+	}
 
 	/*
 	 * the stamp used to be a BLIND write.  If a survivor had already
@@ -6622,20 +11083,8 @@ void mxfs_disklock_withdraw(struct mxfs_disklock_ctx *ctx)
 		return;
 	}
 
-	memset(hb, 0, sizeof(*hb));
-	hb->magic = MXFS_DISKLOCK_MAGIC;
-	hb->flags = MXFS_DISKLOCK_FLAG_WITHDRAWN;
-	hb->node_id = ctx->local_node;
-	hb->fs_gen = ctx->fs_gen;
-	hb->timestamp_ms = mxfs_pal_time_ms();
-	hb->epoch = ctx->epoch;
-	hb_feature_fill(ctx, hb);       /* C7 */
-	hb->prov = ctx->own_prov;
-	hb_ident_fill(ctx, hb, (uint32_t)ctx->local_slot);   /* the
-									 * WITHDRAWN record may be the only one a
-									 * late monitor sees; it must carry the key */
-
-	mxfs_pal_mutex_lock(ctx->lock);
+	dl_ctx_lock(ctx);
+	own = dl_own_lock(ctx);
 	if (rc == 0) {
 		rc = hb_caw(ctx, HB_CAW_OP_WITHDRAW, "withdraw", off, cur, hb);
 		if (rc == -EOPNOTSUPP)      /* (0.60.0, D7): fail closed —
@@ -6649,7 +11098,8 @@ void mxfs_disklock_withdraw(struct mxfs_disklock_ctx *ctx)
 		rc = write_sector_fua(ctx, off, hb);
 	}
 	ctx->hb_img_valid = false;
-	mxfs_pal_mutex_unlock(ctx->lock);
+	dl_own_unlock(ctx, own);
+	dl_ctx_unlock(ctx);
 	mxfs_pal_free(cur);
 	mxfs_pal_log(MXFS_LOG_WARN,
 		     "mxfs: P163-WITHDRAW-STAMP slot=%d node=%u rc=%d -- "
@@ -6738,10 +11188,19 @@ int mxfs_disklock_restamp_withdrawn_after_release(struct mxfs_disklock_ctx *ctx)
 	hb->prov = ctx->own_prov;
 	hb_ident_fill(ctx, hb, (uint32_t)ctx->local_slot);
 
-	mxfs_pal_mutex_lock(ctx->lock);
-	rc = hb_caw(ctx, HB_CAW_OP_RESTAMP, "restamp", off, cur, hb);
-	ctx->hb_img_valid = false;
-	mxfs_pal_mutex_unlock(ctx->lock);
+	/* the own-record lock too (dl_hb_beat_thread): stop_heartbeat clears
+	 * ctx->running before it joins the beat thread, so the running check
+	 * above can pass while a beat is still in hb_cas_own_slot, which reads
+	 * and writes hb_img under that lock alone */
+	dl_ctx_lock(ctx);
+	{
+		bool own = dl_own_lock(ctx);
+
+		rc = hb_caw(ctx, HB_CAW_OP_RESTAMP, "restamp", off, cur, hb);
+		ctx->hb_img_valid = false;
+		dl_own_unlock(ctx, own);
+	}
+	dl_ctx_unlock(ctx);
 	if (rc == -EOPNOTSUPP)          /* no plain-write emulation */
 		hb_cas_nocaw(ctx, (uint32_t)ctx->local_slot, "restamp");
 	mxfs_pal_log(rc ? MXFS_LOG_ERR : MXFS_LOG_WARN,
@@ -6794,10 +11253,17 @@ int mxfs_disklock_retire_complete_self(struct mxfs_disklock_ctx *ctx)
 	want->flags = MXFS_DISKLOCK_FLAG_EMPTY;
 	hb_ident_rebind(want, (uint32_t)ctx->local_slot);
 
-	mxfs_pal_mutex_lock(ctx->lock);
-	rc = hb_caw(ctx, HB_CAW_OP_COMPLETE_SELF, "complete-self", off, cur, want);
-	ctx->hb_img_valid = false;
-	mxfs_pal_mutex_unlock(ctx->lock);
+	/* the own-record lock too, for the stop window (see the restamp above) */
+	dl_ctx_lock(ctx);
+	{
+		bool own = dl_own_lock(ctx);
+
+		rc = hb_caw(ctx, HB_CAW_OP_COMPLETE_SELF, "complete-self", off,
+			    cur, want);
+		ctx->hb_img_valid = false;
+		dl_own_unlock(ctx, own);
+	}
+	dl_ctx_unlock(ctx);
 	if (rc == -EOPNOTSUPP)          /* no plain-write emulation */
 		hb_cas_nocaw(ctx, (uint32_t)ctx->local_slot, "complete-self");
 	mxfs_pal_log(rc ? MXFS_LOG_WARN : MXFS_LOG_INFO,
@@ -6854,9 +11320,8 @@ int mxfs_disklock_retire_cas_empty(struct mxfs_disklock_ctx *ctx, uint32_t slot,
 	}
 	off = ctx->base_offset + (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
 
-	mxfs_pal_mutex_lock(ctx->lock);
-	rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur, sizeof(*cur));
-	mxfs_pal_mutex_unlock(ctx->lock);
+	DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur,
+							 sizeof(*cur)));
 	if (rc)
 		goto out;
 	if (memcmp(cur, expect, sizeof(*cur)) != 0 || !hb_retire_pending(ctx, cur)) {
@@ -6874,21 +11339,33 @@ int mxfs_disklock_retire_cas_empty(struct mxfs_disklock_ctx *ctx, uint32_t slot,
 		rc = HB_RETIRE_WAITING;
 		goto out;
 	}
-	mxfs_pal_mutex_lock(ctx->lock);
+	dl_ctx_lock(ctx);
+	/* the authority again, after the lock wait and just before the write
+	 * (BEAT-SPLIT-2, A2): the DRBD clean-release arm reaches here from the
+	 * monitor, the settle worker from its own thread */
+	if (hb_retire_auth_stop(ctx, slot, "empty")) {
+		dl_ctx_unlock(ctx);
+		rc = HB_RETIRE_WAITING;
+		goto out;
+	}
 	rc = hb_caw(ctx, HB_CAW_OP_EMPTY, "empty", off, cur, want);
 	if (rc == 0)
 		ctx->retire_seen_ms[slot] = 0;
-	mxfs_pal_mutex_unlock(ctx->lock);
+	dl_ctx_unlock(ctx);
 	if (rc == -EOPNOTSUPP) {
 		hb_cas_nocaw(ctx, slot, "empty");
 		rc = HB_RETIRE_WAITING;
 	} else if (rc == 0) {
 		mxfs_pal_log(MXFS_LOG_WARN,
 			     "mxfs: P304-RETIRE-COMPLETED-BY-PEER slot=%u node=%u "
-			     "inc=%llu key=0x%llx -- %s; released slot published EMPTY "
-			     "(consumable)",
+			     "inc=%llu key=0x%llx split=%d -- %s; released slot "
+			     "published EMPTY (consumable)",
 			     slot, cur->node_id, (unsigned long long)cur->epoch,
 			     (unsigned long long)cur->ident.pr_key,
+			     /* whether the beat split was running when this
+			      * settlement wrote: an admission-path settle runs
+			      * before the heartbeat starts and shows 0 */
+			     (int)READ_ONCE(ctx->beat_split),
 			     hb_victim_drbd(cur) ?
 			     "a DRBD incarnation's clean release, which is its "
 			     "retirement" :
@@ -6929,9 +11406,8 @@ int mxfs_disklock_retire_settle_own(struct mxfs_disklock_ctx *ctx,
 		return -ENOMEM;
 	}
 	off = ctx->base_offset + (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
-	mxfs_pal_mutex_lock(ctx->lock);
-	rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur, sizeof(*cur));
-	mxfs_pal_mutex_unlock(ctx->lock);
+	DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur,
+							 sizeof(*cur)));
 	if (rc)
 		goto out;
 	if (!(hb_retire_pending(ctx, cur) && cur->node_id == node &&
@@ -6952,10 +11428,10 @@ int mxfs_disklock_retire_settle_own(struct mxfs_disklock_ctx *ctx,
 	*want = *cur;
 	want->flags = MXFS_DISKLOCK_FLAG_EMPTY;
 	hb_ident_rebind(want, slot);
-	mxfs_pal_mutex_lock(ctx->lock);
+	dl_ctx_lock(ctx);
 	rc = hb_caw(ctx, HB_CAW_OP_SETTLE_OWN, "settle-own", off, cur, want);
 	ctx->retire_seen_ms[slot] = 0;
-	mxfs_pal_mutex_unlock(ctx->lock);
+	dl_ctx_unlock(ctx);
 	if (rc == -EOPNOTSUPP)          /* no plain-write emulation */
 		hb_cas_nocaw(ctx, slot, "settle-own");
 	if (rc == 0) {
@@ -6981,6 +11457,21 @@ out:
 	mxfs_pal_free(cur);
 	mxfs_pal_free(want);
 	return rc;
+}
+
+void mxfs_disklock_set_excl_seen_cb(struct mxfs_disklock_ctx *ctx,
+				    mxfs_disklock_excl_seen_cb cb, void *data)
+{
+	ctx->excl_seen_cb = cb;
+	ctx->excl_seen_cb_data = data;
+}
+
+void mxfs_disklock_set_released_seen_cb(struct mxfs_disklock_ctx *ctx,
+					mxfs_disklock_released_seen_cb cb,
+					void *data)
+{
+	ctx->released_seen_cb = cb;
+	ctx->released_seen_cb_data = data;
 }
 
 void mxfs_disklock_set_recovered_cb(struct mxfs_disklock_ctx *ctx,
@@ -7016,6 +11507,7 @@ void mxfs_disklock_set_recov_outcome_cb(struct mxfs_disklock_ctx *ctx,
 int mxfs_disklock_protected_mask_refresh(struct mxfs_disklock_ctx *ctx)
 {
 	struct mxfs_disklock_heartbeat *rhb;
+	struct mxfs_disklock_hbscan scan;
 	uint64_t mask = 0;
 	uint32_t slot;
 	int rc = 0;
@@ -7025,6 +11517,8 @@ int mxfs_disklock_protected_mask_refresh(struct mxfs_disklock_ctx *ctx)
 	rhb = mxfs_pal_alloc(sizeof(*rhb));
 	if (!rhb)
 		return -ENOMEM;
+	mxfs_disklock_hbscan_begin(&scan, ctx->dev, ctx->base_offset,
+				   MXFS_HBSCAN_CLAIM, "protect");
 	for (slot = 0; slot < MXFS_DISKLOCK_HB_SLOTS; slot++) {
 		uint64_t off = ctx->base_offset +
 			       (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
@@ -7032,9 +11526,15 @@ int mxfs_disklock_protected_mask_refresh(struct mxfs_disklock_ctx *ctx)
 
 		if ((int)slot == ctx->local_slot)
 			continue;
-		mxfs_pal_mutex_lock(ctx->lock);
-		rr = mxfs_pal_bdev_read_prio(ctx->dev, off, rhb, sizeof(*rhb));
-		mxfs_pal_mutex_unlock(ctx->lock);
+		if (scan.tbl) {
+			memcpy(rhb, mxfs_disklock_hbscan_rec(&scan, slot),
+			       sizeof(*rhb));
+			rr = 0;
+		} else {
+			DL_READ_NOLOCK(ctx, rr = mxfs_pal_bdev_read_prio(ctx->dev,
+						     off, rhb, sizeof(*rhb)));
+			scan.slot_reads++;
+		}
 		if (rr == 0) {
 			const struct mxfs_recov_desc *d = recov_desc_of(rhb);
 
@@ -7045,6 +11545,7 @@ int mxfs_disklock_protected_mask_refresh(struct mxfs_disklock_ctx *ctx)
 			rc = rr;
 		}
 	}
+	mxfs_disklock_hbscan_end(&scan);
 	mxfs_pal_free(rhb);
 	mxfs_pal_mutex_lock(ctx->prot_lock);
 	if (mask != ctx->protected_mask) {
@@ -7126,6 +11627,7 @@ int mxfs_disklock_join_gate(struct mxfs_disklock_ctx *ctx,
 		uint8_t sus[MXFS_DISKLOCK_HB_SLOTS];   /* 0=no, 1=suspect */
 	} *scr;
 	struct mxfs_disklock_heartbeat *rhb;
+	struct mxfs_disklock_hbscan scan;
 	uint64_t *sus_ts;
 	mxfs_epoch_t *sus_epoch;
 	uint8_t *sus;
@@ -7144,6 +11646,8 @@ int mxfs_disklock_join_gate(struct mxfs_disklock_ctx *ctx,
 	sus = scr->sus;
 	memset(sus, 0, sizeof(scr->sus));
 
+	mxfs_disklock_hbscan_begin(&scan, ctx->dev, ctx->base_offset,
+				   MXFS_HBSCAN_GATE, "join-gate");
 	for (slot = 0; slot < MXFS_DISKLOCK_HB_SLOTS; slot++) {
 		uint64_t off;
 
@@ -7151,9 +11655,15 @@ int mxfs_disklock_join_gate(struct mxfs_disklock_ctx *ctx,
 			continue;
 		off = ctx->base_offset +
 		      (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
-		mxfs_pal_mutex_lock(ctx->lock);
-		rc = mxfs_pal_bdev_read_prio(ctx->dev, off, rhb, sizeof(*rhb));
-		mxfs_pal_mutex_unlock(ctx->lock);
+		if (scan.tbl) {
+			memcpy(rhb, mxfs_disklock_hbscan_rec(&scan, slot),
+			       sizeof(*rhb));
+			rc = 0;
+		} else {
+			DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev,
+						     off, rhb, sizeof(*rhb)));
+			scan.slot_reads++;
+		}
 		if (rc < 0) {
 			/* Fail closed on unreadable slots: cannot admit against an
 			 * unknown.  One retry below via the suspect path. */
@@ -7181,10 +11691,16 @@ int mxfs_disklock_join_gate(struct mxfs_disklock_ctx *ctx,
 		nsus++;
 		mxfs_pal_log(MXFS_LOG_WARN,
 		    "mxfs: P-VERGATE-JOIN-SUSPECT slot=%u node=%u epoch=%llu "
-		    "state=%d (1=legacy 2=mismatch 3=corrupt 4=transport) -- "
+		    "state=%d (1=legacy 2=mismatch 3=corrupt 4=transport or "
+		    "flock/POSIX lock switches) feat=0x%x ours=0x%x (0x8 tcp, "
+		    "0x40 cluster_flock, 0x80 cluster_plock) -- "
 		    "awaiting liveness verdict",
-		    slot, rhb->node_id, (unsigned long long)rhb->epoch, fst);
+		    slot, rhb->node_id, (unsigned long long)rhb->epoch, fst,
+		    rhb->feat.feat_flags &
+		    (MXFS_HB_FEAT_TCP | MXFS_HB_FEAT_APP_LOCKS),
+		    hb_own_feat_flags(ctx));
 	}
+	mxfs_disklock_hbscan_end(&scan);
 
 	for (recheck = 0; nsus > 0 && recheck < 2; recheck++) {
 		uint32_t nap = MXFS_DISKLOCK_HB_INTERVAL_MS + 1000;
@@ -7201,9 +11717,8 @@ int mxfs_disklock_join_gate(struct mxfs_disklock_ctx *ctx,
 				continue;
 			off = ctx->base_offset +
 			      (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
-			mxfs_pal_mutex_lock(ctx->lock);
-			rc = mxfs_pal_bdev_read_prio(ctx->dev, off, rhb, sizeof(*rhb));
-			mxfs_pal_mutex_unlock(ctx->lock);
+			DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev,
+							 off, rhb, sizeof(*rhb)));
 			if (rc < 0)
 				continue;       /* still unreadable — stays suspect */
 			if (rhb->magic != MXFS_DISKLOCK_MAGIC ||
@@ -7232,11 +11747,16 @@ int mxfs_disklock_join_gate(struct mxfs_disklock_ctx *ctx,
 			    rhb->epoch != sus_epoch[slot]) {
 				mxfs_pal_log(MXFS_LOG_ERR,
 				    "mxfs: P-VERGATE-JOIN slot=%u node=%u epoch=%llu "
-				    "state=%d proto_gen=%u ours=%u -- LIVE protocol-"
+				    "state=%d proto_gen=%u ours=%u feat=0x%x ours=0x%x "
+				    "(0x8 tcp, 0x40 cluster_flock, 0x80 cluster_plock) "
+				    "-- LIVE protocol-"
 				    "incompatible incumbent; withdrawing (join refused)",
 				    slot, rhb->node_id,
 				    (unsigned long long)rhb->epoch, fst,
-				    rhb->feat.proto_gen, (unsigned)MXFS_PROTO_GEN);
+				    rhb->feat.proto_gen, (unsigned)MXFS_PROTO_GEN,
+				    rhb->feat.feat_flags &
+				    (MXFS_HB_FEAT_TCP | MXFS_HB_FEAT_APP_LOCKS),
+				    hb_own_feat_flags(ctx));
 				mxfs_pal_free(scr);
 				return -EPROTO;
 			}
@@ -7269,11 +11789,11 @@ void mxfs_disklock_mark_recovery_pending(struct mxfs_disklock_ctx *ctx,
 	 * death — so the marker named the live node as the victim, and under
 	 * required incarnation matching that match succeeds.
 	 */
-	mxfs_pal_mutex_lock(ctx->lock);
+	dl_ctx_lock(ctx);
 	ctx->recovery_pending[slot] = true;
 	ctx->pending_node[slot] = node;
 	ctx->pending_epoch[slot] = victim_epoch;
-	mxfs_pal_mutex_unlock(ctx->lock);
+	dl_ctx_unlock(ctx);
 	mxfs_pal_log(MXFS_LOG_WARN,
 		     "mxfs: P163-RECOVERY-PENDING slot=%d node=%u epoch=%llu -- "
 		     "purge deferred until slice replay completes%s",
@@ -7303,7 +11823,8 @@ void mxfs_disklock_mark_recovery_pending_ident(struct mxfs_disklock_ctx *ctx,
 {
 	if (!ctx || slot < 0 || slot >= MXFS_DISKLOCK_HB_SLOTS)
 		return;
-	mxfs_pal_mutex_lock(ctx->lock);
+	dl_ctx_lock(ctx);
+	ctx->pending_key_retired[slot] = false;
 	ctx->pending_key_node[slot]  = node;
 	ctx->pending_key_epoch[slot] = victim_epoch;
 	ctx->pending_key[slot]       = pr_key;
@@ -7315,7 +11836,7 @@ void mxfs_disklock_mark_recovery_pending_ident(struct mxfs_disklock_ctx *ctx,
 		memset(ctx->pending_host[slot], 0, 16);
 		memset(ctx->pending_boot[slot], 0, 16);
 	}
-	mxfs_pal_mutex_unlock(ctx->lock);
+	dl_ctx_unlock(ctx);
 	mxfs_pal_log(MXFS_LOG_WARN,
 		     "mxfs: P-BOOT-VICTIM-FROZEN slot=%d node=%u inc=%llu "
 		     "key=0x%llx gen=%u -- victim identity frozen from its own "
@@ -7353,7 +11874,7 @@ int mxfs_disklock_clear_recovery_pending(struct mxfs_disklock_ctx *ctx,
 	if (!ctx || slot < 0 || slot >= MXFS_DISKLOCK_HB_SLOTS)
 		return -EINVAL;
 
-	mxfs_pal_mutex_lock(ctx->lock);
+	dl_ctx_lock(ctx);
 	hadn = ctx->pending_node[slot];
 	hade = ctx->pending_epoch[slot];
 	if (!ctx->recovery_pending[slot]) {
@@ -7373,9 +11894,22 @@ int mxfs_disklock_clear_recovery_pending(struct mxfs_disklock_ctx *ctx,
 		/* the descriptor is gone with the pending marker — re-arm
 		 * the item-8 corrupt-outcome alert for the slot's next occupant. */
 		ctx->outcome_badcrc_alerted[slot] = false;
+		/*
+		 * TCP-DEATH-HAZARD H2: the death snapshot of exactly this tuple has
+		 * served its recovery.  Mark it retired so a later incarnation's TCP
+		 * death may re-key it (mxfs_disklock_freeze_victim_tcp); without this
+		 * the slot's first death left the snapshot naming that victim for
+		 * good, every later TCP death in the slot froze nothing, and it fell
+		 * back to the bare fence.  The snapshot itself stays: every reader
+		 * keys it by the exact (node, incarnation), so it can serve nothing
+		 * but that tuple.
+		 */
+		if (ctx->pending_key_node[slot] == hadn &&
+		    (!inc_valid(hade) || inc_eq(ctx->pending_key_epoch[slot], hade)))
+			ctx->pending_key_retired[slot] = true;
 		rc = 0;
 	}
-	mxfs_pal_mutex_unlock(ctx->lock);
+	dl_ctx_unlock(ctx);
 
 	if (rc == -ESTALE)
 		mxfs_pal_log(MXFS_LOG_WARN,
@@ -7420,6 +11954,43 @@ mxfs_epoch_t mxfs_disklock_pending_epoch(struct mxfs_disklock_ctx *ctx,
 	return ctx->pending_epoch[slot];
 }
 
+/*  a peer's recovery hint: wake the monitor -- see disklock.h. */
+void mxfs_disklock_recov_hint(struct mxfs_disklock_ctx *ctx, uint32_t slot,
+			      mxfs_node_id_t victim, uint64_t victim_inc,
+			      uint32_t phase)
+{
+	uint64_t now;
+	bool ours;
+
+	if (!ctx || slot >= MXFS_DISKLOCK_HB_SLOTS || (int)slot == ctx->local_slot ||
+	    !victim || !victim_inc || !ctx->shutdown_lock || !ctx->shutdown_cond)
+		return;
+	/* only for an incarnation this node tracks in that slot: its pending
+	 * recovery, or the one its monitor last saw there */
+	ours = (READ_ONCE(ctx->recovery_pending[slot]) &&
+		READ_ONCE(ctx->pending_node[slot]) == victim &&
+		inc_eq(READ_ONCE(ctx->pending_epoch[slot]), victim_inc)) ||
+	       inc_eq(READ_ONCE(ctx->node_track[slot].last_epoch), victim_inc);
+	if (!ours)
+		return;
+	now = mxfs_pal_time_ms();
+	mxfs_pal_mutex_lock(ctx->shutdown_lock);
+	if (now - ctx->hint_wake_ms < 250) {
+		mxfs_pal_mutex_unlock(ctx->shutdown_lock);
+		return;
+	}
+	ctx->hint_wake_ms = now;
+	ctx->hint_wakes++;
+	mxfs_pal_cond_signal(ctx->shutdown_cond);
+	mxfs_pal_mutex_unlock(ctx->shutdown_lock);
+	mxfs_pal_log(MXFS_LOG_INFO,
+		     "mxfs: P-RECOV-HINT-RX slot=%u victim=%u inc=%llu phase=%u "
+		     "wakes=%llu -- a peer's recovery milestone is durable; the "
+		     "monitor reads the slot now (scheduling only)",
+		     slot, victim, (unsigned long long)victim_inc, phase,
+		     (unsigned long long)ctx->hint_wakes);
+}
+
 /* ── DURABLE RECOVERY DESCRIPTOR — the milestone state machine ── */
 
 /*
@@ -7445,15 +12016,43 @@ static int recov_cas_durable(struct mxfs_disklock_ctx *ctx, int slot,
 
 	off = ctx->base_offset + (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
 
-	mxfs_pal_mutex_lock(ctx->lock);
-	rc = hb_caw(ctx, HB_CAW_OP_MILESTONE, "recovery-milestone", off, expect, want);
-	if (rc == -EOPNOTSUPP)
-		/* (0.60.0, D7 companion): the FUA-write + read-back
-		 * stand-in (0.11.x-0.59.3) could land a milestone over a successor
-		 * that had already advanced the descriptor; the recovery stays at
-		 * its current stage (fail closed) and the caller re-decides. */
-		hb_cas_nocaw_locked(ctx, (uint32_t)slot, "recovery-milestone");
-	mxfs_pal_mutex_unlock(ctx->lock);
+	/*
+	 * BEAT-SPLIT-2 (C2a): under the beat split the compare-and-write is
+	 * issued without ctx->lock.  lapq_ewf1 lap 2 named this hold among the
+	 * ~5 s holders.  The lock covered nothing but the command: expect and
+	 * want are the caller's, no context field is read for it, and the target
+	 * executes the compare-and-write atomically, so a local writer of the same
+	 * sector running at the same time makes one of the two miscompare, which
+	 * is the -EAGAIN every caller already handles for a peer's write (the lock
+	 * never excluded those).  Only the no-CAW log flag is context state; it is
+	 * set under the lock as before.
+	 */
+	if (READ_ONCE(ctx->beat_split)) {
+		uint64_t t0 = mxfs_pal_time_ms();
+
+		rc = hb_caw(ctx, HB_CAW_OP_MILESTONE, "recovery-milestone", off,
+			    expect, want);
+		dl_read_nolock_note(ctx, t0, __func__, __LINE__);
+		if (rc == -EOPNOTSUPP) {
+			dl_ctx_lock(ctx);
+			hb_cas_nocaw_locked(ctx, (uint32_t)slot,
+					    "recovery-milestone");
+			dl_ctx_unlock(ctx);
+		}
+	} else {
+		dl_ctx_lock(ctx);
+		rc = hb_caw(ctx, HB_CAW_OP_MILESTONE, "recovery-milestone", off,
+			    expect, want);
+		if (rc == -EOPNOTSUPP)
+			/* (0.60.0, D7 companion): the FUA-write + read-back
+			 * stand-in (0.11.x-0.59.3) could land a milestone over a
+			 * successor that had already advanced the descriptor;
+			 * the recovery stays at its current stage (fail closed)
+			 * and the caller re-decides. */
+			hb_cas_nocaw_locked(ctx, (uint32_t)slot,
+					    "recovery-milestone");
+		dl_ctx_unlock(ctx);
+	}
 
 	if (rc == 0)
 		rc = mxfs_pal_bdev_flush(ctx->dev);
@@ -7650,9 +12249,8 @@ int mxfs_disklock_recovery_begin(struct mxfs_disklock_ctx *ctx, int slot,
 	}
 	off = ctx->base_offset + (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
 
-	mxfs_pal_mutex_lock(ctx->lock);
-	rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur, sizeof(*cur));
-	mxfs_pal_mutex_unlock(ctx->lock);
+	DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur,
+							 sizeof(*cur)));
 	if (rc < 0)
 		goto out;
 
@@ -7863,9 +12461,8 @@ static int recov_advance_impl(struct mxfs_disklock_ctx *ctx, int slot,
 	}
 	off = ctx->base_offset + (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
 
-	mxfs_pal_mutex_lock(ctx->lock);
-	rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur, sizeof(*cur));
-	mxfs_pal_mutex_unlock(ctx->lock);
+	DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur,
+							 sizeof(*cur)));
 	if (rc < 0)
 		goto out;
 
@@ -8099,6 +12696,103 @@ int mxfs_disklock_recovery_advance_obl(struct mxfs_disklock_ctx *ctx, int slot,
 }
 
 /*
+ * (D-CAW-LADDER-RETRY-AFTER-THE-PURGE-READS-ITS-OWN-PURGE-AS-AUTHORITY-MUTATED)
+ * Make MXFS_RECOV_F_PURGE_AUTHORIZED durable on our own descriptor, after the
+ * ladder's manifest check passed and before its first clear of the dead slot's
+ * CAW bits.  Only the owner may write it, only at IMAGES_REPLAYED, and never
+ * over a valid OPEN obligation record or a quarantined descriptor.  A failure
+ * leaves the purge unauthorized for this pass: the caller must not purge.  The
+ * bit may still have reached the sector (the compare-and-write landed and its
+ * flush failed); the next pass reads it and flushes before it purges.
+ */
+int mxfs_disklock_recovery_purge_authorize(struct mxfs_disklock_ctx *ctx, int slot,
+					   const struct mxfs_recov_auth *auth)
+{
+	struct mxfs_disklock_heartbeat *cur, *want;
+	const struct mxfs_recov_desc *d;
+	const struct mxfs_recov_obl *ob;
+	uint64_t off;
+	int rc;
+
+	if (!ctx || !ctx->dev || slot < 0 || slot >= MXFS_DISKLOCK_HB_SLOTS || !auth)
+		return -EINVAL;
+
+	cur = mxfs_pal_alloc(sizeof(*cur));
+	want = mxfs_pal_alloc(sizeof(*want));
+	if (!cur || !want) {
+		mxfs_pal_free(cur);
+		mxfs_pal_free(want);
+		return -ENOMEM;
+	}
+	off = ctx->base_offset + (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
+
+	DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur,
+							 sizeof(*cur)));
+	if (rc < 0)
+		goto out;
+
+	d = recov_desc_of(cur);
+	if (!d) {
+		rc = recov_desc_present(cur) ? -EPROTO : -ESTALE;
+		goto out;
+	}
+	if (!recov_auth_holds(ctx, d, auth)) {
+		rc = -EBUSY;            /* not ours: never authorize another's purge */
+		goto out;
+	}
+	if (d->flags & MXFS_RECOV_F_QUARANTINED) {
+		rc = -EPERM;
+		goto out;
+	}
+	if (d->stage != MXFS_RECOV_STAGE_IMAGES_REPLAYED) {
+		mxfs_pal_log(MXFS_LOG_ERR,
+		    "disklock: P-RMAN-PURGE-AUTH-STAGE slot=%d victim=%u stage=%u -- the "
+		    "purge authorization belongs to IMAGES_REPLAYED; refusing",
+		    slot, d->victim_node, d->stage);
+		rc = -EPROTO;
+		goto out;
+	}
+	ob = recov_obl_of(cur);
+	if (ob && mxfs_recov_obl_is_open(ob)) {
+		mxfs_pal_log(MXFS_LOG_ERR,
+		    "disklock: P-RMAN-PURGE-AUTH-OPEN slot=%d victim=%u count=%u seq=%u -- "
+		    "an OPEN obligation case authorizes its purge by its own record; "
+		    "refusing to mark it",
+		    slot, d->victim_node, ob->count, ob->pub_seq);
+		rc = -EPROTO;
+		goto out;
+	}
+	if (d->flags & MXFS_RECOV_F_PURGE_AUTHORIZED) {
+		rc = 0;                 /* already on the sector: idempotent, no write */
+		goto out;
+	}
+
+	*want = *cur;
+	want->recov.desc.flags          = d->flags | MXFS_RECOV_F_PURGE_AUTHORIZED;
+	want->recov.desc.stage_seq      = d->stage_seq + 1;
+	want->recov.desc.owner_stamp_ms = recov_stamp_after(d->owner_stamp_ms);
+	recov_desc_seal(want);
+
+	rc = recov_cas_durable(ctx, slot, cur, want);
+	if (rc == 0)
+		mxfs_pal_log(MXFS_LOG_WARN,
+		    "disklock: P-RMAN-PURGE-AUTH slot=%d victim=%u seq=%llu -- the sealed "
+		    "manifest matched the live table; the release of the victim's CAW "
+		    "authority is authorized on the platter before its first clear",
+		    slot, d->victim_node,
+		    (unsigned long long)want->recov.desc.stage_seq);
+	else
+		mxfs_pal_log(MXFS_LOG_ERR,
+		    "disklock: P-RMAN-PURGE-AUTH-FAIL slot=%d victim=%u rc=%d -- the purge "
+		    "authorization is not proven durable; nothing is purged on this pass",
+		    slot, d->victim_node, rc);
+out:
+	mxfs_pal_free(cur);
+	mxfs_pal_free(want);
+	return rc;
+}
+
+/*
  * fill `want`'s outcome region as a TERMINAL REFUSED record bound
  * to descriptor `d` and the record's victim identity.  Shared by the lease
  * holder's publish path and the leaseless legacy backfill so the two can
@@ -8206,9 +12900,8 @@ static int recov_publish_refusal_body(struct mxfs_disklock_ctx *ctx,
 	}
 	off = ctx->base_offset + (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
 
-	mxfs_pal_mutex_lock(ctx->lock);
-	rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur, sizeof(*cur));
-	mxfs_pal_mutex_unlock(ctx->lock);
+	DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur,
+							 sizeof(*cur)));
 	if (rc < 0)
 		goto out;
 
@@ -8387,9 +13080,8 @@ int mxfs_disklock_recovery_obl_write(struct mxfs_disklock_ctx *ctx, int slot,
 		goto out;
 	}
 	off = ctx->base_offset + (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
-	mxfs_pal_mutex_lock(ctx->lock);
-	rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur, sizeof(*cur));
-	mxfs_pal_mutex_unlock(ctx->lock);
+	DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur,
+							 sizeof(*cur)));
 	if (rc < 0)
 		goto out;
 	d = recov_desc_of(cur);
@@ -8566,7 +13258,8 @@ out:
 int mxfs_disklock_recovery_read_obl(struct mxfs_disklock_ctx *ctx, int slot,
 				    struct mxfs_recov_obl *rec_out,
 				    struct mxfs_recov_obl_ext *ext_out,
-				    uint32_t *count_out)
+				    uint32_t *count_out,
+				    uint64_t *victim_epoch_out)
 {
 	struct mxfs_disklock_heartbeat *cur = NULL;
 	struct mxfs_rman_obl_hdr *hdr = NULL;
@@ -8584,6 +13277,8 @@ int mxfs_disklock_recovery_read_obl(struct mxfs_disklock_ctx *ctx, int slot,
 	memset(rec_out, 0, sizeof(*rec_out));
 	if (count_out)
 		*count_out = 0;
+	if (victim_epoch_out)
+		*victim_epoch_out = 0;
 
 	cur = mxfs_pal_alloc(sizeof(*cur));
 	hdr = mxfs_pal_alloc(sizeof(*hdr));
@@ -8592,9 +13287,8 @@ int mxfs_disklock_recovery_read_obl(struct mxfs_disklock_ctx *ctx, int slot,
 		goto out;
 	}
 	off = ctx->base_offset + (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
-	mxfs_pal_mutex_lock(ctx->lock);
-	rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur, sizeof(*cur));
-	mxfs_pal_mutex_unlock(ctx->lock);
+	DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur,
+							 sizeof(*cur)));
 	if (rc < 0)
 		goto out;
 	d = recov_desc_of(cur);
@@ -8614,6 +13308,8 @@ int mxfs_disklock_recovery_read_obl(struct mxfs_disklock_ctx *ctx, int slot,
 		goto out;
 	}
 	*rec_out = *rec;
+	if (victim_epoch_out)
+		*victim_epoch_out = (uint64_t)d->victim_epoch;
 	if (rec->count == 0) {
 		rc = 0;
 		goto out;
@@ -8699,9 +13395,8 @@ static int recov_obl_case_load(struct mxfs_disklock_ctx *ctx, int slot,
 	int rc;
 
 	off = ctx->base_offset + (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
-	mxfs_pal_mutex_lock(ctx->lock);
-	rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur, sizeof(*cur));
-	mxfs_pal_mutex_unlock(ctx->lock);
+	DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur,
+							 sizeof(*cur)));
 	if (rc < 0) {
 		*why = "sector unreadable";
 		return rc;
@@ -9030,12 +13725,402 @@ out:
 }
 
 /*
+ * ── per-extent completion PROGRESS (recov_obl_done.h) ──
+ *
+ * Two 2 KiB copies at [60 KiB, 64 KiB) of the victim's rman slot, read and
+ * written as one 4 KiB unit.  The reader returns the newest copy that
+ * validates for the case the sector names now; the writer replaces the other
+ * copy and leaves the newest one as it was, so a write torn by a power loss
+ * can only lose the record it was writing.
+ */
+static uint64_t rman_obl_prog_off(const struct mxfs_disklock_ctx *ctx, int slot)
+{
+	return rman_slot_off(ctx, slot) + MXFS_RMAN_OBL_PROG_OFF;
+}
+
+/* The newest copy of THIS case in an already-read block (its index, or -1),
+ * and the highest seq of any well-formed copy in it (another case's too, so a
+ * new record always sorts above everything the zone holds). */
+static int recov_obl_prog_pick(const uint8_t *blk,
+			       const struct mxfs_disklock_heartbeat *cur,
+			       const struct mxfs_recov_desc *d,
+			       const struct mxfs_recov_obl *rec,
+			       const struct mxfs_rman_obl_hdr *hdr, int slot,
+			       uint64_t *max_seq)
+{
+	uint64_t best_seq = 0;
+	int best = -1;
+	uint16_t c;
+
+	if (max_seq)
+		*max_seq = 0;
+	for (c = 0; c < MXFS_RMAN_OBL_PROG_COPIES; c++) {
+		const struct mxfs_rman_obl_prog *p = (const void *)
+			(blk + (size_t)c * MXFS_RMAN_OBL_PROG_COPY_BYTES);
+		const char *why = "ok";
+		int rc;
+
+		rc = mxfs_rman_obl_prog_check(p, rec, hdr, cur->fs_gen,
+					      (uint32_t)cur->node_id,
+					      (uint64_t)cur->epoch, (uint32_t)slot,
+					      d->recovery_gen, c, &why);
+		if ((rc == 0 || rc == -ESTALE) && max_seq && p->seq > *max_seq)
+			*max_seq = p->seq;
+		if (rc == 0 && (best < 0 || p->seq > best_seq)) {
+			best = c;
+			best_seq = p->seq;
+		}
+	}
+	return best;
+}
+
+int mxfs_disklock_recovery_obl_prog_read(struct mxfs_disklock_ctx *ctx, int slot,
+					 struct mxfs_rman_obl_prog *prog_out)
+{
+	struct mxfs_disklock_heartbeat *cur = NULL;
+	struct mxfs_rman_obl_hdr *hdr = NULL;
+	const struct mxfs_recov_desc *d = NULL;
+	const struct mxfs_recov_obl *rec = NULL;
+	const char *why = "ok";
+	uint8_t *blk = NULL;
+	int rc, best;
+
+	if (!ctx || !ctx->dev || slot < 0 || slot >= MXFS_DISKLOCK_HB_SLOTS ||
+	    !prog_out)
+		return -EINVAL;
+	memset(prog_out, 0, sizeof(*prog_out));
+	cur = mxfs_pal_alloc(sizeof(*cur));
+	hdr = mxfs_pal_alloc(sizeof(*hdr));
+	blk = mxfs_pal_alloc(MXFS_RMAN_OBL_PROG_BYTES);
+	if (!cur || !hdr || !blk) {
+		rc = -ENOMEM;
+		goto out;
+	}
+	rc = recov_obl_case_load(ctx, slot, cur, hdr, &d, &rec, &why);
+	if (rc) {
+		mxfs_pal_log(MXFS_LOG_ERR,
+		    "disklock: P-OBL-PROG-NOCASE slot=%d rc=%d -- %s; no progress read",
+		    slot, rc, why);
+		goto out;
+	}
+	rc = mxfs_pal_bdev_read_prio(ctx->dev, rman_obl_prog_off(ctx, slot), blk,
+				     MXFS_RMAN_OBL_PROG_BYTES);
+	if (rc < 0) {
+		mxfs_pal_log(MXFS_LOG_ERR,
+		    "disklock: P-OBL-PROG-READFAIL slot=%d rc=%d -- the progress block "
+		    "is unreadable; nothing may be decided over it", slot, rc);
+		goto out;
+	}
+	best = recov_obl_prog_pick(blk, cur, d, rec, hdr, slot, NULL);
+	if (best < 0) {
+		rc = -ENOENT;
+		goto out;
+	}
+	memcpy(prog_out, blk + (size_t)best * MXFS_RMAN_OBL_PROG_COPY_BYTES,
+	       sizeof(*prog_out));
+	rc = 0;
+out:
+	mxfs_pal_free(blk);
+	mxfs_pal_free(hdr);
+	mxfs_pal_free(cur);
+	return rc;
+}
+
+int mxfs_disklock_recovery_obl_prog_write(struct mxfs_disklock_ctx *ctx,
+					  int slot,
+					  const struct mxfs_recov_auth *auth,
+					  struct mxfs_rman_obl_prog *prog)
+{
+	struct mxfs_disklock_heartbeat *cur = NULL;
+	struct mxfs_rman_obl_hdr *hdr = NULL;
+	const struct mxfs_recov_desc *d = NULL;
+	const struct mxfs_recov_obl *rec = NULL;
+	const char *why = "ok";
+	uint8_t *blk = NULL, *back = NULL;
+	uint64_t base, max_seq = 0;
+	int rc, best, target;
+
+	if (!ctx || !ctx->dev || slot < 0 || slot >= MXFS_DISKLOCK_HB_SLOTS ||
+	    !auth || !prog)
+		return -EINVAL;
+	cur = mxfs_pal_alloc(sizeof(*cur));
+	hdr = mxfs_pal_alloc(sizeof(*hdr));
+	blk = mxfs_pal_alloc(MXFS_RMAN_OBL_PROG_BYTES);
+	back = mxfs_pal_alloc(MXFS_RMAN_OBL_PROG_BYTES);
+	if (!cur || !hdr || !blk || !back) {
+		rc = -ENOMEM;
+		goto out;
+	}
+	rc = recov_obl_case_load(ctx, slot, cur, hdr, &d, &rec, &why);
+	if (rc) {
+		mxfs_pal_log(MXFS_LOG_ERR,
+		    "disklock: P-OBL-PROG-NOCASE slot=%d rc=%d -- %s; no progress written",
+		    slot, rc, why);
+		goto out;
+	}
+	if (!recov_auth_holds(ctx, d, auth)) {
+		mxfs_pal_log(MXFS_LOG_ERR,
+		    "disklock: P234-RECOV-NOTOURS slot=%d victim=%u op=obl-prog-write "
+		    "-- descriptor owner=%u/%llu gen=%llu term=%u; we are %u/%llu.  "
+		    "NOTHING we did may be published",
+		    slot, d->victim_node, d->owner_node,
+		    (unsigned long long)d->owner_epoch,
+		    (unsigned long long)d->recovery_gen, d->owner_term,
+		    ctx->local_node, (unsigned long long)ctx->epoch);
+		rc = -EBUSY;
+		goto out;
+	}
+	if (d->stage != MXFS_RECOV_STAGE_IMAGES_REPLAYED ||
+	    (d->flags & MXFS_RECOV_F_QUARANTINED)) {
+		mxfs_pal_log(MXFS_LOG_ERR,
+		    "disklock: P-OBL-PROG-STAGE slot=%d victim=%u stage=%u flags=0x%x "
+		    "-- progress is recorded only over IMAGES_REPLAYED; refusing",
+		    slot, d->victim_node, d->stage, d->flags);
+		rc = -EPERM;
+		goto out;
+	}
+	/* a record with nothing done exists only as the case's claim */
+	if ((prog->done == 0 && !(prog->flags & MXFS_RMAN_OBL_PROG_F_CLAIMED)) ||
+	    (prog->flags & ~MXFS_RMAN_OBL_PROG_F_ALL) ||
+	    prog->done > rec->count ||
+	    (uint64_t)prog->n_empty + prog->n_full != prog->done) {
+		mxfs_pal_log(MXFS_LOG_ERR,
+		    "disklock: P-OBL-PROG-COUNT slot=%d done=%u empty=%u full=%u "
+		    "count=%u flags=0x%x -- refusing", slot, prog->done, prog->n_empty,
+		    prog->n_full, rec->count, prog->flags);
+		rc = -EINVAL;
+		goto out;
+	}
+
+	base = rman_obl_prog_off(ctx, slot);
+	rc = mxfs_pal_bdev_read_prio(ctx->dev, base, blk, MXFS_RMAN_OBL_PROG_BYTES);
+	if (rc < 0) {
+		mxfs_pal_log(MXFS_LOG_ERR,
+		    "disklock: P-OBL-PROG-READFAIL slot=%d rc=%d -- the progress block "
+		    "is unreadable; nothing written", slot, rc);
+		goto out;
+	}
+	best = recov_obl_prog_pick(blk, cur, d, rec, hdr, slot, &max_seq);
+	if (best >= 0) {
+		const struct mxfs_rman_obl_prog *have = (const void *)
+			(blk + (size_t)best * MXFS_RMAN_OBL_PROG_COPY_BYTES);
+
+		if (prog->done < have->done) {
+			mxfs_pal_log(MXFS_LOG_ERR,
+			    "disklock: P-OBL-PROG-REGRESS slot=%d done=%u < recorded %u "
+			    "(seq=%llu) -- progress never moves back; refusing",
+			    slot, prog->done, have->done,
+			    (unsigned long long)have->seq);
+			rc = -ESTALE;
+			goto out;
+		}
+		/* the case's claim never clears: a later record (a settle's, or
+		 * one made from an older image) carries it on */
+		prog->flags |= have->flags & MXFS_RMAN_OBL_PROG_F_CLAIMED;
+	}
+	target = best == 0 ? 1 : 0;
+
+	/* bind the identity; the caller filled done, the outcome and counters */
+	prog->magic           = MXFS_RMAN_OBL_PROG_MAGIC;
+	prog->version         = MXFS_RMAN_OBL_PROG_VERSION;
+	prog->copy            = (uint16_t)target;
+	prog->length          = MXFS_RMAN_OBL_PROG_COPY_BYTES;
+	prog->rman_slot       = (uint32_t)slot;
+	prog->recovery_gen    = d->recovery_gen;
+	prog->victim_epoch    = (uint64_t)d->victim_epoch;
+	prog->victim_node     = d->victim_node;
+	prog->victim_fs_gen   = d->victim_fs_gen;
+	prog->pub_seq         = rec->pub_seq;
+	prog->count           = rec->count;
+	prog->list_crc32c     = rec->list_crc32c;
+	prog->hdr_crc32c      = hdr->hdr_crc32c;
+	prog->obl_ag_mask     = rec->obl_ag_mask;
+	prog->completer_node  = ctx->local_node;
+	prog->completer_epoch = (uint64_t)ctx->epoch;
+	prog->seq             = max_seq + 1;
+	prog->stamp_ms        = mxfs_pal_time_ms();
+	memset(prog->pad, 0, sizeof(prog->pad));
+	prog->crc32c = mxfs_rman_obl_prog_crc(cur->fs_gen, (uint32_t)cur->node_id,
+					      (uint64_t)cur->epoch, prog);
+	memcpy(blk + (size_t)target * MXFS_RMAN_OBL_PROG_COPY_BYTES, prog,
+	       sizeof(*prog));
+
+	rc = mxfs_pal_bdev_write_fua(ctx->dev, base, blk, MXFS_RMAN_OBL_PROG_BYTES);
+	if (rc == 0)
+		rc = mxfs_pal_bdev_flush(ctx->dev);
+	if (rc) {
+		mxfs_pal_log(MXFS_LOG_ERR,
+		    "disklock: P-OBL-PROG-WRITE-FAIL slot=%d done=%u rc=%d", slot,
+		    prog->done, rc);
+		goto out;
+	}
+	rc = mxfs_pal_bdev_read_prio(ctx->dev, base, back, MXFS_RMAN_OBL_PROG_BYTES);
+	if (rc == 0 &&
+	    (recov_obl_prog_pick(back, cur, d, rec, hdr, slot, NULL) != target ||
+	     memcmp(back + (size_t)target * MXFS_RMAN_OBL_PROG_COPY_BYTES, prog,
+		    sizeof(*prog)) != 0))
+		rc = -EIO;
+	if (rc) {
+		mxfs_pal_log(MXFS_LOG_ERR,
+		    "disklock: P-OBL-PROG-READBACK slot=%d done=%u rc=%d -- the record "
+		    "did not read back as the newest copy; it is NOT progress",
+		    slot, prog->done, rc);
+		rc = rc > 0 ? -EIO : rc;
+		goto out;
+	}
+	mxfs_pal_log(MXFS_LOG_DEBUG,
+	    "disklock: P-OBL-PROG-WRITE slot=%d victim=%u/%llu done=%u/%u "
+	    "n_empty=%u n_full=%u seq=%llu copy=%d -- progress durable and read back",
+	    slot, d->victim_node, (unsigned long long)d->victim_epoch, prog->done,
+	    rec->count, prog->n_empty, prog->n_full, (unsigned long long)prog->seq,
+	    target);
+	rc = 0;
+out:
+	mxfs_pal_free(back);
+	mxfs_pal_free(blk);
+	mxfs_pal_free(hdr);
+	mxfs_pal_free(cur);
+	return rc;
+}
+
+/*
+ * The claim scan (contract in disklock.h; recov_obl_done.h, THE CLAIM).  Each
+ * slot's verdict is read from the platter, never from the monitor's view: the
+ * caller holds the AG locks of `mask`, and only a read made under them sees
+ * every claim another custodian made under the same locks.  Anything that
+ * cannot be read or validated blocks: an overlapping case this scan cannot
+ * see the claim of may hold an unrecorded free in a shared AG.
+ */
+int mxfs_disklock_recovery_obl_claim_scan(struct mxfs_disklock_ctx *ctx,
+					  int own_slot, uint64_t mask,
+					  int *blocker)
+{
+	struct mxfs_disklock_heartbeat *cur = NULL;
+	struct mxfs_rman_obl_hdr *hdr = NULL;
+	uint8_t *blk = NULL;
+	const char *why = "ok";
+	int s, rc = 0, best;
+
+	*blocker = -1;
+	if (!ctx || !ctx->dev || own_slot < 0 ||
+	    own_slot >= MXFS_DISKLOCK_HB_SLOTS || !mask)
+		return -EINVAL;
+	cur = mxfs_pal_alloc(sizeof(*cur));
+	hdr = mxfs_pal_alloc(sizeof(*hdr));
+	blk = mxfs_pal_alloc(MXFS_RMAN_OBL_PROG_BYTES);
+	if (!cur || !hdr || !blk) {
+		rc = -ENOMEM;
+		goto out;
+	}
+	for (s = 0; s < MXFS_DISKLOCK_HB_SLOTS; s++) {
+		const struct mxfs_recov_desc *d;
+		const struct mxfs_recov_obl *rec;
+		const struct mxfs_rman_obl_prog *p;
+		uint64_t off;
+
+		if (s == own_slot)
+			continue;
+		off = ctx->base_offset + (uint64_t)s * MXFS_DISKLOCK_RECORD_SIZE;
+		DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev, off,
+							 cur, sizeof(*cur)));
+		if (rc < 0) {
+			why = "sector unreadable";
+			goto blocked;
+		}
+		rc = 0;
+		if (!recov_desc_present(cur))
+			continue;		/* no recovery on this slot: no case */
+		d = recov_desc_of(cur);
+		if (!d) {
+			why = "a descriptor this node cannot read";
+			rc = -EPROTO;
+			goto blocked;
+		}
+		if (d->stage < MXFS_RECOV_STAGE_IMAGES_REPLAYED ||
+		    d->stage >= MXFS_RECOV_STAGE_OBLIGATIONS_DONE ||
+		    (d->flags & MXFS_RECOV_F_QUARANTINED))
+			continue;		/* no OPEN case can be completing here */
+		rec = recov_obl_of(cur);
+		if (!rec) {
+			if (!recov_obl_present(cur))
+				continue;	/* census zero: nothing owed */
+			why = "an obligation record that does not validate";
+			rc = -EPROTO;
+			goto blocked;
+		}
+		if (!mxfs_recov_obl_is_open(rec) ||
+		    (rec->flags & MXFS_RECOV_OBL_F_FSWIDE) ||
+		    !(rec->obl_ag_mask & mask))
+			continue;		/* done, terminal, never completed
+						 * here, or in no AG of ours */
+		if (!ctx->rman_offset) {
+			why = "no rman region";
+			rc = -ENODEV;
+			goto blocked;
+		}
+		rc = mxfs_pal_bdev_read_prio(ctx->dev, rman_obl_off(ctx, s), hdr,
+					     sizeof(*hdr));
+		if (rc < 0) {
+			why = "list header unreadable";
+			goto blocked;
+		}
+		rc = mxfs_rman_obl_hdr_check(hdr, rec, d->victim_node,
+					     (uint64_t)d->victim_epoch,
+					     d->victim_fs_gen, d->victim_slot,
+					     d->recovery_gen, &why);
+		if (rc) {
+			rc = -EPROTO;
+			goto blocked;
+		}
+		rc = mxfs_pal_bdev_read_prio(ctx->dev, rman_obl_prog_off(ctx, s), blk,
+					     MXFS_RMAN_OBL_PROG_BYTES);
+		if (rc < 0) {
+			why = "progress block unreadable";
+			goto blocked;
+		}
+		rc = 0;
+		best = recov_obl_prog_pick(blk, cur, d, rec, hdr, s, NULL);
+		if (best < 0)
+			continue;		/* never claimed, nothing freed */
+		p = (const void *)(blk + (size_t)best * MXFS_RMAN_OBL_PROG_COPY_BYTES);
+		if (!(p->flags & MXFS_RMAN_OBL_PROG_F_CLAIMED))
+			continue;
+		*blocker = s;
+		mxfs_pal_log(MXFS_LOG_INFO,
+		    "disklock: P-OBL-CLAIM-HELD slot=%d by_slot=%d victim=%u/%llu "
+		    "done=%u/%u ag_mask=0x%llx overlap=0x%llx completer=%u -- an "
+		    "overlapping case holds its claim", own_slot, s, d->victim_node,
+		    (unsigned long long)d->victim_epoch, p->done, rec->count,
+		    (unsigned long long)rec->obl_ag_mask,
+		    (unsigned long long)(rec->obl_ag_mask & mask), p->completer_node);
+		rc = -EBUSY;
+		goto out;
+	}
+	rc = 0;
+	goto out;
+blocked:
+	*blocker = s;
+	mxfs_pal_log(MXFS_LOG_ERR,
+	    "disklock: P-OBL-CLAIM-SCAN-FAIL slot=%d at_slot=%d rc=%d -- %s; the "
+	    "claim is not made (an unreadable case may hold a claim)", own_slot, s,
+	    rc, why);
+	if (rc >= 0)
+		rc = -EIO;
+out:
+	mxfs_pal_free(blk);
+	mxfs_pal_free(hdr);
+	mxfs_pal_free(cur);
+	return rc;
+}
+
+/*
  * The per-sector OPEN-obligation verdict for the observer: what does this
  * already-read sector owe?  Pure function of the bytes; shared by the monitor
  * pass and the registration-time scan so the two cannot disagree.
  */
-static void recov_obl_observe(struct mxfs_disklock_ctx *ctx, int slot,
-			      const struct mxfs_disklock_heartbeat *hb)
+static bool recov_obl_observe(struct mxfs_disklock_ctx *ctx, int slot,
+			      const struct mxfs_disklock_heartbeat *hb,
+			      uint64_t obs_ms)
 {
 	const struct mxfs_recov_desc *d;
 	const struct mxfs_recov_obl *rec;
@@ -9044,8 +14129,9 @@ static void recov_obl_observe(struct mxfs_disklock_ctx *ctx, int slot,
 	uint64_t vepoch = 0, mask = 0;
 	bool fsw = false;
 
+	/* nothing here installs a freeze: no scan of this node can count */
 	if (!ctx->recov_obl_cb)
-		return;
+		return false;
 	d = recov_desc_of(hb);
 	if (d && d->stage >= MXFS_RECOV_STAGE_IMAGES_REPLAYED &&
 	    d->stage < MXFS_RECOV_STAGE_OBLIGATIONS_DONE &&
@@ -9066,14 +14152,65 @@ static void recov_obl_observe(struct mxfs_disklock_ctx *ctx, int slot,
 			fsw = true;
 		}
 	}
-	ctx->recov_obl_cb(ctx->recov_obl_cb_data, slot, state, vnode, vepoch,
-			  seq, mask, fsw);
+	/*
+	 * TEST ONLY: a node that has not installed the case yet (see the knob).
+	 * The observer still sees every report, so the membership consequences
+	 * of the death are not held back with it (the v5 layer drops the victim
+	 * from this node's view; a peer that kept it there would hold every
+	 * acquire the custodian makes on an AG this node masters in the settle
+	 * gate); the v5 layer passes only NONE on to the filesystem layer, and no
+	 * pass earns a scan.
+	 */
+	if (READ_ONCE(mxfs_dbg_obl_observe_suppress)) {
+		(void)ctx->recov_obl_cb(ctx->recov_obl_cb_data, slot, state, vnode,
+					vepoch, seq, mask, fsw, obs_ms);
+		return false;
+	}
+	return ctx->recov_obl_cb(ctx->recov_obl_cb_data, slot, state, vnode,
+				 vepoch, seq, mask, fsw, obs_ms);
+}
+
+bool mxfs_disklock_obl_observe_suppressed(void)
+{
+	return READ_ONCE(mxfs_dbg_obl_observe_suppress) != 0;
+}
+
+void mxfs_disklock_obl_admit_held(struct mxfs_disklock_ctx *ctx, bool held)
+{
+	uint64_t gen;
+
+	if (!ctx)
+		return;
+	dl_ctx_lock(ctx);
+	if (held == ctx->obl_admit_held) {
+		dl_ctx_unlock(ctx);
+		return;
+	}
+	ctx->obl_admit_held = held;
+	if (held)
+		ctx->obl_admit_credit_logged = false;
+	else
+		ctx->obl_admit_gen++;
+	gen = ctx->obl_admit_gen;
+	dl_ctx_unlock(ctx);
+	mxfs_pal_log(MXFS_LOG_INFO,
+		     "disklock: P-OBL-ADMIT-HELD slot=%d held=%d gen=%llu "
+		     "credit=%d -- %s", ctx->local_slot, held ? 1 : 0,
+		     (unsigned long long)gen,
+		     READ_ONCE(mxfs_dl_obl_admit_credit) ? 1 : 0,
+		     held ? "this mount waits in its admission barrier, where it "
+			    "cannot allocate: a pass inside the hold acknowledges "
+			    "freeze scans" :
+			    "the hold ends before the sweep that may admit this "
+			    "mount");
 }
 
 int mxfs_disklock_set_recov_obl_cb(struct mxfs_disklock_ctx *ctx,
 				   mxfs_disklock_recov_obl_cb cb, void *data)
 {
 	struct mxfs_disklock_heartbeat *hb;
+	struct mxfs_disklock_hbscan scan;
+	uint64_t tbl_obs_ms;
 	int slot, rc = 0;
 
 	if (!ctx || !ctx->dev)
@@ -9086,21 +14223,300 @@ int mxfs_disklock_set_recov_obl_cb(struct mxfs_disklock_ctx *ctx,
 	hb = mxfs_pal_alloc(sizeof(*hb));
 	if (!hb)
 		return -ENOMEM;
+	/* a slot judged from the table copy was observed when the table read was
+	 * issued, as the monitor's table pass stamps its slots (tbl_obs_ms) */
+	tbl_obs_ms = mxfs_pal_time_ms();
+	mxfs_disklock_hbscan_begin(&scan, ctx->dev, ctx->base_offset,
+				   MXFS_HBSCAN_CLAIM, "obl-reg");
 	for (slot = 0; slot < MXFS_DISKLOCK_HB_SLOTS; slot++) {
 		uint64_t off = ctx->base_offset +
 			       (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
+		uint64_t obs_ms = mxfs_pal_time_ms();
 		int rr;
 
-		mxfs_pal_mutex_lock(ctx->lock);
-		rr = mxfs_pal_bdev_read_prio(ctx->dev, off, hb, sizeof(*hb));
-		mxfs_pal_mutex_unlock(ctx->lock);
+		if (scan.tbl) {
+			memcpy(hb, mxfs_disklock_hbscan_rec(&scan, slot), sizeof(*hb));
+			obs_ms = tbl_obs_ms;
+			rr = 0;
+		} else {
+			DL_READ_NOLOCK(ctx, rr = mxfs_pal_bdev_read_prio(ctx->dev,
+							 off, hb, sizeof(*hb)));
+			scan.slot_reads++;
+		}
+		if (rr == 0 && slot == READ_ONCE(mxfs_dbg_obl_reg_read_fail_slot)) {
+			mxfs_pal_log(MXFS_LOG_ERR,
+				     "disklock: P-OBL-DBG-REG-READ-FAIL slot=%d -- TEST: "
+				     "the registration scan treats this slot's read as "
+				     "failed", slot);
+			rr = -EIO;
+		}
 		if (rr) {
-			rc = rr;            /* the consumer keeps fail-closed defaults */
+			rc = rr;
+			/*
+			 * The slot may hold an OPEN case, and this scan is all that
+			 * stands before the mount's first allocation: fail closed
+			 * (the whole filesystem, for this slot) until a monitor pass
+			 * reads it.  Its report is newer than this one and replaces it.
+			 */
+			if (READ_ONCE(mxfs_dl_obl_reg_failclosed)) {
+				mxfs_pal_log(MXFS_LOG_WARN,
+					     "disklock: P-OBL-REG-UNREAD slot=%d rc=%d -- "
+					     "the obligation registration scan could not read "
+					     "the slot; it is frozen filesystem-wide here until "
+					     "a monitor pass reads it", slot, rr);
+				(void)cb(data, slot, MXFS_OBL_INVALID, 0, 0, 0, 0, true,
+					 obs_ms);
+			}
 			continue;
 		}
-		recov_obl_observe(ctx, slot, hb);
+		(void)recov_obl_observe(ctx, slot, hb, obs_ms);
 	}
+	mxfs_disklock_hbscan_end(&scan);
 	mxfs_pal_free(hb);
+	return rc;
+}
+
+/* the class of a read heartbeat record, for the freeze proof */
+static uint8_t oblp_class(const struct mxfs_disklock_ctx *ctx,
+			  const struct mxfs_disklock_heartbeat *hb)
+{
+	if (hb->magic != MXFS_DISKLOCK_MAGIC || hb_gen_foreign(ctx, hb))
+		return MXFS_OBLP_EMPTY;
+	switch (hb->flags) {
+	case MXFS_DISKLOCK_FLAG_ACTIVE:
+		return MXFS_OBLP_ACTIVE;
+	case MXFS_DISKLOCK_FLAG_WITHDRAWN:
+		return MXFS_OBLP_WITHDRAWN;
+	case MXFS_DISKLOCK_FLAG_RECOVERY_GUARD:
+		return MXFS_OBLP_GUARD;
+	case MXFS_DISKLOCK_FLAG_RETIRE_PENDING:
+		return MXFS_OBLP_RETIRE;
+	default:
+		return MXFS_OBLP_EMPTY;
+	}
+}
+
+static void oblp_view_fill(const struct mxfs_disklock_ctx *ctx, uint32_t slot,
+			   const struct mxfs_disklock_heartbeat *hb,
+			   struct mxfs_disklock_oblp_view *v)
+{
+	const struct mxfs_recov_desc *d;
+
+	memset(v, 0, sizeof(*v));
+	v->read = 1;
+	v->cls = oblp_class(ctx, hb);
+	v->node = hb->node_id;
+	v->epoch = hb->epoch;
+	if (v->cls == MXFS_OBLP_ACTIVE)
+		v->ack_valid = hb_oblack_read(hb, slot, &v->ack_gen) ? 1 : 0;
+	if (v->cls == MXFS_OBLP_GUARD) {
+		d = recov_desc_of(hb);
+		if (d) {
+			v->desc = 1;
+			v->dstage = d->stage;
+			v->dv_node = d->victim_node;
+			v->dv_epoch = d->victim_epoch;
+		} else {
+			v->desc = recov_desc_present(hb) ? 2 : 0;
+		}
+	}
+}
+
+/*
+ * The freeze proof's state for one slot: the incarnation it waits on (trk_*),
+ * and for an ACTIVE one the first acknowledged count read for it.
+ */
+#define OBLP_T_NEW      0       /* nothing classified yet */
+#define OBLP_T_ACTIVE   1       /* waiting for the count to move on by two */
+#define OBLP_T_FENCE    2       /* waiting for that incarnation's fence */
+
+struct oblp_trk {
+	uint8_t         phase;
+	uint8_t         base_valid;
+	mxfs_node_id_t  node;
+	mxfs_epoch_t    epoch;
+	uint64_t        base;
+};
+
+/* A GUARD for the incarnation the slot is tracked on: true when it is
+ * fenced, or the descriptor names another incarnation (the slot moved on). */
+static bool oblp_guard_discharges(const struct oblp_trk *t,
+				  const struct mxfs_disklock_oblp_view *v)
+{
+	if (v->desc == 0)
+		return true;    /* a sweep guard: laid only over an unclaimed slot */
+	if (v->desc != 1)
+		return false;   /* a descriptor that does not validate: unproven */
+	if (v->dv_node != t->node || !inc_eq(v->dv_epoch, t->epoch))
+		return true;
+	return v->dstage >= MXFS_RECOV_STAGE_FENCED;
+}
+
+/* One finished pass's view of an owed slot: true when it is discharged. */
+static bool oblp_step(struct oblp_trk *t, const struct mxfs_disklock_oblp_view *v)
+{
+	bool same;
+
+	if (!v->read)
+		return false;
+	if (t->phase == OBLP_T_NEW) {
+		switch (v->cls) {
+		case MXFS_OBLP_EMPTY:
+		case MXFS_OBLP_RETIRE:
+			return true;
+		case MXFS_OBLP_ACTIVE:
+			t->phase = OBLP_T_ACTIVE;
+			t->node = v->node;
+			t->epoch = v->epoch;
+			if (v->ack_valid) {
+				t->base = v->ack_gen;
+				t->base_valid = 1;
+			}
+			return false;
+		case MXFS_OBLP_WITHDRAWN:
+			t->phase = OBLP_T_FENCE;
+			t->node = v->node;
+			t->epoch = v->epoch;
+			return false;
+		case MXFS_OBLP_GUARD:
+			if (v->desc == 0)
+				return true;
+			if (v->desc != 1)
+				return false;           /* classified again next pass */
+			if (v->dstage >= MXFS_RECOV_STAGE_FENCED)
+				return true;
+			t->phase = OBLP_T_FENCE;
+			t->node = v->dv_node;
+			t->epoch = v->dv_epoch;
+			return false;
+		default:
+			return false;
+		}
+	}
+	same = v->node == t->node && inc_eq(v->epoch, t->epoch);
+	switch (v->cls) {
+	case MXFS_OBLP_EMPTY:
+		return true;
+	case MXFS_OBLP_RETIRE:
+		/* the tracked writer's clean departure, or the slot moved on;
+		 * a fenced writer never writes its own retirement */
+		return t->phase == OBLP_T_ACTIVE || !same;
+	case MXFS_OBLP_ACTIVE:
+		if (!same)
+			return true;    /* claimed by another incarnation since */
+		if (t->phase != OBLP_T_ACTIVE || !v->ack_valid)
+			return false;
+		if (!t->base_valid) {
+			t->base = v->ack_gen;
+			t->base_valid = 1;
+			return false;
+		}
+		/* never wraps within an incarnation (u64, one per pass) */
+		return v->ack_gen >= t->base + 2;
+	case MXFS_OBLP_WITHDRAWN:
+		if (!same)
+			return true;
+		t->phase = OBLP_T_FENCE;
+		return false;
+	case MXFS_OBLP_GUARD:
+		return oblp_guard_discharges(t, v);
+	default:
+		return false;
+	}
+}
+
+int mxfs_disklock_obl_freeze_proof(struct mxfs_disklock_ctx *ctx, int victim_slot,
+				   unsigned int budget_ms, uint64_t *unproven_out)
+{
+	struct mxfs_disklock_oblp_view *v;
+	struct oblp_trk *trk;
+	uint64_t t0, owed = 0, seq = 0, last_seq, pt0;
+	unsigned int passes = 0;
+	int slot, rc;
+
+	if (!ctx || victim_slot < 0 || victim_slot >= MXFS_DISKLOCK_HB_SLOTS ||
+	    ctx->local_slot < 0 || !unproven_out)
+		return -EINVAL;
+	v = mxfs_pal_alloc(sizeof(ctx->oblp_done));
+	trk = mxfs_pal_alloc(MXFS_DISKLOCK_HB_SLOTS * sizeof(*trk));
+	if (!v || !trk) {
+		mxfs_pal_free(v);
+		mxfs_pal_free(trk);
+		return -ENOMEM;
+	}
+	memset(trk, 0, MXFS_DISKLOCK_HB_SLOTS * sizeof(*trk));
+	memset(v, 0, sizeof(ctx->oblp_done));
+	for (slot = 0; slot < MXFS_DISKLOCK_HB_SLOTS; slot++)
+		if (slot != victim_slot && slot != ctx->local_slot)
+			owed |= 1ULL << slot;
+
+	t0 = mxfs_pal_time_ms();
+	dl_ctx_lock(ctx);
+	last_seq = ctx->oblp_pass_seq;
+	dl_ctx_unlock(ctx);
+	for (;;) {
+		bool fresh = false;
+
+		dl_ctx_lock(ctx);
+		seq = ctx->oblp_pass_seq;
+		pt0 = ctx->oblp_pass_t0;
+		/* only a pass whose first read was issued after this call began
+		 * read the sectors after the case was durable */
+		if (seq != last_seq && pt0 > t0) {
+			memcpy(v, ctx->oblp_done, sizeof(ctx->oblp_done));
+			fresh = true;
+		}
+		dl_ctx_unlock(ctx);
+		if (fresh) {
+			last_seq = seq;
+			passes++;
+			for (slot = 0; slot < MXFS_DISKLOCK_HB_SLOTS; slot++)
+				if ((owed & (1ULL << slot)) &&
+				    oblp_step(&trk[slot], &v[slot]))
+					owed &= ~(1ULL << slot);
+		}
+		if (!owed) {
+			rc = 0;
+			break;
+		}
+		if (!ctx->running) {
+			rc = -ESHUTDOWN;
+			break;
+		}
+		if (mxfs_pal_time_ms() - t0 >= budget_ms) {
+			rc = -EAGAIN;
+			break;
+		}
+		mxfs_pal_sleep_ms(250);
+	}
+	*unproven_out = owed;
+	mxfs_pal_log(rc == 0 ? MXFS_LOG_INFO : MXFS_LOG_WARN,
+		     "disklock: P-OBL-FREEZE-PROOF victim_slot=%d rc=%d passes=%u "
+		     "wall_ms=%llu unproven=0x%llx -- %s", victim_slot, rc, passes,
+		     (unsigned long long)(mxfs_pal_time_ms() - t0),
+		     (unsigned long long)owed,
+		     rc == 0 ? "every other writer that could allocate has installed "
+			       "the case's freeze or is fenced, departed or absent" :
+			       "a writer that could allocate is not proven to hold the "
+			       "case's freeze; nothing may be freed");
+	if (rc != 0) {
+		for (slot = 0; slot < MXFS_DISKLOCK_HB_SLOTS; slot++) {
+			if (!(owed & (1ULL << slot)))
+				continue;
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "disklock: P-OBL-FREEZE-UNPROVEN slot=%d phase=%u "
+				     "node=%u inc=%llu base=%llu/%u last: read=%u cls=%u "
+				     "ack=%llu/%u desc=%u dstage=%u",
+				     slot, trk[slot].phase, trk[slot].node,
+				     (unsigned long long)trk[slot].epoch,
+				     (unsigned long long)trk[slot].base,
+				     trk[slot].base_valid, v[slot].read, v[slot].cls,
+				     (unsigned long long)v[slot].ack_gen,
+				     v[slot].ack_valid, v[slot].desc, v[slot].dstage);
+		}
+	}
+	mxfs_pal_free(trk);
+	mxfs_pal_free(v);
 	return rc;
 }
 
@@ -9207,9 +14623,9 @@ static int closure_read_gate_sector(struct mxfs_disklock_ctx *ctx, int slot,
 		    "read forced to -EIO", slot);
 		return -EIO;
 	}
-	mxfs_pal_mutex_lock(ctx->lock);
-	rc = read_sector(ctx, off, buf);
-	mxfs_pal_mutex_unlock(ctx->lock);
+	/* BEAT-SPLIT-3: the predicate is judged on buf after unlock either way,
+	 * so the lock serialized nothing the gate decides on (DL_READ_NOLOCK) */
+	DL_READ_NOLOCK(ctx, rc = read_sector(ctx, off, buf));
 	return rc;
 }
 
@@ -9323,6 +14739,94 @@ int mxfs_disklock_terminal_gate_check(struct mxfs_disklock_ctx *ctx, int slot,
 }
 
 /*
+ * (D-4CAWMPATH-FENCED-RETURN-SURVIVORS-STALL-66S-AND-VICTIM-REMOUNT-TIMES-OUT)
+ * Contract in disklock.h.  The leaseless gate a BLOCKED WAITER asks before it
+ * strips a dead node's state from the one slot it waits on, ahead of the
+ * replayer's whole-table purge.  It passes only while the victim's descriptor
+ * sits at IMAGES_REPLAYED with PURGE_AUTHORIZED: the owner's manifest check has
+ * passed and the release of every one of this incarnation's CAW bits is
+ * committed on the platter, so a strip here is the purge's own mutation done
+ * early on one slot.  The predicate is an allowlist, not a stage floor: a later
+ * stage means the purge has finished and found nothing left, so finding victim
+ * state then is a completeness question for the owner, not ours to hide.
+ *
+ * No dl_ctx_lock around the read: this runs from waiters, and the heartbeat
+ * writer must never queue behind a waiter's sector read (the purge-authorize
+ * and refusal paths take it for their read-modify-CAW; a pure read needs no
+ * serialisation against them, every decision is made on this one image).
+ */
+int mxfs_disklock_purge_auth_gate_check(struct mxfs_disklock_ctx *ctx, int slot,
+					mxfs_node_id_t *victim,
+					mxfs_epoch_t *victim_epoch)
+{
+	const struct mxfs_disklock_heartbeat *hb;
+	const struct mxfs_recov_desc *d;
+	const struct mxfs_recov_obl *ob;
+	uint64_t off;
+	uint8_t *buf;
+	int rc;
+
+	if (!ctx || !ctx->dev || slot < 0 || slot >= MXFS_DISKLOCK_HB_SLOTS ||
+	    !victim || !victim_epoch)
+		return -EINVAL;
+	/* our monitor calling the slot live refuses; it never authorizes */
+	if (mxfs_disklock_slot_live(ctx, slot))
+		return -EBUSY;
+	buf = mxfs_pal_alloc(MXFS_DISKLOCK_RECORD_SIZE);
+	if (!buf)
+		return -ENOMEM;
+	off = ctx->base_offset + (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
+	rc = mxfs_pal_bdev_read_prio(ctx->dev, off, buf, MXFS_DISKLOCK_RECORD_SIZE);
+	if (rc < 0)
+		goto out;
+	hb = (const struct mxfs_disklock_heartbeat *)buf;
+	/* the same identity binding as the closure gate: a ghost of another
+	 * mkfs, or a descriptor naming another slot/node/incarnation than the
+	 * record it sits in, authorizes nothing (the CAW bit is indexed by slot) */
+	if (hb_gen_foreign(ctx, hb)) {
+		rc = -ESTALE;
+		goto out;
+	}
+	d = recov_desc_of(hb);
+	if (!d) {
+		rc = recov_desc_present(hb) ? -EPROTO : -ESTALE;
+		goto out;
+	}
+	if (d->victim_slot != (uint16_t)slot ||
+	    d->victim_node != hb->node_id ||
+	    !inc_eq(d->victim_epoch, hb->epoch) ||
+	    d->victim_fs_gen != hb->fs_gen) {
+		rc = -EPROTO;
+		goto out;
+	}
+	/* a terminal case keeps its in-closure grants frozen: the closure
+	 * scrub owns it */
+	if (d->flags & MXFS_RECOV_F_QUARANTINED) {
+		rc = -EINVAL;
+		goto out;
+	}
+	ob = recov_obl_of(hb);
+	if (ob && mxfs_recov_obl_is_open(ob)) {
+		rc = -EINVAL;
+		goto out;
+	}
+	if (d->stage != MXFS_RECOV_STAGE_IMAGES_REPLAYED) {
+		rc = -EINVAL;
+		goto out;
+	}
+	if (!(d->flags & MXFS_RECOV_F_PURGE_AUTHORIZED)) {
+		rc = -EAGAIN;           /* not yet: the replay or its check is running */
+		goto out;
+	}
+	*victim = d->victim_node;
+	*victim_epoch = d->victim_epoch;
+	rc = 0;
+out:
+	mxfs_pal_free(buf);
+	return rc;
+}
+
+/*
  * (design-consult ruling): leaseless backfill of the LEGACY intent-path
  * quarantine.  Contract in disklock.h.  A descriptor QUARANTINED with an
  * ALL-ZERO outcome region is terminal state from a pre-outcome build; no
@@ -9357,9 +14861,8 @@ int mxfs_disklock_recovery_backfill_legacy(struct mxfs_disklock_ctx *ctx,
 	off = ctx->base_offset + (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
 
 	for (tries = 0; tries < 5; tries++) {
-		mxfs_pal_mutex_lock(ctx->lock);
-		rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur, sizeof(*cur));
-		mxfs_pal_mutex_unlock(ctx->lock);
+		DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev, off,
+							 cur, sizeof(*cur)));
 		if (rc < 0)
 			goto out;
 
@@ -9494,9 +14997,8 @@ int mxfs_disklock_recovery_read_outcome(struct mxfs_disklock_ctx *ctx,
 		return -ENOMEM;
 	off = ctx->base_offset + (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
 
-	mxfs_pal_mutex_lock(ctx->lock);
-	rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur, sizeof(*cur));
-	mxfs_pal_mutex_unlock(ctx->lock);
+	DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur,
+							 sizeof(*cur)));
 	if (rc < 0)
 		goto out;
 
@@ -9505,6 +15007,43 @@ int mxfs_disklock_recovery_read_outcome(struct mxfs_disklock_ctx *ctx,
 		*oc_out = *oc;
 out:
 	mxfs_pal_free(cur);
+	return rc;
+}
+
+/* Contract in disklock.h (mxfs_disklock_recovery_read_outcomes). */
+int mxfs_disklock_recovery_read_outcomes(struct mxfs_disklock_ctx *ctx,
+					 int *rc_out,
+					 struct mxfs_recov_outcome *oc_out)
+{
+	struct mxfs_disklock_heartbeat *hb;
+	const struct mxfs_recov_outcome *oc;
+	uint8_t *tbl;
+	int s, rc;
+
+	if (!ctx || !ctx->dev || !rc_out || !oc_out)
+		return -EINVAL;
+	tbl = mxfs_pal_alloc_io(MXFS_DISKLOCK_HB_SIZE);
+	hb = mxfs_pal_alloc(sizeof(*hb));
+	if (!tbl || !hb) {
+		if (tbl)
+			mxfs_pal_free_io(tbl);
+		mxfs_pal_free(hb);
+		return -ENOMEM;
+	}
+	rc = mxfs_disklock_read_hb_table(ctx, tbl);
+	if (rc < 0)
+		goto out;
+	for (s = 0; s < MXFS_DISKLOCK_HB_SLOTS && s < 64; s++) {
+		/* each slot judged from its copy exactly as from its own read */
+		memcpy(hb, tbl + (size_t)s * MXFS_DISKLOCK_RECORD_SIZE, sizeof(*hb));
+		rc_out[s] = recov_outcome_structural(ctx, hb, s, &oc);
+		if (rc_out[s] == 0)
+			oc_out[s] = *oc;
+	}
+	rc = 0;
+out:
+	mxfs_pal_free(hb);
+	mxfs_pal_free_io(tbl);
 	return rc;
 }
 
@@ -9528,9 +15067,8 @@ int mxfs_disklock_recovery_refresh(struct mxfs_disklock_ctx *ctx, int slot,
 	}
 	off = ctx->base_offset + (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
 
-	mxfs_pal_mutex_lock(ctx->lock);
-	rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur, sizeof(*cur));
-	mxfs_pal_mutex_unlock(ctx->lock);
+	DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur,
+							 sizeof(*cur)));
 	if (rc < 0)
 		goto out;
 
@@ -9571,9 +15109,8 @@ int mxfs_disklock_recovery_read(struct mxfs_disklock_ctx *ctx, int slot,
 		return -ENOMEM;
 	off = ctx->base_offset + (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
 
-	mxfs_pal_mutex_lock(ctx->lock);
-	rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur, sizeof(*cur));
-	mxfs_pal_mutex_unlock(ctx->lock);
+	DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur,
+							 sizeof(*cur)));
 	if (rc == 0) {
 		d = recov_desc_of(cur);
 		if (d) {
@@ -9585,6 +15122,58 @@ int mxfs_disklock_recovery_read(struct mxfs_disklock_ctx *ctx, int slot,
 		}
 	}
 	mxfs_pal_free(cur);
+	return rc;
+}
+
+/*
+ * A recovery in progress whose fence names this key, read from the platter
+ * with no disklock context: a mount asks it before its REGISTER, when no
+ * context exists yet (dlm/v5_mount.c v5_own_key_recovery).  The slot table is
+ * read in one go; a slot counts when its descriptor validates (recov_desc_of)
+ * and its fence_victim_key is the key.  The survivor writes that key into the
+ * descriptor at the fence intent, before its PREEMPT AND ABORT, so a recovery
+ * whose fence can have removed this key is visible here from that point until
+ * the record is released.  A present descriptor that does not validate names
+ * nobody and is only counted (*torn).  Returns 1 with *slot_out and *out on a
+ * match, 0 when none, negative on a read failure.
+ */
+int mxfs_disklock_recovery_peek_key(mxfs_bdev_t *dev, uint64_t base_offset,
+				    uint64_t key, uint32_t *slot_out,
+				    struct mxfs_recov_desc *out, uint32_t *torn)
+{
+	struct mxfs_disklock_heartbeat *tab;
+	const struct mxfs_recov_desc *d;
+	uint32_t i, nt = 0;
+	int rc;
+
+	if (!dev || !key)
+		return -EINVAL;
+	tab = mxfs_pal_alloc((size_t)MXFS_DISKLOCK_HB_SLOTS * sizeof(*tab));
+	if (!tab)
+		return -ENOMEM;
+	rc = mxfs_pal_bdev_read_prio(dev, base_offset, tab,
+				     (size_t)MXFS_DISKLOCK_HB_SLOTS * sizeof(*tab));
+	if (rc == 0) {
+		for (i = 0; i < MXFS_DISKLOCK_HB_SLOTS; i++) {
+			d = recov_desc_of(&tab[i]);
+			if (!d) {
+				if (recov_desc_present(&tab[i]))
+					nt++;
+				continue;
+			}
+			if (d->fence_victim_key != key)
+				continue;
+			if (slot_out)
+				*slot_out = i;
+			if (out)
+				*out = *d;
+			rc = 1;
+			break;
+		}
+	}
+	if (torn)
+		*torn = nt;
+	mxfs_pal_free(tab);
 	return rc;
 }
 
@@ -9645,9 +15234,8 @@ int mxfs_disklock_recovery_takeover(struct mxfs_disklock_ctx *ctx, int slot,
 	}
 	off = ctx->base_offset + (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
 
-	mxfs_pal_mutex_lock(ctx->lock);
-	rc = mxfs_pal_bdev_read_prio(ctx->dev, off, first, sizeof(*first));
-	mxfs_pal_mutex_unlock(ctx->lock);
+	DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev, off, first,
+							 sizeof(*first)));
 	if (rc < 0)
 		goto out;
 
@@ -9686,9 +15274,8 @@ int mxfs_disklock_recovery_takeover(struct mxfs_disklock_ctx *ctx, int slot,
 	if (rc)
 		goto out;
 
-	mxfs_pal_mutex_lock(ctx->lock);
-	rc = mxfs_pal_bdev_read_prio(ctx->dev, off, again, sizeof(*again));
-	mxfs_pal_mutex_unlock(ctx->lock);
+	DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev, off, again,
+							 sizeof(*again)));
 	if (rc < 0)
 		goto out;
 
@@ -9788,6 +15375,7 @@ static void recov_fence_auth_issue(struct mxfs_recov_fence_auth *auth,
 	auth->victim_key   = d->fence_victim_key;
 	auth->fence_term   = d->fence_term;
 	auth->victim_slot  = d->victim_slot;
+	auth->fence_blocked = (d->flags & MXFS_RECOV_F_FENCE_BLOCKED) != 0;
 }
 
 /*
@@ -9996,6 +15584,176 @@ no:
 	return false;
 }
 
+/*
+ * dl_inject_ctxlock_hold_ms: hold the context lock N ms from this (recovery)
+ * context, once.  The heartbeat thread is refused and the knob stays armed,
+ * because a stall on the beat's own thread measures single-thread
+ * serialization, not a holder the beat waits behind.  renewed_during says
+ * whether a beat landed while the lock was held (hb_last_ok_ms moved).
+ */
+static void dl_inject_ctxlock_hold(struct mxfs_disklock_ctx *ctx, int slot,
+				   mxfs_node_id_t victim)
+{
+	int ms = mxfs_dl_inject_ctxlock_hold_ms;
+	int pid = mxfs_pal_current_pid();
+	uint64_t t0, t1, ok0, ok1;
+	int left;
+
+	if (ms <= 0)
+		return;
+	if (pid == ctx->hb_pid) {
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-DL-INJECT-CTXLOCK-SKIP node %u slot %d pid=%d "
+			     "-- the recovery fencing intent ran on the heartbeat "
+			     "thread; not holding the lock here (still armed)",
+			     ctx->local_node, ctx->local_slot, pid);
+		return;
+	}
+	mxfs_dl_inject_ctxlock_hold_ms = 0;	/* one-shot */
+	dl_ctx_lock(ctx);
+	t0 = mxfs_pal_time_ms();
+	ok0 = READ_ONCE(ctx->hb_last_ok_ms);
+	mxfs_pal_log(MXFS_LOG_ERR,
+		     "mxfs: P-DL-INJECT-CTXLOCK-HOLD node %u slot %d phase=start "
+		     "ms=%d victim=%u victim_slot=%d pid=%d hb_pid=%d beat_split=%d "
+		     "last_ok_age_ms=%llu -- holding the disklock context lock "
+		     "from the recovery context (TEST ONLY)",
+		     ctx->local_node, ctx->local_slot, ms, victim, slot, pid,
+		     ctx->hb_pid, READ_ONCE(ctx->beat_split) ? 1 : 0,
+		     (unsigned long long)(ok0 && t0 > ok0 ? t0 - ok0 : 0));
+	for (left = ms; left > 0 && ctx->running; left -= 1000)
+		mxfs_pal_sleep_ms(left > 1000 ? 1000 : left);
+	t1 = mxfs_pal_time_ms();
+	ok1 = READ_ONCE(ctx->hb_last_ok_ms);
+	dl_ctx_unlock(ctx);
+	mxfs_pal_log(MXFS_LOG_ERR,
+		     "mxfs: P-DL-INJECT-CTXLOCK-HOLD node %u slot %d phase=end "
+		     "held_ms=%llu renewed_during=%d last_ok_age_ms=%llu "
+		     "beat_split=%d -- the context lock is released; "
+		     "renewed_during=1 means a beat landed while it was held",
+		     ctx->local_node, ctx->local_slot,
+		     (unsigned long long)(t1 - t0), ok1 > ok0 ? 1 : 0,
+		     (unsigned long long)(ok1 && t1 > ok1 ? t1 - ok1 : 0),
+		     READ_ONCE(ctx->beat_split) ? 1 : 0);
+}
+
+/*
+ * dl_fence_horizon: the longest window the victim on @slot can be trusting its
+ * reads for after its last landed beat.  The victim's read trust is its own
+ * dead window (the one it publishes) less a clock allowance
+ * (auth_window_eff_ms), so its published window covers it; this node's own is
+ * taken when longer.  A victim that publishes none is held to the window such
+ * a peer is held to everywhere (v5_tcp_yield_monitor_window_ms).
+ */
+static uint64_t fence_horizon_window_ms(const struct mxfs_disklock_ctx *ctx,
+					int slot)
+{
+	uint64_t k, w;
+
+	k = ctx->dead_threshold;
+	w = READ_ONCE(ctx->ident_obs[slot].window_ms);
+	if (!w) {
+		uint64_t legacy = ctx->attach_drbd ?
+			MXFS_DISKLOCK_DEAD_THRESHOLD :
+			MXFS_DISKLOCK_SCSI_LEGACY_DEAD_THRESHOLD;
+
+		if (legacy > k)
+			k = legacy;
+	}
+	k *= MXFS_DISKLOCK_HB_INTERVAL_MS;
+	return w > k ? w : k;
+}
+
+/*
+ * dl_fence_horizon, at the seal: wait until the victim's read trust has run
+ * out by this node's clock (the horizon recorded when this node's intent
+ * landed).  An attempt with no horizon recorded for this victim here counts
+ * one whole window from now, which is never too short.  Interruptible: a
+ * fatal signal ends the wait with -EINTR and the seal is re-driven.
+ */
+static int fence_horizon_wait(struct mxfs_disklock_ctx *ctx, int slot,
+			      const struct mxfs_recov_fence_auth *a,
+			      uint16_t fence_kind)
+{
+	uint64_t horizon, now, t0;
+	bool known;
+	/* dl_fence_horizon_unstarted: a heartbeat not yet started (a bootstrap
+	 * seal from the mount path) is not an unmount */
+	bool beat_at_start = READ_ONCE(ctx->running) ||
+			     !READ_ONCE(mxfs_dl_fence_horizon_unstarted);
+
+	if (!READ_ONCE(mxfs_dl_fence_horizon))
+		return 0;
+	/* dl_fence_horizon_stopped: the certificate proves the victim is not
+	 * running, so it trusts nothing and there is nothing to wait out */
+	if (READ_ONCE(mxfs_dl_fence_horizon_stopped) &&
+	    (fence_kind == MXFS_FENCE_KIND_DRBD_STONITH_WITNESSED_V1 ||
+	     fence_kind == MXFS_FENCE_KIND_SELF_SUCCESSION_DONE ||
+	     fence_kind == MXFS_FENCE_KIND_BOOT_SUCCESSION_ABSENT)) {
+		mxfs_pal_log(MXFS_LOG_INFO,
+		    "disklock: P236-FENCE-HORIZON-STOPPED slot=%d victim=%u inc=%llu "
+		    "kind=%u -- the certificate proves the victim is not running; "
+		    "sealing without the horizon wait (dl_fence_horizon_stopped)",
+		    slot, a->victim_node, (unsigned long long)a->victim_epoch,
+		    fence_kind);
+		return 0;
+	}
+	dl_ctx_lock(ctx);
+	known = ctx->fence_horizon_node[slot] == a->victim_node &&
+		inc_eq(ctx->fence_horizon_epoch[slot], a->victim_epoch) &&
+		ctx->fence_horizon_term[slot] == a->fence_term &&
+		ctx->fence_horizon_ms[slot];
+	horizon = ctx->fence_horizon_ms[slot];
+	dl_ctx_unlock(ctx);
+	t0 = now = mxfs_pal_time_ms();
+	if (!known) {
+		horizon = now + fence_horizon_window_ms(ctx, slot);
+		dl_ctx_lock(ctx);
+		ctx->fence_horizon_ms[slot]    = horizon;
+		ctx->fence_horizon_node[slot]  = a->victim_node;
+		ctx->fence_horizon_epoch[slot] = a->victim_epoch;
+		ctx->fence_horizon_term[slot]  = a->fence_term;
+		dl_ctx_unlock(ctx);
+	}
+	if (now >= horizon)
+		return 0;
+	(void)atomic_inc_return(&mxfs_dl_fence_horizon_wait_n);
+	mxfs_pal_log(MXFS_LOG_WARN,
+	    "disklock: P236-FENCE-HORIZON-WAIT slot=%d victim=%u inc=%llu "
+	    "wait_ms=%llu known=%d -- the victim may still trust what it read "
+	    "until its last landed beat's window has run out; the seal that "
+	    "authorises replay waits for that (dl_fence_horizon)",
+	    slot, a->victim_node, (unsigned long long)a->victim_epoch,
+	    (unsigned long long)(horizon - now), known ? 1 : 0);
+	while (now < horizon) {
+		uint64_t step = horizon - now;
+
+		/* an unmount ends the wait: the seal is re-driven by whoever
+		 * owns the attempt next */
+		if (mxfs_pal_fatal_signal_pending() ||
+		    (beat_at_start && !READ_ONCE(ctx->running))) {
+			mxfs_pal_log(MXFS_LOG_WARN,
+			    "disklock: P236-FENCE-HORIZON-ENDED slot=%d victim=%u "
+			    "waited_ms=%llu left_ms=%llu why=%s beat_at_start=%d -- "
+			    "the wait ended before the horizon; the seal is re-driven",
+			    slot, a->victim_node, (unsigned long long)(now - t0),
+			    (unsigned long long)(horizon - now),
+			    mxfs_pal_fatal_signal_pending() ? "signal" : "unmount",
+			    beat_at_start ? 1 : 0);
+			return -EINTR;
+		}
+		mxfs_pal_sleep_ms_interruptible((uint32_t)(step > 250 ? 250 : step));
+		now = mxfs_pal_time_ms();
+	}
+	if ((int)(now - t0) > atomic_read(&mxfs_dl_fence_horizon_max_ms))
+		atomic_set(&mxfs_dl_fence_horizon_max_ms, (int)(now - t0));
+	mxfs_pal_log(MXFS_LOG_WARN,
+	    "disklock: P236-FENCE-HORIZON-END slot=%d victim=%u waited_ms=%llu -- "
+	    "the victim's read trust has run out; sealing",
+	    slot, a->victim_node, (unsigned long long)(now - t0));
+	return 0;
+}
+
 int mxfs_disklock_recovery_fence_intent(struct mxfs_disklock_ctx *ctx, int slot,
 					mxfs_node_id_t victim,
 					mxfs_epoch_t victim_epoch,
@@ -10008,6 +15766,7 @@ int mxfs_disklock_recovery_fence_intent(struct mxfs_disklock_ctx *ctx, int slot,
 	struct mxfs_disklock_heartbeat *cur, *want;
 	const struct mxfs_recov_desc *d;
 	uint64_t off;
+	uint64_t conf_seen_ms = 0;      /* dl_fence_horizon */
 	int rc;
 
 	if (!ctx || !ctx->dev || slot < 0 || slot >= MXFS_DISKLOCK_HB_SLOTS ||
@@ -10023,9 +15782,9 @@ int mxfs_disklock_recovery_fence_intent(struct mxfs_disklock_ctx *ctx, int slot,
 	}
 	off = ctx->base_offset + (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
 
-	mxfs_pal_mutex_lock(ctx->lock);
-	rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur, sizeof(*cur));
-	mxfs_pal_mutex_unlock(ctx->lock);
+	dl_inject_ctxlock_hold(ctx, slot, victim);
+	DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur,
+							 sizeof(*cur)));
 	if (rc < 0)
 		goto out;
 
@@ -10201,6 +15960,79 @@ int mxfs_disklock_recovery_fence_intent(struct mxfs_disklock_ctx *ctx, int slot,
 		goto out;
 	}
 
+	/*
+	 * dl_fence_horizon, whatever dl_death_cas_confirm says: the intent below
+	 * expects exactly this record, and when it is the one the declaring
+	 * confirm read saw, its stamp was first seen here at death_conf_seen_ms.
+	 */
+	dl_ctx_lock(ctx);
+	if (ctx->death_conf_valid[slot] &&
+	    ctx->death_conf_node[slot] == victim &&
+	    inc_eq(ctx->death_conf_epoch[slot], victim_epoch) &&
+	    cur->timestamp_ms == ctx->death_conf_ts[slot])
+		conf_seen_ms = ctx->death_conf_seen_ms[slot];
+	dl_ctx_unlock(ctx);
+	/*
+	 * A death with no confirm image (a TCP death, a member gone): the
+	 * heartbeat monitor reads this record every pass too, and when the stamp
+	 * the intent expects is the one it last tracked, its last_change_ms is a
+	 * time after a read that had already seen that stamp.  For a victim that
+	 * died, that is close to its death, so the seal waits little past the
+	 * intent; a victim that beat since shows another stamp here, and the
+	 * horizon counts from the intent as before.
+	 */
+	if (!conf_seen_ms) {
+		const struct mxfs_disklock_node_track *nt = &ctx->node_track[slot];
+		uint64_t chg = READ_ONCE(nt->last_change_ms);
+
+		if (chg && READ_ONCE(nt->last_timestamp) == cur->timestamp_ms &&
+		    inc_eq(READ_ONCE(nt->last_epoch), victim_epoch))
+			conf_seen_ms = chg;
+	}
+
+	/*
+	 * dl_death_cas_confirm: a death declared on the count is decided by the
+	 * record its confirm read saw.  The victim's own live record under the
+	 * same incarnation with a stamp that moved since says it beat again: lay
+	 * nothing, and the death is abandoned.  An unchanged stamp lets the intent
+	 * go on, expecting exactly this record, so a beat landing from here on
+	 * makes it miscompare and the re-drive lands here.
+	 */
+	if (READ_ONCE(mxfs_dl_death_cas_confirm) &&
+	    cur->flags == MXFS_DISKLOCK_FLAG_ACTIVE) {
+		bool have;
+		uint64_t cts;
+
+		dl_ctx_lock(ctx);
+		have = ctx->death_conf_valid[slot] &&
+		       ctx->death_conf_node[slot] == victim &&
+		       inc_eq(ctx->death_conf_epoch[slot], victim_epoch);
+		cts = ctx->death_conf_ts[slot];
+		/*
+		 * The confirm stamp is KEPT: every re-drive of this death (the
+		 * replayer's P238-FENCE-REDRIVE, a fence retry) must keep finding
+		 * the victim alive.  Dropping it here made the next re-drive lay
+		 * the intent on a fresh read and fence a node that had beaten
+		 * again and been readmitted (lapq_deep2 line 1, 2026-11-28: the
+		 * replay's 30 s retry fenced it 37 s after its readmission).  A
+		 * new declaration of this slot sets the stamp afresh.
+		 */
+		dl_ctx_unlock(ctx);
+		if (have && cur->timestamp_ms != cts) {
+			mxfs_pal_log(MXFS_LOG_WARN,
+			    "disklock: P236-FENCE-VICTIM-ALIVE slot=%d victim=%u inc=%llu "
+			    "confirm_ts=%llu now_ts=%llu -- the victim's record moved "
+			    "since the confirm read that declared its death: it beat "
+			    "again under the same incarnation, so no intent is laid and "
+			    "the death is abandoned (dl_death_cas_confirm)",
+			    slot, victim, (unsigned long long)victim_epoch,
+			    (unsigned long long)cts,
+			    (unsigned long long)cur->timestamp_ms);
+			rc = MXFS_FENCE_INTENT_VICTIM_ALIVE;
+			goto out;
+		}
+	}
+
 	*want = *cur;
 	want->flags = MXFS_DISKLOCK_FLAG_RECOVERY_GUARD;
 	memset(&want->recov, 0, sizeof(want->recov));
@@ -10246,8 +16078,110 @@ int mxfs_disklock_recovery_fence_intent(struct mxfs_disklock_ctx *ctx, int slot,
 	want->recov.desc.fence_term      = 1;
 	recov_desc_seal(want);
 
+	/* TEST ONLY, see dl_fence_preintent_hold_ms */
+	if (unlikely(READ_ONCE(mxfs_dl_fence_preintent_hold_ms) > 0)) {
+		int hold = __atomic_exchange_n(&mxfs_dl_fence_preintent_hold_ms, 0,
+					       __ATOMIC_SEQ_CST);
+
+		if (hold > 0) {
+			mxfs_pal_log(MXFS_LOG_WARN,
+			    "disklock: P236-FENCE-PREINTENT-HOLD slot=%d victim=%u "
+			    "prover=%u ts=%llu ms=%d -- TEST ONLY: the victim's record "
+			    "was read and the intent is built, its compare-and-write "
+			    "held so a victim whose storage returns can beat first",
+			    slot, victim, ctx->local_node,
+			    (unsigned long long)cur->timestamp_ms, hold);
+			mxfs_pal_sleep_ms_interruptible((uint32_t)hold);
+			mxfs_pal_log(MXFS_LOG_WARN,
+			    "disklock: P236-FENCE-PREINTENT-HOLD-END slot=%d victim=%u "
+			    "-- TEST ONLY: the intent's compare-and-write is issued now, "
+			    "expecting the record read before the hold",
+			    slot, victim);
+		}
+	}
+
 	rc = recov_cas_durable(ctx, slot, cur, want);
+	/*
+	 * dl_death_cas_confirm, the loser's side at the intent itself: the
+	 * compare-and-write missed because the record moved after the read
+	 * above.  If what moved it is the victim's own beat (same node, same
+	 * incarnation, ACTIVE, a stamp other than the confirm read's), the
+	 * victim won the race and the death is abandoned HERE, with the negative
+	 * return, so the death path neither marks the node dead nor starts a
+	 * slice recovery.  Answering -EAGAIN instead (a non-durable intent, to be
+	 * re-driven) let the death path note the node dead in membership and
+	 * elect a replayer for the slice of a node that was beating again.
+	 */
+	if (rc == -EAGAIN && READ_ONCE(mxfs_dl_death_cas_confirm)) {
+		bool have;
+		uint64_t cts;
+		int rr;
+
+		dl_ctx_lock(ctx);
+		have = ctx->death_conf_valid[slot] &&
+		       ctx->death_conf_node[slot] == victim &&
+		       inc_eq(ctx->death_conf_epoch[slot], victim_epoch);
+		cts = ctx->death_conf_ts[slot];
+		dl_ctx_unlock(ctx);
+		DL_READ_NOLOCK(ctx, rr = mxfs_pal_bdev_read_prio(ctx->dev, off, cur,
+								 sizeof(*cur)));
+		if (have && rr >= 0 && cur->magic == MXFS_DISKLOCK_MAGIC &&
+		    cur->flags == MXFS_DISKLOCK_FLAG_ACTIVE &&
+		    cur->node_id == victim && inc_eq(cur->epoch, victim_epoch) &&
+		    cur->timestamp_ms != cts) {
+			mxfs_pal_log(MXFS_LOG_WARN,
+			    "disklock: P236-FENCE-VICTIM-ALIVE slot=%d victim=%u inc=%llu "
+			    "confirm_ts=%llu now_ts=%llu at=intent-caw -- the intent's "
+			    "compare-and-write missed because the victim beat first under "
+			    "the same incarnation; no intent was laid and the death is "
+			    "abandoned (dl_death_cas_confirm)",
+			    slot, victim, (unsigned long long)victim_epoch,
+			    (unsigned long long)cts,
+			    (unsigned long long)cur->timestamp_ms);
+			rc = MXFS_FENCE_INTENT_VICTIM_ALIVE;
+			goto out;
+		}
+		/*
+		 * The record moved and could not be read back (or what came back
+		 * is not a record): it may be the victim's own beat, so this is
+		 * no proof the victim is gone.  Answered as a non-durable intent,
+		 * the death path retired the node in membership and started a
+		 * slice recovery that a later re-drive, finding the moved stamp,
+		 * abandoned -- leaving a readmitted member retired.  Undecided:
+		 * nothing laid, decided again later.
+		 */
+		if (have && (rr < 0 || cur->magic != MXFS_DISKLOCK_MAGIC)) {
+			mxfs_pal_log(MXFS_LOG_WARN,
+			    "disklock: P236-FENCE-UNDECIDED slot=%d victim=%u inc=%llu "
+			    "read_rc=%d at=intent-caw -- the intent's compare-and-write "
+			    "missed and the record could not be read back, so whether the "
+			    "victim beat first is unknown; nothing laid, the death is "
+			    "decided again later (dl_death_cas_confirm)",
+			    slot, victim, (unsigned long long)victim_epoch, rr);
+			rc = MXFS_FENCE_INTENT_UNDECIDED;
+			goto out;
+		}
+	}
 	if (rc == 0) {
+		uint64_t now = mxfs_pal_time_ms();
+		uint64_t base = now;
+
+		/* dl_fence_horizon: the first read here that saw the stamp the
+		 * intent expected — the confirm read's, when the intent expected
+		 * the confirmed record, else this one (it landed, so the read it
+		 * expected was no later than now) */
+		if (conf_seen_ms && conf_seen_ms < now)
+			base = conf_seen_ms;
+		dl_ctx_lock(ctx);
+		/* a WITHDRAWN victim wrote that stamp after its own shutdown,
+		 * which already ended its reads: nothing to wait out */
+		ctx->fence_horizon_ms[slot]    =
+		    cur->flags == MXFS_DISKLOCK_FLAG_WITHDRAWN ? now :
+		    base + fence_horizon_window_ms(ctx, slot);
+		ctx->fence_horizon_node[slot]  = victim;
+		ctx->fence_horizon_epoch[slot] = victim_epoch;
+		ctx->fence_horizon_term[slot]  = want->recov.desc.fence_term;
+		dl_ctx_unlock(ctx);
 		recov_fence_auth_issue(out_auth, &want->recov.desc);
 		mxfs_pal_log(MXFS_LOG_DEBUG,
 		    "disklock: P236-FENCE-INTENT slot=%d victim=%u epoch=%llu key=%llu "
@@ -10291,6 +16225,15 @@ out:
 	return rc;
 }
 
+void mxfs_disklock_death_conf_drop(struct mxfs_disklock_ctx *ctx, int slot)
+{
+	if (!ctx || slot < 0 || slot >= MXFS_DISKLOCK_HB_SLOTS)
+		return;
+	dl_ctx_lock(ctx);
+	ctx->death_conf_valid[slot] = false;
+	dl_ctx_unlock(ctx);
+}
+
 int mxfs_disklock_recovery_fence_mark_blocked(struct mxfs_disklock_ctx *ctx,
 					      int slot,
 					      const struct mxfs_recov_fence_auth *auth)
@@ -10312,9 +16255,8 @@ int mxfs_disklock_recovery_fence_mark_blocked(struct mxfs_disklock_ctx *ctx,
 	}
 	off = ctx->base_offset + (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
 
-	mxfs_pal_mutex_lock(ctx->lock);
-	rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur, sizeof(*cur));
-	mxfs_pal_mutex_unlock(ctx->lock);
+	DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur,
+							 sizeof(*cur)));
 	if (rc < 0)
 		goto out;
 
@@ -10346,7 +16288,17 @@ int mxfs_disklock_recovery_fence_mark_blocked(struct mxfs_disklock_ctx *ctx,
 	recov_desc_seal(want);
 
 	rc = recov_cas_durable(ctx, slot, cur, want);
-	if (rc == 0)
+	if (rc == 0 && (d->flags & MXFS_RECOV_F_FENCE_CMD_MAY_HAVE_RUN))
+		mxfs_pal_log(MXFS_LOG_ERR,
+		    "disklock: P304-FENCE-BLOCKED-DURABLE slot=%d victim=%u prover=%u "
+		    "term=%u cmd_may_have_run=1 -- RECOVERY_BLOCKED is on the "
+		    "platter: this term's fence command may have run and the "
+		    "attempt cannot certify it (the target did not state the "
+		    "retirement class, or the command's outcome was never "
+		    "established), and nothing re-drives it; the intent stays "
+		    "FENCING under the same lease",
+		    slot, d->victim_node, ctx->local_node, d->fence_term);
+	else if (rc == 0)
 		mxfs_pal_log(MXFS_LOG_ERR,
 		    "disklock: P304-FENCE-BLOCKED-DURABLE slot=%d victim=%u prover=%u "
 		    "term=%u -- RECOVERY_BLOCKED is on the platter: the standing "
@@ -10387,9 +16339,8 @@ int mxfs_disklock_recovery_fence_arm_submit(struct mxfs_disklock_ctx *ctx,
 	}
 	off = ctx->base_offset + (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
 
-	mxfs_pal_mutex_lock(ctx->lock);
-	rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur, sizeof(*cur));
-	mxfs_pal_mutex_unlock(ctx->lock);
+	DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur,
+							 sizeof(*cur)));
 	if (rc < 0)
 		goto out;
 
@@ -10465,9 +16416,8 @@ int mxfs_disklock_recovery_fence_retryable(struct mxfs_disklock_ctx *ctx,
 					   uint32_t *out_term)
 {
 	struct mxfs_disklock_heartbeat *cur;
-	const struct mxfs_recov_desc *d;
 	uint64_t off;
-	int rc, ans = 0;
+	int rc;
 
 	if (!ctx || !ctx->dev || slot < 0 || slot >= MXFS_DISKLOCK_HB_SLOTS)
 		return -EINVAL;
@@ -10477,11 +16427,269 @@ int mxfs_disklock_recovery_fence_retryable(struct mxfs_disklock_ctx *ctx,
 		return -ENOMEM;
 	off = ctx->base_offset + (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
 
-	mxfs_pal_mutex_lock(ctx->lock);
-	rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur, sizeof(*cur));
-	mxfs_pal_mutex_unlock(ctx->lock);
-	if (rc < 0)
-		goto out;
+	DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur,
+							 sizeof(*cur)));
+	if (rc >= 0)
+		rc = mxfs_disklock_recovery_fence_retryable_rec(ctx, cur, out_victim,
+								 out_epoch, out_term);
+	mxfs_pal_free(cur);
+	return rc;
+}
+
+/*
+ * The whole heartbeat table in one read, under ctx->lock as a single-slot read
+ * is: the fence-retry sweep asks every slot, and one command per slot held the
+ * context lock for a device-queue wait each time, 64 in a row, so under
+ * sustained I/O the heartbeat waited behind the sweep for its own slot copies
+ * and its beat (measured 8 nodes: lockwait 0.3-2.1 s per monitor pass, holder
+ * mxfs_disklock_recovery_fence_retryable).  buf holds MXFS_DISKLOCK_HB_SIZE
+ * bytes from the I/O allocator.
+ *
+ * Nor does the one read hold ctx->lock (mxfs_dl_sweep_table_unlocked).  Held,
+ * the lock was taken for the read's whole wait in the device queue, 1.1-1.5 s
+ * under sustained I/O at 8 nodes, and the heartbeat's monitor pass waited that
+ * long behind it before its own slots (P-HB-MONSLOW lockwait_ms=1282-1511
+ * max_holder=mxfs_disklock_read_hb_table on 3 of 8 nodes in one pass, two of
+ * them suspended 4 s later with no beat landed in the lease).  The read is a
+ * READ(16) into the caller's buffer, and the caller reads only the copy; no
+ * context field is touched until the records are evaluated, which needs no
+ * lock either (mxfs_disklock_recovery_fence_retryable_rec).
+ */
+int mxfs_disklock_read_hb_table(struct mxfs_disklock_ctx *ctx, void *buf)
+{
+	bool locked = !READ_ONCE(mxfs_dl_sweep_table_unlocked);
+	int rc;
+
+	if (!ctx || !ctx->dev || !buf)
+		return -EINVAL;
+	(void)atomic_inc_return(&mxfs_dl_sweep_table_reads_n);
+	if (locked)
+		dl_ctx_lock(ctx);
+	rc = mxfs_pal_bdev_read_prio(ctx->dev, ctx->base_offset, buf,
+				     MXFS_DISKLOCK_HB_SIZE);
+	if (locked)
+		dl_ctx_unlock(ctx);
+	return rc;
+}
+
+/* the plan and outcome of one sweep's slot reads; too big for the stack */
+struct dl_sweep_reads {
+	uint64_t off[MXFS_DISKLOCK_HB_SLOTS];
+	uint32_t len[MXFS_DISKLOCK_HB_SLOTS];
+	uint8_t *buf[MXFS_DISKLOCK_HB_SLOTS];
+	int      rc[MXFS_DISKLOCK_HB_SLOTS];
+	int      first[MXFS_DISKLOCK_HB_SLOTS];
+	int      nslots[MXFS_DISKLOCK_HB_SLOTS];
+};
+
+/* Contract in disklock.h (dl_sweep_slot_reads above says why). */
+int mxfs_disklock_read_hb_table_slots(struct mxfs_disklock_ctx *ctx,
+				      void *buf, uint64_t *ok_slots)
+{
+	struct dl_sweep_reads *w;
+	uint64_t empty, ok = 0, t0, tr = 0, wall;
+	int s, c, k = 0, rc, first_ok = 0, reread = 0, reread_bad = 0, nok = 0;
+	bool pool = false;
+
+	*ok_slots = 0;
+	if (!ctx || !ctx->dev || !buf)
+		return -EINVAL;
+	if (READ_ONCE(mxfs_dl_sweep_slot_reads) && ctx->hbio &&
+	    READ_ONCE(mxfs_hb_io_bound_ms)) {
+		/* a pool that started no worker is left stopped (hbio_start),
+		 * and hb_io_read_many then runs the batch serially here */
+		mxfs_pal_mutex_lock(ctx->hbio->lock);
+		pool = !ctx->hbio->stop;
+		mxfs_pal_mutex_unlock(ctx->hbio->lock);
+	}
+	if (!pool) {
+		/* the control, and without a running pool (whose absence would
+		 * make the batch 64 serial reads on this thread): one command */
+		rc = mxfs_disklock_read_hb_table(ctx, buf);
+		if (rc == 0)
+			*ok_slots = ~0ULL;
+		return rc;
+	}
+	w = mxfs_pal_alloc(sizeof(*w));
+	if (!w)
+		return -ENOMEM;
+	(void)atomic_inc_return(&mxfs_dl_sweep_table_reads_n);
+	/*
+	 * One command per slot; a slot the last sweep read holding no record
+	 * joins a run of such slots right before it.  No node beats in an empty
+	 * slot, so a run can meet only a joiner's claim of one of its slots, once.
+	 * A stale mask changes only how the reads are cut, never what is read.
+	 */
+	empty = READ_ONCE(ctx->sweep_empty);
+	for (s = 0; s < MXFS_DISKLOCK_HB_SLOTS; s++) {
+		if (k && (empty & (1ULL << s)) &&
+		    (empty & (1ULL << w->first[k - 1])) &&
+		    w->first[k - 1] + w->nslots[k - 1] == s) {
+			w->nslots[k - 1]++;
+			w->len[k - 1] += MXFS_DISKLOCK_RECORD_SIZE;
+			continue;
+		}
+		w->first[k] = s;
+		w->nslots[k] = 1;
+		w->off[k] = ctx->base_offset +
+			    (uint64_t)s * MXFS_DISKLOCK_RECORD_SIZE;
+		w->buf[k] = (uint8_t *)buf + (size_t)s * MXFS_DISKLOCK_RECORD_SIZE;
+		w->len[k] = MXFS_DISKLOCK_RECORD_SIZE;
+		k++;
+	}
+	t0 = mxfs_pal_time_ms();
+	first_ok = hb_io_read_many(ctx, k, w->off, w->len, w->buf, w->rc, true);
+	/*
+	 * A command not answered within the pool's bound, or not issued because
+	 * the pool was full, is read again here, one after another and without
+	 * the context lock, into its own place in buf: the caller's per-slot
+	 * fallback holds ctx->lock across the device wait (DL_READ_NOLOCK with
+	 * beat_split off), so every slot late under load would put the beat
+	 * behind a locked read, the convoy mxfs_disklock_read_hb_table's comment
+	 * measured.  A late command still owns its own buffer, never buf.  Only
+	 * a command that fails here too leaves its slots unread, out of
+	 * *ok_slots, and the caller reads those on its own as it does after a
+	 * failed table read; nothing is judged from an unread slot's bytes.
+	 */
+	if (first_ok < k) {
+		uint64_t r0 = mxfs_pal_time_ms();
+
+		for (c = 0; c < k; c++) {
+			if (w->rc[c] == 0)
+				continue;
+			reread++;
+			w->rc[c] = mxfs_pal_bdev_read_prio(ctx->dev, w->off[c],
+							   w->buf[c], w->len[c]);
+			if (w->rc[c] > 0)
+				w->rc[c] = 0;
+			if (w->rc[c] != 0)
+				reread_bad++;
+		}
+		tr = mxfs_pal_time_ms() - r0;
+	}
+	for (c = 0; c < k; c++) {
+		if (w->rc[c] != 0)
+			continue;
+		for (s = w->first[c]; s < w->first[c] + w->nslots[c]; s++) {
+			const struct mxfs_disklock_heartbeat *h = (const void *)
+				((const uint8_t *)buf +
+				 (size_t)s * MXFS_DISKLOCK_RECORD_SIZE);
+
+			ok |= 1ULL << s;
+			nok++;
+			if (h->magic != MXFS_DISKLOCK_MAGIC)
+				empty |= 1ULL << s;
+			else
+				empty &= ~(1ULL << s);
+		}
+	}
+	WRITE_ONCE(ctx->sweep_empty, empty);
+	wall = mxfs_pal_time_ms() - t0;
+	/* one line per sweep with the switch at 1, for grading the arm */
+	mxfs_pal_log(MXFS_LOG_INFO,
+		     "mxfs: P-SWEEP-SLOT-READS node %u slot %d cmds=%d "
+		     "pool_ok=%d reread=%d reread_failed=%d slots_ok=%d "
+		     "reread_ms=%llu wall_ms=%llu -- the fence-retry sweep's "
+		     "slot reads; a reread command was late or not issued on "
+		     "the pool and read again without the context lock",
+		     ctx->local_node, ctx->local_slot, k, first_ok, reread,
+		     reread_bad, nok, (unsigned long long)tr,
+		     (unsigned long long)wall);
+	mxfs_pal_free(w);
+	*ok_slots = ok;
+	return ok == ~0ULL ? 0 : -EIO;
+}
+
+/* Contract in disklock.h.  The table read takes no context lock, as
+ * mxfs_disklock_read_hb_table does not by default: the copy is the caller's
+ * and no context field is touched until its records are judged.  Several of
+ * these scans run before any disklock context exists (the transport census,
+ * the same-boot scan, the bootstrap scan), so it reads the device directly. */
+void mxfs_disklock_hbscan_begin(struct mxfs_disklock_hbscan *s,
+				mxfs_bdev_t *dev, uint64_t base_offset,
+				int phase, const char *who)
+{
+	int on;
+
+	memset(s, 0, sizeof(*s));
+	s->phase = phase;
+	s->who = who;
+	s->tbl_rc = -EOPNOTSUPP;
+	s->t0 = mxfs_pal_time_ms();
+	switch (phase) {
+	case MXFS_HBSCAN_PRELUDE:
+		on = READ_ONCE(mxfs_dl_prelude_table_read);
+		break;
+	case MXFS_HBSCAN_CLAIM:
+		on = READ_ONCE(mxfs_dl_claim_table_read);
+		break;
+	case MXFS_HBSCAN_GATE:
+		on = READ_ONCE(mxfs_dl_gate_table_read);
+		break;
+	default:
+		on = 0;
+		break;
+	}
+	s->on = on;
+	s->has_dev = dev ? 1 : 0;
+	s->plain_rc = 1;
+	if (!on || !dev)
+		return;
+	s->tbl = mxfs_pal_alloc_io(MXFS_DISKLOCK_HB_SIZE);
+	if (!s->tbl) {
+		s->tbl_rc = -ENOMEM;
+		return;
+	}
+	s->tbl_rc = mxfs_pal_bdev_read_prio(dev, base_offset, s->tbl,
+					    MXFS_DISKLOCK_HB_SIZE);
+	if (s->tbl_rc < 0) {
+		/* diagnostic only: does a plain read of the same range work?
+		 * (P-HBSCAN plain_rc; the copy is discarded either way) */
+		s->plain_rc = mxfs_pal_bdev_read(dev, base_offset, s->tbl,
+						 MXFS_DISKLOCK_HB_SIZE);
+		/* the caller's per-slot reads judge every slot, as before */
+		mxfs_pal_free_io(s->tbl);
+		s->tbl = NULL;
+	}
+}
+
+void mxfs_disklock_hbscan_end(struct mxfs_disklock_hbscan *s)
+{
+	static atomic_t p_hbscan_n = ATOMIC_INIT(0);
+	static const char *const phase_name[] = { "prelude", "claim", "gate" };
+
+	(void)atomic_inc_return(&mxfs_dl_hbscan_n);
+	if (atomic_inc_return(&p_hbscan_n) <= 1000)
+		mxfs_pal_log(MXFS_LOG_INFO,
+			     "mxfs: P-HBSCAN phase=%s scan=%s table=%d table_rc=%d "
+			     "slot_reads=%d ms=%llu on=%d dev=%d plain_rc=%d -- one "
+			     "mount-path scan of the heartbeat records "
+			     "(dl_%s_table_read)",
+			     s->phase >= 0 && s->phase < 3 ? phase_name[s->phase] : "?",
+			     s->who ? s->who : "?", s->tbl ? 1 : 0, s->tbl_rc,
+			     s->slot_reads,
+			     (unsigned long long)(mxfs_pal_time_ms() - s->t0),
+			     s->on, s->has_dev, s->plain_rc,
+			     s->phase >= 0 && s->phase < 3 ? phase_name[s->phase] : "?");
+	if (s->tbl)
+		mxfs_pal_free_io(s->tbl);
+	s->tbl = NULL;
+}
+
+/* mxfs_disklock_recovery_fence_retryable's answer for one slot's record
+ * already read (the record of that slot, from mxfs_disklock_read_hb_table). */
+int mxfs_disklock_recovery_fence_retryable_rec(struct mxfs_disklock_ctx *ctx,
+					       const void *rec,
+					       mxfs_node_id_t *out_victim,
+					       mxfs_epoch_t *out_epoch,
+					       uint32_t *out_term)
+{
+	const struct mxfs_disklock_heartbeat *cur = rec;
+	const struct mxfs_recov_desc *d;
+	int rc, ans = 0;
+
+	if (!ctx || !cur)
+		return -EINVAL;
 
 	d = recov_desc_of(cur);
 	if (!d) {
@@ -10537,7 +16745,6 @@ int mxfs_disklock_recovery_fence_retryable(struct mxfs_disklock_ctx *ctx,
 	}
 	ans = 1;
 out:
-	mxfs_pal_free(cur);
 	return rc < 0 ? rc : ans;
 }
 
@@ -10704,9 +16911,8 @@ int mxfs_disklock_recovery_fence_certify(struct mxfs_disklock_ctx *ctx, int slot
 	}
 	off = ctx->base_offset + (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
 
-	mxfs_pal_mutex_lock(ctx->lock);
-	rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur, sizeof(*cur));
-	mxfs_pal_mutex_unlock(ctx->lock);
+	DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur,
+							 sizeof(*cur)));
 	if (rc < 0)
 		goto out;
 
@@ -10858,9 +17064,8 @@ static int rman_check_lease(struct mxfs_disklock_ctx *ctx, int slot,
 	uint64_t off = ctx->base_offset + (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
 	int rc;
 
-	mxfs_pal_mutex_lock(ctx->lock);
-	rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur, sizeof(*cur));
-	mxfs_pal_mutex_unlock(ctx->lock);
+	DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur,
+							 sizeof(*cur)));
 	if (rc < 0)
 		return rc;
 	d = recov_desc_of(cur);
@@ -10895,6 +17100,12 @@ int mxfs_disklock_recovery_manifest_write(struct mxfs_disklock_ctx *ctx, int slo
 	const struct mxfs_recov_desc *d;
 	uint64_t base, seq, stamp;
 	uint32_t byte_len, ecrc;
+	/* per-step walls for P-RMAN-STEP-MS: lease, preread, invalidate write,
+	 * invalidate flush, entries write, entries flush, seal write, seal
+	 * flush, post-seal lease read */
+	uint64_t ts[10] = { 0 };
+	int lean_mode = READ_ONCE(mxfs_rman_seal_lean);
+	bool lean = lean_mode != 0, inval_needed = true;
 	int rc;
 
 	if (!ctx || !ctx->dev || slot < 0 || slot >= MXFS_DISKLOCK_HB_SLOTS ||
@@ -10909,7 +17120,9 @@ int mxfs_disklock_recovery_manifest_write(struct mxfs_disklock_ctx *ctx, int slo
 		rc = -ENOMEM;
 		goto out;
 	}
+	ts[0] = mxfs_pal_time_ms();
 	rc = rman_check_lease(ctx, slot, auth, cur, &d, "write");
+	ts[1] = mxfs_pal_time_ms();
 	if (rc)
 		goto out;
 
@@ -10929,6 +17142,18 @@ int mxfs_disklock_recovery_manifest_write(struct mxfs_disklock_ctx *ctx, int slo
 			seq = old->seq + 1;
 	}
 	rc = mxfs_pal_bdev_read_prio(ctx->dev, base, hdr, sizeof(*hdr));
+	ts[2] = mxfs_pal_time_ms();
+	/* rman_seal_lean=2: the invalidation is skipped only when the media read
+	 * just returned a header that is not even sealed-looking (no magic or no
+	 * seal word), which no reader accepts already; a failed read or any
+	 * header carrying both words, crc-valid or not, is invalidated as before */
+	if (lean_mode >= 2 && rc == 0 &&
+	    (hdr->magic != MXFS_RMAN_MAGIC || hdr->seal != MXFS_RMAN_SEAL))
+		inval_needed = false;
+	/* rman_seal_lean=3: no invalidation and one flush for the entries and
+	 * the sealed header together (see mxfs_rman_seal_lean) */
+	if (lean_mode >= 3)
+		inval_needed = false;
 	/* design review item 13: take the old header's seq ONLY from a fully
 	 * sealed, crc-valid header for this very slot/victim identity; a torn,
 	 * zeroed or foreign header contributes nothing. */
@@ -10951,11 +17176,22 @@ int mxfs_disklock_recovery_manifest_write(struct mxfs_disklock_ctx *ctx, int slo
 		goto out;
 	}
 
-	/* 1. invalidate: zeroed header, durable, BEFORE any entry byte lands. */
+	/* 1. invalidate: zeroed header, durable, BEFORE any entry byte lands.
+	 * rman_seal_lean: a plain write and the flush after it, instead of an
+	 * FUA write and the same flush (see mxfs_rman_seal_lean). */
 	memset(hdr, 0, sizeof(*hdr));
-	rc = mxfs_pal_bdev_write_fua(ctx->dev, base, hdr, sizeof(*hdr));
-	if (rc == 0)
+	rc = 0;
+	if (!inval_needed)
+		;	/* nothing sealed-looking to invalidate (rman_seal_lean=2) */
+	else if (lean)
+		rc = mxfs_pal_bdev_write(ctx->dev, base, hdr, sizeof(*hdr));
+	else
+		rc = mxfs_pal_bdev_write_fua(ctx->dev, base, hdr, sizeof(*hdr));
+	ts[3] = mxfs_pal_time_ms();
+	if (rc == 0 && inval_needed)
 		rc = mxfs_pal_bdev_flush(ctx->dev);
+	ts[4] = mxfs_pal_time_ms();
+	ts[5] = ts[6] = ts[4];
 	if (rc) {
 		mxfs_pal_log(MXFS_LOG_ERR,
 		    "disklock: P-RMAN-WRITE-FAIL slot=%d victim=%u step=invalidate rc=%d",
@@ -10974,8 +17210,11 @@ int mxfs_disklock_recovery_manifest_write(struct mxfs_disklock_ctx *ctx, int slo
 		ecrc = mxfs_pal_crc32c(~0U, ents, byte_len);
 		rc = mxfs_pal_bdev_write(ctx->dev, base + MXFS_RMAN_ENTRIES_OFF,
 					 ents, io_len);
-		if (rc == 0)
+		ts[5] = mxfs_pal_time_ms();
+		/* lean 3: the header's flush below makes these durable too */
+		if (rc == 0 && lean_mode < 3)
 			rc = mxfs_pal_bdev_flush(ctx->dev);
+		ts[6] = mxfs_pal_time_ms();
 		if (rc) {
 			mxfs_pal_log(MXFS_LOG_ERR,
 			    "disklock: P-RMAN-WRITE-FAIL slot=%d victim=%u step=entries "
@@ -11008,9 +17247,14 @@ int mxfs_disklock_recovery_manifest_write(struct mxfs_disklock_ctx *ctx, int slo
 	hdr->flags          = flags;
 	hdr->hdr_crc32c     = rman_hdr_crc(hdr);
 	hdr->seal           = MXFS_RMAN_SEAL;
-	rc = mxfs_pal_bdev_write_fua(ctx->dev, base, hdr, sizeof(*hdr));
+	if (lean)
+		rc = mxfs_pal_bdev_write(ctx->dev, base, hdr, sizeof(*hdr));
+	else
+		rc = mxfs_pal_bdev_write_fua(ctx->dev, base, hdr, sizeof(*hdr));
+	ts[7] = mxfs_pal_time_ms();
 	if (rc == 0)
 		rc = mxfs_pal_bdev_flush(ctx->dev);
+	ts[8] = mxfs_pal_time_ms();
 	if (rc) {
 		mxfs_pal_log(MXFS_LOG_ERR,
 		    "disklock: P-RMAN-WRITE-FAIL slot=%d victim=%u step=seal rc=%d",
@@ -11022,6 +17266,23 @@ int mxfs_disklock_recovery_manifest_write(struct mxfs_disklock_ctx *ctx, int slo
 	 * mid-write means a successor is rewriting this slot and our header may
 	 * be the one that loses; only the successor's seal CAS may publish. */
 	rc = rman_check_lease(ctx, slot, auth, cur, &d, "post-seal");
+	ts[9] = mxfs_pal_time_ms();
+	mxfs_pal_log(MXFS_LOG_INFO,
+	    "disklock: P-RMAN-STEP-MS slot=%d lean=%d lease=%llu preread=%llu "
+	    "inval_write=%llu inval_flush=%llu entries_write=%llu "
+	    "entries_flush=%llu seal_write=%llu seal_flush=%llu post_lease=%llu "
+	    "total=%llu rc=%d -- the manifest write's serial steps",
+	    slot, lean ? 1 : 0,
+	    (unsigned long long)(ts[1] - ts[0]),
+	    (unsigned long long)(ts[2] - ts[1]),
+	    (unsigned long long)(ts[3] - ts[2]),
+	    (unsigned long long)(ts[4] - ts[3]),
+	    (unsigned long long)(ts[5] - ts[4]),
+	    (unsigned long long)(ts[6] - ts[5]),
+	    (unsigned long long)(ts[7] - ts[6]),
+	    (unsigned long long)(ts[8] - ts[7]),
+	    (unsigned long long)(ts[9] - ts[8]),
+	    (unsigned long long)(ts[9] - ts[0]), rc);
 	if (rc)
 		goto out;
 
@@ -11059,6 +17320,7 @@ int mxfs_disklock_recovery_fence_seal(struct mxfs_disklock_ctx *ctx, int slot,
 {
 	struct mxfs_disklock_heartbeat *cur, *want;
 	const struct mxfs_recov_desc *d;
+	uint64_t t0, t1 = 0, t2;
 	int rc;
 
 	if (!ctx || !ctx->dev || slot < 0 || slot >= MXFS_DISKLOCK_HB_SLOTS ||
@@ -11071,7 +17333,23 @@ int mxfs_disklock_recovery_fence_seal(struct mxfs_disklock_ctx *ctx, int slot,
 		rc = -ENOMEM;
 		goto out;
 	}
+	t0 = mxfs_pal_time_ms();
 	rc = rman_check_lease(ctx, slot, auth, cur, &d, "seal");
+	t1 = mxfs_pal_time_ms();
+	/*
+	 * dl_fence_horizon: only for a seal still to make (an already-FENCED
+	 * record answers below without waiting), and the lease is read again
+	 * after the wait, so the compare-and-write expects the record as it is
+	 * then.
+	 */
+	if (rc == 0 && READ_ONCE(mxfs_dl_fence_horizon)) {
+		rc = fence_horizon_wait(ctx, slot, auth, d->fence_kind);
+		if (rc)
+			goto out;
+		t0 = mxfs_pal_time_ms();
+		rc = rman_check_lease(ctx, slot, auth, cur, &d, "seal");
+		t1 = mxfs_pal_time_ms();
+	}
 	if (rc == -EEXIST) {
 		/* Already FENCED.  Idempotent only if it carries OUR pointer. */
 		const struct mxfs_recov_manifest_ptr *have = recov_mptr_of(cur);
@@ -11110,6 +17388,12 @@ int mxfs_disklock_recovery_fence_seal(struct mxfs_disklock_ctx *ctx, int slot,
 	recov_mptr_seal(want);
 
 	rc = recov_cas_durable(ctx, slot, cur, want);
+	t2 = mxfs_pal_time_ms();
+	mxfs_pal_log(MXFS_LOG_INFO,
+	    "disklock: P-RMAN-SEAL-STEP-MS slot=%d lease=%llu cas_flush=%llu rc=%d "
+	    "-- the fence seal's serial steps (lease re-read; compare-and-write "
+	    "and the flush after it)",
+	    slot, (unsigned long long)(t1 - t0), (unsigned long long)(t2 - t1), rc);
 	if (rc == 0)
 		mxfs_pal_log(MXFS_LOG_DEBUG,
 		    "disklock: P236-FENCE-SEALED slot=%d victim=%u epoch=%llu kind=%s "
@@ -11187,9 +17471,8 @@ static int rman_manifest_read_impl(struct mxfs_disklock_ctx *ctx, int slot,
 		}
 	} else {
 		off = ctx->base_offset + (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
-		mxfs_pal_mutex_lock(ctx->lock);
-		rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur, sizeof(*cur));
-		mxfs_pal_mutex_unlock(ctx->lock);
+		DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev, off,
+							 cur, sizeof(*cur)));
 		if (rc < 0)
 			goto out;
 		d = recov_desc_of(cur);
@@ -11417,11 +17700,10 @@ int mxfs_disklock_recovery_mptr_read(struct mxfs_disklock_ctx *ctx, int slot,
 	cur = mxfs_pal_alloc(sizeof(*cur));
 	if (!cur)
 		return -ENOMEM;
-	mxfs_pal_mutex_lock(ctx->lock);
-	rc = mxfs_pal_bdev_read_prio(ctx->dev, ctx->base_offset +
+	DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev,
+				     ctx->base_offset +
 				     (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE,
-				     cur, sizeof(*cur));
-	mxfs_pal_mutex_unlock(ctx->lock);
+				     cur, sizeof(*cur)));
 	if (rc == 0) {
 		mp = recov_mptr_of(cur);
 		if (mp)
@@ -11457,9 +17739,8 @@ int mxfs_disklock_recovery_fence_takeover(struct mxfs_disklock_ctx *ctx,
 	}
 	off = ctx->base_offset + (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
 
-	mxfs_pal_mutex_lock(ctx->lock);
-	rc = mxfs_pal_bdev_read_prio(ctx->dev, off, first, sizeof(*first));
-	mxfs_pal_mutex_unlock(ctx->lock);
+	DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev, off, first,
+							 sizeof(*first)));
 	if (rc < 0)
 		goto out;
 
@@ -11505,15 +17786,27 @@ int mxfs_disklock_recovery_fence_takeover(struct mxfs_disklock_ctx *ctx,
 	 * fatal signal on the caller abandons the observation (recov_abandon_wait):
 	 * no attempt lease is taken.
 	 */
-	rc = recov_abandon_wait();
-	if (rc)
-		goto out;
+	if (READ_ONCE(mxfs_dl_tko_proven_nowait)) {
+		/* see mxfs_dl_tko_proven_nowait: the caller proved the holder's
+		 * incarnation revoked, so no change of its can come; the CAS below
+		 * against this read settles any other survivor's takeover */
+		mxfs_pal_log(MXFS_LOG_INFO,
+		    "disklock: P-TKO-PROVEN-NOWAIT slot=%d holder=%u/%llu stage=%u -- "
+		    "the holder is proved revoked; taking over without the "
+		    "abandonment interval",
+		    slot, d0->owner_node, (unsigned long long)d0->owner_epoch,
+		    (unsigned)d0->stage);
+		memcpy(again, first, sizeof(*again));
+	} else {
+		rc = recov_abandon_wait();
+		if (rc)
+			goto out;
 
-	mxfs_pal_mutex_lock(ctx->lock);
-	rc = mxfs_pal_bdev_read_prio(ctx->dev, off, again, sizeof(*again));
-	mxfs_pal_mutex_unlock(ctx->lock);
-	if (rc < 0)
-		goto out;
+		DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev, off,
+							 again, sizeof(*again)));
+		if (rc < 0)
+			goto out;
+	}
 
 	d1 = recov_desc_of(again);
 	if (!d1) {
@@ -11547,9 +17840,24 @@ int mxfs_disklock_recovery_fence_takeover(struct mxfs_disklock_ctx *ctx,
 		want->recov.desc.fence_prover_epoch = ctx->epoch;
 		want->recov.desc.fence_victim_key  = victim_key;
 		want->recov.desc.fence_stamp_ms    = mxfs_pal_time_ms();
-		/* 0.74.0: a new prover starts a new non-proving series; the dead
-		 * prover's blocked verdict does not carry over. */
-		want->recov.desc.flags            &= ~MXFS_RECOV_F_FENCE_BLOCKED;
+		/*
+		 * 0.74.0 cleared the dead prover's blocked verdict here so that the
+		 * new prover would start a new non-proving series.  The series is the
+		 * new prover's to run; the verdict is not the dead prover's to take
+		 * with it.  It says that no attempt has proved the victim excluded,
+		 * and the prover dying changes nothing about that.  Cleared, every
+		 * other survivor lifted its imported block
+		 * (P238-FENCE-UNBLOCKED-IMPORTED) while the new prover, which had
+		 * imported the same verdict, re-drove at the blocked pace and never
+		 * declared it again: measured r9cf1 at 8/net/mesh/direct, survivors'
+		 * operations on the victim's frozen grants ran 78-372 s and six
+		 * nodes could not unmount.  The verdict now stands until a certify
+		 * proves exclusion; the new prover adopts it and runs a fresh series
+		 * under it (dlm/v5_mount.c, v5_fence_block_adopt).
+		 * dl_tko_keep_blocked=0 clears it as before.
+		 */
+		if (!READ_ONCE(mxfs_dl_tko_keep_blocked))
+			want->recov.desc.flags        &= ~MXFS_RECOV_F_FENCE_BLOCKED;
 		/* 0.89.9: the submission marker is per term.  The dead term's "a
 		 * command may have run" becomes PRIOR-TERM history (it still forbids
 		 * reading key absence as that command's success); the new term has
@@ -11577,6 +17885,7 @@ int mxfs_disklock_recovery_fence_takeover(struct mxfs_disklock_ctx *ctx,
 			mxfs_pal_log(MXFS_LOG_WARN,
 			    "disklock: P236-FENCE-ATTEMPT-TAKEOVER slot=%d victim=%u from "
 			    "prover=%u term=%u->%u dead_term_armed=%d prior_term_may_have_run=%d "
+			    "dead_term_blocked=%d blocked_kept=%d "
 			    "-- the previous prover died with the intent durable.  We may "
 			    "retry the PREEMPT AND ABORT and certify OUR result; we may "
 			    "NEVER certify theirs, and an absent victim key is never read "
@@ -11586,7 +17895,9 @@ int mxfs_disklock_recovery_fence_takeover(struct mxfs_disklock_ctx *ctx,
 			    snap.fence_term, want->recov.desc.fence_term,
 			    (snap.flags & MXFS_RECOV_F_FENCE_CMD_MAY_HAVE_RUN) ? 1 : 0,
 			    (want->recov.desc.flags &
-			     MXFS_RECOV_F_FENCE_PRIOR_TERM_MAY_HAVE_RUN) ? 1 : 0);
+			     MXFS_RECOV_F_FENCE_PRIOR_TERM_MAY_HAVE_RUN) ? 1 : 0,
+			    (d1->flags & MXFS_RECOV_F_FENCE_BLOCKED) ? 1 : 0,
+			    (want->recov.desc.flags & MXFS_RECOV_F_FENCE_BLOCKED) ? 1 : 0);
 		else
 			mxfs_pal_log(MXFS_LOG_WARN,
 			    "disklock: P-RMAN-SNAPSHOT-TAKEOVER slot=%d victim=%u from "
@@ -11630,11 +17941,10 @@ bool mxfs_disklock_recovery_exclusion_durable(struct mxfs_disklock_ctx *ctx,
 	cur = mxfs_pal_alloc(sizeof(*cur));
 	if (!cur)
 		return false;
-	mxfs_pal_mutex_lock(ctx->lock);
-	rc = mxfs_pal_bdev_read_prio(ctx->dev, ctx->base_offset +
+	DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev,
+				     ctx->base_offset +
 				     (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE,
-				     cur, sizeof(*cur));
-	mxfs_pal_mutex_unlock(ctx->lock);
+				     cur, sizeof(*cur)));
 	if (rc >= 0) {
 		d = recov_desc_of(cur);
 		ok = d && d->victim_node == victim &&
@@ -11675,9 +17985,8 @@ int mxfs_disklock_recovery_claim(struct mxfs_disklock_ctx *ctx, int slot,
 	}
 	off = ctx->base_offset + (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
 
-	mxfs_pal_mutex_lock(ctx->lock);
-	rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur, sizeof(*cur));
-	mxfs_pal_mutex_unlock(ctx->lock);
+	DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur,
+							 sizeof(*cur)));
 	if (rc < 0)
 		goto out;
 
@@ -11783,10 +18092,46 @@ out:
  * recoverable via HB expiry + fence; an unfenceable orphan owner is the
  * D-532 permanent-unmount state.
  */
+/* the give-back's first reads (dl_relinquish_read_threads) */
+struct dl_relinq_reads;
+
+/* one thread's disjoint run of slots */
+struct dl_relinq_part {
+	struct dl_relinq_reads *w;
+	int		first, n;
+	mxfs_thread_t	*thread;
+};
+
+struct dl_relinq_reads {
+	struct mxfs_disklock_ctx *ctx;
+	uint8_t		*tbl;		/* MXFS_DISKLOCK_HB_SIZE, I/O allocator */
+	int		rc[MXFS_DISKLOCK_HB_SLOTS];	/* 0 = slot's copy read */
+	struct dl_relinq_part part[MXFS_DISKLOCK_HB_SLOTS];
+};
+
+static void dl_relinq_read_part(void *arg)
+{
+	struct dl_relinq_part *p = arg;
+	struct dl_relinq_reads *w = p->w;
+	int s, rc;
+
+	for (s = p->first; s < p->first + p->n; s++) {
+		/* one record a command, no context lock (heartbeat stopped) */
+		rc = mxfs_pal_bdev_read_prio(w->ctx->dev, w->ctx->base_offset +
+				(uint64_t)s * MXFS_DISKLOCK_RECORD_SIZE,
+				w->tbl + (size_t)s * MXFS_DISKLOCK_RECORD_SIZE,
+				MXFS_DISKLOCK_RECORD_SIZE);
+		w->rc[s] = rc < 0 ? rc : 0;
+	}
+}
+
 int mxfs_disklock_recovery_relinquish_owned(struct mxfs_disklock_ctx *ctx)
 {
 	struct mxfs_disklock_heartbeat *cur, *want;
+	struct dl_relinq_reads *w = NULL;
 	int slot, rc, tries, owned = 0, given = 0, failed = 0;
+	int nthr, per, k, np = 0, pre_ok = 0;
+	uint64_t t0;
 
 	if (!ctx || !ctx->dev)
 		return -EINVAL;
@@ -11798,6 +18143,49 @@ int mxfs_disklock_recovery_relinquish_owned(struct mxfs_disklock_ctx *ctx)
 		return -ENOMEM;
 	}
 
+	t0 = mxfs_pal_time_ms();
+	nthr = READ_ONCE(mxfs_dl_relinquish_read_threads);
+	if (nthr > MXFS_DISKLOCK_HB_SLOTS)
+		nthr = MXFS_DISKLOCK_HB_SLOTS;
+	if (nthr > 1) {
+		w = mxfs_pal_alloc(sizeof(*w));
+		if (w) {
+			w->ctx = ctx;
+			w->tbl = mxfs_pal_alloc_io(MXFS_DISKLOCK_HB_SIZE);
+			if (!w->tbl) {
+				mxfs_pal_free(w);
+				w = NULL;
+			}
+		}
+	}
+	if (w) {
+		/* disjoint runs of slots; part 0 runs here, and so does a part
+		 * whose thread could not start */
+		per = (MXFS_DISKLOCK_HB_SLOTS + nthr - 1) / nthr;
+		for (slot = 0; slot < MXFS_DISKLOCK_HB_SLOTS; slot++)
+			w->rc[slot] = -EIO;
+		for (k = 0; k * per < MXFS_DISKLOCK_HB_SLOTS; k++) {
+			w->part[k].w = w;
+			w->part[k].first = k * per;
+			w->part[k].n = (k + 1) * per <= MXFS_DISKLOCK_HB_SLOTS ?
+				       per : MXFS_DISKLOCK_HB_SLOTS - k * per;
+			w->part[k].thread = k > 0 ?
+				mxfs_pal_thread_create(dl_relinq_read_part,
+						       &w->part[k]) : NULL;
+			np++;
+		}
+		dl_relinq_read_part(&w->part[0]);
+		for (k = 1; k < np; k++)
+			if (!w->part[k].thread)
+				dl_relinq_read_part(&w->part[k]);
+		for (k = 1; k < np; k++)
+			if (w->part[k].thread)
+				mxfs_pal_thread_join(w->part[k].thread);
+		for (slot = 0; slot < MXFS_DISKLOCK_HB_SLOTS; slot++)
+			if (w->rc[slot] == 0)
+				pre_ok++;
+	}
+
 	for (slot = 0; slot < MXFS_DISKLOCK_HB_SLOTS; slot++) {
 		uint64_t off = ctx->base_offset +
 			       (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
@@ -11805,9 +18193,16 @@ int mxfs_disklock_recovery_relinquish_owned(struct mxfs_disklock_ctx *ctx)
 		for (tries = 0; tries < 2; tries++) {
 			const struct mxfs_recov_desc *d;
 
-			mxfs_pal_mutex_lock(ctx->lock);
-			rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur, sizeof(*cur));
-			mxfs_pal_mutex_unlock(ctx->lock);
+			if (w && tries == 0 && w->rc[slot] == 0) {
+				/* first judgement from this slot's own read above;
+				 * a lost CAS below re-reads it alone */
+				memcpy(cur, w->tbl + (size_t)slot *
+				       MXFS_DISKLOCK_RECORD_SIZE, sizeof(*cur));
+				rc = 0;
+			} else {
+				DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(
+						ctx->dev, off, cur, sizeof(*cur)));
+			}
 			if (rc < 0) {
 				/* cannot PROVE we do not own this one */
 				failed++;
@@ -11867,7 +18262,20 @@ int mxfs_disklock_recovery_relinquish_owned(struct mxfs_disklock_ctx *ctx)
 		    "disklock: P236-RELINQ-SUMMARY node=%u owned=%d given_back=%d "
 		    "failed=%d",
 		    ctx->local_node, owned, given, failed);
+	mxfs_pal_log(MXFS_LOG_DEBUG,
+	    "disklock: P-RELINQ-WALL node=%u threads=%d parts=%d pre_ok=%d "
+	    "owned=%d given_back=%d failed=%d ms=%llu -- a clean release's "
+	    "recovery give-back over the heartbeat records "
+	    "(dl_relinquish_read_threads: threads>1 read the slots on that many "
+	    "threads first, one command a slot; pre_ok slots judged from those "
+	    "reads, the rest read one at a time)",
+	    ctx->local_node, w ? nthr : 1, np, pre_ok, owned, given, failed,
+	    (unsigned long long)(mxfs_pal_time_ms() - t0));
 
+	if (w) {
+		mxfs_pal_free_io(w->tbl);
+		mxfs_pal_free(w);
+	}
 	mxfs_pal_free(cur);
 	mxfs_pal_free(want);
 	return failed ? -EIO : 0;
@@ -11894,9 +18302,8 @@ int mxfs_disklock_recovery_relinquish_slot(struct mxfs_disklock_ctx *ctx,
 	}
 	off = ctx->base_offset + (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
 
-	mxfs_pal_mutex_lock(ctx->lock);
-	rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur, sizeof(*cur));
-	mxfs_pal_mutex_unlock(ctx->lock);
+	DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur,
+							 sizeof(*cur)));
 	if (rc < 0)
 		goto out;
 	d = recov_desc_of(cur);
@@ -11958,9 +18365,8 @@ int mxfs_disklock_recovery_slot_status(struct mxfs_disklock_ctx *ctx, int slot,
 		return -ENOMEM;
 	off = ctx->base_offset + (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
 
-	mxfs_pal_mutex_lock(ctx->lock);
-	rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur, sizeof(*cur));
-	mxfs_pal_mutex_unlock(ctx->lock);
+	DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur,
+							 sizeof(*cur)));
 	if (rc < 0)
 		goto out;
 
@@ -12040,9 +18446,8 @@ int mxfs_disklock_recovery_replay_authorized(struct mxfs_disklock_ctx *ctx,
 		return -ENOMEM;
 	off = ctx->base_offset + (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
 
-	mxfs_pal_mutex_lock(ctx->lock);
-	rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur, sizeof(*cur));
-	mxfs_pal_mutex_unlock(ctx->lock);
+	DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev, off, cur,
+							 sizeof(*cur)));
 	if (rc < 0) {
 		mxfs_pal_log(MXFS_LOG_ERR,
 		    "disklock: P236-REPLAY-REFUSED site=%s slot=%d victim=%u rc=%d -- "
@@ -12253,7 +18658,7 @@ void mxfs_disklock_monitor_node(struct mxfs_disklock_ctx *ctx,
  * v0.5.0: override the dead-declaration window.  The monitor declares a
  * peer dead after dead_threshold consecutive stale heartbeat samples at
  * MXFS_DISKLOCK_HB_INTERVAL_MS each; 0 restores the attachment's default
- * (12 s on SCSI, 62 s on DRBD or shared).  Test rigs need fast fail-detect — crash
+ * (12 s on SCSI or shared, 62 s on DRBD).  Test rigs need fast fail-detect — crash
  * recovery (lock purge + foreign-slice replay) is gated on this.
  * Floor of 2 samples: one stale sample is sampling-phase noise, not death.
  */
@@ -12292,10 +18697,10 @@ void mxfs_disklock_post_excluded(struct mxfs_disklock_ctx *ctx,
 {
 	if (!ctx || !node)
 		return;
-	mxfs_pal_mutex_lock(ctx->lock);
+	dl_ctx_lock(ctx);
 	ctx->excl_post_node = node;
 	ctx->excl_post_seq++;
-	mxfs_pal_mutex_unlock(ctx->lock);
+	dl_ctx_unlock(ctx);
 }
 
 /*
@@ -12318,6 +18723,50 @@ bool mxfs_disklock_slot_live(struct mxfs_disklock_ctx *ctx, int slot)
 	if (slot == ctx->local_slot)
 		return true;
 	return ctx->monitored[slot] && ctx->node_track[slot].live;
+}
+
+/*  advisory beat age of a peer's slot -- see disklock.h. */
+long long mxfs_disklock_slot_beat_age_ms(struct mxfs_disklock_ctx *ctx, int slot)
+{
+	uint64_t at;
+
+	if (!ctx || slot < 0 || slot >= MXFS_DISKLOCK_HB_SLOTS ||
+	    slot == ctx->local_slot)
+		return -1;
+	if (!READ_ONCE(ctx->monitored[slot]) ||
+	    !READ_ONCE(ctx->node_track[slot].live))
+		return -1;
+	at = READ_ONCE(ctx->node_track[slot].last_change_ms);
+	if (!at)
+		return -1;
+	return (long long)(mxfs_pal_time_ms() - at);
+}
+
+/*  what the monitor can prove about a peer's beat -- see disklock.h. */
+int mxfs_disklock_slot_beat_evidence(struct mxfs_disklock_ctx *ctx, int slot,
+				     uint64_t fresh_ms, uint64_t silent_ms)
+{
+	const struct mxfs_disklock_node_track *nt;
+	uint64_t now, lb, seen, good;
+
+	if (!ctx || slot < 0 || slot >= MXFS_DISKLOCK_HB_SLOTS ||
+	    slot == ctx->local_slot)
+		return MXFS_DL_BEAT_NONE;
+	if (!READ_ONCE(ctx->monitored[slot]) ||
+	    !READ_ONCE(ctx->node_track[slot].live))
+		return MXFS_DL_BEAT_NONE;
+	nt = &ctx->node_track[slot];
+	lb = READ_ONCE(nt->beat_lb_ms);
+	seen = READ_ONCE(nt->last_change_ms);
+	good = READ_ONCE(nt->good_issue_ms);
+	now = mxfs_pal_time_ms();
+	if (lb && now >= lb && now - lb <= fresh_ms)
+		return MXFS_DL_BEAT_FRESH;
+	/* a read issued silent_ms after the sighting completed still held the
+	 * stamp: nothing landed in between */
+	if (seen && good > seen && good - seen >= silent_ms)
+		return MXFS_DL_BEAT_SILENT;
+	return MXFS_DL_BEAT_UNKNOWN;
 }
 
 /*  slots other than this node's that it still counts -- see disklock.h. */
@@ -12376,9 +18825,8 @@ bool mxfs_disklock_slot_holds_incarnation(struct mxfs_disklock_ctx *ctx,
 		return true;
 	off = ctx->base_offset + (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
 
-	mxfs_pal_mutex_lock(ctx->lock);
-	rc = mxfs_pal_bdev_read_prio(ctx->dev, off, hb, sizeof(*hb));
-	mxfs_pal_mutex_unlock(ctx->lock);
+	DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev, off, hb,
+							 sizeof(*hb)));
 	if (rc < 0) {
 		mxfs_pal_free(hb);
 		return true;            /* unread sector: assume still resident */
@@ -12393,6 +18841,46 @@ bool mxfs_disklock_slot_holds_incarnation(struct mxfs_disklock_ctx *ctx,
 		!hb_gen_foreign(ctx, hb));
 	mxfs_pal_free(hb);
 	return held;
+}
+
+/* — see disklock.h.  The positive-proof sibling of the check above. */
+bool mxfs_disklock_slot_carries_incarnation(struct mxfs_disklock_ctx *ctx,
+					    int slot, mxfs_node_id_t node,
+					    mxfs_epoch_t epoch,
+					    bool *out_read_ok)
+{
+	struct mxfs_disklock_heartbeat *hb;
+	uint64_t off;
+	bool carried;
+	int rc;
+
+	if (out_read_ok)
+		*out_read_ok = false;
+	if (!ctx || !ctx->dev || slot < 0 || slot >= MXFS_DISKLOCK_HB_SLOTS ||
+	    !node || !inc_valid(epoch))
+		return false;
+	hb = mxfs_pal_alloc(sizeof(*hb));
+	if (!hb)
+		return false;
+	off = ctx->base_offset + (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
+
+	DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev, off, hb,
+							 sizeof(*hb)));
+	if (rc < 0) {
+		mxfs_pal_free(hb);
+		return false;
+	}
+	if (out_read_ok)
+		*out_read_ok = true;
+
+	carried = (hb->magic == MXFS_DISKLOCK_MAGIC &&
+		   (hb->flags == MXFS_DISKLOCK_FLAG_ACTIVE ||
+		    hb->flags == MXFS_DISKLOCK_FLAG_WITHDRAWN) &&
+		   hb->node_id == node &&
+		   hb->epoch == epoch &&
+		   !hb_gen_foreign(ctx, hb));
+	mxfs_pal_free(hb);
+	return carried;
 }
 
 /*
@@ -12420,14 +18908,12 @@ int mxfs_disklock_slot_hb_changing(struct mxfs_disklock_ctx *ctx, int slot,
 		return -ENOMEM;
 	}
 	off = ctx->base_offset + (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
-	mxfs_pal_mutex_lock(ctx->lock);
-	rc = mxfs_pal_bdev_read_prio(ctx->dev, off, a, sizeof(*a));
-	mxfs_pal_mutex_unlock(ctx->lock);
+	DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev, off, a,
+							 sizeof(*a)));
 	if (rc >= 0) {
 		mxfs_pal_sleep_ms(gap_ms);
-		mxfs_pal_mutex_lock(ctx->lock);
-		rc = mxfs_pal_bdev_read_prio(ctx->dev, off, b, sizeof(*b));
-		mxfs_pal_mutex_unlock(ctx->lock);
+		DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev, off,
+							 b, sizeof(*b)));
 	}
 	if (rc >= 0)
 		rc = memcmp(a, b, sizeof(*a)) ? 1 : 0;
@@ -12464,9 +18950,8 @@ bool mxfs_disklock_slot_terminal_for(struct mxfs_disklock_ctx *ctx, int slot,
 	if (!hb)
 		return false;
 	off = ctx->base_offset + (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
-	mxfs_pal_mutex_lock(ctx->lock);
-	rc = mxfs_pal_bdev_read_prio(ctx->dev, off, hb, sizeof(*hb));
-	mxfs_pal_mutex_unlock(ctx->lock);
+	DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev, off, hb,
+							 sizeof(*hb)));
 	if (rc < 0) {
 		if (why)
 			*why = "unread";
@@ -12500,6 +18985,71 @@ static bool hb_zero_record(const struct mxfs_disklock_heartbeat *hb)
 {
 	return hb->magic == 0 && hb->flags == MXFS_DISKLOCK_FLAG_EMPTY &&
 	       hb->node_id == 0 && hb->epoch == 0;
+}
+
+/*
+ * The clean-table certificate this heartbeat image carries for slot `slot`
+ * (include/mxfs/mxfs_super.h), or 0: KIND_MKFS only in a record that is zero
+ * but for the block, with a zero identity, bound to this volume's fs_gen, the
+ * crc holding.  No other kind is honoured.
+ */
+static uint32_t hb_clean_cert_kind(const struct mxfs_disklock_ctx *ctx,
+				   const struct mxfs_disklock_heartbeat *hb,
+				   uint32_t slot)
+{
+	struct mxfs_hb_clean_cert c;
+
+	if (!ctx->have_fs_identity)
+		return 0;
+	memcpy(&c, (const uint8_t *)hb + MXFS_HB_CLEAN_CERT_OFF, sizeof(c));
+	if (c.magic != MXFS_HB_CLEAN_CERT_MAGIC || c.slot != slot ||
+	    c.fs_gen != ctx->fs_gen ||
+	    c.crc32c != mxfs_pal_crc32c(~0U, &c, MXFS_HB_CLEAN_CERT_CRC_LEN))
+		return 0;
+	if (c.kind == MXFS_HB_CLEAN_CERT_KIND_MKFS) {
+		/* exactly what mkfs writes: every byte outside the block zero */
+		const uint8_t *p = (const uint8_t *)hb;
+		size_t i;
+
+		for (i = 0; i < sizeof(*hb); i++)
+			if (p[i] && (i < MXFS_HB_CLEAN_CERT_OFF ||
+				     i >= MXFS_HB_CLEAN_CERT_OFF + sizeof(c)))
+				return 0;
+		return c.node_id == 0 && c.epoch == 0 && c.slot_seq == 0 ?
+		       MXFS_HB_CLEAN_CERT_KIND_MKFS : 0;
+	}
+	return 0;
+}
+
+/* A slot never claimed since mkfs: the zero record mkfs wrote, its certificate
+ * the only non-zero bytes (see disklock.h). */
+bool mxfs_disklock_hb_is_mkfs_zero(const struct mxfs_disklock_ctx *ctx,
+				   const struct mxfs_disklock_heartbeat *hb,
+				   uint32_t slot)
+{
+	return ctx && hb &&
+	       hb_clean_cert_kind(ctx, hb, slot) == MXFS_HB_CLEAN_CERT_KIND_MKFS;
+}
+
+/*
+ * Is this sector a dead incarnation's slice replayed with an OPEN obligation
+ * case?  A valid recovery descriptor at IMAGES_REPLAYED or later, not
+ * quarantined, carrying a published non-terminal obligation record.  Nothing
+ * of that incarnation is left to replay (the images are home before the
+ * milestone), its custodian retired its grants at the milestone, and the
+ * case's AGs are held by the obligation freeze, not by its grants: as a
+ * ledger holder it is settled (dl_settle_obl_open).
+ */
+static bool hb_replayed_obligation_open(const struct mxfs_disklock_heartbeat *hb)
+{
+	const struct mxfs_recov_desc *d = recov_desc_of(hb);
+	const struct mxfs_recov_obl *rec;
+
+	if (!d || d->stage < MXFS_RECOV_STAGE_IMAGES_REPLAYED ||
+	    (d->flags & MXFS_RECOV_F_QUARANTINED))
+		return false;
+	rec = recov_obl_of(hb);
+	return rec && rec->count > 0 && !(rec->flags & MXFS_RECOV_OBL_F_TERMINAL);
 }
 
 /* — see disklock.h. */
@@ -12536,10 +19086,9 @@ int mxfs_disklock_incarnations_settled(struct mxfs_disklock_ctx *ctx,
 		}
 	}
 	if (tab_io) {
-		mxfs_pal_mutex_lock(ctx->lock);
-		rc = mxfs_pal_bdev_read_prio(ctx->dev, ctx->base_offset, tab,
-					     sizeof(*tab) * MXFS_DISKLOCK_HB_SLOTS);
-		mxfs_pal_mutex_unlock(ctx->lock);
+		DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev,
+					     ctx->base_offset, tab,
+					     sizeof(*tab) * MXFS_DISKLOCK_HB_SLOTS));
 		if (rc < 0)
 			goto out;
 	} else {
@@ -12549,9 +19098,8 @@ int mxfs_disklock_incarnations_settled(struct mxfs_disklock_ctx *ctx,
 			uint64_t off = ctx->base_offset +
 				       (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
 
-			mxfs_pal_mutex_lock(ctx->lock);
-			rc = mxfs_pal_bdev_read_prio(ctx->dev, off, sec, sizeof(*sec));
-			mxfs_pal_mutex_unlock(ctx->lock);
+			DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev,
+							 off, sec, sizeof(*sec)));
 			if (rc < 0)
 				goto out;
 			memcpy(&tab[slot], sec, sizeof(*sec));
@@ -12581,6 +19129,14 @@ int mxfs_disklock_incarnations_settled(struct mxfs_disklock_ctx *ctx,
 					break;
 			}
 			if (slot < MXFS_DISKLOCK_HB_SLOTS) {
+				if (slot == q[i].slot &&
+				    READ_ONCE(mxfs_dl_settle_obl_open) &&
+				    hb_replayed_obligation_open(r)) {
+					q[i].settled = true;
+					q[i].why = "replayed-obligation-open";
+					settled++;
+					continue;
+				}
 				q[i].why = (slot == q[i].slot) ? "present" :
 							       "present-elsewhere";
 				continue;
@@ -12614,6 +19170,13 @@ int mxfs_disklock_incarnations_settled(struct mxfs_disklock_ctx *ctx,
 			 * every earlier incarnation of it is recovered */
 			q[i].settled = true;
 			q[i].why = "successor-bootstrap-adopted";
+		} else if (ours && r->flags == MXFS_DISKLOCK_FLAG_RECOVERY_GUARD &&
+			   READ_ONCE(mxfs_dl_settle_obl_open) &&
+			   hb_replayed_obligation_open(r)) {
+			/* a shared bit on a slot whose incarnation is replayed
+			 * with an OPEN case: settled as its exclusive holds are */
+			q[i].settled = true;
+			q[i].why = "replayed-obligation-open";
 		} else {
 			q[i].why = (r->magic != MXFS_DISKLOCK_MAGIC) ? "badmagic" :
 				   hb_gen_foreign(ctx, r) ? "foreign" :
@@ -12749,19 +19312,19 @@ void mxfs_disklock_slot_tenancy_retire(struct mxfs_disklock_ctx *ctx, int slot,
 		uint64_t off = ctx->base_offset +
 			       (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
 
-		mxfs_pal_mutex_lock(ctx->lock);
-		rc = mxfs_pal_bdev_read_prio(ctx->dev, off, rhb, sizeof(*rhb));
-		mxfs_pal_mutex_unlock(ctx->lock);
+		DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev, off,
+							 rhb, sizeof(*rhb)));
 		successor = rc == 0 && rhb->magic == MXFS_DISKLOCK_MAGIC &&
 			    rhb->flags == MXFS_DISKLOCK_FLAG_ACTIVE &&
 			    !hb_gen_foreign(ctx, rhb) && rhb->node_id != 0 &&
 			    rhb->node_id != node && inc_valid(rhb->epoch);
 	}
-	mxfs_pal_mutex_lock(ctx->lock);
+	dl_ctx_lock(ctx);
 	nt->changed_samples = 0;
 	nt->equal_samples   = 0;
 	nt->evict_seen      = false;
 	nt->seq_seen        = false;
+	WRITE_ONCE(nt->beat_lb_ms, 0);  /* a new tenancy: no beat bound yet */
 	if (successor) {
 		nt->last_epoch     = rhb->epoch;
 		nt->last_timestamp = rhb->timestamp_ms;
@@ -12776,7 +19339,7 @@ void mxfs_disklock_slot_tenancy_retire(struct mxfs_disklock_ctx *ctx, int slot,
 		ctx->monitored[slot]    = false;
 		ctx->slot_node_id[slot] = 0;
 	}
-	mxfs_pal_mutex_unlock(ctx->lock);
+	dl_ctx_unlock(ctx);
 	mxfs_pal_log(MXFS_LOG_DEBUG,
 		     "mxfs: P-SLOT-TENANCY-RETIRED slot=%d node=%u inc=%llu "
 		     "successor=%u/%llu -- the recovered incarnation's tracking "
@@ -13151,7 +19714,7 @@ static int mxfs_disklock_claim_slot_noncaw(struct mxfs_disklock_ctx *ctx)
 		return -ENOMEM;
 	}
 
-	mxfs_pal_mutex_lock(ctx->lock);
+	dl_ctx_lock(ctx);
 
 	for (attempt = 0; attempt < MXFS_DISKLOCK_CLAIM_RETRIES; attempt++) {
 		int found_slot = -1;
@@ -13262,7 +19825,7 @@ static int mxfs_disklock_claim_slot_noncaw(struct mxfs_disklock_ctx *ctx)
 				 * Use `rec` (what the platter actually holds), not `hb`. */
 				ctx->hb_img = *rec;
 				ctx->hb_img_valid = true;
-				mxfs_pal_mutex_unlock(ctx->lock);
+				dl_ctx_unlock(ctx);
 				mxfs_pal_free(hb);
 				mxfs_pal_free(rec);
 				mxfs_pal_log(MXFS_LOG_WARN,
@@ -13277,7 +19840,7 @@ static int mxfs_disklock_claim_slot_noncaw(struct mxfs_disklock_ctx *ctx)
 		}
 	}
 
-	mxfs_pal_mutex_unlock(ctx->lock);
+	dl_ctx_unlock(ctx);
 	mxfs_pal_free(hb);
 	mxfs_pal_free(rec);
 	mxfs_pal_log(MXFS_LOG_ERR,
@@ -13490,10 +20053,114 @@ static int hb_claim_wait(struct mxfs_disklock_ctx *ctx, uint32_t slot_max,
 			     n_live, n_sweep, n_recovering, n_withdrawn, n_retire);
 	}
 	w->laps++;
-	mxfs_pal_mutex_unlock(ctx->lock);
+	dl_ctx_unlock(ctx);
 	mxfs_pal_sleep_ms_interruptible(MXFS_DISKLOCK_CLAIM_SCAN_MS);
-	mxfs_pal_mutex_lock(ctx->lock);
+	dl_ctx_lock(ctx);
 	return 0;
+}
+
+/*
+ * A CLAIM WHOSE ANSWER IS AN OUTCOME UNKNOWN
+ * (D-DISKLOCK-CLAIM-LOST-ANSWER-TAKEN-AS-OWN-STAMP-RECLAIM).
+ *
+ * A claim's COMPARE AND WRITE can land and still answer an error: a transport
+ * error after the target executed it, or a GOOD with a residual
+ * (caw_resid_check).  The claim took any answer but success and a miscompare
+ * as "did not land" and went to the non-CAW claim, whose first pass re-claims
+ * a slot holding this node's id.  A node id is drawn at every mount, so that
+ * pass meets exactly the record this mount's own swap just wrote, and takes it
+ * as an own-stamp reclaim: slice_adopted false, the slot's slice mounted as
+ * this node's own log and replayed in full, where a fresh claim's adopted slice
+ * keeps the prior owner's image records from being applied again.  The bootstrap
+ * adoption's claim read every error as "nothing adopted" the same way.
+ *
+ * claim_unknown_resolve=1 (default): such an answer reads the slot back.  This
+ * claim's own record there means it landed (success, the claim's kind kept); the
+ * compare image means it did not (the error stands: the non-CAW claim cannot
+ * meet a record of ours); anything else means another writer changed the slot
+ * (a rescan, as a miscompare).  A slot that cannot be read leaves the outcome
+ * unknown, and the claim fails closed rather than go on to a claim that could
+ * meet its own record.  0 = the error kept as before (the control); the read
+ * and the line happen in both, so a lap sees what the control did with it.
+ */
+static int mxfs_claim_unknown_resolve = 1;
+module_param_named(claim_unknown_resolve, mxfs_claim_unknown_resolve, int, 0644);
+MODULE_PARM_DESC(claim_unknown_resolve,
+		 "1 (default): a heartbeat-slot claim whose COMPARE AND WRITE answers "
+		 "an outcome unknown reads the slot back and decides from it (landed, "
+		 "not landed, changed); 0: the error kept as before (the control)");
+
+/* Returns 0 (landed), -EAGAIN (changed: rescan), the claim's own rc (not
+ * landed), or -EIO with *unknown set (unread: fail closed, no fallback). */
+static int hb_claim_outcome(struct mxfs_disklock_ctx *ctx, const char *what,
+			    uint64_t off,
+			    const struct mxfs_disklock_heartbeat *expected,
+			    const struct mxfs_disklock_heartbeat *want,
+			    int slot, int rc, bool *unknown)
+{
+	struct mxfs_disklock_heartbeat *now = mxfs_pal_alloc(sizeof(*now));
+	int resolve = READ_ONCE(mxfs_claim_unknown_resolve);
+	int rrc = -ENOMEM, out;
+	const char *verdict;
+
+	*unknown = false;
+	if (now)
+		rrc = mxfs_pal_bdev_read_prio(ctx->dev, off, now, sizeof(*now));
+	if (rrc < 0) {
+		verdict = "unread: the outcome stays unknown";
+		out = -EIO;
+		*unknown = resolve;
+	} else if (memcmp(now, want, sizeof(*now)) == 0) {
+		verdict = "landed: this claim's own record is in the slot";
+		out = 0;
+	} else if (memcmp(now, expected, sizeof(*now)) == 0) {
+		verdict = "not landed: the slot holds the image the claim compared";
+		out = rc;
+	} else {
+		verdict = "changed: another writer wrote the slot";
+		out = -EAGAIN;
+	}
+	mxfs_pal_log(MXFS_LOG_WARN,
+		     "disklock: P-CLAIM-UNKNOWN %s slot=%d rc=%d reread=%d resolve=%d -- "
+		     "the claim's COMPARE AND WRITE answered an outcome unknown; %s%s",
+		     what, slot, rc, rrc, resolve, verdict,
+		     resolve ? "" : " (claim_unknown_resolve=0, the control: the "
+				    "error kept as before)");
+	mxfs_pal_free(now);
+	return resolve ? out : rc;
+}
+
+/* TEST ONLY: dbg_claim_answer_lost=N -- the next N heartbeat-slot claims
+ * (and bootstrap adoptions) whose COMPARE AND WRITE landed report an I/O
+ * error instead, a lost answer, so a lap can drive the claim's outcome-unknown
+ * handling at mount (set it at module load: the first claim is the prep
+ * mount's).  The count left reads back.  Never enable it in production. */
+static int mxfs_dbg_claim_answer_lost;
+module_param_named(dbg_claim_answer_lost, mxfs_dbg_claim_answer_lost, int, 0644);
+MODULE_PARM_DESC(dbg_claim_answer_lost,
+		 "TEST ONLY: the next N heartbeat-slot claims whose COMPARE AND "
+		 "WRITE landed report an I/O error (a lost answer); reads back the "
+		 "count left. Never enable in production.");
+
+static int hb_dbg_claim_answer_lost(const char *what, int slot, int rc)
+{
+	if (rc != 0 || READ_ONCE(mxfs_dbg_claim_answer_lost) <= 0)
+		return rc;
+	WRITE_ONCE(mxfs_dbg_claim_answer_lost,
+		   READ_ONCE(mxfs_dbg_claim_answer_lost) - 1);
+	mxfs_pal_log(MXFS_LOG_WARN,
+		     "disklock: P-DBG-CLAIM-ANSWER-LOST %s slot=%d left=%d -- TEST ONLY: "
+		     "this claim's COMPARE AND WRITE landed and its answer is reported "
+		     "lost", what, slot, READ_ONCE(mxfs_dbg_claim_answer_lost));
+	return -EIO;
+}
+
+/* an answer that left the swap's outcome unknown: not success, not a
+ * miscompare, not a refusal the target made before executing */
+static bool hb_caw_rc_unknown(int rc)
+{
+	return rc != 0 && rc != -EAGAIN && rc != -EOPNOTSUPP && rc != -EBADE &&
+	       rc != -EINVAL && rc != -ENOMEM;
 }
 
 int mxfs_disklock_claim_slot(struct mxfs_disklock_ctx *ctx)
@@ -13505,6 +20172,7 @@ int mxfs_disklock_claim_slot(struct mxfs_disklock_ctx *ctx)
 	uint32_t slot_max;
 	int attempt;
 	int rc = -ENOSPC;
+	bool claim_unknown = false;
 
 	if (!ctx || !ctx->dev)
 		return -EINVAL;
@@ -13545,6 +20213,9 @@ int mxfs_disklock_claim_slot(struct mxfs_disklock_ctx *ctx)
 			     "refusing to claim a heartbeat slot (failing closed)");
 		return -EIO;
 	}
+	/* the incarnation is fixed: a derived identity key follows it before
+	 * the first record carrying it is written */
+	hb_ident_key_follow_epoch(ctx, "claim");
 
 	hb = mxfs_pal_alloc(sizeof(*hb));
 	expected = mxfs_pal_alloc(sizeof(*expected));
@@ -13557,7 +20228,7 @@ int mxfs_disklock_claim_slot(struct mxfs_disklock_ctx *ctx)
 	}
 	memset(cw, 0, sizeof(*cw));
 
-	mxfs_pal_mutex_lock(ctx->lock);
+	dl_ctx_lock(ctx);
 
 	/* (D-0523): `attempt` counts CAW races on a FOUND slot only;
 	 * a wait lap rescans without consuming one. */
@@ -13647,7 +20318,7 @@ int mxfs_disklock_claim_slot(struct mxfs_disklock_ctx *ctx)
 			rc = hb_claim_wait(ctx, slot_max, cw);
 			if (rc == 0)
 				continue;
-			mxfs_pal_mutex_unlock(ctx->lock);
+			dl_ctx_unlock(ctx);
 			mxfs_pal_free(hb);
 			mxfs_pal_free(expected);
 			mxfs_pal_free(cw);
@@ -13672,17 +20343,30 @@ int mxfs_disklock_claim_slot(struct mxfs_disklock_ctx *ctx)
 			uint64_t off = ctx->base_offset +
 				       (uint64_t)found_slot * MXFS_DISKLOCK_RECORD_SIZE;
 			rc = mxfs_pal_bdev_compare_and_write(ctx->dev, off, expected, hb);
+			rc = hb_dbg_claim_answer_lost(fresh_claim ? "claim" : "reclaim",
+						      found_slot, rc);
+			/* an outcome unknown is decided from the slot, never taken
+			 * as "did not land" (A CLAIM WHOSE ANSWER IS AN OUTCOME
+			 * UNKNOWN) */
+			if (hb_caw_rc_unknown(rc))
+				rc = hb_claim_outcome(ctx, fresh_claim ? "claim" : "reclaim",
+						      off, expected, hb, found_slot, rc,
+						      &claim_unknown);
 		}
 
 		if (rc == 0) {
 			ctx->local_slot = found_slot;
 			ctx->slice_adopted = fresh_claim;
+			/* the CAW proved `expected` is the image it replaced */
+			ctx->claim_cert_kind = fresh_claim ?
+				hb_clean_cert_kind(ctx, expected,
+						   (uint32_t)found_slot) : 0;
 			ctx->claim_via_caw = true;      /* D-0359 */
 			/* the CAW just made `hb` the exact on-disk image — it is
 			 * the compare source for every later own-slot write. */
 			ctx->hb_img = *hb;
 			ctx->hb_img_valid = true;
-			mxfs_pal_mutex_unlock(ctx->lock);
+			dl_ctx_unlock(ctx);
 			mxfs_pal_free(hb);
 			mxfs_pal_free(expected);
 			if (cw->active)
@@ -13719,10 +20403,20 @@ int mxfs_disklock_claim_slot(struct mxfs_disklock_ctx *ctx)
 		break;  /* hard I/O error or -EOPNOTSUPP */
 	}
 
-	mxfs_pal_mutex_unlock(ctx->lock);
+	dl_ctx_unlock(ctx);
 	mxfs_pal_free(hb);
 	mxfs_pal_free(expected);
 	mxfs_pal_free(cw);
+
+	/* a claim whose outcome stays unknown may have left this node's record
+	 * in a slot: the non-CAW claim would take it as an own-stamp reclaim */
+	if (claim_unknown) {
+		mxfs_pal_log(MXFS_LOG_ERR,
+			     "disklock: claim_slot failed closed (CAW rc=%d) -- a claim's "
+			     "outcome is unknown and the slot could not be read back; no "
+			     "other claim is tried, so this mount fails", rc);
+		return -EIO;
+	}
 
 	/* CAW claim unavailable on this target — fall back to the verified
 	 * non-CAW claim so we still get a UNIQUE slot (never default to 0). */
@@ -13774,6 +20468,7 @@ enum mxfs_caw_cap mxfs_disklock_caw_capability(struct mxfs_disklock_ctx *ctx,
 	uint64_t off;
 	int rc, rrc;
 	enum mxfs_caw_cap cap;
+	bool own;
 
 	if (rc_out)
 		*rc_out = 0;
@@ -13796,7 +20491,8 @@ enum mxfs_caw_cap mxfs_disklock_caw_capability(struct mxfs_disklock_ctx *ctx,
 		return MXFS_CAW_CAP_TRANSIENT;
 	}
 
-	mxfs_pal_mutex_lock(ctx->lock);
+	dl_ctx_lock(ctx);
+	own = dl_own_lock(ctx);
 	off = ctx->base_offset +
 	      (uint64_t)ctx->local_slot * MXFS_DISKLOCK_RECORD_SIZE;
 	*wrong = ctx->hb_img;
@@ -13820,7 +20516,8 @@ enum mxfs_caw_cap mxfs_disklock_caw_capability(struct mxfs_disklock_ctx *ctx,
 		else if (memcmp(back, &ctx->hb_img, sizeof(*back)) != 0)
 			cap = MXFS_CAW_CAP_VIOLATION;   /* miscompare changed the record */
 	}
-	mxfs_pal_mutex_unlock(ctx->lock);
+	dl_own_unlock(ctx, own);
+	dl_ctx_unlock(ctx);
 
 	mxfs_pal_log(cap == MXFS_CAW_CAP_OK ? MXFS_LOG_WARN : MXFS_LOG_ERR,
 		     "disklock: P311-CAW-CAP slot=%d %s -- negative probe rc=%d "
@@ -13921,9 +20618,8 @@ static bool hb_guard_abandoned(struct mxfs_disklock_ctx *ctx, int slot,
 
 	mxfs_pal_sleep_ms(MXFS_DISKLOCK_GUARD_REFRESH_MS * 3);
 
-	mxfs_pal_mutex_lock(ctx->lock);
-	rc = mxfs_pal_bdev_read_prio(ctx->dev, off, again, sizeof(*again));
-	mxfs_pal_mutex_unlock(ctx->lock);
+	DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev, off, again,
+							 sizeof(*again)));
 	if (rc == 0) {
 		if (again->magic != MXFS_DISKLOCK_MAGIC ||
 		    again->flags != MXFS_DISKLOCK_FLAG_RECOVERY_GUARD ||
@@ -13942,7 +20638,7 @@ int mxfs_disklock_guard_slot(struct mxfs_disklock_ctx *ctx, int slot)
 {
 	struct mxfs_disklock_heartbeat *cur, *g;
 	uint64_t off;
-	bool pend;
+	bool pend, split;
 	int rc;
 
 	if (!ctx || !ctx->dev || slot < 0 || slot >= MXFS_DISKLOCK_HB_SLOTS ||
@@ -13960,10 +20656,18 @@ int mxfs_disklock_guard_slot(struct mxfs_disklock_ctx *ctx, int slot)
 	}
 	off = ctx->base_offset + (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
 
-	mxfs_pal_mutex_lock(ctx->lock);
+	/* BEAT-SPLIT-2 (C2a): under the beat split the flag is read under the
+	 * lock and the record after it, without the lock (DL_READ_NOLOCK); the
+	 * copy was always judged after the unlock */
+	split = READ_ONCE(ctx->beat_split);
+	dl_ctx_lock(ctx);
 	pend = ctx->recovery_pending[slot];
-	rc = pend ? 0 : mxfs_pal_bdev_read_prio(ctx->dev, off, cur, sizeof(*cur));
-	mxfs_pal_mutex_unlock(ctx->lock);
+	rc = (pend || split) ? 0 :
+	     mxfs_pal_bdev_read_prio(ctx->dev, off, cur, sizeof(*cur));
+	dl_ctx_unlock(ctx);
+	if (!pend && split)
+		DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev, off,
+							 cur, sizeof(*cur)));
 	if (pend) {
 		rc = -EBUSY;            /* recovery protocol owns the slot */
 		goto out;
@@ -14011,7 +20715,7 @@ int mxfs_disklock_guard_slot(struct mxfs_disklock_ctx *ctx, int slot)
 	hb_feature_fill(ctx, g);
 	hb_ident_fill(ctx, g, slot);    /* names the GUARD WRITER */
 
-	mxfs_pal_mutex_lock(ctx->lock);
+	dl_ctx_lock(ctx);
 	rc = hb_caw(ctx, HB_CAW_OP_GUARD, "guard", off, cur, g);
 	if (rc == -EOPNOTSUPP) {
 		/* (0.60.0, D7 companion): the non-CAW write + settle +
@@ -14019,7 +20723,7 @@ int mxfs_disklock_guard_slot(struct mxfs_disklock_ctx *ctx, int slot)
 		 * CAS over the victim's record.  Fail closed (no recovery starts). */
 		hb_cas_nocaw_locked(ctx, (uint32_t)slot, "guard");
 	}
-	mxfs_pal_mutex_unlock(ctx->lock);
+	dl_ctx_unlock(ctx);
 
 	if (rc == 0) {
 		ctx->guard_slot = slot;
@@ -14059,11 +20763,11 @@ int mxfs_disklock_guard_refresh(struct mxfs_disklock_ctx *ctx)
 	if (g2->timestamp_ms <= ctx->guard_img.timestamp_ms)
 		g2->timestamp_ms = ctx->guard_img.timestamp_ms + 1;
 
-	mxfs_pal_mutex_lock(ctx->lock);
+	dl_ctx_lock(ctx);
 	rc = hb_caw(ctx, HB_CAW_OP_GUARD_REFRESH, "guard-refresh", off, &ctx->guard_img, g2);
 	if (rc == -EOPNOTSUPP)          /* (0.60.0, D7): fail closed */
 		hb_cas_nocaw_locked(ctx, (uint32_t)ctx->guard_slot, "guard-refresh");
-	mxfs_pal_mutex_unlock(ctx->lock);
+	dl_ctx_unlock(ctx);
 
 	if (rc == 0) {
 		ctx->guard_img = *g2;
@@ -14105,11 +20809,11 @@ void mxfs_disklock_unguard(struct mxfs_disklock_ctx *ctx)
 	      (uint64_t)ctx->guard_slot * MXFS_DISKLOCK_RECORD_SIZE;
 	memset(z, 0, sizeof(*z));
 
-	mxfs_pal_mutex_lock(ctx->lock);
+	dl_ctx_lock(ctx);
 	rc = hb_caw(ctx, HB_CAW_OP_GUARD_ZERO, "guard-zero", off, &ctx->guard_img, z);
 	if (rc == -EOPNOTSUPP)          /* (0.60.0, D7): fail closed */
 		hb_cas_nocaw_locked(ctx, (uint32_t)ctx->guard_slot, "guard-zero");
-	mxfs_pal_mutex_unlock(ctx->lock);
+	dl_ctx_unlock(ctx);
 
 	if (rc == -EAGAIN)
 		mxfs_pal_log(MXFS_LOG_DEBUG,
@@ -14131,7 +20835,7 @@ void mxfs_disklock_unguard(struct mxfs_disklock_ctx *ctx)
 int mxfs_disklock_slot_unclaimed(struct mxfs_disklock_ctx *ctx, int slot)
 {
 	struct mxfs_disklock_heartbeat *rec;
-	bool pend;
+	bool pend, split;
 	uint64_t off;
 	int rc;
 
@@ -14144,10 +20848,16 @@ int mxfs_disklock_slot_unclaimed(struct mxfs_disklock_ctx *ctx, int slot)
 		return -ENOMEM;
 	off = ctx->base_offset + (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
 
-	mxfs_pal_mutex_lock(ctx->lock);
+	/* BEAT-SPLIT-2 (C2a): as in mxfs_disklock_guard_slot */
+	split = READ_ONCE(ctx->beat_split);
+	dl_ctx_lock(ctx);
 	pend = ctx->recovery_pending[slot];
-	rc = pend ? 0 : mxfs_pal_bdev_read_prio(ctx->dev, off, rec, sizeof(*rec));
-	mxfs_pal_mutex_unlock(ctx->lock);
+	rc = (pend || split) ? 0 :
+	     mxfs_pal_bdev_read_prio(ctx->dev, off, rec, sizeof(*rec));
+	dl_ctx_unlock(ctx);
+	if (!pend && split)
+		DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read_prio(ctx->dev, off,
+							 rec, sizeof(*rec)));
 
 	if (pend)
 		rc = 0;                 /* recovery protocol owns it: not unclaimed */
@@ -14187,6 +20897,7 @@ int mxfs_disklock_get_stale_slot_mask(struct mxfs_disklock_ctx *ctx,
 					uint64_t *out_mask)
 {
 	struct mxfs_disklock_heartbeat *hb;
+	struct mxfs_disklock_hbscan scan;
 	uint64_t snap_ts[64];
 	uint32_t snap_node[64];
 	bool snap_active[64];
@@ -14212,7 +20923,10 @@ int mxfs_disklock_get_stale_slot_mask(struct mxfs_disklock_ctx *ctx,
 	/* Snapshot pass.  per-slot lock (see read_all comment) — the
 	 * old whole-loop hold starved the heartbeat writer for tens of seconds
 	 * under device saturation; this path runs from RUNTIME acquire/join
-	 * paths (v5_mount), not just mount. */
+	 * paths (v5_mount), not just mount.  dl_gate_table_read: the snapshot
+	 * from one table read, holding no lock (mxfs_disklock_hbscan_begin). */
+	mxfs_disklock_hbscan_begin(&scan, ctx->dev, ctx->base_offset,
+				   MXFS_HBSCAN_GATE, "stale-snap");
 	for (slot = 0; slot < MXFS_DISKLOCK_HB_SLOTS && slot < 64; slot++) {
 		uint64_t off = ctx->base_offset +
 			       (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
@@ -14222,9 +20936,14 @@ int mxfs_disklock_get_stale_slot_mask(struct mxfs_disklock_ctx *ctx,
 		if ((int)slot == skip_slot)
 			continue;
 
-		mxfs_pal_mutex_lock(ctx->lock);
-		rc = mxfs_pal_bdev_read(ctx->dev, off, hb, sizeof(*hb));
-		mxfs_pal_mutex_unlock(ctx->lock);
+		if (scan.tbl) {
+			memcpy(hb, mxfs_disklock_hbscan_rec(&scan, slot), sizeof(*hb));
+			rc = 0;
+		} else {
+			DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read(ctx->dev, off,
+							    hb, sizeof(*hb)));
+			scan.slot_reads++;
+		}
 		if (rc < 0)
 			continue;
 		if (hb->magic != MXFS_DISKLOCK_MAGIC ||
@@ -14236,6 +20955,7 @@ int mxfs_disklock_get_stale_slot_mask(struct mxfs_disklock_ctx *ctx,
 		snap_ts[slot] = hb->timestamp_ms;
 		snap_node[slot] = hb->node_id;
 	}
+	mxfs_disklock_hbscan_end(&scan);
 
 	if (!threshold_ms) {
 		/* No-wait path — used when caller knows all peers are dead */
@@ -14296,9 +21016,8 @@ int mxfs_disklock_get_stale_slot_mask(struct mxfs_disklock_ctx *ctx,
 
 				off = ctx->base_offset +
 				      (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
-				mxfs_pal_mutex_lock(ctx->lock);
-				rc = mxfs_pal_bdev_read(ctx->dev, off, hb, sizeof(*hb));
-				mxfs_pal_mutex_unlock(ctx->lock);
+				DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read(ctx->dev,
+							    off, hb, sizeof(*hb)));
 				if (rc < 0)
 					continue;
 
@@ -14342,6 +21061,7 @@ int mxfs_disklock_get_withdrawn_slots(struct mxfs_disklock_ctx *ctx,
 				       mxfs_epoch_t *out_epoch)
 {
 	struct mxfs_disklock_heartbeat *hb;
+	struct mxfs_disklock_hbscan scan;
 	uint64_t mask = 0;
 	uint32_t slot;
 
@@ -14353,6 +21073,8 @@ int mxfs_disklock_get_withdrawn_slots(struct mxfs_disklock_ctx *ctx,
 	if (!hb)
 		return -ENOMEM;
 
+	mxfs_disklock_hbscan_begin(&scan, ctx->dev, ctx->base_offset,
+				   MXFS_HBSCAN_GATE, "withdrawn");
 	for (slot = 0; slot < MXFS_DISKLOCK_HB_SLOTS && slot < 64; slot++) {
 		uint64_t off = ctx->base_offset +
 			       (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
@@ -14361,9 +21083,14 @@ int mxfs_disklock_get_withdrawn_slots(struct mxfs_disklock_ctx *ctx,
 		if ((int)slot == skip_slot)
 			continue;
 
-		mxfs_pal_mutex_lock(ctx->lock);
-		rc = mxfs_pal_bdev_read(ctx->dev, off, hb, sizeof(*hb));
-		mxfs_pal_mutex_unlock(ctx->lock);
+		if (scan.tbl) {
+			memcpy(hb, mxfs_disklock_hbscan_rec(&scan, slot), sizeof(*hb));
+			rc = 0;
+		} else {
+			DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read(ctx->dev, off,
+							    hb, sizeof(*hb)));
+			scan.slot_reads++;
+		}
 		if (rc < 0)
 			continue;
 		if (hb->magic != MXFS_DISKLOCK_MAGIC ||
@@ -14377,6 +21104,7 @@ int mxfs_disklock_get_withdrawn_slots(struct mxfs_disklock_ctx *ctx,
 		if (out_epoch)
 			out_epoch[slot] = hb->epoch;
 	}
+	mxfs_disklock_hbscan_end(&scan);
 
 	mxfs_pal_free(hb);
 	*out_mask = mask;
@@ -14400,6 +21128,14 @@ int mxfs_disklock_get_recovery_pending_slots(struct mxfs_disklock_ctx *ctx,
 	struct mxfs_disklock_heartbeat *hb;
 	uint64_t mask = 0;
 	uint32_t slot;
+	/* dl_admit_sweep_table_read: the whole table in one command, else NULL */
+	uint8_t *tbl = NULL;
+	int tbl_rc = -EOPNOTSUPP;
+	int admit_on;
+	int plain_rc = 1;	/* diagnostic: 1 = not tried */
+	int slot_reads = 0;
+	uint64_t t0;
+	static atomic_t p_admit_sweep_n = ATOMIC_INIT(0);
 
 	if (!ctx || !out_mask || !ctx->dev)
 		return -EINVAL;
@@ -14411,6 +21147,21 @@ int mxfs_disklock_get_recovery_pending_slots(struct mxfs_disklock_ctx *ctx,
 	if (!hb)
 		return -ENOMEM;
 
+	t0 = mxfs_pal_time_ms();
+	admit_on = READ_ONCE(mxfs_dl_admit_sweep_table_read);
+	if (admit_on) {
+		tbl = mxfs_pal_alloc_io(MXFS_DISKLOCK_HB_SIZE);
+		tbl_rc = tbl ? mxfs_disklock_read_hb_table(ctx, tbl) : -ENOMEM;
+		if (tbl_rc < 0 && tbl) {
+			/* diagnostic only (P-ADMIT-SWEEP plain_rc) */
+			plain_rc = mxfs_pal_bdev_read(ctx->dev, ctx->base_offset,
+						      tbl, MXFS_DISKLOCK_HB_SIZE);
+			/* the per-slot reads below judge every slot, as before */
+			mxfs_pal_free_io(tbl);
+			tbl = NULL;
+		}
+	}
+
 	for (slot = 0; slot < MXFS_DISKLOCK_HB_SLOTS && slot < 64; slot++) {
 		uint64_t off = ctx->base_offset +
 			       (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
@@ -14420,9 +21171,15 @@ int mxfs_disklock_get_recovery_pending_slots(struct mxfs_disklock_ctx *ctx,
 		if ((int)slot == skip_slot)
 			continue;
 
-		mxfs_pal_mutex_lock(ctx->lock);
-		rc = mxfs_pal_bdev_read(ctx->dev, off, hb, sizeof(*hb));
-		mxfs_pal_mutex_unlock(ctx->lock);
+		if (tbl) {
+			memcpy(hb, tbl + (size_t)slot * MXFS_DISKLOCK_RECORD_SIZE,
+			       sizeof(*hb));
+			rc = 0;
+		} else {
+			DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read(ctx->dev, off,
+							    hb, sizeof(*hb)));
+			slot_reads++;
+		}
 		if (rc < 0) {
 			/* Unread slot: may hold anything — same fail-closed rule as
 			 * the (b2) residue gate. */
@@ -14479,6 +21236,21 @@ int mxfs_disklock_get_recovery_pending_slots(struct mxfs_disklock_ctx *ctx,
 			out_epoch[slot] = d->victim_epoch;
 	}
 
+	(void)atomic_inc_return(&mxfs_dl_admit_sweep_n);
+	if (atomic_inc_return(&p_admit_sweep_n) <= 500)
+		mxfs_pal_log(MXFS_LOG_INFO,
+			     "mxfs: P-ADMIT-SWEEP table=%d table_rc=%d slot_reads=%d "
+			     "ms=%llu mask=0x%016llx retire=0x%016llx on=%d plain_rc=%d "
+			     "-- one admission sweep of the peer heartbeat records "
+			     "(dl_admit_sweep_table_read)",
+			     tbl ? 1 : 0, tbl_rc, slot_reads,
+			     (unsigned long long)(mxfs_pal_time_ms() - t0),
+			     (unsigned long long)mask,
+			     (unsigned long long)(out_retire_mask ?
+						  *out_retire_mask : 0),
+			     admit_on, plain_rc);
+	if (tbl)
+		mxfs_pal_free_io(tbl);
 	mxfs_pal_free(hb);
 	*out_mask = mask;
 	return 0;
@@ -14524,9 +21296,8 @@ int mxfs_disklock_gate_owed_sweep(struct mxfs_disklock_ctx *ctx,
 		const struct mxfs_recov_desc *d;
 		int rc;
 
-		mxfs_pal_mutex_lock(ctx->lock);
-		rc = mxfs_pal_bdev_read(ctx->dev, off, hb, sizeof(*hb));
-		mxfs_pal_mutex_unlock(ctx->lock);
+		DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read(ctx->dev, off, hb,
+							    sizeof(*hb)));
 		if (rc < 0) {
 			unreadable |= (1ULL << slot);
 			continue;
@@ -14660,9 +21431,8 @@ int mxfs_disklock_confirm_dead_mask(struct mxfs_disklock_ctx *ctx,
 
 		off = ctx->base_offset +
 		      (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
-		mxfs_pal_mutex_lock(ctx->lock);
-		rc = mxfs_pal_bdev_read(ctx->dev, off, hb, sizeof(*hb));
-		mxfs_pal_mutex_unlock(ctx->lock);
+		DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read(ctx->dev, off, hb,
+							    sizeof(*hb)));
 		if (rc < 0)
 			continue;
 		if (hb->magic != MXFS_DISKLOCK_MAGIC ||
@@ -14703,9 +21473,8 @@ int mxfs_disklock_confirm_dead_mask(struct mxfs_disklock_ctx *ctx,
 
 			off = ctx->base_offset +
 			      (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
-			mxfs_pal_mutex_lock(ctx->lock);
-			rc = mxfs_pal_bdev_read(ctx->dev, off, hb, sizeof(*hb));
-			mxfs_pal_mutex_unlock(ctx->lock);
+			DL_READ_NOLOCK(ctx, rc = mxfs_pal_bdev_read(ctx->dev, off,
+							    hb, sizeof(*hb)));
 
 			if (rc < 0)
 				why = "read failed (cannot prove continuity)";
@@ -14771,14 +21540,15 @@ int mxfs_disklock_adopt_epoch(struct mxfs_disklock_ctx *ctx, mxfs_epoch_t epoch)
 {
 	if (!ctx || !inc_valid(epoch))
 		return -EINVAL;
-	mxfs_pal_mutex_lock(ctx->lock);
+	dl_ctx_lock(ctx);
 	if (ctx->local_slot >= 0) {
-		mxfs_pal_mutex_unlock(ctx->lock);
+		dl_ctx_unlock(ctx);
 		return -EBUSY;
 	}
 	ctx->epoch = epoch;
 	ctx->epoch_predrawn = epoch;
-	mxfs_pal_mutex_unlock(ctx->lock);
+	hb_ident_key_follow_epoch(ctx, "adopt");   /* under the lock key_live_elsewhere reads it under */
+	dl_ctx_unlock(ctx);
 	mxfs_pal_log(MXFS_LOG_DEBUG,
 		     "disklock: P-BOOT-EPOCH-ADOPTED node=%u epoch=%llu -- the "
 		     "resumed bootstrap term's incarnation is this ctx's own",
@@ -14796,6 +21566,56 @@ int mxfs_disklock_read_record(struct mxfs_disklock_ctx *ctx, int slot,
 				       out, sizeof(*out));
 }
 
+/*
+ * tcp_death_prove, TCP-DEATH-BOUND N1 (see disklock.h).  The read takes no
+ * dl_ctx_lock: the monitor holds that lock across its own priority reads, so
+ * waiting on it here would put the TCP grace checker behind the very disk I/O
+ * a dead path stalls (D-BEAT-WAITS-ON-CTX-LOCK).  Nothing read here needs it:
+ * local_slot, local_node and epoch are fixed for the claim, and the sector is
+ * read into a private buffer.
+ */
+int mxfs_disklock_own_record_fenced(struct mxfs_disklock_ctx *ctx,
+				    const char **why)
+{
+	struct mxfs_disklock_heartbeat *cur;
+	int slot, rc;
+
+	if (why)
+		*why = "";
+	if (!ctx || !ctx->dev)
+		return -EINVAL;
+	slot = READ_ONCE(ctx->local_slot);
+	if (slot < 0 || slot >= MXFS_DISKLOCK_HB_SLOTS)
+		return -ENOENT;
+	cur = mxfs_pal_alloc(sizeof(*cur));
+	if (!cur)
+		return -ENOMEM;
+	rc = mxfs_pal_bdev_read_prio(ctx->dev, ctx->base_offset +
+				     (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE,
+				     cur, sizeof(*cur));
+	if (rc < 0) {
+		mxfs_pal_free(cur);
+		return rc;
+	}
+	if (hb_own_record(ctx, cur)) {
+		rc = 0;
+	} else {
+		rc = 1;
+		if (why) {
+			if (cur->magic == MXFS_DISKLOCK_MAGIC &&
+			    cur->node_id == ctx->local_node &&
+			    cur->flags == MXFS_DISKLOCK_FLAG_RECOVERY_GUARD)
+				*why = recov_desc_present(cur) ?
+				       "a FENCING descriptor (recovery guard) names this node" :
+				       "a fencing intent (recovery guard) names this node";
+			else
+				*why = hb_foreign_kind(ctx, cur);
+		}
+	}
+	mxfs_pal_free(cur);
+	return rc;
+}
+
 int mxfs_disklock_reclaim_own_slot(struct mxfs_disklock_ctx *ctx, int slot)
 {
 	struct mxfs_disklock_heartbeat *hb;
@@ -14808,7 +21628,7 @@ int mxfs_disklock_reclaim_own_slot(struct mxfs_disklock_ctx *ctx, int slot)
 	hb = mxfs_pal_alloc(sizeof(*hb));
 	if (!hb)
 		return -ENOMEM;
-	mxfs_pal_mutex_lock(ctx->lock);
+	dl_ctx_lock(ctx);
 	rc = mxfs_pal_bdev_read_prio(ctx->dev, ctx->base_offset +
 				     (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE,
 				     hb, sizeof(*hb));
@@ -14837,6 +21657,17 @@ int mxfs_disklock_reclaim_own_slot(struct mxfs_disklock_ctx *ctx, int slot)
 	ctx->claim_via_caw = true;
 	ctx->hb_img = *hb;
 	ctx->hb_img_valid = true;
+	{
+		uint64_t g;
+
+		/* the same incarnation goes on, so the freeze acknowledgment it
+		 * published must not go backwards (disklock.h, mxfs_hb_oblack) */
+		if (hb_oblack_read(hb, (uint32_t)slot, &g) && g > ctx->obl_scan_gen) {
+			ctx->obl_scan_gen = g;
+			ctx->obl_scan_pub = g;
+			ctx->obl_scan_pub_valid = true;
+		}
+	}
 	mxfs_pal_log(MXFS_LOG_WARN,
 		     "disklock: P-BOOT-RECLAIMED slot %d for node %u epoch=%llu -- "
 		     "our own adopted record re-taken for the same-boot resume; "
@@ -14844,7 +21675,7 @@ int mxfs_disklock_reclaim_own_slot(struct mxfs_disklock_ctx *ctx, int slot)
 		     slot, ctx->local_node, (unsigned long long)ctx->epoch);
 	rc = slot;
 out:
-	mxfs_pal_mutex_unlock(ctx->lock);
+	dl_ctx_unlock(ctx);
 	mxfs_pal_free(hb);
 	return rc;
 }
@@ -14865,9 +21696,9 @@ void mxfs_disklock_clear_bootstrap_pending(struct mxfs_disklock_ctx *ctx)
 {
 	if (!ctx)
 		return;
-	mxfs_pal_mutex_lock(ctx->lock);
+	dl_ctx_lock(ctx);
 	ctx->bootstrap_pending = false;
-	mxfs_pal_mutex_unlock(ctx->lock);
+	dl_ctx_unlock(ctx);
 }
 
 int mxfs_disklock_claim_victim_slot(struct mxfs_disklock_ctx *ctx, int slot,
@@ -14899,7 +21730,7 @@ int mxfs_disklock_claim_victim_slot(struct mxfs_disklock_ctx *ctx, int slot,
 		return -ENOMEM;
 	}
 	off = ctx->base_offset + (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE;
-	mxfs_pal_mutex_lock(ctx->lock);
+	dl_ctx_lock(ctx);
 	rc = mxfs_pal_bdev_read_prio(ctx->dev, off, expected, sizeof(*expected));
 	if (rc < 0)
 		goto out;
@@ -14942,6 +21773,16 @@ int mxfs_disklock_claim_victim_slot(struct mxfs_disklock_ctx *ctx, int slot,
 	hb->prov = ctx->own_prov;
 	hb_ident_fill(ctx, hb, (uint32_t)slot);
 	rc = mxfs_pal_bdev_compare_and_write(ctx->dev, off, expected, hb);
+	rc = hb_dbg_claim_answer_lost("bootstrap-adopt", slot, rc);
+	if (hb_caw_rc_unknown(rc)) {
+		/* decided from the slot (A CLAIM WHOSE ANSWER IS AN OUTCOME
+		 * UNKNOWN); an unread slot keeps the error, and this mount
+		 * adopts nothing */
+		bool unknown;
+
+		rc = hb_claim_outcome(ctx, "bootstrap-adopt", off, expected, hb, slot,
+				      rc, &unknown);
+	}
 	if (rc == 0) {
 		ctx->local_slot = slot;
 		ctx->slice_adopted = false;
@@ -14964,7 +21805,7 @@ int mxfs_disklock_claim_victim_slot(struct mxfs_disklock_ctx *ctx, int slot,
 			     "CAW did not land; nothing adopted", slot, rc);
 	}
 out:
-	mxfs_pal_mutex_unlock(ctx->lock);
+	dl_ctx_unlock(ctx);
 	mxfs_pal_free(hb);
 	mxfs_pal_free(expected);
 	return rc;

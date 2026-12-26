@@ -1,12 +1,12 @@
 ---
 name: compiled-routing-v2-mastership-sharding-and-scst-pr-persistence-traps
-description: Assorted traps: routing-v2 shards, SCST PR restore, rig_lane config holds/script edits/proof files, power-cut sync, release withdrawal, packaging
+description: Assorted traps: routing-v2 shards, SCST PR restore, rig_lane config holds/script edits, power-cut sync, release withdrawal, packaging
 metadata:
   type: feedback
 tags: [compiled, rig, rig-lane, trap, dlm, tauth, mastership, scst, persistent-reservations, release, packaging, public-text, ledger, orphan-scan, harness]
 ---
 
-Assorted article, loose fit: the inputs share no single topic. It holds rig/harness traps (routing v2 inode-shard mastership, SCST persistent-reservation restore, rig_lane.sh config holds / running-script edits / proof files), and the things that made a measurement, a public statement or a shipped artifact wrong in MXFS/MeshXFS around 0.90.130-0.90.134 (folded from `compiled-release-publication-rig-measurement-and-packaging-lessons`, kind assorted). Organised by area.
+Assorted article, loose fit: the inputs share no single topic. It holds rig/harness traps (routing v2 inode-shard mastership, SCST persistent-reservation restore, rig_lane.sh config holds / running-script edits), and the things that made a measurement, a public statement or a shipped artifact wrong in MXFS/MeshXFS around 0.90.130-0.90.134 (folded from `compiled-release-publication-rig-measurement-and-packaging-lessons`, kind assorted). Organised by area.
 
 ## Rig and harness traps (found 2026-10-22)
 
@@ -27,19 +27,16 @@ Assorted article, loose fit: the inputs share no single topic. It holds rig/harn
 - Pool LUNs (`tools/lun_pool.sh`) keep device names across allocations, so the same file carries reservations from one allocation to the next.
 
 ## Rig lane hazards (scripts/rig_lane.sh)
-From `compiled-rig-lane-hazards-config-holds-script-edits-proof-files` (assorted tail of one note, `trap-a-lane-holds-every-configuration-its-queue-names-and-reads-its-script-by-offset`): three traps in running release-gate batches through `scripts/rig_lane.sh` lanes, seen on attempt 12 of 0.90.134, session 47 of ccloop run 9aa0fe9b.
+From `compiled-rig-lane-hazards-config-holds-script-edits-proof-files` (assorted tail of one note, `trap-a-lane-holds-every-configuration-its-queue-names-and-reads-its-script-by-offset`): two traps in running `scripts/rig_lane.sh` lanes, seen on 0.90.134, session 47 of ccloop run 9aa0fe9b.
 
 ### 1. A host-only lane holds the configurations its `--at` names
 `scripts/rig_lane.sh` greps its queue for `run.sh <config>` and `--at <config>` and flocks `/tmp/mxfs_lane.<config>.lock` for each one before step 1. A lane that refuses writes `refused: configuration X is held by another lane` and exits 3.
-- A local tooling lane (harness laps that touch no node, e.g. `tests/release_step_cell_lap.py` batches with `--at 2/net/mesh/direct`) took 2/net/mesh/direct for its whole 35 minutes. The g2 rig lane started 2 s later, whose EUI-64 contract steps also named 2/net/mesh/direct, was refused outright: none of its steps ran.
+- A local tooling lane (harness laps that touch no node, e.g. `tests/release_step_cell_lap.py` runs with `--at 2/net/mesh/direct`) took 2/net/mesh/direct for its whole 35 minutes. The g2 rig lane started 2 s later, whose EUI-64 contract steps also named 2/net/mesh/direct, was refused outright: none of its steps ran.
 - The hold is taken at lane start, before any `scripts/lane_after.sh` step, so lane_after cannot sequence two lanes that name the same configuration.
 - Apply: before launching several lanes at once, list each queue's configurations (`grep -oE '(run\.sh|--at)[[:space:]]+[0-9]+/[^[:space:]]+'`) and make them disjoint. Split a rig queue's steps that share a configuration with a host-only lane into their own queue, started after that lane's DONE file exists.
 
 ### 2. Never edit a script while a lane is executing it
-bash reads a running script incrementally by file offset. An in-place edit (the Edit tool writes in place) that shifts the bytes after the running loop makes the lane run whatever text now sits at its old offset when the loop ends. Wait for every lane's `DONE` before editing `scripts/rig_lane.sh` or any script a lane step is running. A `harness_batch.py control --revert` applies its diff with patch, which replaces the file, so a running bash keeps the old inode; a hand edit does not.
-
-### 3. Cite a proof only from a saved file
-`tools/harness_batch.py proof <control> <attempt>.files.json` prints to stdout only. A verify proposal that quoted "proof HOLDS" was approved anyway, but the reviewer re-did all four checks itself and noted the result was in no cited file (data/reviews/P20261023-7ac76d.md). Run it as `... proof <batch> <files.json> > tests/evidence/controls/<batch>.proof.txt` and cite that file.
+bash reads a running script incrementally by file offset. An in-place edit (the Edit tool writes in place) that shifts the bytes after the running loop makes the lane run whatever text now sits at its old offset when the loop ends. Wait for every lane's `DONE` before editing `scripts/rig_lane.sh` or any script a lane step is running.
 
 ## Rig measurement: power cuts, A/B arms, defect reach
 From `compiled-release-publication-rig-measurement-and-packaging-lessons`.
@@ -62,7 +59,7 @@ For a control arm expected to run a delayed work on freed memory (D-FAILED-MOUNT
 - Power-cycle the node after such a control (scripts/lab_power.sh down/up); otherwise it panics with 'Rebooting in 25 seconds' and comes back on its own mid-next-lap.
 
 ### Measure a defect's reach before widening it or saying it publicly `feedback-measure-a-defects-reach-before-widening-it-or-saying-it-publicly`
-Owner, 2026-10-20, on seeing tools/release_status.py mark every single-path and DRBD row "Not ready" from a record named ...NETMESH-MPATH-FENCED-RETURN...: "WTF DO THESE HAVE TO DO WITH MPATH ... you are screwing your reputation online".
+Owner, 2026-10-20, on seeing tools/release_status.py mark every single-path and DRBD row "Not ready" from a record named ...NETMESH-MPATH-FENCED-RETURN...: the owner objected that those rows had nothing to do with mpath and that the unmeasured claim was damaging the project's reputation online.
 
 What happened: a corruption was found after a fenced-return lap on 2/net/mesh/mpath. Reading the code (the orphan scan is called from transport-independent recovery paths), the record's -C was widened to */*/* and the public README advisory said "it is not specific to one lock manager" — both before any measurement off mpath. The reach turned out real (a directed control lap reproduced it on 2/net/mesh/direct and 2/disk/caw/direct), but at the time of widening it was an inference presented as fact, and the record's name still said NETMESH-MPATH, so the table read as nonsense.
 - Reach in a record comes from a run on that configuration. When code says a path is generic, run the directed test on the other attach/lock-manager configurations FIRST (a 2-node control lap costs ~4 min per group, groups in parallel), then widen with the run's evidence in -w.

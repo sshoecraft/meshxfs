@@ -219,7 +219,7 @@ cd "$(dirname "$0")/.." || exit 2
 SSH=tools/mxfs_sshpass.sh
 MNT=${MXFS_MNT:-/mnt/shared}
 P=/sys/module/mxfs/parameters
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_livewait_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_livewait_$LABEL
 mkdir -p "$OUT"
 # rs/rsx/capture_require (tests/lib/rig.sh): every capture a verdict is taken
 # from is proven to hold its tool's shape first; a failed acquisition is an

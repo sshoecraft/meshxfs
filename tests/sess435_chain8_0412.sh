@@ -12,17 +12,17 @@
 #   armed 32/disk/caw/mpath board (sess432 shape: prep, knobs, board 1400 s, journal sweep)
 cd /src/mxfs || exit 1
 LABEL=${1:-s435a}
-LOG=tests/evidence/sess435_chain8_0412_$LABEL.log
-EV=tests/evidence/sess435_chain8_0412_$LABEL
+LOG=/mxfs/evidence/sess435_chain8_0412_$LABEL.log
+EV=/mxfs/evidence/sess435_chain8_0412_$LABEL
 mkdir -p "$EV"
 {
   echo "=== sess435 chain8 start $(date -u +%FT%TZ) ==="
   OLD=$(modinfo mxfs.ko | awk '/srcversion/{print $2}')
-  timeout 500 make modules > tests/evidence/sess435_build8_$LABEL.txt 2>&1; brc=$?
-  timeout 120 make tools >> tests/evidence/sess435_build8_$LABEL.txt 2>&1; trc=$?
+  timeout 500 make modules > /mxfs/evidence/sess435_build8_$LABEL.txt 2>&1; brc=$?
+  timeout 120 make tools >> /mxfs/evidence/sess435_build8_$LABEL.txt 2>&1; trc=$?
   NEW=$(modinfo mxfs.ko | awk '/srcversion/{print $2}')
   echo "BUILD_RC=$brc TOOLS_RC=$trc VERSION=$(cat VERSION) sv_old=$OLD sv_new=$NEW"
-  grep -c 'error:' tests/evidence/sess435_build8_$LABEL.txt | sed 's/^/build errors=/'
+  grep -c 'error:' /mxfs/evidence/sess435_build8_$LABEL.txt | sed 's/^/build errors=/'
   if [ "$brc" -ne 0 ] || [ "$NEW" = "$OLD" ]; then echo "ABORT: build failed or srcversion unchanged"; echo "DONE $(date -u +%FT%TZ)"; exit 1; fi
   timeout 300 ./run.sh 32/disk/caw/mpath prep_cluster; echo "STAGE prep rc=$?"
   timeout 200 tests/lone_crash_replay.sh ${LABEL}_e1 test5 test6 32 enforce1;         echo "STAGE crash_enforce1 rc=$?"

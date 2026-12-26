@@ -30,6 +30,7 @@
 #include "xfs_rtgroup.h"
 #include "xfs_rtrmap_btree.h"
 #include "xfs_rtrefcount_btree.h"
+#include "../../dlm/v5_mount.h"
 
 /* forward-declare so the local externs for the cluster lazy-counter
  * clamp (xfs_sb_write_verify + xfs_log_sb) reference one consistent type. */
@@ -1216,7 +1217,7 @@ xfs_sb_write_verify(
 	 * MXFS keeps in-range counters so the clamp body below is a no-op there).
 	 */
 	if (xfs_buf_daddr(bp) == XFS_SB_DADDR && !sb.sb_inprogress &&
-	    (mp->m_mxfs_dlm ? !mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm)
+	    (mp->m_mxfs_dlm ? !mxfs_v5_dlm_alone_skips(mp->m_mxfs_dlm, MXFS_SS_SB_LAZY_CLAMP)
 			    : mp->m_mxfs_has_envelope)) {
 		unsigned long long imin, imax;
 		bool clamped = false;
@@ -1507,7 +1508,7 @@ xfs_log_sb(
 		extern bool mxfs_v5_dlm_is_single_node(struct mxfs_v5_dlm *ctx);
 
 		if (mp->m_mxfs_dlm &&
-		    !mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm)) {
+		    !mxfs_v5_dlm_alone_skips(mp->m_mxfs_dlm, MXFS_SS_SB_LAZY_CLAMP)) {
 			unsigned long long imin, imax;
 
 			if (mp->m_sb.sb_fdblocks > mp->m_sb.sb_dblocks)

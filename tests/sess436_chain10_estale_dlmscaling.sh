@@ -6,9 +6,9 @@
 # Gated on chain 9.  Per dlm_scaling row: 37 s startup + manifest budget.
 cd /src/mxfs || exit 1
 LABEL=${1:-s436j}
-LOG=tests/evidence/sess436_chain10_estale_dlmscaling_$LABEL.log
-EV=tests/evidence/sess436_chain10_estale_dlmscaling_$LABEL
-GATE=tests/evidence/sess436_chain9_0419_zeroinc_openunlink_s436i.log
+LOG=/mxfs/evidence/sess436_chain10_estale_dlmscaling_$LABEL.log
+EV=/mxfs/evidence/sess436_chain10_estale_dlmscaling_$LABEL
+GATE=/mxfs/evidence/sess436_chain9_0419_zeroinc_openunlink_s436i.log
 mkdir -p "$EV"
 B=$(awk '$2=="dlm_scaling"{print $5}' tests/suite/manifest | head -1); [ -n "$B" ] || B=60
 {

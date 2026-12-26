@@ -68,7 +68,7 @@
 #        A pair other than the guide's pve1/pve2 gets the guide's resource with
 #        its hosts' names and addresses in place of pve1/pve2's, and nothing else
 #        changed.
-# Evidence: tests/evidence/pve_pair_from_guide/<UTC stamp>/
+# Evidence: /mxfs/evidence/pve_pair_from_guide/<UTC stamp>/
 set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 SSHP="$REPO/tools/mxfs_sshpass.sh"
@@ -87,7 +87,7 @@ BUILD_BUDGET=480
 PHASES=("$@")
 [ "${#PHASES[@]}" -gt 0 ] || PHASES=(teardown guide verify)
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-EVID="$REPO/tests/evidence/pve_pair_from_guide/$STAMP"
+EVID="/mxfs/evidence/pve_pair_from_guide/$STAMP"
 mkdir -p "$EVID" || exit 1
 
 say() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$EVID/log"; }
@@ -161,7 +161,7 @@ teardown() {
         for r in \$($RESLIST); do rm -f /etc/drbd.d/\$r.res; done
         if dpkg -s mxfs >/dev/null 2>&1; then DEBIAN_FRONTEND=noninteractive apt-get purge -y mxfs >/dev/null 2>&1; fi
         rm -rf /etc/mxfs /var/lib/mxfs /usr/share/doc/mxfs
-        rm -f /etc/modprobe.d/mxfs.conf /etc/modprobe.d/mxfs.conf.backup /etc/modules-load.d/mxfs.conf /etc/udev/rules.d/60-mxfs-blkid.rules
+        rm -f /etc/modprobe.d/mxfs.conf /etc/modprobe.d/mxfs.conf.backup /etc/modules-load.d/mxfs.conf /etc/udev/rules.d/60-mxfs-blkid.rules /etc/udev/rules.d/61-mxfs-probe.rules
         rm -f /lib/systemd/system/mxfs-drbd@.service /lib/systemd/system/mxfs-drbd-guard.service
         rm -rf /etc/systemd/system/mxfs-drbd@.service.d /etc/systemd/system/mxfs-drbd-guard.service.d
         systemctl daemon-reload

@@ -103,7 +103,9 @@ struct caw_slot {
     uint64_t open_holders;
     uint64_t ex_grant_epoch;
     uint64_t resource_lineage;
-    uint8_t  reserved[336];
+    uint32_t probe_bound;   /* of the chain homed here (MXFS_FORMAT_F_PROBEBOUND) */
+    uint8_t  claim_pending;     /* claimer's node slot + 1 until confirmed */
+    uint8_t  reserved[331];
 };
 _Static_assert(sizeof(struct caw_slot) == RECORD_SIZE,
                "caw_slot layout drifted from 512 bytes");
@@ -442,11 +444,15 @@ int main(int argc, char **argv)
             print_bits("wait_ex", s->waiters_ex);
             print_bits("yield", s->yield_to);
             print_bits("open", s->open_holders);
-            printf(" last_ex_slot=%u ex_epoch=%llu lineage=0x%llx lmod=%llu\n",
+            printf(" last_ex_slot=%u ex_epoch=%llu lineage=0x%llx lmod=%llu",
                    s->last_ex_slot,
                    (unsigned long long)s->ex_grant_epoch,
                    (unsigned long long)s->resource_lineage,
                    (unsigned long long)s->last_modified_ms);
+            if (s->probe_bound == 0xFFFFFFFFu)
+                printf(" bound=none\n");
+            else
+                printf(" bound=%u\n", s->probe_bound);
         }
     }
     printf("--- summary: nonempty=%lu live=%lu tomb=%lu printed=%ld ---\n",

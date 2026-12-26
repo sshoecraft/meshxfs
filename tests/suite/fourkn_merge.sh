@@ -61,7 +61,7 @@
 #
 # Derived budget (tests/suite/manifest; RULE: TIMEOUTS ARE PERFORMANCE
 # ASSERTIONS, NOT SAFETY NETS): infrastructure, measured on the 4K-native LUN
-# (tests/evidence/20261022T154721Z_fourkn_merge_2-disk-caw-direct and
+# (/mxfs/evidence/20261022T154721Z_fourkn_merge_2-disk-caw-direct and
 # 20261022T135408Z_fourkn_merge_2-net-mesh-direct): both unmounts 2-3 s, the
 # check 1-2 s, both mounts one after the other 9-14 s, the creates 1 s, the
 # arming, counter reads and log reads ~6 s: 26 s.  Workload, from what it
@@ -74,7 +74,7 @@
 # s; node 1's hold lasts until node 2's unmount writes fb back, an ssh and a
 # change after the hold began, ~1.5 s, FORCE_MS at most.  26 + 16 + 2 + 3 + 5
 # = 52 s at the defaults; the row's budget is 55 s (measured 29-31 s a lap on
-# the TCP lock network, 37 s on COMPARE AND WRITE: tests/evidence/lanes/
+# the TCP lock network, 37 s on COMPARE AND WRITE: /mxfs/evidence/lanes/
 # g2d_forced_overlap_dev_20261023T034827Z).
 #
 # Env (run.sh hands a host row these): MXFS_NODES (2), MXFS_NODE_LIST (default
@@ -98,7 +98,7 @@ cd /src/mxfs || { echo "RESULT: FAIL src=test | measured=setup | reason=not-on-c
 NODES_CSV=${MXFS_NODE_LIST:-$(seq -f 'test%g' 1 "$N" | paste -sd,)}
 N1=${NODES_CSV%%,*}
 N2=${NODES_CSV##*,}
-OUT=tests/evidence/board_${RUN}_fourkn_merge
+OUT=/mxfs/evidence/board_${RUN}_fourkn_merge
 mkdir -p "$OUT"
 DIR=$MNT/fourkn_merge_$RUN
 P=/sys/module/mxfs/parameters

@@ -77,6 +77,9 @@ struct mxfs_tauth_ledger {
 	uint32_t                commit_delay_once_ms; /* one-shot: next commit sleeps
 												   * before taking the page (lets
 												   * a concurrent commit land first) */
+	uint32_t                commit_return_hold_once_ms; /* one-shot: next commit sleeps
+												   * after its page is written and
+												   * unlocked, before it returns */
 	uint32_t                refuse_grant_once;  /* one-shot: next GRANT op -EBUSY */
 	int                     fail_commit_once_rc;/* one-shot: next commit returns
 												 * this rc before applying */
@@ -98,6 +101,20 @@ struct mxfs_tauth_ledger {
 	uint32_t                fail_scan_active_once_page;
 	int                     fail_scan_active_once_rc;
 	/* counters (forensic; read by the unit test and the P-lines) */
+	/* entry ops applied by the commit paths, by resource type (res.type & 15):
+	 * which lock classes the transitions are spent on
+	 * (D-2TCP-NOINO-SOAK-OPS-STALL-OVER-30S-WITH-LOCK-TIMEOUTS-ON-THE-SHARED-DIR) */
+	uint64_t                ops_by_type[16];
+	/* ... and by resource: the 16 resources that took the most entry ops
+	 * (space-saving heavy hitters: a new resource takes the smallest slot's
+	 * count + 1, so a count is an upper bound and `err` the most it can be
+	 * over), printed as P-TAUTH-HOT-STATS beside the periodic stats.  Its own
+	 * lock: commits of different pages apply ops concurrently. */
+	mxfs_spinlock_t        *hot_lock;
+	struct mxfs_tauth_hot {
+		uint32_t        type, ag;
+		uint64_t        ino, count, err;
+	}                       hot[16];
 	uint64_t                commits, noop_commits, grants_ex, grants_pr,
 				releases_ex, releases_pr, stale_ops, collisions,
 				busy_denies, exhausted, poisons, reconciled,
@@ -111,6 +128,9 @@ struct mxfs_tauth_ledger {
 				retire_moved,   /* ... and records it left alone because they
 								 * had changed since the caller read them */
 							prepares, activates, authority_refusals,
+							takeovers_direct, /* mxfs_tauth_ledger_takeover_self: a departed
+											   * authority's page made ACTIVE(self) in one
+											   * transition (also counted in activates) */
 							stale_writes,   /* -ESTALE/-EBUSY from the store */
 							page_full,      /* (D-0348): no free entry on the home page */
 							probes,         /* (D-0348): records found off their home index */
@@ -118,12 +138,38 @@ struct mxfs_tauth_ledger {
 											 * tombstone kept only by open-holder marks */
 							open_marks,     /* 0.89.0: open-mark ops applied (set, clear, zero) */
 							purge_pages,    /* 0.90.84: pages a whole-ledger purge committed */
-							purge_batches;  /* ... and the batched store commits it took */
+							purge_batches,  /* ... and the batched store commits it took */
+							page_batches;   /* store commits mxfs_tauth_ledger_commit_pages
+											 * wrote (several pages' transitions each) */
 	/* (instrumentation): durable page-write latency of the
 	 * commit path — total / max ms, printed as P-TAUTH-STATS every 1000
 	 * commits and at close.  The s422 rig run of step 3 hung a 30 s
 	 * workload with nothing measured; this names the cost per grant. */
 	uint64_t                commit_ms_total, commit_ms_max, commit_ms_last_report;
+	/*
+	 * The teardown window (D-2TCP-SURVIVOR-RX-THREAD-HELD-IN-GOODBYE-DRAIN):
+	 * the counters above as they stood when the unmount's DLM teardown began
+	 * (mxfs_tauth_ledger_mark_teardown), and the slowest commit since, so the
+	 * close prints how many commits the teardown itself made and how long they
+	 * took (P-TAUTH-TEARDOWN-STATS).  An unmount wall that is serial commit
+	 * latency shows ms_total close to the window's wall.  Statistics only:
+	 * written without a lock, like the counters above.
+	 */
+	bool                    td_marked;
+	uint64_t                td_mark_ms, td_commits0, td_store_commits0,
+				td_ms_total0, td_ms_max;
+	/*
+	 * The unmount window: the same counters from put_super's entry
+	 * (mxfs_tauth_ledger_mark_unmount), so the close also prints what the
+	 * whole unmount committed and how much of it came BEFORE the DLM
+	 * teardown (P-TAUTH-UNMOUNT-STATS).  lapq_gbd2w4 measured half of each
+	 * slow unmount in put_super — inode re-acquires, the SB summary
+	 * lock/unlock, one commit per self-mastered AG — which the teardown
+	 * window cannot see.  Statistics only, like the teardown window.
+	 */
+	bool                    um_marked;
+	uint64_t                um_mark_ms, um_commits0, um_store_commits0,
+				um_ms_total0, um_ms_max;
 	/*
 	 * GROUP COMMIT.  Single-page commits of DIFFERENT pages that are in
 	 * flight at the same moment are written as one batched store commit
@@ -146,6 +192,8 @@ struct mxfs_tauth_ledger {
 };
 
 void mxfs_tauth_ledger_stats(struct mxfs_tauth_ledger *l, const char *why);
+void mxfs_tauth_ledger_mark_teardown(struct mxfs_tauth_ledger *l);
+void mxfs_tauth_ledger_mark_unmount(struct mxfs_tauth_ledger *l);
 
 /* (step 4): a page's durable authority as the platter (fresh) or
  * the cache reports it. */
@@ -284,6 +332,23 @@ int  mxfs_tauth_ledger_collect_ex_holder(struct mxfs_tauth_ledger *l,
 					 uint32_t *scanned, uint32_t *inc_mismatch);
 
 /*
+ * Every record a grant may still be writing under, read FRESH from the platter
+ * (every page, both copies), for the survivor's read-only grants on a blocked
+ * dead master's resources (dlm.c, rblk_shadow_read).  An ACTIVE record is one
+ * when it has an exclusive holder other than {skip_node, skip_inc} (this node's
+ * own incarnation, whose writes it drained before any release), or when its
+ * shared holders hold a mode other than PR, CR or NL.  `cb` is called for each,
+ * with a COPY.  Fails closed: a page with no committed image, a page that could
+ * not be read, or any UNKNOWN record (its authority could not be reconstructed,
+ * so it may name a writer) makes the result incomplete: -EIO or -EUCLEAN, with
+ * *bad counting them.  *scanned = pages visited.
+ */
+int  mxfs_tauth_ledger_collect_writers(struct mxfs_tauth_ledger *l,
+				       uint32_t skip_node, uint64_t skip_inc,
+				       mxfs_tauth_holder_cb cb, void *data,
+				       uint32_t *scanned, uint32_t *bad);
+
+/*
  * The CURRENT platter record for `res`: both copies of its home page read
  * fresh, no cache side effect (the replay gate's current-safety check).
  * *slot_idx = page * MXFS_TAUTH_ENTRIES_PER_PAGE + entry index the record
@@ -315,6 +380,26 @@ int  mxfs_tauth_ledger_read_fresh(struct mxfs_tauth_ledger *l,
 int  mxfs_tauth_ledger_commit(struct mxfs_tauth_ledger *l,
 			      struct mxfs_tauth_op *ops, int nops,
 			      uint64_t gen, uint64_t config_epoch);
+
+/*
+ * Several pages' transitions in ONE batched store commit (the pages share its
+ * barriers, as the recovery purge's batches do).  g[0..ng) each name ops of one
+ * page; the pages must be distinct and in ascending order (the page locks are
+ * taken in that order, the purge's), ng <= MXFS_TAUTH_WRITE_BATCH.  Each group
+ * is checked and applied exactly as mxfs_tauth_ledger_commit checks and applies
+ * one page's ops, and g[i].rc is what that call would have returned for it
+ * (0 with every op's rc set, or an error with no op applied); a group that
+ * fails its checks does not stop the others.  Returns 0, or -EINVAL / -ENOMEM /
+ * -ESTALE (gen mismatch) for the whole call with nothing written.
+ */
+struct mxfs_tauth_pgroup {
+	struct mxfs_tauth_op	*ops;
+	int			 nops;
+	int			 rc;		/* out */
+};
+int  mxfs_tauth_ledger_commit_pages(struct mxfs_tauth_ledger *l,
+				    struct mxfs_tauth_pgroup *g, int ng,
+				    uint64_t gen, uint64_t config_epoch);
 
 /*
  * Recovery purge: clear every record of holder `node` (exclusive holder
@@ -496,6 +581,17 @@ int  mxfs_tauth_ledger_prepare_unowned(struct mxfs_tauth_ledger *l, uint32_t pag
 				       uint64_t target_inc, uint64_t *prepared_seq);
 int  mxfs_tauth_ledger_activate(struct mxfs_tauth_ledger *l, uint32_t page_id,
 				uint64_t gen, uint64_t expect_seq, bool bootstrap);
+
+/* A departed authority {victim_node, victim_inc}'s page taken over to THIS node
+ * in one durable transition — ACTIVE(victim) or PREPARED(victim -> any target)
+ * straight to ACTIVE(self) — instead of PREPARE(target=self) then ACTIVATE.
+ * The same authority checks as the prepare (retarget allows a PREPARED image).
+ * 0 = written; 1 = already ACTIVE(self), adopted, nothing written; <0 refused.
+ * *activated_seq: the image's seq. */
+int  mxfs_tauth_ledger_takeover_self(struct mxfs_tauth_ledger *l, uint32_t page_id,
+				     uint64_t gen, uint32_t victim_node,
+				     uint64_t victim_inc, bool retarget,
+				     uint64_t *activated_seq);
 
 /* Pure helpers: does the record describe this exact resource? / rebuild
  * the resource id a record describes. */

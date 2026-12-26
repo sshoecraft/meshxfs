@@ -222,7 +222,7 @@ module_param_cb(release_barrier_dump, &mxfs_relbar_dump_ops, NULL, 0644);
 
 /*
  * D-512 T8 kind-3 (proven by instrument on rig evidence
- * tests/evidence/20260824T081049Z_d512t8/dmesg_k3.txt): WEDGED is a
+ * /mxfs/evidence/20260824T081049Z_d512t8/dmesg_k3.txt): WEDGED is a
  * TERMINAL rel_state — "CAS refused pre-submit" — but the relbar proof
  * body rewrote DRAINING and then PROVED over it unconditionally.  A
  * mid-pipeline wedge (the drain-site-2 fail-stop) was followed 0.7ms
@@ -834,6 +834,9 @@ mxfs_inode_wedge(struct xfs_inode *ip, struct mxfs_release_cert *cert,
 		shoot = true;
 	}
 	spin_unlock(&ip->i_dlm_lock);
+	/* A1Q1 instrument: a wedge after a failed release core-home write */
+	if (shoot && xfs_iflags_test(ip, MXFS_IF_RELCORE_FAILED))
+		atomic_inc(&mxfs_relcore_fail_wedged_n);
 	if (shoot) {
 		pin_rc = mp->m_mxfs_dlm ?
 			mxfs_v5_dlm_inode_pin(mp->m_mxfs_dlm, ip->i_ino) :
@@ -1352,6 +1355,36 @@ MODULE_PARM_DESC(iunl_fossil_inject,
 		 "empty-bucket unlinked-list inserts (odd counts also stamp the "
 		 "buffer dinode; P-IUNL-FOSSIL-INJECT); 0=off");
 /*
+ * TEST ONLY (D-SOLE-SURVIVOR-SHUTS-DOWN-ON-PEER-RESIDUE-THE-MULTI-PATH-HEALS,
+ * site 55): dbg_iunl_head_leak_ino=<inode number> makes that inode's next
+ * removal from its unlinked bucket, when it is the bucket's only member, leave
+ * the AGI head naming it (the bucket-head write skipped, everything else of
+ * the remove done), once; the switch then reads 0.  That is the state a
+ * prior-life leak leaves (an inactivation skip whose unleak could not run):
+ * the number freed while its bucket's head still names it, so the next unlink
+ * of the reused number meets head == agino in xfs_iunlink_insert_inode.  Any
+ * other insert into that bucket before the reuse meets the same leaked head as
+ * a corrupt chain, so a lap does nothing else on the node in between.  0
+ * (default) = off.  Never set on a production mount.
+ */
+unsigned long long mxfs_dbg_iunl_head_leak_ino;
+module_param_named(dbg_iunl_head_leak_ino, mxfs_dbg_iunl_head_leak_ino, ullong, 0644);
+MODULE_PARM_DESC(dbg_iunl_head_leak_ino,
+		 "TEST ONLY: the named inode's next sole-member removal from its unlinked bucket leaves the AGI head naming it (P-DBG-IUNL-HEAD-LEAK), once; 0=off");
+/*
+ * TEST ONLY (same record, site 59): dbg_recover_iunlink_hold_ms parks a
+ * mount-time log recovery for that long just before its unlinked-bucket pass
+ * (xlog_recover_finish -> xlog_recover_process_iunlinks), re-reading the switch
+ * every 100 ms so writing 0 releases it; P-DBG-RECOVER-IUNLINK-HOLD and -END
+ * print the membership at both ends.  It lets a lap change the membership
+ * (a peer admitted, then gone) between the recovery and the pass, so the pass
+ * runs on a sole survivor.  0 (default) = off.
+ */
+int mxfs_dbg_recover_iunlink_hold_ms;
+module_param_named(dbg_recover_iunlink_hold_ms, mxfs_dbg_recover_iunlink_hold_ms, int, 0644);
+MODULE_PARM_DESC(dbg_recover_iunlink_hold_ms,
+		 "TEST ONLY: park mount-time log recovery this many ms before its unlinked-bucket pass (P-DBG-RECOVER-IUNLINK-HOLD); 0=off");
+/*
  * negative-mismatch arm (same ledger item): the next N NON-INSERT
  * iunlink items on this node see a perturbed comparand at sorted precommit
  * (buffer untouched); each MUST log P53-IUNLINK-MISMATCH (then FOSSILFIX
@@ -1378,6 +1411,35 @@ MODULE_PARM_DESC(iunl_fossil_fix,
 		 "1 (default): xfs_iunlink_insert_inode resets a fossil in-core "
 		 "next pointer and clears a fossil buffer nu on empty-bucket "
 		 "inserts (F1/F2); 0 = CONTROL arm, repair disabled");
+
+/*
+ * The same insert-path defences on a peer's sole survivor.  They were taken
+ * only while the mount had a peer, but a sole survivor keeps the platter and
+ * the caches the cluster filled: a prior life's di_next_unlinked left in a
+ * passenger slot is as present there as before the peer died, and with the
+ * defences off an empty-bucket insert logs nothing for the inode's own slot,
+ * so a later reload from that cluster buffer takes the fossil into core as a
+ * zombie's next pointer.  1 (default): the defences run on a mount that has
+ * had a peer, whatever its membership now; 0: only while it has one, as
+ * before (the same-build control).  A mount that never had a peer is
+ * unchanged either way.
+ */
+int mxfs_iunl_fossil_sole = 1;
+module_param_named(iunl_fossil_sole, mxfs_iunl_fossil_sole, int, 0644);
+MODULE_PARM_DESC(iunl_fossil_sole,
+		 "1 (default): the insert-path fossil defences (F1/F2) also run "
+		 "on a peer's sole survivor; 0 = only while a peer is a member "
+		 "(control)");
+/* defences taken on a sole survivor (the fix arm's exposure) and the ones the
+ * switch skipped there (the control's), since load or the last write of 0 */
+atomic_t mxfs_iunl_fossil_sole_n = ATOMIC_INIT(0);
+module_param_named(iunl_fossil_sole_n, mxfs_iunl_fossil_sole_n.counter, int, 0644);
+MODULE_PARM_DESC(iunl_fossil_sole_n,
+		 "insert-path fossil defences taken on a sole survivor");
+atomic_t mxfs_iunl_fossil_sole_skip_n = ATOMIC_INIT(0);
+module_param_named(iunl_fossil_sole_skip_n, mxfs_iunl_fossil_sole_skip_n.counter, int, 0644);
+MODULE_PARM_DESC(iunl_fossil_sole_skip_n,
+		 "insert-path fossil defences skipped on a sole survivor (iunl_fossil_sole=0)");
 
 int mxfs_relog_holds_version = 1;
 module_param_named(relog_holds_version, mxfs_relog_holds_version, int, 0644);

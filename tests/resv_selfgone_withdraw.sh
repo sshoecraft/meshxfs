@@ -7,7 +7,7 @@
 # tests/resv_health_detect.sh covers the reservation going ABSENT while the
 # cluster is healthy.  This covers the other half, and the one that was
 # actually MEASURED in the field (sess572, build 0.75.118, test1,
-# tests/evidence/sess572_resv_conflict/test1.txt): the reservation stayed in
+# /mxfs/evidence/sess572_resv_conflict/test1.txt): the reservation stayed in
 # force but THIS NODE'S OWN REGISTRATION was removed.  From then on the target
 # rejected every write -- 4280 'reservation conflict' lines -- and MXFS
 # reported them upward as EIO with the mount still in /proc/mounts, never shut
@@ -35,7 +35,7 @@ LABEL="${3:-selfgone}"
 REPO="$(cd -- "$(dirname "$0")/.." && pwd)"
 SSH="$REPO/tools/mxfs_sshpass.sh"
 MNT=/mnt/shared
-OUT="$REPO/tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_resvselfgone_$LABEL"
+OUT="/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_resvselfgone_$LABEL"
 mkdir -p "$OUT"
 
 fail=0

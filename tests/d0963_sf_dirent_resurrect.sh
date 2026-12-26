@@ -4,7 +4,7 @@
 #
 # D-PEER-STATS-A-NAME-THE-DELETER-UNLINKED-AND-SYNCED-WHILE-ITS-DIRECTORY-
 # PUBLICATION-IS-IN-FLIGHT-0963.  Measured once on the 0.84.17 board
-# (tests/evidence/run_cache_coherency_20260912T161757Z): test2 removed its 64
+# (/mxfs/evidence/run_cache_coherency_20260912T161757Z): test2 removed its 64
 # files from the unlink_visibility directory while test1 removed its own; the
 # directory went shortform during the loop; test2's fork was stale-gen (a peer
 # had modified the directory and the re-acquire reload was skipped for its own
@@ -59,7 +59,7 @@ B=${MXFS_NODE_LIST##*,}
 SSH=tools/mxfs_sshpass.sh
 MNT=${MXFS_MNT:-/mnt/shared}
 P=/sys/module/mxfs/parameters
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0963sfres_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0963sfres_$LABEL
 mkdir -p "$OUT"
 filt() { grep -av '^Unauthorized\|^Warning:\|^If you\|^$'; }
 rs() { timeout "$1" $SSH "$2" "$3" </dev/null 2>/dev/null | filt; }

@@ -76,7 +76,7 @@ H=${1:?holder node}; P=${2:?peer node}; LAPS=${3:-2}; LABEL=${4:-relog}
 PAUSE_MS=${PAUSE_MS:-6000}; HOLD_MS=${HOLD_MS:-6000}
 SSH=tools/mxfs_sshpass.sh
 MNT=${MXFS_MNT:-/mnt/shared}
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0532relog_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0532relog_$LABEL
 mkdir -p "$OUT"
 # rs/rsx/measure/capture_require (tests/lib/rig.sh): every capture a verdict
 # is counted from crosses the boundary in the parent shell first; a failed

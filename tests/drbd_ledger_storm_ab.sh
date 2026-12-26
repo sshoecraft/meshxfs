@@ -19,7 +19,7 @@
 #   SEED_DIRS / SEED_FILES   the seed's shape (default 2 x 200)
 #   SLOW_TRACE    1 = also keep the slow-call trace (default 0: the rig's 6.8
 #                 guests run one function-graph user at a time)
-#   EVID          default tests/evidence/drbd_ledger_storm/<UTC stamp>-<label>
+#   EVID          default /mxfs/evidence/drbd_ledger_storm/<UTC stamp>-<label>
 # Output: $EVID/walk.out (the walk harness's grades and per-op percentiles),
 # $EVID/profile/ (the profile snapshots), $EVID/summary.txt (both, condensed).
 # It grades nothing beyond what the walk harness grades; it is an instrument.
@@ -29,7 +29,7 @@ LABEL=${1:?usage: tests/drbd_ledger_storm_ab.sh <label>}
 PAIR=${PVE_PAIR:?PVE_PAIR must name the pair}
 SEED_DIRS=${SEED_DIRS:-2}
 SEED_FILES=${SEED_FILES:-200}
-EVID=${EVID:-$REPO/tests/evidence/drbd_ledger_storm/$(date -u +%Y%m%dT%H%M%SZ)-$LABEL}
+EVID=${EVID:-/mxfs/evidence/drbd_ledger_storm/$(date -u +%Y%m%dT%H%M%SZ)-$LABEL}
 mkdir -p "$EVID" || exit 1
 FNS="mxfs_tauth_ledger_commit mxfs_tauth_page_write mxfs_tauth_page_write_many mxfs_pal_bdev_flush mxfs_pal_bdev_compare_and_write mxfs_pal_bdev_compare_and_write_many mxfs_pal_drbd_cas_emulate mxfs_pal_drbd_cas_emulate_many mxfs_drbd_cas_serve dlm_promote_txn dlm_txn_commit mxfs_dlm_process_remote_release mxfs_dlm_process_remote_request mxfs_dlm_unlock_open dlm_lock_impl xfs_create xfs_vn_getattr"
 

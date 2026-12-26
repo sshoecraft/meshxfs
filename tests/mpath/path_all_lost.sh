@@ -43,6 +43,7 @@ PF_STOPS=$V
 OTHERS=$(for n in $NODES; do [ "$n" = "$V" ] || printf '%s ' "$n"; done)
 pf_start_gate
 pf_load_start
+pf_rejoin_hold "$V"
 
 # 2. no path left
 T0=$(now_ms)

@@ -6,9 +6,9 @@
 # rejoin/prep 300 each.
 cd /src/mxfs || exit 1
 LABEL=${1:-s438d}
-LOG=tests/evidence/sess438_chain18_openunlink_deaths_armed_$LABEL.log
-EV=tests/evidence/sess438_chain18_openunlink_deaths_armed_$LABEL
-GATE=tests/evidence/sess438_chain17_0430_prkey64_verify_s438c.log
+LOG=/mxfs/evidence/sess438_chain18_openunlink_deaths_armed_$LABEL.log
+EV=/mxfs/evidence/sess438_chain18_openunlink_deaths_armed_$LABEL
+GATE=/mxfs/evidence/sess438_chain17_0430_prkey64_verify_s438c.log
 VIRSH="sudo virsh -c qemu:///system"
 mkdir -p "$EV"
 {

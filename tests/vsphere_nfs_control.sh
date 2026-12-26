@@ -46,7 +46,7 @@ if [ "${2:-}" = restore ]; then
     exit 0
 fi
 
-EV="$HERE/tests/evidence/vsphere_nfs_control/$(date +%Y%m%dT%H%M%S)"
+EV="/mxfs/evidence/vsphere_nfs_control/$(date +%Y%m%dT%H%M%S)"
 mkdir -p "$EV"
 exec > >(tee -a "$EV/run.log") 2>&1
 say() { echo "[$(date +%T)] $*"; }

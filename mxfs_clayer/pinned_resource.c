@@ -132,6 +132,14 @@ mxfs_inode_unpin(
 	if (sf_keep_j)
 		mxfs_dlm_sf_tenure_arm(ip, sf_keep_j);
 
+	/*
+	 * A drain under a live transaction (xfs_create's unpin after a failed
+	 * xfs_dialloc, which can still hold the AGI it tried) is counted and,
+	 * with inline_drain_held_punt=1, handed to the BAST dwork instead
+	 * (D-INLINE-DRAIN-ABBA-UNDER-HELD-LOCKS).
+	 */
+	if (need_release && mxfs_unpin_drain_punt(ip))
+		need_release = false;
 	if (need_release) {
 		/*
 		 * Same demoter dance as mxfs_dlm_ilock_end's inline path.
@@ -147,9 +155,13 @@ mxfs_inode_unpin(
 		 * wait for a slot.
 		 */
 		if (!mxfs_dlm_claim_demoter_wait(ip) &&
-		    mxfs_dlm_drain_unclaimed(ip))
+		    mxfs_dlm_drain_unclaimed(ip)) {
+			mxfs_dbg_dirpush_clear(ip);
 			return;
+		}
 		mxfs_dlm_bast_process(ip);
 		mxfs_dlm_release_demoter(ip);
 	}
+	/* TEST ONLY: the injected arrival this unpin was armed for is over */
+	mxfs_dbg_dirpush_clear(ip);
 }

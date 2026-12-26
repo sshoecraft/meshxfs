@@ -23,8 +23,8 @@
 cd /src/mxfs || exit 1
 LABEL=${1:-s456a}
 OLD_SV=${2:-5AF0FCA570C65661FAB4AD8}
-GATE=tests/evidence/sess455_chain78_0611_s455b.log
-LOG=tests/evidence/sess456_chain79_0612_incmis_$LABEL.log
+GATE=/mxfs/evidence/sess455_chain78_0611_s455b.log
+LOG=/mxfs/evidence/sess456_chain79_0612_incmis_$LABEL.log
 while ! grep -q "^DONE" "$GATE" 2>/dev/null; do sleep 30; done
 lap() { # <budget_s> <label> <cmd...>
   local b="$1" l="$2"; shift 2
@@ -34,8 +34,8 @@ lap() { # <budget_s> <label> <cmd...>
 {
   echo "=== sess456 chain79 START $(date -u +%FT%TZ) tree VERSION=$(cat VERSION) old_sv=$OLD_SV ==="
   T0=$(date +%s)
-  timeout 600 make modules > tests/evidence/sess456_chain79_build_$LABEL.log 2>&1; brc=$?
-  echo "STAGE build rc=$brc wall=$(( $(date +%s) - T0 ))s errors=$(grep -c 'error:' tests/evidence/sess456_chain79_build_$LABEL.log) warnings=$(grep -c 'warning:' tests/evidence/sess456_chain79_build_$LABEL.log)"
+  timeout 600 make modules > /mxfs/evidence/sess456_chain79_build_$LABEL.log 2>&1; brc=$?
+  echo "STAGE build rc=$brc wall=$(( $(date +%s) - T0 ))s errors=$(grep -c 'error:' /mxfs/evidence/sess456_chain79_build_$LABEL.log) warnings=$(grep -c 'warning:' /mxfs/evidence/sess456_chain79_build_$LABEL.log)"
   NEW_SV=$(modinfo mxfs.ko | awk '/srcversion/{print $2}')
   echo "srcversion now $NEW_SV modinfo_lab=$(modinfo mxfs.ko | grep -c mxfs_iclus_relmark_lab)"
   if [ "$brc" != 0 ] || [ "$NEW_SV" = "$OLD_SV" ] || [ "$(strings -a mxfs.ko | grep -c 'P237-FENCE-SUPERSEDED-RETIRED')" = 0 ]; then
@@ -47,9 +47,9 @@ lap() { # <budget_s> <label> <cmd...>
   for arm in zero nonzero; do
     B=240; [ "$arm" = nonzero ] && B=300
     T0=$(date +%s)
-    timeout $B tests/incarnation_mismatch_probe.sh $arm test32 test1 > tests/evidence/sess456_chain79_${arm}_$LABEL.txt 2>&1; rc=$?
+    timeout $B tests/incarnation_mismatch_probe.sh $arm test32 test1 > /mxfs/evidence/sess456_chain79_${arm}_$LABEL.txt 2>&1; rc=$?
     echo "STAGE probe_$arm rc=$rc wall=$(( $(date +%s) - T0 ))s"
-    grep -a 'probe: \(PASS\|FAIL\|RESULT\|pending\|superseded\|descriptor\|self-heal\|restor\|note\|evidence\)' tests/evidence/sess456_chain79_${arm}_$LABEL.txt | cut -c1-220
+    grep -a 'probe: \(PASS\|FAIL\|RESULT\|pending\|superseded\|descriptor\|self-heal\|restor\|note\|evidence\)' /mxfs/evidence/sess456_chain79_${arm}_$LABEL.txt | cut -c1-220
     lap 300 "prep_after_$arm" ./run.sh 32/disk/caw/mpath prep_cluster
   done
   echo "DONE $(date -u +%FT%TZ)"

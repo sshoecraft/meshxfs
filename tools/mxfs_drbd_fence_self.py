@@ -19,9 +19,10 @@ docs/rulings/drbd-two-node-self-exclusion.md; in short:
     witness sees all of it.  The inhibit survives reboot: `guard` re-applies
     the isolation at boot, before DRBD comes up.
   * The LOSER exits 1: DRBD keeps its I/O frozen, so nothing it does reaches
-    a disk.  It says why in the kernel log and, if MXFS is mounted on the
-    resource, restarts the host so it can rejoin cleanly.  After that restart
-    nothing promotes or mounts it until it is Connected and resynced.
+    a disk.  It says why in the kernel log and restarts the host so it can
+    rejoin cleanly, whatever is on the device (with loser_restart=mxfs in the
+    config, only when MXFS is on it).  After that restart nothing promotes or
+    mounts it until it is Connected and resynced.
   * RELEASE happens only on positive evidence, never on elapsed time: over
     the root ssh trust a Proxmox cluster already has, the peer must report no
     live MXFS superblock (no mount, module refcount 0) and DRBD not Primary.
@@ -152,6 +153,11 @@ REJOIN_UMOUNT_TRIES = 3
 # long for the holders to be gone before it unmounts; one still there makes
 # the unmount refuse, and the next round kills it again.
 REJOIN_HOLDER_EXIT_S = 30
+# With rejoin_unmount_all=1 (see rejoin_unmount_all()), how long the rejoin
+# waits, once every mount of the device in this namespace is gone, for mounts
+# in other namespaces (a Proxmox container's mount point is one) to let the
+# shut-down filesystem go before it takes its last resort, a host restart.
+REJOIN_HOLD_WAIT_S = 600
 # A clean stop whose umount is refused busy tries again once a second for this
 # long, inside its 170 s bound: on a Proxmox host a content scan of the storage
 # or a shell can hold the mountpoint for a moment.  Measured on the physical
@@ -170,6 +176,10 @@ EXCLUSION_NOTICE = ("m=$(drbdadm sh-minor %s 2>/dev/null) && "
                     "[ -w /proc/fs/mxfs/drbd_excluded ] && "
                     "echo \"$m\" > /proc/fs/mxfs/drbd_excluded")
 FENCE_CONF = "/etc/mxfs/drbd-fence.conf"
+# The resource's unit configuration (packaging/mxfs-drbd@.service's
+# EnvironmentFile): MOUNTPOINT= is where the unit's boot program mounts the
+# resource's device.
+UNIT_CONF_FMT = "/etc/mxfs/drbd-%s.conf"
 # Pacemaker's configuration on disk, read when its daemons are not running yet
 # (this unit starts before or beside pacemaker.service at boot).
 PCMK_CIB = "/var/lib/pacemaker/cib/cib.xml"
@@ -336,6 +346,40 @@ def mxfs_mounted_on(dev):
     except OSError:
         pass
     return None
+
+
+def unit_mountpoint(res):
+    """Where the resource's unit mounts its device: MOUNTPOINT= in its
+    configuration (UNIT_CONF_FMT), or None when it names none."""
+    try:
+        with open(UNIT_CONF_FMT % res) as fh:
+            for line in fh:
+                k, sep, v = line.strip().partition("=")
+                if sep and k.strip() == "MOUNTPOINT":
+                    v = v.strip().strip("\"'")
+                    return os.path.normpath(v) if v else None
+    except OSError:
+        pass
+    return None
+
+
+def mxfs_mounted_at(dev, mountpoint):
+    """True when /proc/mounts holds an MXFS mount of `dev` at `mountpoint`."""
+    if not dev or not mountpoint:
+        return False
+    try:
+        real = os.path.realpath(dev)
+        want = os.path.normpath(mountpoint)
+        with open("/proc/mounts") as fh:
+            for line in fh:
+                f = line.split()
+                if (len(f) >= 3 and f[2] == "mxfs" and
+                        (f[0] == dev or os.path.realpath(f[0]) == real) and
+                        os.path.normpath(mountinfo_unescape(f[1])) == want):
+                    return True
+    except OSError:
+        pass
+    return False
 
 
 def mxfs_module_refs():
@@ -531,6 +575,57 @@ def fence_authority():
     except FileNotFoundError:
         return "tiebreak"
     return vals[-1].strip() if vals else "tiebreak"
+
+
+def loser_restart():
+    """Which losing Primary restarts its host, from a `loser_restart=` line.
+
+    `primary` (the default: no line, or anything but `mxfs`): every one.
+    `mxfs`: only one with MeshXFS state on it, a mount or a module reference,
+    which is all a loser ever restarted for before; it stays as the control a
+    verification runs against.  A Primary that loses keeps its I/O frozen, so
+    under `mxfs` a Primary carrying something else, another filesystem or a
+    raw reader, keeps every task that touches the device waiting until someone
+    resumes it by hand: the physical pair's pve2 waited ~11 h that way with
+    GFS2 on the resource
+    (D-DRBD-PAIR-LOSER-FROZEN-FOR-HOURS-AFTER-A-DRBD-PROTOCOL-ERROR-SPLIT)."""
+    try:
+        with open(FENCE_CONF) as f:
+            vals = [l.strip()[len("loser_restart="):] for l in f
+                    if l.strip().startswith("loser_restart=")]
+    except OSError:
+        return "primary"
+    v = vals[-1].strip() if vals else "primary"
+    return "mxfs" if v == "mxfs" else "primary"
+
+
+def rejoin_unmount_all():
+    """Whether `rejoin` takes every MXFS mount of the device off before the
+    unit mounts it again, from a `rejoin_unmount_all=` line: 1 (the default:
+    no line, or anything but 0) does; 0 unmounts only the unit's mount point,
+    the program as it was, kept as the control.  Measured on nested PVE pair B
+    (lapq_dhr7, 2026-11-08/09): at 1 every lap rejoined with a bind holder and
+    with a holder in another mount namespace (4 of 4, writes after, rc 0); at
+    0 every lap stayed down -- a holder in another namespace handed the unit's
+    mount the shut-down filesystem (reuse_shutdown=5), and two further binds
+    kept the device open so DRBD could not step down and the unit never mounted.
+
+    The shut-down filesystem lives as long as any mount of it does, and the
+    kernel hands a mount of the device that same filesystem, found by device
+    number, not a new incarnation.  A bind mount of one of its directories, or
+    a mount in another mount namespace (a Proxmox container's mount point),
+    keeps it alive after the unit's mount point is unmounted, so the unit's
+    boot program mounts the dead filesystem again (or, with the module's
+    mount_refuse_shutdown_sb, is refused), and the node never comes back
+    while that holder lives (D-REJOIN-MOUNTS-AGAIN-WHILE-ANOTHER-MOUNT-HOLDS-
+    THE-SHUT-DOWN-SUPERBLOCK; tools/mxfs_rejoin.sh had the same flaw)."""
+    try:
+        with open(FENCE_CONF) as f:
+            vals = [l.strip()[len("rejoin_unmount_all="):] for l in f
+                    if l.strip().startswith("rejoin_unmount_all=")]
+    except OSError:
+        return True
+    return not (vals and vals[-1].strip() == "0")
 
 
 def quorum_vote():
@@ -791,17 +886,33 @@ def cmd_fence_peer():
         # frozen device.  The module holds a reference for each of them.
         mnt = mxfs_mounted_on(drbd_device(res))
         held = mxfs_module_refs()
-        if mnt or held:
-            log("restarting %s in %d s: MXFS here (%s) holds state the survivor is "
-                "replacing, and a restart is the only way back in (it rejoins once %s "
-                "releases it)" % (me, RESTART_DELAY_S,
-                                  mnt or "%d module reference(s)" % held, peer), crit=True)
+        # Without MeshXFS state the host restarts too (loser_restart=primary, the
+        # default): left up, this node stays Primary with its I/O frozen, and
+        # anything else on the device (another filesystem, a reader) waits until
+        # someone resumes it.
+        mode = loser_restart()
+        if mnt or held or mode == "primary":
+            if mnt or held:
+                log("restarting %s in %d s: MXFS here (%s) holds state the survivor is "
+                    "replacing, and a restart is the only way back in (it rejoins once %s "
+                    "releases it)" % (me, RESTART_DELAY_S,
+                                      mnt or "%d module reference(s)" % held, peer), crit=True)
+            else:
+                log("restarting %s in %d s: it is Primary on %s with no MXFS on it and its "
+                    "I/O frozen, so whatever else uses the device waits until it restarts "
+                    "(loser_restart=primary; it rejoins once %s releases it)"
+                    % (me, RESTART_DELAY_S, res, peer), crit=True)
             # detached: DRBD waits for this handler; the restart must not.
             # No sync: the frozen device would hang it.
             subprocess.Popen(["/bin/sh", "-c", "sleep %d; echo b > /proc/sysrq-trigger"
                               % RESTART_DELAY_S], start_new_session=True,
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL)
+        else:
+            log("not restarting %s: no MXFS mount or module reference here and "
+                "loser_restart=mxfs, so it stays Primary on %s with its I/O frozen, and "
+                "anything that uses the device waits until that I/O is resumed"
+                % (me, res), crit=True)
         return 1
 
     # The winner (participant 0 on the tie-break, or the node holding the
@@ -1055,6 +1166,92 @@ def mount_shut_down(dev):
         return None
 
 
+def mountinfo_unescape(field):
+    """A mountinfo field with its octal escapes (\\040 for a space) decoded."""
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), field)
+
+
+def dev_number(dev):
+    """`dev`'s 'major:minor' as mountinfo writes it, '' when it is no device."""
+    try:
+        st = os.stat(os.path.realpath(dev))
+    except OSError:
+        return ""
+    return "%d:%d" % (os.major(st.st_rdev), os.minor(st.st_rdev))
+
+
+def mxfs_mounts_of(dev, mountinfo="/proc/self/mountinfo"):
+    """[(mount point, root)] for every MXFS mount of `dev` in a mount table, in
+    the order they were made.  root is the directory of the filesystem the
+    mount shows: '/' for a mount of the filesystem itself, a directory for a
+    bind mount (mountinfo fields 5 and 4)."""
+    num = dev_number(dev)
+    found = []
+    if not num:
+        return found
+    try:
+        with open(mountinfo) as fh:
+            for line in fh:
+                f = line.split()
+                if len(f) < 10 or f[2] != num:
+                    continue
+                try:
+                    sep = f.index("-", 6)
+                except ValueError:
+                    continue
+                if sep + 1 < len(f) and f[sep + 1] == "mxfs":
+                    found.append((mountinfo_unescape(f[4]), mountinfo_unescape(f[3])))
+    except OSError:
+        pass
+    return found
+
+
+def dev_free(dev):
+    """True once no filesystem holds `dev`: an exclusive open of a block device
+    fails EBUSY while a mounted filesystem has claimed it, in whichever mount
+    namespace that mount is."""
+    try:
+        os.close(os.open(dev, os.O_RDONLY | os.O_EXCL))
+        return True
+    except OSError:
+        return False
+
+
+def other_ns_holders(dev):
+    """The mount namespaces other than this program's whose mount tables list
+    an MXFS mount of `dev`, each as one process in it, its command name and the
+    mount point there.  Read from /proc/<pid>/ns/mnt, /proc/<pid>/mountinfo and
+    /proc/<pid>/comm only: none of them takes the process's memory lock, which
+    a task stuck in the shut-down filesystem can hold."""
+    try:
+        me = os.readlink("/proc/self/ns/mnt")
+    except OSError:
+        me = ""
+    seen = set()
+    named = []
+    for p in os.listdir("/proc"):
+        if not p.isdigit():
+            continue
+        try:
+            ns = os.readlink("/proc/%s/ns/mnt" % p)
+        except OSError:
+            continue
+        if ns == me or ns in seen:
+            continue
+        seen.add(ns)
+        mounts = mxfs_mounts_of(dev, "/proc/%s/mountinfo" % p)
+        if not mounts:
+            continue
+        try:
+            with open("/proc/%s/comm" % p) as fh:
+                comm = fh.read().strip()
+        except OSError:
+            comm = "?"
+        named.append("%s: pid %s (%s) at %s" % (ns, p, comm, mounts[0][0]))
+    return "; ".join(named) if named else \
+        "no mount namespace lists it (a reference held inside the kernel)"
+
+
 def mount_holders(mnt):
     """{pid: comm} of the processes with an open file, working directory or
     root under `mnt`, from the /proc/<pid>/{fd,cwd,root} links: the kernel
@@ -1204,15 +1401,99 @@ def stop_holders(res, mnt):
     return len(holders)
 
 
+def rejoin_take_every_mount_off(res, dev, mnt):
+    """rejoin_unmount_all=1: every MXFS mount of `dev` in this namespace, noted
+    before any is touched, unmounted the last made first (each in the rounds
+    the unit's mount point gets: what holds it stopped, a bounded unmount),
+    then the device free (an exclusive open of it), naming every 60 s the
+    other mount namespaces that still hold it, for REJOIN_HOLD_WAIT_S.
+
+    Returns (True, the mounts to make again as binds of the remounted
+    filesystem once the unit has mounted it: every one but `mnt`, the unit's),
+    or (False, []) once the program's last resort, a host restart, was asked
+    for."""
+    mounts = mxfs_mounts_of(dev)
+    t0 = time.time()
+    log("%s: every MXFS mount of %s here is unmounted before the unit mounts it again, "
+        "and the device must then be free: %s"
+        % (res, dev, " ".join("%s(dir=%s)" % m for m in mounts) or "none listed"))
+    for mp, _root in reversed(mounts):
+        for attempt in range(1, REJOIN_UMOUNT_TRIES + 1):
+            if mp not in [m for m, _ in mxfs_mounts_of(dev)]:
+                log("%s: %s is no longer mounted from %s (unmounted by someone else)"
+                    % (res, mp, dev))
+                break
+            stop_holders(res, mp)
+            rc = bounded_umount(mp, REJOIN_UMOUNT_S)
+            if rc is None:
+                restart_host("the unmount of the shut-down %s did not finish in %d s"
+                             % (mp, REJOIN_UMOUNT_S))
+                return False, []
+            if rc == 0:
+                log("%s: unmounted %s" % (res, mp))
+                break
+            log("%s: umount of the shut-down %s refused (rc=%d, round %d of %d)"
+                % (res, mp, rc, attempt, REJOIN_UMOUNT_TRIES), crit=True)
+            time.sleep(5)
+        else:
+            restart_host("the shut-down %s could not be unmounted in %d rounds (something "
+                         "this program cannot stop holds it)" % (mp, REJOIN_UMOUNT_TRIES))
+            return False, []
+    t1 = time.time()
+    said = 0.0
+    while not dev_free(dev):
+        if time.time() - t1 >= REJOIN_HOLD_WAIT_S:
+            restart_host("%s is still held by the shut-down filesystem %d s after every mount "
+                         "of it here was gone; held by: %s"
+                         % (dev, REJOIN_HOLD_WAIT_S, other_ns_holders(dev)))
+            return False, []
+        if time.time() - said >= 60:
+            log("%s: %s is still held by the shut-down filesystem after every mount of it here "
+                "is gone, so a mount now would be handed that filesystem again; waiting for "
+                "mounts in other namespaces: %s" % (res, dev, other_ns_holders(dev)), crit=True)
+            said = time.time()
+        time.sleep(2)
+    log("%s: %s is free %.1f s into the rejoin" % (res, dev, time.time() - t0))
+    return True, [(mp, root) for mp, root in mounts if mp != mnt]
+
+
+def remount_binds(res, mnt2, binds):
+    """The mounts rejoin_take_every_mount_off took off besides the unit's,
+    made again in the order they were made, each as a bind of the remounted
+    filesystem's directory it showed (its source names no device a mount of
+    its own could use)."""
+    for mp, root in binds:
+        src = mnt2.rstrip("/") + ("" if root == "/" else root)
+        rc, _ = run(["mount", "--bind", src, mp], timeout=30)
+        if rc == 0:
+            log("%s: bind-mounted %s on %s again" % (res, src, mp))
+        else:
+            log("%s: bind mount of %s on %s refused (rc=%d)" % (res, src, mp, rc), crit=True)
+
+
 def cmd_rejoin(res):
     """Bring this node's shut-down MXFS mount of `res` back (see
     SHUTDOWN_ATTR_FMT): stop what holds it, unmount it, restart the unit and,
-    once its boot program has mounted it again, start the on-boot guests."""
+    once its boot program has mounted it again, start the on-boot guests.
+    With rejoin_unmount_all=1 every mount of the device here comes off first
+    and the device must be free (rejoin_take_every_mount_off), and the other
+    mounts are made again as binds once the unit has mounted it."""
     dev = drbd_device(res)
     mnt = mxfs_mounted_on(dev)
     if not mnt or not mount_shut_down(dev):
         log("%s: rejoin: no shut-down MXFS mount of %s here; nothing to do" % (res, dev or "?"))
         return 0
+    # The unit's own mount is the one at its MOUNTPOINT.  /proc/mounts lists
+    # every mount of the device, a holder's bind or another tool's mount
+    # included, and the first of them is not necessarily the unit's: taken for
+    # it, the wait below read a holder that outlived the unmount as the unit's
+    # new mount, still shut down, while no new mount had been made (lapq_dhr5
+    # lap 11, D-REJOIN-MOUNTS-AGAIN-WHILE-ANOTHER-MOUNT-HOLDS-THE-SHUT-DOWN-
+    # SUPERBLOCK).
+    unit_mnt = unit_mountpoint(res)
+    if unit_mnt and mxfs_mounted_at(dev, unit_mnt):
+        mnt = unit_mnt
+    want = unit_mnt or mnt
     times = rejoin_times(res)
     if len(times) >= REJOIN_MAX:
         log("%s: %s has shut down again and has been rejoined %d times in the last %d s; "
@@ -1225,22 +1506,28 @@ def cmd_rejoin(res):
         "stopping what holds it, unmounting it, and restarting mxfs-drbd@%s, which mounts it "
         "again once DRBD and the peer allow" % (res, dev, mnt, len(times) + 1, REJOIN_MAX,
                                                REJOIN_WINDOW_S, res), crit=True)
-    for attempt in range(1, REJOIN_UMOUNT_TRIES + 1):
-        stop_holders(res, mnt)
-        rc = bounded_umount(mnt, REJOIN_UMOUNT_S)
-        if rc is None:
-            restart_host("the unmount of the shut-down %s did not finish in %d s"
-                         % (mnt, REJOIN_UMOUNT_S))
+    binds = []
+    if rejoin_unmount_all():
+        ok, binds = rejoin_take_every_mount_off(res, dev, mnt)
+        if not ok:
             return 1
-        if rc == 0:
-            break
-        log("%s: umount of the shut-down %s refused (rc=%d, round %d of %d)"
-            % (res, mnt, rc, attempt, REJOIN_UMOUNT_TRIES), crit=True)
-        time.sleep(5)
     else:
-        restart_host("the shut-down %s could not be unmounted in %d rounds (something "
-                     "this program cannot stop holds it)" % (mnt, REJOIN_UMOUNT_TRIES))
-        return 1
+        for attempt in range(1, REJOIN_UMOUNT_TRIES + 1):
+            stop_holders(res, mnt)
+            rc = bounded_umount(mnt, REJOIN_UMOUNT_S)
+            if rc is None:
+                restart_host("the unmount of the shut-down %s did not finish in %d s"
+                             % (mnt, REJOIN_UMOUNT_S))
+                return 1
+            if rc == 0:
+                break
+            log("%s: umount of the shut-down %s refused (rc=%d, round %d of %d)"
+                % (res, mnt, rc, attempt, REJOIN_UMOUNT_TRIES), crit=True)
+            time.sleep(5)
+        else:
+            restart_host("the shut-down %s could not be unmounted in %d rounds (something "
+                         "this program cannot stop holds it)" % (mnt, REJOIN_UMOUNT_TRIES))
+            return 1
     log("%s: unmounted the shut-down %s; restarting mxfs-drbd@%s" % (res, mnt, res))
     unit = "mxfs-drbd@%s.service" % res
     rc, _ = run(["systemctl", "restart", "--no-block", unit], timeout=30)
@@ -1254,20 +1541,21 @@ def cmd_rejoin(res):
     idle = False
     while True:
         time.sleep(GUARD_INTERVAL_S)
-        mnt2 = mxfs_mounted_on(dev)
-        if mnt2 and mount_shut_down(dev):
+        # only a mount at the unit's mount point is the unit's new mount
+        if mxfs_mounted_at(dev, want) and mount_shut_down(dev):
             # this run ends, so the guard can start the next one if it may
-            log("%s: %s was mounted again and has shut down again" % (res, mnt2), crit=True)
+            log("%s: %s was mounted again and has shut down again" % (res, want), crit=True)
             return 1
-        if mnt2:
-            log("%s: rejoined: %s is mounted again" % (res, mnt2), crit=True)
-            start_onboot_guests(res, mnt2)
+        if mxfs_mounted_at(dev, want):
+            remount_binds(res, want, binds)
+            log("%s: rejoined: %s is mounted again" % (res, want), crit=True)
+            start_onboot_guests(res, want)
             return 0
         rc, out = run(["systemctl", "is-active", unit], timeout=10)
         state = out.strip()
         if state == "failed" or (state == "inactive" and idle):
             log("%s: mxfs-drbd@%s ended %s without mounting %s; its journal says why"
-                % (res, res, state, mnt), crit=True)
+                % (res, res, state, want), crit=True)
             return 1
         idle = state == "inactive"
 
@@ -1314,6 +1602,15 @@ def cmd_guard():
         for inh in all_inhibits():
             res = inh["resource"]
             try:
+                rf = runfence(res)
+                if rf is not None:
+                    # An offline run's fence: no disconnect, no release (which
+                    # connects), no isolation change until the record is gone.
+                    why = runfence_why(res, rf)
+                    if last.get(res) != why:
+                        log("guard: %s: %s" % (res, why))
+                        last[res] = why
+                    continue
                 if not nft_present(res):
                     nft_apply(res, inh["peer_addr"], int(inh["drbd_port"]))
                     log("re-applied the isolation of %s for %s (episode %s)"
@@ -1610,6 +1907,83 @@ class Boot:
             time.sleep(2)
 
 
+OFFLINE_DIR = "/var/lib/mxfs/offline"
+
+
+def offline_by_admin(res):
+    """The marker `mxfs_admin offline` left for this resource's volume, or
+    None.  The admin took it out of service on this node, and only
+    `mxfs_admin online` brings it back."""
+    try:
+        names = os.listdir(OFFLINE_DIR)
+    except OSError:
+        return None
+    for name in names:
+        if name.startswith("."):
+            continue
+        try:
+            with open(os.path.join(OFFLINE_DIR, name)) as f:
+                mark = dict(l.split("=", 1) for l in f.read().splitlines() if "=" in l)
+        except OSError:
+            continue
+        if mark.get("drbd") == res:
+            return mark
+    return None
+
+
+# An offline MeshXFS tool's run fence (tools/mxfs_offline.h, THE DRBD RUN FENCE):
+# chk_mxfs -y, mkfs_mxfs, resize_mxfs and mxfs_admin take the resource's link down
+# for their run, block the peer's ports, and name the run here.  StandAlone refuses
+# only connections that come in: a connect made on this host would let the peer
+# resync, be promoted and write onto the replica the run is rewriting -- and this
+# script's own boot and guard connect exactly a node that is StandAlone with the
+# peer Outdated (fresh-context review of the run fence, F1).  So while the record
+# exists the resource is left alone: the run reconnects it when it ends, and a
+# takeover of a stopped run (chk_mxfs -y -r, mkfs_mxfs -f, resize_mxfs -r) lifts a
+# stopped run's fence and removes the record.
+RUNFENCE_FMT = os.path.join(STATE_DIR, "drbd-runfence.%s")
+
+
+def runfence(res):
+    """The run-fence record of `res` as a dict, or None.  A record that cannot be
+    read is still a record: the resource is left alone."""
+    try:
+        with open(RUNFENCE_FMT % res) as fh:
+            return dict(l.strip().split("=", 1) for l in fh
+                        if "=" in l and not l.startswith("#"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return {}
+
+
+def runfence_why(res, rf):
+    """What holds `res`, for the log: a run that is running, or a stopped run's
+    fence waiting for its takeover."""
+    who = "%s on %s (pid %s)" % (rf.get("tool", "an offline tool"), rf.get("device", "?"),
+                                 rf.get("pid", "?"))
+    live = False
+    try:
+        pid = int(rf.get("pid", "0"))
+        if pid > 0 and rf.get("boot", "") == boot_id().replace("-", ""):
+            os.kill(pid, 0)
+            live = True
+    except (ValueError, OSError):
+        live = False
+    if live:
+        return ("an offline MeshXFS run, %s, holds DRBD %s's link down for its run; it is "
+                "left alone until the run reconnects it (%s)" % (who, res, RUNFENCE_FMT % res))
+    return ("a stopped offline MeshXFS run's DRBD fence stands on %s (%s, %s): the link is "
+            "left alone for the run's takeover on this host -- chk_mxfs -y -r, mkfs_mxfs -f "
+            "or resize_mxfs -r on %s, with the resource attached and primary but NOT "
+            "connected (after a reboot: 'drbdadm new-resource %s', 'drbdadm new-minor %s', "
+            "'drbdadm attach %s' and 'drbdadm primary %s' first; never 'drbdadm up', which "
+            "connects, and the peer then resyncs and can be promoted over the stopped run's "
+            "volume) -- which lifts the fence and removes the record"
+            % (res, who, RUNFENCE_FMT % res, rf.get("device", "the device"), res, res, res,
+               res))
+
+
 def cmd_boot(res, mountpoint):
     """Bring the resource up and mount it, only in a state the module admits:
     connected with both disks UpToDate, or the survivor of an exclusion --
@@ -1624,6 +1998,21 @@ def cmd_boot(res, mountpoint):
     dev = drbd_device(res)
     if mxfs_mounted_on(dev):
         sd_notify("READY=1\nSTATUS=%s mounted" % mountpoint)
+        return 0
+    mark = offline_by_admin(res)
+    if mark:
+        log("%s: not bringing it up or mounting %s: taken offline on this node by "
+            "mxfs_admin (%s/%s); `mxfs_admin online %s` brings it back"
+            % (res, mountpoint, OFFLINE_DIR, mark.get("uuid", "?"), mark.get("device", dev)))
+        sd_notify("READY=1\nSTATUS=offline (mxfs_admin)")
+        return 0
+    rf = runfence(res)
+    if rf is not None:
+        # Before anything that could connect, exclude or promote: the run's
+        # fence holds the peer out only while nothing here touches the link.
+        log("%s: not bringing it up, connecting or mounting %s: %s"
+            % (res, mountpoint, runfence_why(res, rf)), crit=True)
+        sd_notify("READY=1\nSTATUS=held by an offline run's DRBD fence")
         return 0
     promoters = outside_promoters(res)
     if promoters:

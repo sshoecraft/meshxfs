@@ -21,6 +21,8 @@
 #include "xfs_error.h"
 #include "xfs_defer.h"
 #include "xfs_inode.h"
+#include "xfs_inode_item.h"	/* mxfs_trans_note_held: ili_lock_flags */
+#include "xfs_buf_item.h"	/* mxfs_trans_note_held: XFS_BLI_HOLD */
 #include "xfs_dquot_item.h"
 #include "xfs_dquot.h"
 #include "xfs_icache.h"
@@ -143,6 +145,7 @@ xfs_trans_dup(
 	ntp->t_highest_agno = NULLAGNUMBER;
 	/* A rolled chain has committed state; restart is no longer clean. */
 	ntp->t_mxfs_wouldblock_agno = NULLAGNUMBER;
+	ntp->t_mxfs_ag_asked = NULLAGNUMBER;
 	/* Not inherited: xfs_defer_finish_noroll re-arms SAFE after the roll. */
 	ntp->t_mxfs_ag_relsafe = MXFS_AG_RELSAFE_NOTDEFER;
 	/*
@@ -320,6 +323,7 @@ __xfs_trans_alloc(
 	INIT_LIST_HEAD(&tp->t_mxfs_inode_unlocks);
 	tp->t_highest_agno = NULLAGNUMBER;
 	tp->t_mxfs_wouldblock_agno = NULLAGNUMBER;
+	tp->t_mxfs_ag_asked = NULLAGNUMBER;
 	tp->t_mxfs_ag_relsafe = MXFS_AG_RELSAFE_NOTDEFER;
 
 	/*
@@ -386,6 +390,22 @@ retry:
 		mxfs_probe("mxfs: P-SB-SEAL-TRANS slot=%u logres=%u comm=%s caller=%pS -- transaction allocated after the SB summary seal\n",
 			mp->m_mxfs_node_slot, resp->tr_logres, current->comm,
 			(void *)_RET_IP_);
+	}
+	/*
+	 * H-LDC3 instrument (D-2TCP-SURVIVOR-RX-THREAD-HELD-IN-GOODBYE-DRAIN-
+	 * UNMOUNT-OVER-30S): a transaction between the final sync's quiesce and
+	 * the seal is counted by none of the seal counters but leaves the log
+	 * uncovered; count and name it, the first with its stack.
+	 */
+	if (unlikely(READ_ONCE(mp->m_mxfs_sb_quiesced) &&
+		     !READ_ONCE(mp->m_mxfs_sb_sealed))) {
+		int	pn = atomic_inc_return(&mp->m_mxfs_preseal_trans);
+
+		pr_info("mxfs: P-SB-PRESEAL-TRANS slot=%u n=%d logres=%u comm=%s caller=%pS -- transaction allocated between the final sync's quiesce and the seal\n",
+			mp->m_mxfs_node_slot, pn, resp->tr_logres, current->comm,
+			(void *)_RET_IP_);
+		if (pn == 1)
+			dump_stack();
 	}
 	error = xfs_trans_reserve(tp, resp, blocks, rtextents);
 	/*
@@ -870,6 +890,64 @@ xfs_trans_del_item(
 	list_del_init(&lip->li_trans);
 }
 
+/*
+ * Count what the caller keeps once tp's items are released: inodes joined
+ * with lock_flags 0 (the caller still holds their ILOCK -- it unlocks them
+ * after the commit returns, or rejoins them to the rolled transaction) and
+ * buffers marked XFS_BLI_HOLD.  Called on a live transaction, just before
+ * its items are released; the inline deferred-release drain in xfs_trans_free
+ * reads the result (mxfs_trans_drain_inode_unlocks).
+ */
+void
+mxfs_trans_note_held(
+	struct xfs_trans	*tp)
+{
+	struct xfs_log_item	*lip;
+	unsigned int		ni = 0, nb = 0;
+
+	list_for_each_entry(lip, &tp->t_items, li_trans) {
+		if (lip->li_type == XFS_LI_INODE) {
+			struct xfs_inode_log_item *iip = container_of(lip,
+					struct xfs_inode_log_item, ili_item);
+
+			if (!iip->ili_lock_flags)
+				ni++;
+		} else if (lip->li_type == XFS_LI_BUF) {
+			struct xfs_buf_log_item *bip = container_of(lip,
+					struct xfs_buf_log_item, bli_item);
+
+			if (bip->bli_flags & XFS_BLI_HOLD)
+				nb++;
+		}
+	}
+	tp->t_mxfs_held_ilocks = min_t(unsigned int, ni, U16_MAX);
+	tp->t_mxfs_held_bufs = min_t(unsigned int, nb, U16_MAX);
+}
+
+/*
+ * The same count for a transaction that is still live (a drain run before it
+ * commits: the clean-transaction pre-wait, the unpin after a failed
+ * allocation): until its items are released every joined buffer is locked,
+ * not only the XFS_BLI_HOLD ones, and an inode joined with lock flags is
+ * still locked as well, so all of them count.
+ */
+void
+mxfs_trans_note_held_live(
+	struct xfs_trans	*tp)
+{
+	struct xfs_log_item	*lip;
+	unsigned int		ni = 0, nb = 0;
+
+	list_for_each_entry(lip, &tp->t_items, li_trans) {
+		if (lip->li_type == XFS_LI_INODE)
+			ni++;
+		else if (lip->li_type == XFS_LI_BUF)
+			nb++;
+	}
+	tp->t_mxfs_held_ilocks = min_t(unsigned int, ni, U16_MAX);
+	tp->t_mxfs_held_bufs = min_t(unsigned int, nb, U16_MAX);
+}
+
 /* Detach and unlock all of the items in a transaction */
 static void
 xfs_trans_free_items(
@@ -1035,6 +1113,36 @@ __xfs_trans_commit(
 
 	ASSERT(tp->t_ticket != NULL);
 
+	/*
+	 * A dirty commit after the SB summary seal, counted here whenever the
+	 * transaction was allocated.  The seal's own counter (m_mxfs_seal_trans)
+	 * counts allocations only, so a transaction allocated just before the
+	 * seal and committed after it is invisible to it, yet its CIL push is a
+	 * non-covering log write that moves a covered log back to COVER_NEED and
+	 * the sealed quiesce then refuses the clean departure: a
+	 * 'P-SB-LATE-DIRTY-COVER cover_state=1 trans=0' (lapq_gcr1w4 lap 5,
+	 * test1, 2026-11-10T13:09:49Z).  Probe only: the refusal decides
+	 * nothing from this count.
+	 */
+	if (unlikely(READ_ONCE(mp->m_mxfs_sb_sealed))) {
+		struct xfs_log_item	*lip;
+		unsigned int		nitems = 0, first_type = 0;
+
+		list_for_each_entry(lip, &tp->t_items, li_trans) {
+			if (!nitems)
+				first_type = lip->li_type;
+			nitems++;
+		}
+		atomic_inc(&mp->m_mxfs_seal_commit);
+		mxfs_probe("mxfs: P-SB-SEAL-COMMIT slot=%u n=%d logres=%u items=%u first_type=0x%x sync=%d regrant=%d comm=%s pid=%d caller=%pS -- a dirty transaction committed after the SB summary seal\n",
+			mp->m_mxfs_node_slot,
+			atomic_read(&mp->m_mxfs_seal_commit),
+			tp->t_log_res, nitems, first_type, sync ? 1 : 0,
+			regrant ? 1 : 0, current->comm, current->pid,
+			__builtin_return_address(0));
+	}
+
+	mxfs_trans_note_held(tp);
 	xlog_cil_commit(log, tp, &commit_seq, regrant);
 
 	xfs_trans_free(tp);
@@ -1068,6 +1176,7 @@ out_unreserve:
 			xfs_log_ticket_ungrant(log, tp->t_ticket);
 		tp->t_ticket = NULL;
 	}
+	mxfs_trans_note_held(tp);
 	xfs_trans_free_items(tp, !!error);
 	xfs_trans_free(tp);
 
@@ -1161,6 +1270,7 @@ xfs_trans_cancel(
 		tp->t_ticket = NULL;
 	}
 
+	mxfs_trans_note_held(tp);
 	xfs_trans_free_items(tp, dirty);
 	xfs_trans_free(tp);
 }

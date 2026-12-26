@@ -58,6 +58,7 @@
 #include "xfs_icache.h"
 #include "xfs_quota.h"
 #include "xfs_log.h"
+#include "xfs_inode_item.h"	/* the parent's item state at a container free */
 #include "xfs_error.h"
 #include "xfs_health.h"
 #include "xfs_ag.h"
@@ -98,6 +99,219 @@ static bool mxfs_dirshard_mkdir_enable;
 module_param_named(dirshard_mkdir_enable, mxfs_dirshard_mkdir_enable, bool, 0644);
 MODULE_PARM_DESC(dirshard_mkdir_enable,
 	"allow MXFS_IOC_DIRSHARD_MKDIR to create sharded directories (default 0 = refused with EOPNOTSUPP; experimental)");
+
+/*
+ * TEST ONLY (D-AGFL-POP-AND-DIRSHARD-HOLDER-GETBUF-FREES-CAPTURE-AN-UNTYPED-
+ * CANCEL, the reach of the dirshard holder site): every container free logs
+ * the manifest block (its valid_mask bit), so the holder free that follows in
+ * the same pass meets a typed, dirty log item and its CANCEL proves from the
+ * type.  The holder free meets a FRESH, untyped item only when that item has
+ * been retired in between: written back by the AIL between the last container
+ * free and the holder free, or a pass that finds every container already gone
+ * (a survivor sweeping a dead node's set, a restart after the containers).
+ * mxfs.dbg_dirshard_holder_hold_ms=N waits N ms after the containers are freed
+ * and before the holder free, with the parent's ILOCK_EXCL held as the free
+ * needs it, and logs P-DBG-DIRSHARD-HOLDER-HOLD at its start, so a caller can
+ * force the log and push the AIL inside it and retire the manifest's item.
+ * 0 (the default): no wait.  Bounded at 30 s.
+ */
+static int mxfs_dbg_dirshard_holder_hold_ms;
+module_param_named(dbg_dirshard_holder_hold_ms, mxfs_dbg_dirshard_holder_hold_ms, int, 0644);
+MODULE_PARM_DESC(dbg_dirshard_holder_hold_ms,
+	"TEST ONLY: wait this many ms between a sharded directory's container frees and its holder free (default 0 = none; at most 30000)");
+
+/*
+ * D-DIRSHARD-CONTAINER-FREE-WAITS-ON-RELEASE-BLOCKED-BY-PARENT-ILOCK, the
+ * instrument.  mxfs_dirshard_inactive_parent holds the parent's ILOCK_EXCL
+ * across every container free, and each free ends in its release of the
+ * container it just put on the unlinked list.  Were that release the
+ * container's final reference while a peer's request had the container's
+ * release under way, the evict would inactivate inline (no transaction live,
+ * multi-node) and wait for the container's cluster lock behind a directory
+ * release whose residue path can wait in a whole-AG AIL push on the parent's
+ * item, which xfsaild cannot flush while the remover holds its ILOCK.  It is
+ * not: a release under way holds its own reference on the inode (the BAST
+ * worker's or the dwork's), so this release is not the final one, nothing is
+ * inactivated on the remover's stack, and the worker's final put sends the
+ * inode to inodegc (bast_irele_defer); a request that arrives after the final
+ * put finds the inode inactivating and is requeued behind it
+ * (noino_lifecycle_requeue).  Measured: lapq_dsf6..dsf7 (CHANGELOG).
+ *
+ * Every such release is counted (dirshard_free_irele_n) and, capped, named by
+ * P-DIRSHARD-FREE-IRELE with what decides it: whether a peer's request is owed
+ * on the container (its BAST pending or its release under way), whether the
+ * parent's inode item is in the AIL or pinned in the CIL (a release's log
+ * force moves it into the AIL), whether the two share an AG, and the
+ * container's reference count before this release (icount; >= 2 means this
+ * release is not the final one).  Owed, parent item and one AG together is
+ * EXPOSED (dirshard_free_exposed_n).
+ */
+static atomic_t mxfs_dirshard_free_irele_n;
+module_param_named(dirshard_free_irele_n, mxfs_dirshard_free_irele_n.counter, int, 0444);
+MODULE_PARM_DESC(dirshard_free_irele_n,
+	"read-only: container releases at the end of a sharded parent's container free (after the unlinking commit)");
+static atomic_t mxfs_dirshard_free_exposed_n;
+module_param_named(dirshard_free_exposed_n, mxfs_dirshard_free_exposed_n.counter, int, 0444);
+MODULE_PARM_DESC(dirshard_free_exposed_n,
+	"read-only: of dirshard_free_irele_n, those with a peer's request owed on the container, the parent's inode item in the AIL or CIL, and parent and container in one AG");
+static atomic_t mxfs_dirshard_free_exposed_last_n;
+module_param_named(dirshard_free_exposed_last_n, mxfs_dirshard_free_exposed_last_n.counter, int, 0444);
+MODULE_PARM_DESC(dirshard_free_exposed_last_n,
+	"read-only: of dirshard_free_exposed_n, those whose release was the container's final reference (icount 1): the shape that would inactivate inline under the parent's ILOCK");
+
+/*
+ * TEST ONLY: after each container free's commit, with the parent's ILOCK_EXCL
+ * still held, wait this many ms (cap 2000) before the container's release, so
+ * a peer's request for the container lands in the window the record names.
+ * 0 (default): no wait.
+ */
+static unsigned int mxfs_dbg_dirshard_free_hold_ms;
+module_param_named(dbg_dirshard_free_hold_ms, mxfs_dbg_dirshard_free_hold_ms, uint, 0644);
+MODULE_PARM_DESC(dbg_dirshard_free_hold_ms,
+	"TEST ONLY: wait this many ms after each sharded container free's commit, parent ILOCK held, before the container's release (default 0 = none; at most 2000)");
+
+/*
+ * TEST ONLY -- the record's second edge.  A container's release normally
+ * leaves its durability pass settled (the inode written through its cluster,
+ * the parent skipped as ILOCK-held), so the residue loop's whole-AG push does
+ * not run (lapq_dsf5: 16 of 16 releases inside the barrier finished in at
+ * most 21 ms).  The push runs only for a release the pass leaves unsettled.
+ * The next dbg_dirshard_free_push_n container frees each arm the freed
+ * container's next release, on whatever task drains it, to take that push
+ * once (mxfs_dbg_dirpush_arm_any; P-DBG-DIRPUSH-FORCED, dbg_dirpush_n).
+ * 0 (default): nothing armed.
+ */
+static atomic_t mxfs_dbg_dirshard_free_push_n;
+module_param_named(dbg_dirshard_free_push_n, mxfs_dbg_dirshard_free_push_n.counter, int, 0644);
+MODULE_PARM_DESC(dbg_dirshard_free_push_n,
+	"TEST ONLY: the next N sharded container frees arm the container's next release to take the residue whole-AG AIL push once (default 0)");
+
+/*
+ * TEST ONLY -- the peer's request in the record's directed reproducer.  No
+ * path in the module requests a container's cluster lock without first
+ * holding its parent's (readdir, lookup, create and remove pin the parent;
+ * the handle decode refuses a container, xfs_export.c; the orphan scan skips
+ * unlinked-bucket members), and the remover holds the parent's EX across the
+ * frees.  So the request is injected: writing a comma-separated list of inode
+ * numbers to dbg_dirshard_touch_inos (at most 64) starts one worker on the
+ * last multi-node mount (mxfs_dbg_mp) that, until dbg_dirshard_touch_ms has
+ * passed (cap 300000) or an empty list is written, igets each inode and takes
+ * and drops its ILOCK_SHARED (a cluster PR request), round after round, 1 ms
+ * apart.  An inode that cannot be got (freed) is skipped.  Counters:
+ * dbg_dirshard_touch_n (ILOCKs taken), dbg_dirshard_touch_running.  Empty
+ * (the default): nothing runs.
+ */
+#define MXFS_DIRSHARD_TOUCH_MAX	64
+static u64 mxfs_dbg_dirshard_touch_list[MXFS_DIRSHARD_TOUCH_MAX];
+static unsigned int mxfs_dbg_dirshard_touch_cnt;
+static unsigned int mxfs_dbg_dirshard_touch_ms = 60000;
+module_param_named(dbg_dirshard_touch_ms, mxfs_dbg_dirshard_touch_ms, uint, 0644);
+MODULE_PARM_DESC(dbg_dirshard_touch_ms,
+	"TEST ONLY: how long a dbg_dirshard_touch_inos worker runs (default 60000 ms, cap 300000)");
+static atomic_t mxfs_dbg_dirshard_touch_n;
+module_param_named(dbg_dirshard_touch_n, mxfs_dbg_dirshard_touch_n.counter, int, 0444);
+MODULE_PARM_DESC(dbg_dirshard_touch_n,
+	"read-only: ILOCK_SHARED acquisitions the dbg_dirshard_touch_inos worker made");
+static atomic_t mxfs_dbg_dirshard_touch_running;
+module_param_named(dbg_dirshard_touch_running, mxfs_dbg_dirshard_touch_running.counter, int, 0444);
+MODULE_PARM_DESC(dbg_dirshard_touch_running,
+	"read-only: 1 while a dbg_dirshard_touch_inos worker runs");
+static atomic_t mxfs_dbg_dirshard_touch_gen;
+static DEFINE_MUTEX(mxfs_dbg_dirshard_touch_mutex);
+
+static void
+mxfs_dbg_dirshard_touch_fn(
+	struct work_struct	*work)
+{
+	struct xfs_mount	*mp = READ_ONCE(mxfs_dbg_mp);
+	u64			list[MXFS_DIRSHARD_TOUCH_MAX];
+	unsigned int		cnt, i;
+	int			gen;
+	unsigned long		end;
+
+	mutex_lock(&mxfs_dbg_dirshard_touch_mutex);
+	cnt = mxfs_dbg_dirshard_touch_cnt;
+	memcpy(list, mxfs_dbg_dirshard_touch_list, cnt * sizeof(list[0]));
+	gen = atomic_read(&mxfs_dbg_dirshard_touch_gen);
+	mutex_unlock(&mxfs_dbg_dirshard_touch_mutex);
+	end = jiffies + msecs_to_jiffies(min(READ_ONCE(mxfs_dbg_dirshard_touch_ms), 300000U));
+	if (mp)
+		xfs_notice(mp, "MXFS P-DBG-DIRSHARD-TOUCH start inodes=%u ms=%u -- INJECTED: cluster PR requests by inode number",
+			   cnt, READ_ONCE(mxfs_dbg_dirshard_touch_ms));
+	while (mp && cnt && time_before(jiffies, end) &&
+	       atomic_read(&mxfs_dbg_dirshard_touch_gen) == gen &&
+	       READ_ONCE(mxfs_dbg_mp) == mp && !xfs_is_shutdown(mp) &&
+	       !xfs_is_unmounting(mp)) {
+		for (i = 0; i < cnt; i++) {
+			struct xfs_inode	*ip;
+
+			if (xfs_iget(mp, NULL, list[i], XFS_IGET_UNTRUSTED, 0, &ip))
+				continue;
+			xfs_ilock(ip, XFS_ILOCK_SHARED);
+			xfs_iunlock(ip, XFS_ILOCK_SHARED);
+			atomic_inc(&mxfs_dbg_dirshard_touch_n);
+			xfs_irele(ip);
+		}
+		msleep(1);
+	}
+	if (mp)
+		xfs_notice(mp, "MXFS P-DBG-DIRSHARD-TOUCH end ilocks=%d",
+			   atomic_read(&mxfs_dbg_dirshard_touch_n));
+	atomic_set(&mxfs_dbg_dirshard_touch_running, 0);
+}
+static DECLARE_WORK(mxfs_dbg_dirshard_touch_work, mxfs_dbg_dirshard_touch_fn);
+
+static int
+mxfs_dbg_dirshard_touch_set(
+	const char		*val,
+	const struct kernel_param *kp)
+{
+	u64			list[MXFS_DIRSHARD_TOUCH_MAX];
+	unsigned int		cnt = 0;
+	char			*buf, *p, *tok;
+
+	buf = kstrdup(val, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	p = strim(buf);
+	while ((tok = strsep(&p, ",")) != NULL) {
+		if (!*tok)
+			continue;
+		if (cnt == MXFS_DIRSHARD_TOUCH_MAX || kstrtou64(tok, 0, &list[cnt])) {
+			kfree(buf);
+			return -EINVAL;
+		}
+		cnt++;
+	}
+	kfree(buf);
+	mutex_lock(&mxfs_dbg_dirshard_touch_mutex);
+	memcpy(mxfs_dbg_dirshard_touch_list, list, cnt * sizeof(list[0]));
+	mxfs_dbg_dirshard_touch_cnt = cnt;
+	atomic_inc(&mxfs_dbg_dirshard_touch_gen);	/* stops a running worker */
+	mutex_unlock(&mxfs_dbg_dirshard_touch_mutex);
+	if (cnt) {
+		flush_work(&mxfs_dbg_dirshard_touch_work);
+		atomic_set(&mxfs_dbg_dirshard_touch_running, 1);
+		queue_work(system_unbound_wq, &mxfs_dbg_dirshard_touch_work);
+	}
+	return 0;
+}
+
+static int
+mxfs_dbg_dirshard_touch_get(
+	char			*buffer,
+	const struct kernel_param *kp)
+{
+	return sysfs_emit(buffer, "%u\n", READ_ONCE(mxfs_dbg_dirshard_touch_cnt));
+}
+
+static const struct kernel_param_ops mxfs_dbg_dirshard_touch_ops = {
+	.set	= mxfs_dbg_dirshard_touch_set,
+	.get	= mxfs_dbg_dirshard_touch_get,
+};
+module_param_cb(dbg_dirshard_touch_inos, &mxfs_dbg_dirshard_touch_ops, NULL, 0644);
+MODULE_PARM_DESC(dbg_dirshard_touch_inos,
+	"TEST ONLY: comma-separated inode numbers (at most 64) a worker igets and ILOCK_SHAREDs round after round for dbg_dirshard_touch_ms; reads back how many; empty = stop");
 
 /*
  * The three gates must agree (format header): sb incompat bit, envelope flag
@@ -774,7 +988,7 @@ mxfs_dirshard_iget_probe(
 		return error;
 	}
 	if (mxfs_dirshard_igen(ip) != gen && mp->m_mxfs_dlm &&
-	    !mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm)) {
+	    !mxfs_v5_dlm_alone_skips(mp->m_mxfs_dlm, MXFS_SS_DIRSHARD_IGET_PROBE)) {
 		error = mxfs_dirshard_probe_revalidate(mp, owner, ip, gen,
 						       expect_ftype, teardown);
 		if (error) {
@@ -1639,6 +1853,71 @@ mxfs_dirshard_iunlink_internal(
 }
 
 /*
+ * Between a container free's commit and its release of the container (the
+ * caller holds the parent's ILOCK_EXCL): the TEST ONLY arm and hold, and the
+ * instrument (see dirshard_free_irele_n above).
+ */
+static noinline void
+mxfs_dirshard_free_irele_check(
+	struct xfs_inode	*parent,
+	struct xfs_inode	*c)
+{
+	struct xfs_mount	*mp = parent->i_mount;
+	unsigned int		hold = READ_ONCE(mxfs_dbg_dirshard_free_hold_ms);
+	bool			owed, bast_pending, p_in_ail, p_pinned, same_ag;
+	bool			exposed;
+	u8			state;
+	int			k, x = 0, icount;
+
+	if (unlikely(atomic_read(&mxfs_dbg_dirshard_free_push_n) > 0) &&
+	    atomic_add_unless(&mxfs_dbg_dirshard_free_push_n, -1, 0)) {
+		mxfs_dbg_dirpush_arm_any(c->i_ino);
+		xfs_notice(mp,
+			"MXFS P-DBG-DIRSHARD-FREE-PUSH-ARMED parent=%llu c=%llu -- INJECTED: the container's next release takes its whole-AG AIL push",
+			(unsigned long long)parent->i_ino,
+			(unsigned long long)c->i_ino);
+	}
+	if (unlikely(hold))
+		msleep(min_t(unsigned int, hold, 2000));
+	spin_lock(&c->i_dlm_lock);
+	state = c->i_dlm_state;
+	bast_pending = c->i_dlm_bast_pending;
+	spin_unlock(&c->i_dlm_lock);
+	owed = bast_pending || state == MXFS_DLM_ISTATE_BAST ||
+	       state == MXFS_DLM_ISTATE_DEMOTING;
+	p_in_ail = parent->i_itemp &&
+		   test_bit(XFS_LI_IN_AIL, &parent->i_itemp->ili_item.li_flags);
+	p_pinned = atomic_read(&parent->i_pincount) > 0;
+	same_ag = XFS_INO_TO_AGNO(mp, parent->i_ino) ==
+		  XFS_INO_TO_AGNO(mp, c->i_ino);
+	icount = atomic_read(&VFS_I(c)->i_count);
+	exposed = owed && (p_in_ail || p_pinned) && same_ag;
+	k = atomic_inc_return(&mxfs_dirshard_free_irele_n);
+	if (exposed) {
+		x = atomic_inc_return(&mxfs_dirshard_free_exposed_n);
+		if (icount <= 1)
+			atomic_inc(&mxfs_dirshard_free_exposed_last_n);
+	}
+	if (exposed && x <= 64)
+		xfs_notice(mp,
+			"MXFS P-DIRSHARD-FREE-IRELE parent=%llu c=%llu ag=%u owed=1 state=%u bast_pending=%d p_in_ail=%d p_pinned=%d icount=%d exposed=1 n=%d pid=%d comm=%s -- a peer's request is owed on a freed container while its parent's ILOCK is held",
+			(unsigned long long)parent->i_ino,
+			(unsigned long long)c->i_ino,
+			XFS_INO_TO_AGNO(mp, c->i_ino), (unsigned)state,
+			bast_pending ? 1 : 0, p_in_ail ? 1 : 0,
+			p_pinned ? 1 : 0, icount, x, current->pid,
+			current->comm);
+	else if (k <= 2000)
+		mxfs_probe("mxfs: P-DIRSHARD-FREE-IRELE parent=%llu c=%llu ag_p=%u ag_c=%u owed=%d state=%u bast_pending=%d p_in_ail=%d p_pinned=%d icount=%d exposed=0\n",
+			   (unsigned long long)parent->i_ino,
+			   (unsigned long long)c->i_ino,
+			   XFS_INO_TO_AGNO(mp, parent->i_ino),
+			   XFS_INO_TO_AGNO(mp, c->i_ino), owed ? 1 : 0,
+			   (unsigned)state, bast_pending ? 1 : 0,
+			   p_in_ail ? 1 : 0, p_pinned ? 1 : 0, icount);
+}
+
+/*
  * Free one live container: clear its manifest bit and put it on the
  * unlinked list in ONE transaction; its inactivation (on irele) frees the
  * directory blocks and the inode.  A container whose {ino, gen} no longer
@@ -1717,6 +1996,8 @@ mxfs_dirshard_free_container(
 	 * after the join, on either path.
 	 */
 	error = xfs_trans_commit(tp);
+	if (!error && c)
+		mxfs_dirshard_free_irele_check(parent, c);
 	goto out_irele;
 
 out_cancel:
@@ -1804,7 +2085,28 @@ mxfs_dirshard_free_holder(
 				  XFS_FSB_TO_BB(mp, 1), 0, &bp);
 	if (error)
 		goto out_cancel;
-	xfs_trans_binval(tp, bp);
+	/*
+	 * The buffer may be unread and its log item is untyped, so the CANCEL
+	 * proof is the binding this free established: the block is the
+	 * holder's data-fork block 0 (unmapped just below, under its
+	 * ILOCK_EXCL), and the manifest block's authority is the visible
+	 * parent's EX, the owner its own header names
+	 * (mxfs_buf_derive_owner: parent_ino).
+	 */
+	{
+		struct mxfs_binval_bind bind = {
+			.kind		= MXFS_BIND_INODE_FORK,
+			.blft		= XFS_BLFT_MXFS_DIRSHARD_BUF,
+			.ops		= &mxfs_dirshard_buf_ops,
+			.owner		= parent,
+			.fork_ip	= holder,
+			.whichfork	= XFS_DATA_FORK,
+			.fileoff	= 0,
+			.site		= "dirshard-holder",
+		};
+
+		mxfs_trans_binval_bound(tp, bp, &bind);
+	}
 	error = xfs_bunmapi(tp, holder, 0, 1, 0, 1, &done);
 	if (error)
 		goto out_cancel;
@@ -1860,6 +2162,30 @@ out_cancel:
 }
 
 /*
+ * The mxfs.dbg_dirshard_holder_hold_ms wait (TEST ONLY, at the knob): a
+ * function of its own, so its printk frame stays out of
+ * mxfs_dirshard_inactive_parent's (inlined, it took that frame past 1 KiB).
+ */
+static noinline void
+mxfs_dirshard_dbg_holder_hold(
+	struct xfs_inode	*dp,
+	struct xfs_inode	*holder,
+	xfs_daddr_t		daddr)
+{
+	int			hold = READ_ONCE(mxfs_dbg_dirshard_holder_hold_ms);
+
+	if (hold <= 0)
+		return;
+	hold = min(hold, 30000);
+	xfs_notice(dp->i_mount,
+		"MXFS P-DBG-DIRSHARD-HOLDER-HOLD parent=%llu holder=%llu daddr=%lld ms=%d -- INJECTED: the holder free waits after the container frees",
+		(unsigned long long)dp->i_ino,
+		(unsigned long long)holder->i_ino,
+		(long long)daddr, hold);
+	msleep(hold);
+}
+
+/*
  * mxfs_dirshard_inactive_parent — shard-aware inactivation of a PARENT
  * whose nlink reached 0 (rmdir published it out of the namespace, or an
  * allocation was abandoned, or a survivor is sweeping a dead node's
@@ -1875,7 +2201,7 @@ mxfs_dirshard_inactive_parent(
 	struct xfs_inode	*dp)
 {
 	struct xfs_mount	*mp = dp->i_mount;
-	struct mxfs_dirshard_view v;
+	struct mxfs_dirshard_view *v;
 	struct xfs_inode	*holder;
 	struct xfs_buf		*bp;
 	xfs_daddr_t		daddr;
@@ -1884,6 +2210,14 @@ mxfs_dirshard_inactive_parent(
 	unsigned int		i;
 	int			error;
 
+	/*
+	 * The ~850-byte view comes from the heap, not this frame: on the stack
+	 * it took the frame past the kernel's 1 KiB limit on gcc 14, and this
+	 * runs inside evict() from whatever context dropped the last reference.
+	 * NOFS for that context (a dcache shrink in reclaim among them); NOFAIL
+	 * so inactivation gains no failure of its own.
+	 */
+	v = kzalloc(sizeof(*v), GFP_NOFS | __GFP_NOFAIL);
 	xfs_ilock(dp, XFS_ILOCK_EXCL);
 	error = mxfs_dirshard_locator_get(dp, &hino, &hgen);
 	if (error == -ENOENT) {
@@ -1895,6 +2229,7 @@ mxfs_dirshard_inactive_parent(
 			"MXFS P-DIRSHARD-INACTIVE parent=%llu no locator -- torn allocation or post-holder-free restart, freeing as plain directory",
 			(unsigned long long)dp->i_ino);
 		xfs_iunlock(dp, XFS_ILOCK_EXCL);
+		kfree(v);
 		return 0;
 	}
 	if (error)
@@ -1933,18 +2268,20 @@ mxfs_dirshard_inactive_parent(
 	if (error)
 		goto out;
 	mxfs_dirshard_blk_refresh(dp, holder, daddr);	/* D-0534: same coherency point as the slow load */
-	error = mxfs_dirshard_blk_read(NULL, dp, holder, daddr, &bp, &v);
+	error = mxfs_dirshard_blk_read(NULL, dp, holder, daddr, &bp, v);
 	if (error)
 		goto out;
 	xfs_buf_relse(bp);
 
-	for (i = 0; i < v.nshards; i++) {
-		if (!(v.valid_mask & (1ULL << i)))
+	for (i = 0; i < v->nshards; i++) {
+		if (!(v->valid_mask & (1ULL << i)))
 			continue;
-		error = mxfs_dirshard_free_container(dp, holder, daddr, i, &v);
+		error = mxfs_dirshard_free_container(dp, holder, daddr, i, v);
 		if (error)
 			goto out;
 	}
+	if (unlikely(READ_ONCE(mxfs_dbg_dirshard_holder_hold_ms) > 0))
+		mxfs_dirshard_dbg_holder_hold(dp, holder, daddr);
 	error = mxfs_dirshard_free_holder(dp, holder, daddr);
 	if (error)
 		goto out;
@@ -1953,6 +2290,7 @@ out:
 	xfs_irele(holder);
 out_unlock:
 	xfs_iunlock(dp, XFS_ILOCK_EXCL);
+	kfree(v);
 	if (error)
 		xfs_alert(mp,
 			"MXFS P-DIRSHARD-INACTIVE parent=%llu err=%d -- set left on the unlinked list for the next pass",

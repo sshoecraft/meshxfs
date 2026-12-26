@@ -31,8 +31,8 @@ cd /src/mxfs || exit 2
 LABEL=${1:?label}
 LEGACY=${2:?legacy 0|1}
 SECS=${3:-120}
-NC=tests/evidence/netconsole.log
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_irls_$LABEL
+NC=/mxfs/evidence/netconsole.log
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_irls_$LABEL
 mkdir -p "$OUT"
 SSH=tools/mxfs_sshpass.sh
 nc_mark=$(wc -l < "$NC" 2>/dev/null || echo 0)
@@ -95,7 +95,9 @@ for n in test1 test2; do
     tot_unins=$((tot_unins + u)); tot_df=$((tot_df + df)); tot_other=$((tot_other + ot))
 done
 tail -n +"$((nc_mark + 1))" "$NC" > "$OUT/netconsole_window.txt"
-panics=$(grep -ac 'invalid opcode\|Kernel panic\|BUG:\|Oops' "$OUT/netconsole_window.txt")
+# oopses per event, from any of their lines: a netconsole capture can lose the header
+. tests/lib/oops_count.sh
+panics=$(oops_events "$OUT/netconsole_window.txt")
 grep -a -m6 'BUG:\|invalid opcode\|RIP:\|Workqueue:\|Kernel panic' "$OUT/netconsole_window.txt" | cut -c1-200
 echo "totals legacy=$LEGACY uninserted=$tot_unins direct_free=$tot_df other_revoke_probes=$tot_other panics=$panics mounted=$mounted/2"
 

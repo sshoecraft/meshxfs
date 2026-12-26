@@ -1,0 +1,12 @@
+# build 9CAF63701C3F50BBD7FB2CD on g2 (2/net/mesh/direct): crash_audit again with the oracle's acked list copied
+# instead of inlined; then the crash-free ESTALE route with the new probes (orph2 reproduced it on 3404F0D).
+./run.sh 2/net/mesh/direct --group g2 prep_cluster
+./run.sh 2/net/mesh/direct --group g2 crash_audit
+export GROUP=g2
+export CONFIG=2/net/mesh/direct
+export MODE=churn
+export SECS=120
+tests/open_unlink_race_lap.sh esc1
+tests/open_unlink_race_lap.sh esc2
+tests/open_unlink_race_lap.sh esc3
+tests/open_unlink_race_lap.sh esc4

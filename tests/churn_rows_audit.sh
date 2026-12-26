@@ -67,7 +67,7 @@ NODES=("${GN[@]:0:$NN}")
 . tests/lib/runlock.sh
 vmhold_take "churn_rows_audit $LABEL" "${NODES[@]}" \
     || { echo "RESULT: ABORT label=$LABEL -- could not hold ${NODES[*]}"; exit 2; }
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_churn_rows_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_churn_rows_$LABEL
 mkdir -p "$OUT"
 MARK="CHURN-ROWS-$LABEL-$$"
 rs() { timeout "$1" "$SSH" "$2" "$3" < /dev/null 2>/dev/null | grep -av '^Warning\|^Unauthorized\|^If you'; }

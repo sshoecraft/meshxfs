@@ -26,6 +26,12 @@
 #   7. the load on both for 20 s; every file each node acknowledged before
 #      the outage, and after the rejoin, reads back from the other
 #
+# TO_REBOOT=1 measures whether a new boot of V brings the cluster back after
+# the same-boot rejoin is refused: V's refusal is reported, V is power-cycled
+# and rejoins on its new boot (tests/mpath/lib.sh pf_boot_rejoin, mount bound
+# TO_REBOOT_MOUNT_BOUND_MS, 180 s), and steps 5's sync, 6 and 7 follow as
+# below; a PASS then means the new boot recovered both slices and S joined.
+#
 # A PASS: V's rejoin mount returned rc 0 within its derived bound, the sync
 # after it returned, S rejoined, both loads after the rejoin completed
 # operations with no error and no double grant, every acknowledged file reads
@@ -107,8 +113,27 @@ mms=$(sed -n 's/^MOUNT_MS=\([0-9]*\)$/\1/p' "$OUT/remount_${V}_rejoin.txt" | hea
 echo "  INFO $V: $(grep -a '^REMOUNT ' "$OUT/remount_${V}_rejoin.txt" | head -1) mount_ms=${mms:-?}"
 rsx 30 "$V" "sed -n '/$PFMARK/,\$p' $KFILE 2>/dev/null | grep -aE 'P-BOOT-|RECOVERY_COMPLETE|recovery complete' | cut -c1-240 | tail -40; echo BOOT_READ" > "$OUT/boot_$V.txt"
 sed 's/^/  BOOT /' "$OUT/boot_$V.txt" | grep -v 'BOOT_READ$'
+if [ "${TO_REBOOT:-0}" = 1 ]; then
+    # TO_REBOOT=1: does a new boot of V bring the cluster back?  The record's same-boot rejoin is refused
+    # by design today (P-BOOT-KEY-UNCLASSIFIED: V's own same-boot predecessor publishes V's key); it is
+    # reported, not graded, and V is power-cycled: a new boot registers a new key, so both victims' keys
+    # (S's withdrawn incarnation and V's previous boot) are foreign to it and can be preempted.  Bound:
+    # the boot scan and the seal scan (64.0 s each in run 20261019T201525Z-tor1) + replay of both
+    # slices 25 s + the mount 10 s = 163 s, so 180 s.
+    TO_REBOOT_MOUNT_BOUND_MS=${TO_REBOOT_MOUNT_BOUND_MS:-180000}
+    echo "  INFO TO_REBOOT=1: $V's same-boot rejoin: $(grep -a '^REMOUNT ' "$OUT/remount_${V}_rejoin.txt" | head -1) (reported, not graded); power-cycling $V"
+    timeout 60 $VIRSH destroy "$V" >/dev/null 2>&1
+    pf_boot_rejoin "$V" reboot "$((TO_REBOOT_MOUNT_BOUND_MS / 1000))"
+    rms=$(sed -n 's/^REJOIN .* ms=\([0-9]*\) .*/\1/p' "$OUT/rejoin_${V}_reboot.txt" | head -1)
+    echo "  INFO $V's mount on a new boot: $(grep -a '^REJOIN ' "$OUT/rejoin_${V}_reboot.txt" | head -1)"
+    rsx 30 "$V" "sed -n '/$PFMARK/,\$p' $KFILE 2>/dev/null | grep -aE 'P-BOOT-|P305-|RECOVERY_COMPLETE|recovery complete' | cut -c1-240 | tail -40; echo BOOT_READ" > "$OUT/boot_${V}_reboot.txt"
+    sed 's/^/  BOOT-REBOOT /' "$OUT/boot_${V}_reboot.txt" | grep -v 'BOOT_READ$'
+    cklt "$V's mount on a new boot, into a cluster with no live member, ms" "${rms:-999999}" "$TO_REBOOT_MOUNT_BOUND_MS"
+    mms=$rms
+else
 ck "$V's rejoin unmounted and mounted (rc 0, 0)" "$(grep -a '^REMOUNT ' "$OUT/remount_${V}_rejoin.txt" | head -1 | sed 's/ ms=[0-9]*//')" "REMOUNT umount_rc=0 mount_rc=0 mounted=1"
 cklt "$V's rejoin mount into a cluster with no live member, ms" "${mms:-999999}" "$TO_MOUNT_BOUND_MS"
+fi
 measure "$V" 40 "$OUT/sync_$V.txt" '^SYNC rc=[0-9]+ ms=[0-9]+$' "a sync on $V" "s=\$(date +%s%3N); timeout 30 sync; r=\$?; echo SYNC rc=\$r ms=\$((\$(date +%s%3N)-s))"
 ck "a sync on $V after its rejoin returned (rc 0, within 30 s)" "$(grep -a '^SYNC ' "$OUT/sync_$V.txt" | head -1 | sed 's/ ms=[0-9]*//')" "SYNC rc=0"
 [ "$fails" = 0 ] || { finish FAIL "stage=rejoin"; exit 1; }
@@ -131,7 +156,7 @@ pf_load_stop
 pf_verify
 for n in $NODES; do
     o=$S; [ "$n" = "$S" ] && o=$V
-    rsx 120 "$o" "python3 /src/mxfs/tests/mpath/pathload.py verify /src/mxfs/$OUT/load_${n}_outage.manifest" > "$OUT/verify_${n}_outage_on_$o.txt"
+    rsx 120 "$o" "python3 /src/mxfs/tests/mpath/pathload.py verify $OUT/load_${n}_outage.manifest" > "$OUT/verify_${n}_outage_on_$o.txt"
     capture_require "$OUT/verify_${n}_outage_on_$o.txt" '^VERIFY files=[0-9]+ ' "the read-back of $n's files from before the outage on $o"
     vl=$(grep -a '^VERIFY ' "$OUT/verify_${n}_outage_on_$o.txt" | tail -1)
     echo "  INFO $n's files from before the outage, read on $o: $vl"

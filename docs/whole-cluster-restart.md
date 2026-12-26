@@ -457,8 +457,26 @@ already resolves a slotless tuple through `owner_is` (0.45.0).
 
 ### 6.3 Seal — every non-owner key is in the manifest
 
-At seal time (a FRESH scan after winning CLAIMED), classify every key READ
-KEYS returns:
+The seal's FRESH scan after winning CLAIMED is one read of all 64 heartbeat
+records, compared whole-record with the entry scan's baseline
+(`mxfs_bootstrap_seal_rescan`, module switch `boot_seal_rescan_bounded`).
+The baseline and the fresh read are the two samples, at least the entry
+scan's window apart (checked at the read, never assumed). The fresh read is
+issued after the claim, and the baseline was read under the term the claim
+advanced: the bootstrap record's term is read before the baseline, and the
+rescan runs only when the claim lands on exactly that term + 1. Any
+difference in any slot fails closed: a write between the entry scan's last
+pass and the claim, or a slot free at the baseline and written since (an
+ordinary-path joiner). So does any unreadable slot. Either one releases the
+claim. A second whole window, which this replaced, adds only the chance to
+see a writer silent for a full window resume. Such a writer is out of
+authority by the live monitor's own rule, and phase 3 fences it like any
+other victim. A takeover holds no baseline of its own and runs the full
+scan, as does a claim whose term moved. Design consult of 2026-11-13: the
+load-bearing conditions are that winning CLAIMED closes ordinary admission,
+that every key is classified below, and the term-bound baseline.
+
+At seal time, classify every key READ KEYS returns:
 
 1. the owner's current key;
 2. a victim key with a slice — named by a dead member-shaped record (ACTIVE,
@@ -554,6 +572,45 @@ ended TERMINAL (quarantined, intents undischarged, policy refused) does NOT
 complete the bootstrap: the record goes to a new `BOOTSTRAP_REFUSED`
 state naming the slot, the verdict stays in the sector, and the mount is
 refused — a quarantined slice is not a recovered slice.
+
+**An OPEN obligation case is handed, not completed, inside the term.** A
+sealed victim can stop at `IMAGES_REPLAYED` with an OPEN obligation record:
+its slice was replayed (by this term, or by a custodian that died before
+publishing it) and the census left extent-free intents undischarged. The
+ladder's OPEN branch retires the dead node's grants and freezes the record's
+AGs, and the completion engine needs live transactions. Those transactions
+would write K before `RECOVERY_COMPLETE`, and a takeover that replays K again
+would refuse records written under the provisional identity, so the engine
+does not run inside the term. The finish (`mxfs_v5_dlm_bootstrap_finish`)
+accepts such a slot as **handed** instead: the descriptor reads at
+`IMAGES_REPLAYED` leased to this incarnation, the record is a valid AG-scoped
+OPEN case, and this owner's OPEN branch retired the grants for exactly that
+case (victim epoch and publication seq). A handed slot gets no completion bit
+and no tombstone (the bit keeps meaning `GRANTS_RELEASED`); its sector and
+descriptor stay, and the term completes with `complete | handed ==
+victim_bitmap`. No durable "handed" mark is needed: before
+`RECOVERY_COMPLETE` a takeover re-runs the OPEN branch, and after it the term
+is over. The post-mount worker then completes the case as any survivor does,
+resuming from the per-extent progress record, and the ladder publishes the
+slot the ordinary way. The owner's ACTIVE claim carries the epoch its lease
+was taken under, so a node that joins meanwhile judges the slot's owner live
+and waits in its recovery barrier until the slot publishes: the completer
+stays the only writer of the case's extents. Switch:
+`mxfs.boot_finish_handed` (0 = refuse the mount while such a case stands).
+
+**K is never a slice that was already replayed as a foreign slice.** A
+victim whose descriptor is at or past `IMAGES_REPLAYED` had its slice
+replayed by a node that then died. K mounts as the owner's own log with FULL
+replay, so adopting that slice would run its log a second time: its images
+over metadata other incarnations wrote since (the on-disk LSN gate is
+meaningless across slices), and every intent its census left undischarged
+again in the owner's own log recovery, after or while the obligation path
+frees those extents. The claim would also overwrite the heartbeat sector that
+holds the slot's obligation record. Such a victim is passed over when K is
+chosen (`v5_boot_k_replayed_foreign`) and finishes on the ladder from the
+milestone it reached. At least one victim always remains: the last node to
+die was replayed by nobody. Switch: `mxfs.boot_k_exclude_replayed` (0 = the
+lowest certified slot, as before).
 
 Then the ordinary join, from the hook: `mxfs_disklock_claim_slot` with the
 pre-drawn epoch (free slots exist now; the allocator takes an in-range slot
@@ -710,7 +767,7 @@ and an empty barrier cut.
     `no_survivor_crash_replay.sh` unattended: 32 replays (1 own + 31
     foreign), 32 payloads, clean umount, chk clean.
     **Measured (sess442, chain 27 s441d on 0.47.0,
-    `tests/evidence/20260829T065923Z_bootfull`)**: the owner path ran to the
+    `/mxfs/evidence/20260829T065923Z_bootfull`)**: the owner path ran to the
     barrier — seal 32, 32 certificates, escrow read back, K=0 adopted, own-log
     FULL replay clean, 24 foreign slices complete — and then refused 7 slices
     (exactly the ones carrying dirty tokened transactions).  Root, proven from

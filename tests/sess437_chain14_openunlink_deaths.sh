@@ -1,13 +1,13 @@
 #!/bin/bash
 # sess437 chain 14: rerun the open-unlink death arms with the sess437 forensics
-# capture (A's holder state + kernel journal saved under tests/evidence/oud_*
+# capture (A's holder state + kernel journal saved under /mxfs/evidence/oud_*
 # BEFORE any prep can power-cycle A).  Gated on chain 13.  ~4 min/case (bound
 # 360) + rejoin/prep 300 each.
 cd /src/mxfs || exit 1
 LABEL=${1:-s437c}
-LOG=tests/evidence/sess437_chain14_openunlink_deaths_$LABEL.log
-EV=tests/evidence/sess437_chain14_openunlink_deaths_$LABEL
-GATE=tests/evidence/sess437_chain13_handoff_anatomy_s437b.log
+LOG=/mxfs/evidence/sess437_chain14_openunlink_deaths_$LABEL.log
+EV=/mxfs/evidence/sess437_chain14_openunlink_deaths_$LABEL
+GATE=/mxfs/evidence/sess437_chain13_handoff_anatomy_s437b.log
 VIRSH="sudo virsh -c qemu:///system"
 mkdir -p "$EV"
 {

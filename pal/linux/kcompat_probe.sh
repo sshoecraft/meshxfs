@@ -59,8 +59,14 @@ probe() {
         rc=$?
         if [ "$rc" -eq 0 ]; then
             echo "#define MXFS_HAVE_$1 1" > "$tmp/$1.res"
+        # 'terminated program' and 'terminated by signal', never a bare
+        # 'terminated': gcc ends every fatal error, a missing header
+        # included, with 'compilation terminated.', and reading that as a
+        # crash failed the build on Debian 12's 6.1, which has no
+        # linux/filelock.h (lapq_flk1 line 9)
         elif [ "$rc" -ne 1 ] || ! grep -q 'error:' "$tmp/$1.err" ||
-             grep -qi -e 'internal compiler error' -e 'killed' -e 'terminated' "$tmp/$1.err"; then
+             grep -qi -e 'internal compiler error' -e 'killed' \
+                  -e 'terminated program' -e 'terminated by signal' "$tmp/$1.err"; then
             # Only a compiler that ran to completion and reported an error
             # answers "absent".  One killed (the OOM killer takes cc1 and the
             # driver reports an internal error) or crashed has answered
@@ -230,10 +236,29 @@ probe SHRINKER_ALLOC '#include <linux/shrinker.h>' \
 # --- dentries, lists, locking ---------------------------------------------
 probe DENTRY_D_CHILDREN '#include <linux/dcache.h>' \
     'bool p(struct dentry *d) { return hlist_empty(&d->d_children); }'
+# the alias list node: a member of dentry's d_u union until that union became
+# anonymous, a direct member since
+probe DENTRY_D_ALIAS_DIRECT '#include <linux/dcache.h>' \
+    'struct hlist_node *p(struct dentry *d) { return &d->d_alias; }'
 probe LIST_COUNT_NODES '#include <linux/list.h>' \
     'size_t p(struct list_head *h) { return list_count_nodes(h); }'
 probe RWSEM_ASSERT_HELD '#include <linux/rwsem.h>' \
     'void p(struct rw_semaphore *s) { rwsem_assert_held(s); rwsem_assert_held_write(s); rwsem_assert_held_write_nolockdep(s); }'
+# struct file_lock's common fields moved into an embedded file_lock_core (6.9),
+# for cluster_flock's reading of an inode's flock list (pal/linux/xfs_file.c)
+probe FILE_LOCK_CORE '#include <linux/fs.h>
+#include <linux/filelock.h>' \
+    'struct file *p(struct file_lock *fl) { fl->c.flc_type = F_UNLCK; fl->c.flc_flags = FL_FLOCK; fl->c.flc_owner = NULL; fl->c.flc_pid = 0; return list_empty(&fl->c.flc_list) ? fl->c.flc_file : NULL; }'
+# ->setlease's shape, for the lease refusal (pal/linux/xfs_file.c): a struct
+# file_lease (6.9), a struct file_lock with an int type before that, and with
+# a long one earlier still.  The op's own type is what is checked, so a
+# kernel that kept one form under another version answers for itself.
+probe SETLEASE_FILE_LEASE '#include <linux/fs.h>' \
+    'static int s(struct file *f, int a, struct file_lease **l, void **pr) { return 0; }
+const struct file_operations p = { .setlease = s };'
+probe SETLEASE_INT_FILE_LOCK '#include <linux/fs.h>' \
+    'static int s(struct file *f, int a, struct file_lock **l, void **pr) { return 0; }
+const struct file_operations p = { .setlease = s };'
 
 # --- idmapped mounts: struct mnt_idmap from 6.3, a user_namespace before --
 probe MNT_IDMAP '#include <linux/fs.h>
@@ -257,6 +282,15 @@ probe VMF_FS_ERROR '#include <linux/mm.h>' \
 probe FILEMAP_SPLICE_READ '#include <linux/fs.h>
 #include <linux/pagemap.h>' \
     'ssize_t p(struct file *f, loff_t *o, struct pipe_inode_info *pi) { return filemap_splice_read(f, o, pi, 1, 0); }'
+# the bio flags that select rq_qos_done_bio (5.0), cleared by the shared-LUN
+# bound's completion hook before its second bio_endio pass (pal/linux/drbd.c)
+probe BIO_QOS_FLAGS '#include <linux/bio.h>' \
+    'void p(struct bio *b) { bio_clear_flag(b, BIO_QOS_THROTTLED); bio_clear_flag(b, BIO_QOS_MERGED); }'
+# a waiter of one's own on a folio's lock bit (5.16), for withdraw_fault_transit
+probe FOLIO_ADD_WAIT_QUEUE '#include <linux/pagemap.h>' \
+    'static int f(wait_queue_entry_t *w, unsigned int m, int s, void *k) { return wake_page_match(container_of(w, struct wait_page_queue, wait), k); }
+void p(struct folio *fo, struct wait_page_queue *q) { q->folio = fo; q->bit_nr = PG_locked; init_waitqueue_func_entry(&q->wait, f); folio_add_wait_queue(fo, &q->wait); }' \
+    folio_add_wait_queue
 probe MF_MEM_PRE_REMOVE '#include <linux/mm.h>' \
     'int p(void) { return MF_MEM_PRE_REMOVE; }'
 # per-block dirty tracking in iomap (6.6); 6.1 iomap dirties a whole folio
@@ -266,6 +300,14 @@ probe IOMAP_DIRTY_FOLIO '#include <linux/iomap.h>' \
 # --- block ----------------------------------------------------------------
 probe BIO_ADD_FOLIO_NOFAIL '#include <linux/bio.h>' \
     'void p(struct bio *b, struct folio *f) { bio_add_folio_nofail(b, f, 512, 0); }'
+# ending a queue freeze one started with blk_freeze_queue_start: from 6.14
+# blk_mq_unfreeze_queue takes the memory flags blk_mq_freeze_queue returned and
+# the plain form is blk_mq_unfreeze_queue_nomemrestore; before it
+# blk_mq_unfreeze_queue takes the queue alone (the abandoned-write fence's
+# bounded drain, pal/linux/kern.c mxfs_mpf_unfreeze)
+probe BLK_MQ_UNFREEZE_NOMEMRESTORE '#include <linux/blk-mq.h>' \
+    'void p(struct request_queue *q) { blk_mq_unfreeze_queue_nomemrestore(q); }' \
+    blk_mq_unfreeze_queue_nomemrestore
 
 # --- memory ---------------------------------------------------------------
 probe LIST_LRU_ADD_OBJ '#include <linux/list_lru.h>' \
@@ -287,6 +329,19 @@ struct dir_context p = { .actor = a };'
 probe ERROR_REMOVE_FOLIO '#include <linux/fs.h>
 #include <linux/mm.h>' \
     'const struct address_space_operations p = { .error_remove_folio = generic_error_remove_folio };'
+
+# exported to modules until 7.3
+probe HAS_CAPABILITY_NOAUDIT '#include <linux/capability.h>
+#include <linux/sched.h>' \
+    'bool p(void) { return has_capability_noaudit(current, CAP_FOWNER); }' \
+    has_capability_noaudit
+# ->create without its excl argument
+probe CREATE_NO_EXCL '#include <linux/fs.h>' \
+    'static int c(struct mnt_idmap *m, struct inode *d, struct dentry *e, umode_t o) { return 0; }
+const struct inode_operations p = { .create = c };'
+# the pNFS block layout calls as members of export_operations itself
+probe EXPORT_OP_MAP_BLOCKS '#include <linux/exportfs.h>' \
+    'void *p(const struct export_operations *o) { return o->map_blocks; }'
 
 # --- SCSI -----------------------------------------------------------------
 # The block layer's persistent-reservation reads (6.5).  Without them MXFS

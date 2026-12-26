@@ -1,0 +1,3 @@
+# build C561F4DC3BCA34D67CFD425: full TCP suite after serialA (bound 15 x 1025 s)
+scripts/lane_after.sh serialAb4 4 15375
+./run.sh 2/net/mesh/direct --group g2

@@ -102,7 +102,7 @@ TRIES=${LHS_TRIES:-8}
 SEL=${LH_SHARD_SELECT:-1}
 SSH=tools/mxfs_sshpass.sh
 OLDN=8
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_lhmaster_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_lhmaster_$LABEL
 mkdir -p "$OUT" || exit 2
 s0=$(date +%s)
 el() { echo $(( $(date +%s) - s0 )); }
@@ -138,10 +138,14 @@ if [ "${LHS_PREP_ONLY:-0}" = 1 ]; then
     done
     [ -n "$off" ] && echo "EXPOSED-OFF: members powered off at the lap's start:$off"
 fi
+# The host power lock another lane's power-up holds is waited out by lab_power.sh (at most its
+# BOOT_S, 240 s) and recorded, and lap_wait_bounded takes that wait out of the 102 s
+# (D-LAB-POWER-HOST-LOCK-WAIT-COUNTED-AGAINST-LAP-POWER-UP-BOUNDS).
 if [ "$LHS_REFORM" = 1 ] && [ "${LHS_POWER_FIRST:-1}" != 0 ]; then
-    timeout 102 scripts/lab_power.sh up $MEMBERS < /dev/null > "$OUT/power_up.log" 2>&1
+    . tests/lib/lap_wait_bound.sh
+    lap_wait_bounded 102 $((102 + 240)) "$OUT/power_up.waits" scripts/lab_power.sh up $MEMBERS < /dev/null > "$OUT/power_up.log" 2>&1
     urc=$?
-    echo "STAGE power-up rc=$urc wall=$(el)s $(tail -1 "$OUT/power_up.log" | cut -c1-140)"
+    echo "STAGE power-up rc=$urc wall=$(el)s waited=$(lap_wait_total "$OUT/power_up.waits")s $(tail -1 "$OUT/power_up.log" | cut -c1-140)"
     [ "$urc" = 0 ] || { echo "LAP lh_master ABORT: power-up of $MEMBERS rc=$urc (evidence $OUT/power_up.log)"; exit 2; }
 fi
 
@@ -152,7 +156,7 @@ echo "TRY $t of $TRIES at +$(el)s"
 if [ "$LHS_REFORM" = 1 ]; then
     GROUPARG=()
     [ -n "${MXFS_GROUP:-}" ] && GROUPARG=(--group "$MXFS_GROUP")
-    MXFS_FORCE_PREP=1 python3 tools/lap_bounded.py 88 -- ./run.sh "$MXFS_CONFIG" "${GROUPARG[@]}" prep_cluster < /dev/null > "$OUT/prep_$t.log" 2>&1
+    MXFS_FORCE_PREP=1 timeout -k 10 88 ./run.sh "$MXFS_CONFIG" "${GROUPARG[@]}" prep_cluster < /dev/null > "$OUT/prep_$t.log" 2>&1
     prc=$?
     echo "STAGE prep rc=$prc wall=$(el)s $(grep -am1 'prep OK\|FAIL' "$OUT/prep_$t.log" | cut -c1-140)"
     [ "$prc" = 124 ] && echo "LAP lh_master: prep_cluster overran its 88 s bound (rc 124)"

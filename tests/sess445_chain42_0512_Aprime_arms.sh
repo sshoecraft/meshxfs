@@ -9,9 +9,9 @@
 #   inject1 -> MIXED  -> REFUSED      inject2 -> retype_nodirty -> REFUSED
 # budget: 3 x (prep 79-120 s (300) + arm <= 300 s) + prep2.
 cd /src/mxfs || exit 1
-while ! grep -q "^DONE" tests/evidence/sess445_chain41_0510_icreate_negative3_s445d.log 2>/dev/null; do sleep 30; done
+while ! grep -q "^DONE" /mxfs/evidence/sess445_chain41_0510_icreate_negative3_s445d.log 2>/dev/null; do sleep 30; done
 LABEL=${1:-s445e}
-LOG=tests/evidence/sess445_chain42_0512_Aprime_arms_$LABEL.log
+LOG=/mxfs/evidence/sess445_chain42_0512_Aprime_arms_$LABEL.log
 {
   echo "=== sess445 chain42 start $(date -u +%FT%TZ) sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') VERSION=$(cat VERSION) ==="
   for arm in fix inject1 inject2; do

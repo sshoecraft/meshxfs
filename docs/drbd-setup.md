@@ -28,15 +28,42 @@ On Debian or Ubuntu the headers package is `linux-headers-$(uname -r)`
 instead. The package installs the module (built by DKMS against the running
 kernel's headers, and rebuilt after a kernel update), `mkfs.mxfs` and the
 other tools, the DRBD fence handler and its built-in fence authority, and two
-systemd units. To move to a later release, install that release's package on
-both nodes the same way.
+systemd units.
 
-If a MeshXFS filesystem is mounted while you upgrade, the new module takes
-effect once every MeshXFS filesystem is unmounted and the module is reloaded
-(`rmmod mxfs && modprobe mxfs`).
+### Upgrading
 
-Both nodes must run the same MeshXFS version. Check with
-`cat /sys/module/mxfs/version` on each. (`srcversion` is not the check: DKMS
+Upgrade one node at a time; the other keeps the volume mounted and its VMs
+running throughout. Installing the package builds the new module but does not
+load it, so on each node in turn, after migrating its VMs to the other node:
+
+```
+apt install ./mxfs_<version>_amd64.deb   # the new release; nothing is reloaded yet
+mxfs_admin offline /dev/drbd0            # unmount here, this node Secondary, DRBD down here
+rmmod mxfs && modprobe mxfs
+cat /sys/module/mxfs/version             # the new release
+mxfs_admin online /dev/drbd0             # DRBD up, resynced, Primary, mounted again
+```
+
+Then the other node, the same way.
+
+`mxfs_admin offline` takes the volume out of service on this node only: it
+unmounts it, steps this node down to Secondary and takes the resource down
+here, while the other node stays Primary and mounted. A peer that steps down
+and disconnects is not a lost peer, so nothing is fenced. Until
+`mxfs_admin online`, nothing mounts the volume on this node again, neither the
+DRBD boot service nor the Proxmox storage. It ends by saying whether the module
+can be reloaded now; it can once no MeshXFS volume is mounted and no DRBD link is
+up on this node. Do not reload the module with a DRBD link up: loading it holds
+a CPU for about a second, longer than DRBD's ping timeout (0.5 s), so the link
+drops and the peer fences this node. `mxfs_admin online` loads the module
+before it brings DRBD up, waits for the resync, promotes the node and mounts the
+volume as it was. See `mxfs_admin(8)`.
+
+Once the upgrade is done, both nodes run the same MeshXFS version. Check with
+`cat /sys/module/mxfs/version` on each. While it is under way the two run
+different releases, and the node coming back joins only if its release can
+work with the one running: every node declares its protocol generation, and a
+node whose generation does not match withdraws instead of joining. (`srcversion` is not the check: DKMS
 builds the module against each kernel, so two hosts on different kernels, as
 during a rolling update, show different srcversions for the same release.
 That mix is supported: a pair with one host on Proxmox's 6.17 kernel and the
@@ -307,6 +334,59 @@ To use a real node fence instead (IPMI, a PDU, a hypervisor), write
 `/etc/mxfs/drbd-fence.conf` with an `agent=exec` or `agent=ssh` authority; the
 contract it must keep is in `docs/attachment-methods.md` ("The fence authority
 is the site's").
+
+## 8. Repair, resize or reformat
+
+`chk_mxfs -y`, `resize_mxfs`, a change `mxfs_admin` makes to the volume, and
+`mkfs.mxfs` run on one node with the volume mounted nowhere, that node Primary,
+the other Secondary and both copies UpToDate. Before you start, stop the boot
+service on the other
+node, so that it does not promote that node while the tool runs:
+
+```
+systemctl stop mxfs-drbd@mxfs        # on the other node; start it again afterwards
+```
+
+While the tool runs, it keeps the other node out of the volume itself:
+
+- It takes the replication link down from its own side. DRBD then marks the
+  other node's copy Outdated, and an Outdated node cannot be promoted.
+- It blocks DRBD's ports to and from the other node with an `nft` table,
+  `inet mxfs_runfence_<resource>`, so neither node can bring the link back.
+- It writes `/var/lib/mxfs/drbd-runfence.<resource>`, naming the run.
+  `mxfs-drbd@` on this node leaves the resource alone while that file exists.
+
+Before every write, the tool checks that the link is still down and that
+nothing has arrived from the other node, and it stops with the volume marked if
+either has changed. When the tool finishes, it takes
+the block out, reconnects the link and removes the file. Its writes then resync
+to the other node, which can be promoted again once DRBD shows both copies
+UpToDate.
+
+Nothing on the node running the tool may connect the resource while it runs:
+do not run `drbdadm adjust`, `drbdadm connect` or `systemctl reload drbd`
+there until the tool has finished.
+
+If the tool stops before it finishes (it was killed, or the node rebooted), the
+volume stays marked as being changed, and the file stays in place. If the tool
+was killed, the link also stays down with the block in place. A reboot removes the
+block and leaves the resource down, and `mxfs-drbd@` keeps it down while the file
+exists. Bring it up without connecting it:
+
+```
+drbdadm new-resource mxfs
+drbdadm new-minor mxfs
+drbdadm attach mxfs
+drbdadm primary mxfs
+```
+
+Never use `drbdadm up` here: it connects the link, and the other node then
+resyncs and can be promoted over the half-changed volume. Then run the same
+tool again with `-r` on the same node: it lifts the stopped run's fence, looks
+at the volume again, and finishes the job or says why it cannot. If that node does not come back at all, the other node
+still holds the volume as it was before the tool started, but DRBD keeps that
+copy Outdated and will not promote it, so bring the node that ran the tool back
+to finish.
 
 ## Never
 

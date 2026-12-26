@@ -11,7 +11,7 @@
 #   LAPS    (default 6)  POSTBOOT_LAPS for tests/packaged_round.sh
 #   CONFIG  (default 2/net/mesh/direct)
 #
-# Output: tests/evidence/postboot_hang_<PLATFORM>_<VERSION>.out; its last line
+# Output: /mxfs/evidence/postboot_hang_<PLATFORM>_<VERSION>.out; its last line
 # is POSTBOOT_CAPTURE_DONE.  The round enforces its own per-step bounds.
 #
 # Launch it detached (nohup setsid ... &): a run started as a tool's
@@ -24,7 +24,7 @@ LAPS="${3:-6}"
 CFG="${4:-2/net/mesh/direct}"
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$HERE" || exit 1
-O="tests/evidence/postboot_hang_${P}_${V}.out"
+O="/mxfs/evidence/postboot_hang_${P}_${V}.out"
 {
     echo "=== $(date -u +%FT%TZ) postboot_hang_capture $P $V laps=$LAPS $CFG ==="
     scripts/lab_power.sh up "$P"

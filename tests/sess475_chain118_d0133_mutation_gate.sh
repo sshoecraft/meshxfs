@@ -3,15 +3,15 @@
 # freeze — tests/d0133_sb_mutation_gate.sh (0.29.2 mxfs_sb_mutation_refuse:
 # every reachable runtime whole-SB producer refused / absent / pre-empted, the
 # counter-only unmount sync allowed).  The sess420 rerun after the harness
-# fixups (tests/evidence/20260828T073029Z_d0133gate) left an EMPTY evidence
+# fixups (/mxfs/evidence/20260828T073029Z_d0133gate) left an EMPTY evidence
 # dir, so the fixed harness has never produced a verdict; this lap does, on the
 # same build the counter arm (chain 116 v2) is verified on.
 # budget: prep 300 (95-118 s measured); gate 100 (harness bound ~80 s).
 set -u
 cd /src/mxfs || exit 1
 LABEL=${1:-s475a}
-GATE=${GATE:-tests/evidence/sess475_chain117_d0532_s475a.log}
-LOG=tests/evidence/sess475_chain118_d0133gate_$LABEL.log
+GATE=${GATE:-/mxfs/evidence/sess475_chain117_d0532_s475a.log}
+LOG=/mxfs/evidence/sess475_chain118_d0133gate_$LABEL.log
 PROD_KO=${PROD_KO:?PROD_KO required}
 PROD_SV=${PROD_SV:?PROD_SV required}
 NODE=${NODE:-test5}

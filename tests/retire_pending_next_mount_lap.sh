@@ -2,7 +2,7 @@
 # retire_pending_next_mount_lap.sh -- what the next mount does with a slot the last member left
 # RETIRE_PENDING (D-LAST-MEMBER-UNMOUNT-LEAVES-A-DEPARTED-SLOTS-PR-KEY-UNCLASSIFIED-30S).
 #
-# Seen in lap lmuc2 of control b20261023-9a3afc (tests/evidence/20261023T104328Z_lmutrace_lmuc2/
+# Seen in lap lmuc2 of control b20261023-9a3afc (/mxfs/evidence/20261023T104328Z_lmutrace_lmuc2/
 # a_kmsg.txt:6470): B left cleanly, so its heartbeat slot read RETIRE_PENDING until a node with PR
 # evidence proved its key gone; A, unmounting as the last member, could not classify the key and
 # logged P304-RETIRE-UNKNOWN-STALLED after 30.8 s, and nothing settled the slot before A left.
@@ -43,7 +43,7 @@ SSH=tools/mxfs_sshpass.sh
 MNT=${MXFS_MNT:-/mnt/shared}
 . tests/lib/rig.sh
 LIMIT_MS=$(python3 -c 'import json; print(int(json.load(open("data/release_policy.json"))["stall_limit_s"] * 1000))')
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_rpnext_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_rpnext_$LABEL
 mkdir -p "$OUT"
 echo "LAP retire_pending_next_mount start $(date -u +%FT%TZ) label=$LABEL at=$CONFIG A=$A B=$B limit_ms=$LIMIT_MS out=$OUT"
 prep=$(MXFS_FORCE_PREP=1 ./run.sh "$CONFIG" ${MXFS_GROUP:+--group "$MXFS_GROUP"} prep_cluster < /dev/null 2>&1)

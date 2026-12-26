@@ -64,7 +64,7 @@ KILL_MIN_WAIT_MS=${KILL_MIN_WAIT_MS:-5000}
 JOIN_BOUND=${JOIN_BOUND:-300}
 POLL_MS=1000
 VM_RESTART=${VM_RESTART:-1}
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0980_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0980_$LABEL
 mkdir -p "$OUT"
 fails=0
 field() { grep -ao "^$2=[^ ]*" "$1" | head -1 | cut -d= -f2; }

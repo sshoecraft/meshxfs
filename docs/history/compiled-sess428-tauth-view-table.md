@@ -66,7 +66,7 @@ to a GO on build step 1.
   `tests/sess428_chain.sh <label> [waitlog]` added: waits (≤1800s) for
   `^DONE` in the s431 log, then build+proof → tauth → prep caw → dre×2
   (fixed harness) → board → sweeps with verdict counters. Launched as
-  `s432` (`tests/evidence/sess428_s432.log`).
+  `s432` (`/mxfs/evidence/sess428_s432.log`).
   `docs/history/docs/history/docs/history/compiled-sess428-tauth-view-table.md`
 - ~14:20Z checkpoint — s431 confirmed DONE 13:29Z; s432 built 0.38.3 in
   tree (same sv), proof OK, tauth usermode all PASS, prep/dre/board in

@@ -18,7 +18,7 @@ cd "$(dirname "$0")/.." || exit 2
 SSH=tools/mxfs_sshpass.sh
 MNT=${MXFS_MNT:-/mnt/shared}
 BOUND=$(( TOTAL * 30 / 1000 + 20 ))
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_creategrow_$NODE
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_creategrow_$NODE
 mkdir -p "$OUT"
 echo "=== create_grow_probe node=$NODE total=$TOTAL batch=$BATCH bound=${BOUND}s out=$OUT $(date -u +%FT%TZ) ==="
 timeout $BOUND "$SSH" "$NODE" "d=$MNT/grow_probe_\$(date +%s); mkdir -p \$d && cd \$d || exit 4;

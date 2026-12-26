@@ -33,6 +33,10 @@
 #                                              loads on the survivor, which must exclude it, certify,
 #                                              replay and keep every load free of I/O errors; the guard
 #                                              then releases the dead node, which rejoins; cold chk clean
+#   scripts/drbd_rig.sh offline-test [node] an admin's maintenance under the built-in authority: one node
+#                                              (default participant 0) unmounts, demotes and downs DRBD on its
+#                                              own side, reloads mxfs and comes back while its peer stays
+#                                              Primary and mounted under VM-like loads; nothing may be fenced
 #   scripts/drbd_rig.sh multi-death-test    the self death on a pair with DRBD_RIG_RESOURCES resources (default 3),
 #                                              each on its own pool LUNs and mounted: every resource must
 #                                              exclude the dead node under its own episode, recover, keep
@@ -77,6 +81,11 @@
 #                                              Secondary: participant 1 must lose the tie-break, never carry on
 #                                              because its peer looks idle, and a drbdadm primary on participant 0
 #                                              must be refused; both then mount again with every fsynced file
+#   scripts/drbd_rig.sh loser-restart-test  participant 1 Primary with MeshXFS unloaded and a raw reader on the
+#                                              device loses a link-only split: it must restart itself
+#                                              (LOSER_RESTART=primary, its fence conf's loser_restart=) or, the
+#                                              control (LOSER_RESTART=mxfs), stay up frozen with the reader in D
+#                                              state; either way it is released and the pair resyncs
 #   scripts/drbd_rig.sh misconfig-test      each wrong setting of a user's DRBD resource is refused at
 #                                              mount with a reason that names the setting
 #   scripts/drbd_rig.sh fourkn-test         DRBD over backing disks of 4096-byte blocks, and a 512-byte
@@ -84,6 +93,12 @@
 #                                              emulated swap works in the device's blocks, both nodes'
 #                                              data and inodes survive a remount, cold chk clean
 #                                              (FOURKN_HOLD_N, FOURKN_HOLD_MS: the merged-write hold)
+#   scripts/drbd_rig.sh thin-resync-test    DRBD alone (mxfs.ko never loaded, no MeshXFS program in the
+#                                              resource): a full resync over loop-backed sparse images with
+#                                              rs-discard-granularity set (arm gran) and at DRBD's default 0
+#                                              (arm zero), counting the SyncTarget's 'ASSERTION
+#                                              __dec_unacked(device) >= 0 FAILED in e_end_resync_block'
+#                                              (THINRS_ARMS, default "zero gran zero gran")
 #   scripts/drbd_rig.sh reconfig            re-apply the resource file and fencing to the running pair
 #   scripts/drbd_rig.sh hook-setup          install the libvirt hook that refuses an inhibited start
 #   scripts/drbd_rig.sh fence-setup         authorise the rig fence key on this host (up does it)
@@ -102,14 +117,21 @@
 #                     name>, as run.sh takes it); it must hold the same build as
 #                     this script's tree
 #   DRBD_RIG_NO_BASELINE=1   skip the backing-LUN fio legs in `up`
+#   DRBD_RIG_SKIP_SYNC=1     skip `up`'s 20 GiB initial sync (new current UUID,
+#                     bitmap cleared): only for a lap that never reads the
+#                     DRBD device's data, since the replicas then differ
+#                     wherever nothing was written through DRBD
+#   DRBD_RIG_NO_MXFS=1       `up` leaves mxfs.ko unloaded: DRBD alone on the pair,
+#                     for a lap that must show a DRBD behaviour needs no MXFS
+#                     code (nothing after `up` that mounts MXFS can follow it)
 #   DRBD_RIG_RESOURCES  multi-death-test: how many resources (2..9, default 3;
 #                       two pool LUNs each)
 #   DRBD_RIG_MULTI_SIZE multi-death-test: how much of each LUN a resource
 #                       replicates (default 4G)
 #
-# Evidence: tests/evidence/drbd_rig/<UTC stamp>-<subcommand>/ (one log per step,
+# Evidence: /mxfs/evidence/drbd_rig/<UTC stamp>-<subcommand>/ (one log per step,
 # fio.json with every leg).  Suite and fio_perf results go to a board of their
-# own, tests/evidence/drbd_rig/criteria.json: a configuration verified by its own
+# own, /mxfs/evidence/drbd_rig/criteria.json: a configuration verified by its own
 # rig is never a column of data/criteria.json.
 #
 # LUNs.  A pool allocation binds one LUN to a node set, and one owner holds one
@@ -148,6 +170,12 @@ FIO_LEG_BUDGET=60   # the leg, fio's setup and the ssh round trip, twice over
 # the nodes see this tree over NFS at /src/<its directory's name>, as run.sh takes it, so a
 # sibling checkout's rig runs that checkout's module and scripts
 NODE_REPO=${MXFS_NODE_REPO:-/src/$(basename "$REPO")}
+# The module this rig deploys: MXFS_KO (a lap queue's pinned build, on a path the nodes
+# read alike, /mxfs/evidence/modules/...), else this checkout's own build.  KO is the
+# host's path to it, NODE_KO the nodes' (run.sh's rule: another worker's build replaces
+# the tree's mxfs.ko under a running queue, so a queue pins its own copy).
+KO=${MXFS_KO:-$REPO/mxfs.ko}
+NODE_KO=${MXFS_KO:-$NODE_REPO/mxfs.ko}
 # The module refuses a pair whose lost link only the fixed tie-break decides
 # (agent=self with no authority=quorum: participant 1 never outlives
 # participant 0), drbd_third_vote=1.  The tests of that tie-break itself load
@@ -178,7 +206,7 @@ fi
 N1=${NODES[0]}; N2=${NODES[1]}
 
 CMD=${1:-}; [ "$#" -gt 0 ] && shift
-EVID="$REPO/tests/evidence/drbd_rig/$(date -u +%Y%m%dT%H%M%SZ)-${CMD:-none}"
+EVID="/mxfs/evidence/drbd_rig/$(date -u +%Y%m%dT%H%M%SZ)-${CMD:-none}"
 
 say() { echo "[$(date +%H:%M:%S)] $*"; }
 die() {
@@ -187,8 +215,12 @@ die() {
     if [ "${MULTI_WATCHING:-0}" = 1 ]; then MULTI_WATCHING=0; multi_watch_report; fi
     exit 1
 }
-# ssh_n <node> <command> [timeout]: the command's output, with sshpass noise dropped
-ssh_n() { timeout "${3:-60}" "$SSH" "$(lab_addr "$1")" "$2" </dev/null 2>&1 | grep -avE '^Warning:|^Unauthorized|^If you|^$'; }
+# ssh_n <node> <command> [timeout]: the command's output, with sshpass noise dropped.
+# DRBD_ARM_MODARGS (a lap arm's module switches, e.g. "dl_hb_beat_thread=1"): exported
+# to every node command as MXFS_ARM_MODARGS, which tests/setup/prep_node.sh adds to
+# every module load; the call sites below set MXFS_EXTRA_MODARGS themselves, so an
+# arm's switches could not reach a DRBD node through it.
+ssh_n() { timeout "${3:-60}" "$SSH" "$(lab_addr "$1")" "${DRBD_ARM_MODARGS:+export MXFS_ARM_MODARGS='$DRBD_ARM_MODARGS'; }$2" </dev/null 2>&1 | grep -avE '^Warning:|^Unauthorized|^If you|^$'; }
 # both <command> [timeout]: run on both nodes at once; output to $EVID/<step>.<node>, rc in .rc
 # Every wait names its pids: a bare `wait` also waits for the LUN holders,
 # which live until this script exits, so it never returns.
@@ -220,10 +252,29 @@ take_locks() {
     local what="drbd_rig.sh $CMD $CONFIG --group $GROUP" n
     need_no_snapshots
     lock_one "$RUNLOCK" shared "$what" || die "a whole-rig run holds $RUNLOCK: $(runlock_holder "$RUNLOCK")"
-    for n in "${NODES[@]}"; do
-        lock_one "/tmp/mxfs_node.$n.lock" exclusive "$what" \
-            || die "$n is held by another run: $(runlock_holder "/tmp/mxfs_node.$n.lock")"
-    done
+    # A lap queue that took this pair from the VM pool ('#@pool 2 from=<pair>') holds each node's
+    # lock for its whole life and hands the pair over in MXFS_POOL_NODES / MXFS_POOL_HOLDER, as
+    # run.sh takes them: taking the lock again here would refuse on the queue's own hold.  Each
+    # lock must be held, and by that holder; a pair not wholly in the queue's set is locked here.
+    local pool_set pair_set h
+    pool_set=$(tr ',' '\n' <<<"${MXFS_POOL_NODES:-}" | sed '/^$/d' | sort | tr '\n' ' ')
+    pair_set=$(printf '%s\n' "${NODES[@]}" | sort | tr '\n' ' ')
+    if [ -n "${MXFS_POOL_NODES:-}" ] && [ "$pool_set" = "$pair_set" ]; then
+        case ${MXFS_POOL_HOLDER:-} in ''|*[!0-9]*) die "MXFS_POOL_NODES=[$MXFS_POOL_NODES] names no holder (MXFS_POOL_HOLDER)" ;; esac
+        [ -d "/proc/$MXFS_POOL_HOLDER" ] || die "the pool holder pid $MXFS_POOL_HOLDER of [$MXFS_POOL_NODES] has exited, and its locks with it"
+        for n in "${NODES[@]}"; do
+            h=$(head -1 "/tmp/mxfs_node.$n.lock" 2>/dev/null | cut -d' ' -f1)
+            if [ "$h" != "$MXFS_POOL_HOLDER" ] || flock -n -x "/tmp/mxfs_node.$n.lock" true 2>/dev/null; then
+                die "$n's node lock is not held by the pool holder pid $MXFS_POOL_HOLDER (it records [${h:-nothing}])"
+            fi
+        done
+        say "  pair [${NODES[*]}] held by the pool for pid $MXFS_POOL_HOLDER"
+    else
+        for n in "${NODES[@]}"; do
+            lock_one "/tmp/mxfs_node.$n.lock" exclusive "$what" \
+                || die "$n is held by another run: $(runlock_holder "/tmp/mxfs_node.$n.lock")"
+        done
+    fi
     # The configuration's lock guards its own board, which only fio and all
     # write (suite goes through run.sh, which takes the lock itself); a step on
     # one pair never touches another pair's nodes, LUNs or DRBD, so two pairs
@@ -503,7 +554,11 @@ step_up() {
     # the built-in authority, test2 (drbd_release_verify 0.90.128, first run:
     # Connected -> NetworkFailure 50 ms before insmod's first line, test2
     # powered off and inhibited, every later mount refused).
-    for n in "${NODES[@]}"; do load_mxfs_node "$n" "${LUN_DEV[$n]}"; done
+    if [ "${DRBD_RIG_NO_MXFS:-0}" = 1 ]; then
+        say "  mxfs.ko left unloaded (DRBD_RIG_NO_MXFS=1)"
+    else
+        for n in "${NODES[@]}"; do load_mxfs_node "$n" "${LUN_DEV[$n]}"; done
+    fi
 
     # Fresh metadata on both disks, then up: they connect as Secondary/Inconsistent.
     # A pool LUN last used by a shared-LUN MXFS group still carries that
@@ -523,6 +578,13 @@ step_up() {
             || { echo \"MD_FAIL a SCSI reservation on \$ll could not be cleared: \$(sg_persist --in -r -d \"\$ll\" 2>&1 | tr '\n' ' ')\"; exit 1; }
         drbdadm -- --force create-md $RES </dev/null >/tmp/drbd_rig_md.log 2>&1 \
             || { echo \"MD_FAIL \$(tail -1 /tmp/drbd_rig_md.log)\"; exit 1; }
+        # An mkfs or chk_mxfs killed mid-run leaves its run fence standing on
+        # purpose: an nft table dropping the peer's DRBD port, and the record
+        # that names it (tools/mxfs_offline.h).  It guards a replica the fresh
+        # metadata above has just discarded, and the new resource of the same
+        # name could not connect through it (2026-12-20T02:10:56Z).
+        nft delete table inet mxfs_runfence_$RES 2>/dev/null && echo \"RUNFENCE_CLEARED mxfs_runfence_$RES\"
+        rm -f /var/lib/mxfs/drbd-runfence.$RES /var/lib/mxfs/drbd-runfence.$RES.nft
         drbdadm up $RES >/tmp/drbd_rig_up.log 2>&1 || { echo \"MD_FAIL up: \$(tail -1 /tmp/drbd_rig_up.log)\"; exit 1; }
         echo MD_OK" 60
     for n in "${NODES[@]}"; do
@@ -530,18 +592,41 @@ step_up() {
     done
     out=$(ssh_n "$N1" "for i in \$(seq 1 $CONNECT_BUDGET); do [ \"\$(drbdadm cstate $RES)\" = Connected ] && { echo CONNECTED; exit 0; }; sleep 1; done; echo \"NOT_CONNECTED \$(drbdadm cstate $RES)\"" $((CONNECT_BUDGET + 15)))
     grep -q '^CONNECTED' <<<"$out" || die "the replication link did not connect in ${CONNECT_BUDGET}s: $out"
-    say "  connected; full initial sync from $N1 (budget ${SYNC_BUDGET}s)"
     t0=$(date +%s)
-    out=$(ssh_n "$N1" "drbdadm primary --force $RES 2>&1 | tail -1
-        for i in \$(seq 1 $SYNC_BUDGET); do
-            [ \"\$(drbdadm dstate $RES)\" = UpToDate/UpToDate ] && { echo SYNC_OK; exit 0; }
-            sleep 1
-        done
-        echo \"SYNC_TIMEOUT \$(drbdadm dstate $RES) \$(grep -o 'sync.ed:.*' /proc/drbd | head -1)\"" $((SYNC_BUDGET + 20)))
-    echo "$out" > "$EVID/sync"
-    grep -q '^SYNC_OK' <<<"$out" || die "initial sync: budget exceeded is a failure: $(tail -1 <<<"$out")"
-    local secs=$(( $(date +%s) - t0 ))
-    say "  synced in ${secs}s ($(awk -v s="$secs" 'BEGIN{printf "%.0f", 20480/(s?s:1)}') MiB/s over 20 GiB)"
+    if [ "${DRBD_RIG_SKIP_SYNC:-0}" = 1 ]; then
+        # The full initial sync copies 20 GiB from one pool LUN to the other at
+        # ~148 MiB/s for 2:20, on the host filesystem every lane's LUN and
+        # guest image shares: while two of tests/lun_pool_drbd_guard_lap.sh's
+        # syncs ran, a lane beside them twice had its victim's dirtier start
+        # more than 20 s late and abort (lapq_hd3f laps 7-8, 2026-11-05).  A
+        # lap that only needs DRBD attached, UpToDate and Primary/Primary, and
+        # never reads the device's data, skips it: a new current UUID with the
+        # bitmap cleared tells both fresh disks they already agree.  The two
+        # replicas' blocks then differ wherever nothing was written through
+        # DRBD, so a lap that reads them must not set this.
+        say "  connected; initial sync SKIPPED (DRBD_RIG_SKIP_SYNC=1): new current UUID, bitmap cleared, on $N1"
+        out=$(ssh_n "$N1" "drbdadm -- --clear-bitmap new-current-uuid $RES 2>&1 | tail -1
+            for i in \$(seq 1 30); do
+                [ \"\$(drbdadm dstate $RES)\" = UpToDate/UpToDate ] && { drbdadm primary $RES 2>&1 | tail -1; echo SYNC_OK; exit 0; }
+                sleep 1
+            done
+            echo \"SYNC_SKIP_FAIL \$(drbdadm dstate $RES) \$(drbdadm cstate $RES)\"" 50)
+        echo "$out" > "$EVID/sync"
+        grep -q '^SYNC_OK' <<<"$out" || die "skipping the initial sync: both disks not UpToDate in 30 s: $(tail -1 <<<"$out")"
+        say "  UpToDate/UpToDate without a sync in $(( $(date +%s) - t0 ))s"
+    else
+        say "  connected; full initial sync from $N1 (budget ${SYNC_BUDGET}s)"
+        out=$(ssh_n "$N1" "drbdadm primary --force $RES 2>&1 | tail -1
+            for i in \$(seq 1 $SYNC_BUDGET); do
+                [ \"\$(drbdadm dstate $RES)\" = UpToDate/UpToDate ] && { echo SYNC_OK; exit 0; }
+                sleep 1
+            done
+            echo \"SYNC_TIMEOUT \$(drbdadm dstate $RES) \$(grep -o 'sync.ed:.*' /proc/drbd | head -1)\"" $((SYNC_BUDGET + 20)))
+        echo "$out" > "$EVID/sync"
+        grep -q '^SYNC_OK' <<<"$out" || die "initial sync: budget exceeded is a failure: $(tail -1 <<<"$out")"
+        local secs=$(( $(date +%s) - t0 ))
+        say "  synced in ${secs}s ($(awk -v s="$secs" 'BEGIN{printf "%.0f", 20480/(s?s:1)}') MiB/s over 20 GiB)"
+    fi
     out=$(ssh_n "$N2" "drbdadm primary $RES 2>&1 | tail -1; drbdadm role $RES")
     both role "drbdadm role $RES; drbdadm dstate $RES; drbdadm cstate $RES" 20
     for n in "${NODES[@]}"; do
@@ -583,22 +668,36 @@ need_dual_primary() {
 step_mxfs() {
     local out n
     need_dual_primary
-    say "step 5: mxfs on $DRBD_DEV ($(modinfo -F srcversion "$REPO/mxfs.ko"))"
+    say "step 5: mxfs on $DRBD_DEV ($(modinfo -F srcversion "$KO"))"
     # A cluster left mounted (by a suite run, say) is unmounted first: mkfs
-    # refuses to format under a live heartbeat writer, and must.
-    both stop "$NODE_UNMOUNT; echo STOP_OK" 120
+    # refuses to format under a live heartbeat writer, and must.  The module stays
+    # loaded: this step runs with the DRBD link up, and a load there can cost the
+    # link and the peer (it did: 0.90.138's release run, 2026-12-20T00:39:55Z,
+    # test1's load dropped the link, test2 was fenced, and test1's mount was
+    # refused while the fence was unfinished).  MXFS_KEEP_LOADED below had nothing
+    # to keep while this unloaded it.  A module of another build is still replaced.
+    both stop "$NODE_UNMOUNT_KEEP; echo STOP_OK" 120
     for n in "${NODES[@]}"; do
         grep -aq '^STOP_OK' "$EVID/stop.$n" || die "$n would not release mxfs: $(tail -1 "$EVID/stop.$n")"
     done
     both src 'mountpoint -q /src || { mkdir -p /src; timeout 20 mount -t nfs 192.168.120.1:/src /src -o rw,vers=4.1,hard,timeo=600,retrans=2,tcp; }; mountpoint -q /src && echo SRC_OK' 40
     for n in "${NODES[@]}"; do grep -aq '^SRC_OK' "$EVID/src.$n" || die "$n: /src (NFS) not mounted"; done
+    for n in "${NODES[@]}"; do module_on_running_pair "$n"; done
+    # mkfs_mxfs proves no other writer before its first write; on DRBD that is the peer
+    # Secondary on a Connected protocol C link (tools/mxfs_offline.h mxfs_off_device_writers,
+    # as for every offline tool): a Primary peer could start a mount mid-format, and DRBD has
+    # no reservation to stop it.  So the peer steps down for the format and back up after.
+    out=$(ssh_n "$N2" "drbdadm secondary $RES 2>&1 | tail -1; drbdadm role $RES" 30)
+    grep -q '^Secondary/Primary' <<<"$out" || die "$N2 did not step down to Secondary for the format: $out"
     out=$(ssh_n "$N1" "MXFS_DEV=$DRBD_DEV MXFS_LOG_SLICES=$LOG_SLICES MXFS_REPO=$NODE_REPO bash $NODE_REPO/tests/setup/prep_fs.sh 2>&1" 60)
     echo "$out" > "$EVID/mkfs"
     grep -q '^FS_PREP_OK' <<<"$out" || die "mkfs on $N1: $(tail -1 <<<"$out")"
-    say "  mkfs on $N1: $(grep -a '^chk_mxfs' <<<"$out" | head -1)"
-    local KO_MD5; KO_MD5=$(md5sum "$REPO/mxfs.ko" | awk '{print $1}')
+    out=$(ssh_n "$N2" "drbdadm primary $RES 2>&1 | tail -1; drbdadm role $RES" 30)
+    grep -q '^Primary/Primary' <<<"$out" || die "$N2 did not come back Primary after the format: $out"
+    say "  mkfs on $N1: $(grep -a '^chk_mxfs' "$EVID/mkfs" | head -1)"
+    local KO_MD5; KO_MD5=$(md5sum "$KO" | awk '{print $1}')
     for n in "${NODES[@]}"; do
-        ssh_n "$n" "dmesg -C; MXFS_KEEP_LOADED=1 MXFS_DEV=$DRBD_DEV MXFS_KO_MD5=$KO_MD5 MXFS_REPO=$NODE_REPO bash $NODE_REPO/tests/setup/prep_node.sh tcp 2>&1" 150 > "$EVID/mount.$n"
+        ssh_n "$n" "dmesg -C; MXFS_KEEP_LOADED=1 MXFS_DEV=$DRBD_DEV MXFS_KO_MD5=$KO_MD5 MXFS_KO=$NODE_KO MXFS_REPO=$NODE_REPO bash $NODE_REPO/tests/setup/prep_node.sh tcp 2>&1" 150 > "$EVID/mount.$n"
         if ! grep -aq '^NODE_PREP_OK' "$EVID/mount.$n"; then
             # The kernel's reason, by its probe name, and the prep's.  Only the
             # refusal lines leave the node: a whole kernel log is not evidence
@@ -623,7 +722,7 @@ need_mounted() {
 # A configuration verified by its own rig is not a column of the release board, so its cells go
 # to a board of their own, kept beside the evidence on the rig host.  It starts
 # as a copy of the release board for the criteria rows themselves.
-RIG_BOARD="$REPO/tests/evidence/drbd_rig/criteria.json"
+RIG_BOARD="/mxfs/evidence/drbd_rig/criteria.json"
 rig_board() {
     [ -s "$RIG_BOARD" ] || cp "$REPO/data/criteria.json" "$RIG_BOARD" || die "cannot create $RIG_BOARD"
 }
@@ -678,12 +777,23 @@ fence_setup() {
         || die "cannot create $FENCE_KEY"
     chmod 600 "$FENCE_KEY"
     pub=$(awk '{print $2}' "$FENCE_KEY.pub")
-    if ! grep -qF "$pub" ~/.ssh/authorized_keys 2>/dev/null; then
-        line="from=\"192.168.120.0/24\",command=\"$REPO/tools/rig_fence_virsh.sh\",no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding $(cat "$FENCE_KEY.pub")"
-        echo "$line" >> ~/.ssh/authorized_keys || die "cannot add the fence key to ~/.ssh/authorized_keys"
-        chmod 600 ~/.ssh/authorized_keys
-        say "fence-setup: rig fence key authorised on this host (forced command $REPO/tools/rig_fence_virsh.sh)"
+    # The forced command names this tree's own copy of the fence script, from
+    # the script's own location ($REPO), so it follows the tree when it moves.
+    # A line for this key that names any other command (the tree's former home,
+    # /home/steve/src/mxfs, left one behind: every guest's fence call then ran a
+    # script that no longer existed, FENCECFG_FAIL) is replaced, not kept.
+    line="from=\"192.168.120.0/24\",command=\"$REPO/tools/rig_fence_virsh.sh\",no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding $(cat "$FENCE_KEY.pub")"
+    [ -x "$REPO/tools/rig_fence_virsh.sh" ] || die "fence-setup: $REPO/tools/rig_fence_virsh.sh is not executable"
+    if grep -qxF "$line" ~/.ssh/authorized_keys 2>/dev/null; then
+        return 0
     fi
+    local tmp stale
+    stale=$(grep -F "$pub" ~/.ssh/authorized_keys 2>/dev/null | grep -o 'command="[^"]*"' | tr '\n' ' ')
+    tmp=$(mktemp ~/.ssh/authorized_keys.mxfs.XXXXXX) || die "cannot stage ~/.ssh/authorized_keys"
+    { grep -vF "$pub" ~/.ssh/authorized_keys 2>/dev/null; echo "$line"; } > "$tmp" \
+        && chmod 600 "$tmp" && mv -f "$tmp" ~/.ssh/authorized_keys \
+        || { rm -f "$tmp"; die "cannot write the fence key into ~/.ssh/authorized_keys"; }
+    say "fence-setup: rig fence key authorised on this host (forced command $REPO/tools/rig_fence_virsh.sh${stale:+; replaced: $stale})"
 }
 
 # The libvirt hook that holds an inhibited node off whatever starts it, and
@@ -851,9 +961,34 @@ load_mxfs_node() {  # <node> <device for prep_node's rig tag>
     local out
     out=$(ssh_n "$1" "mountpoint -q /src || { mkdir -p /src; timeout 20 mount -t nfs 192.168.120.1:/src /src -o rw,vers=4.1,hard,timeo=600,retrans=2,tcp; }
         grep -E '^ *[0-9]+: cs:(Connected|SyncSource|SyncTarget|WFBitMap|WFReportParams)' /proc/drbd 2>/dev/null | head -1 | sed 's/^/LINK_UP /'
-        MXFS_EXTRA_MODARGS='$TIEBREAK_MODARGS' MXFS_NO_MOUNT=1 MXFS_DEV=$2 MXFS_KO_MD5=$(md5sum "$REPO/mxfs.ko" | awk '{print $1}') MXFS_REPO=$NODE_REPO bash $NODE_REPO/tests/setup/prep_node.sh tcp 2>&1 | grep -aE 'NODE_PREP_(OK|FAIL)'" 180)
+        MXFS_EXTRA_MODARGS='$TIEBREAK_MODARGS' MXFS_NO_MOUNT=1 MXFS_DEV=$2 MXFS_KO_MD5=$(md5sum "$KO" | awk '{print $1}') MXFS_KO=$NODE_KO MXFS_REPO=$NODE_REPO bash $NODE_REPO/tests/setup/prep_node.sh tcp 2>&1 | grep -aE 'NODE_PREP_(OK|FAIL)'" 180)
     grep -q '^LINK_UP' <<<"$out" && die "$1: a DRBD link is up before the module load: $(grep '^LINK_UP' <<<"$out")"
     grep -q '^NODE_PREP_OK' <<<"$out" || die "$1: module load: $out"
+}
+
+# The module on a node of a running pair, for a step that mounts with
+# MXFS_KEEP_LOADED=1.  A step before it may have unloaded it: remount-test unmounts and
+# unloads both nodes for its cold check, and the mount after it then loaded the
+# module with the link up, lost the link, and had test2 fenced
+# (drbd_release_verify 0.90.138, 2026-12-20T03:11:29Z: every later step failed).
+# So a node without this build's module leaves the pair cleanly (Secondary,
+# disconnected, which no handler answers), loads it, and comes back Primary.
+module_on_running_pair() {  # <node>
+    local n=$1 want have out
+    want=$(modinfo -F srcversion "$KO")
+    have=$(ssh_n "$n" "cat /sys/module/mxfs/srcversion 2>/dev/null || echo none" 15 | tail -1)
+    [ "$have" = "$want" ] && return 0
+    out=$(ssh_n "$n" "drbdadm secondary $RES 2>&1 | tail -1; drbdadm disconnect $RES 2>&1 | tail -1; echo \"LINK \$(drbdadm cstate $RES) \$(drbdadm role $RES)\"" 40)
+    grep -q '^LINK StandAlone Secondary' <<<"$out" || die "$n: did not leave the pair for the module load: $(tail -1 <<<"$out")"
+    load_mxfs_node "$n" "$DRBD_DEV"
+    out=$(ssh_n "$n" "drbdadm connect $RES 2>&1 | tail -1
+        for i in \$(seq 1 $CONNECT_BUDGET); do
+            [ \"\$(drbdadm cstate $RES) \$(drbdadm dstate $RES)\" = 'Connected UpToDate/UpToDate' ] && { drbdadm primary $RES 2>&1 | tail -1; echo \"BACK \$(drbdadm role $RES)\"; exit 0; }
+            sleep 1
+        done
+        echo \"NOT_BACK \$(drbdadm cstate $RES) \$(drbdadm dstate $RES)\"" $((CONNECT_BUDGET + 20)))
+    grep -q '^BACK Primary/Primary' <<<"$out" || die "$n: did not rejoin the pair after the module load: $(tail -1 <<<"$out")"
+    say "  $n: module was $have, loaded with the link down, back Primary/Primary"
 }
 
 rejoin_node() {
@@ -874,7 +1009,7 @@ rejoin_node() {
         done
         echo \"REJOIN_TIMEOUT \$(drbdadm dstate $RES) \$(drbdadm cstate $RES)\"" $((REJOIN_BUDGET + 20)))
     grep -q '^REJOIN_OK Primary/Primary' <<<"$out" || die "rejoin: $node did not rejoin DRBD: $(tail -1 <<<"$out")"
-    ssh_n "$node" "mountpoint -q /src || { mkdir -p /src; timeout 20 mount -t nfs 192.168.120.1:/src /src -o rw,vers=4.1,hard,timeo=600,retrans=2,tcp; }; MXFS_KEEP_LOADED=1 MXFS_DEV=$DRBD_DEV MXFS_KO_MD5=$(md5sum "$REPO/mxfs.ko" | awk '{print $1}') MXFS_REPO=$NODE_REPO bash $NODE_REPO/tests/setup/prep_node.sh tcp 2>&1" 180 > "$EVID/rejoin_mount.$node"
+    ssh_n "$node" "mountpoint -q /src || { mkdir -p /src; timeout 20 mount -t nfs 192.168.120.1:/src /src -o rw,vers=4.1,hard,timeo=600,retrans=2,tcp; }; MXFS_KEEP_LOADED=1 MXFS_DEV=$DRBD_DEV MXFS_KO_MD5=$(md5sum "$KO" | awk '{print $1}') MXFS_KO=$NODE_KO MXFS_REPO=$NODE_REPO bash $NODE_REPO/tests/setup/prep_node.sh tcp 2>&1" 180 > "$EVID/rejoin_mount.$node"
     grep -aq '^NODE_PREP_OK' "$EVID/rejoin_mount.$node" || die "rejoin: $node did not remount: $(grep -a FAIL "$EVID/rejoin_mount.$node" | tail -1)"
 }
 
@@ -917,7 +1052,7 @@ death_refusal_report() {
     say "  $N1 refused $skips transaction(s), each with its report: $(tr '\n' ' ' <<<"$out")"
 }
 step_death_test() {
-    local out t0 ep n1sum n2sum
+    local out t0 ep n1sum n2sum stall smax serr
     need_dual_primary
     need_mounted || die "death test: MXFS is not mounted on both nodes (scripts/drbd_rig.sh mxfs)"
     say "death test: fsynced files from both nodes, a writer left running on $N2"
@@ -929,6 +1064,19 @@ step_death_test() {
     n2sum=$(sed -n 1p <<<"$out")
     grep -q WRITER_UP <<<"$out" || die "death test: no writer on $N2: $out"
     [ ${#n1sum} = 32 ] && [ ${#n2sum} = 32 ] || die "death test: could not record checksums ($n1sum / $n2sum)"
+    # The survivor's own operations through the death.  A create in the
+    # victim's busy directory needs the directory lock the victim keeps taking,
+    # so it waits on the death, the fence and the replay: the stall the release
+    # bar limits (data/release_policy.json stall_limit_s) and
+    # D-SILENT-PEER-DEATH-TAKES-35S-TO-DETECT-SO-SURVIVORS-STALL-OVER-30S
+    # measures on the SCSI attachments.  The recovery time below bounds the
+    # replay, not what an operation that needed the dead node waited.
+    stall=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["stall_limit_s"])' "$REPO/data/release_policy.json") \
+        || die "death test: no stall_limit_s in data/release_policy.json"
+    out=$(ssh_n "$N1" "rm -f /root/death_ops /root/death_ops.stop
+        nohup setsid bash -c 'i=0; while [ ! -e /root/death_ops.stop ]; do i=\$((i+1)); a=\$(date +%s%3N); echo \$i > $MNT/death/n2/s\$((i % 50)) || echo ERR >> /root/death_ops; echo \$a \$(date +%s%3N) >> /root/death_ops; done' >/dev/null 2>&1 < /dev/null &
+        sleep 2; [ -s /root/death_ops ] && echo SURV_UP" 20)
+    grep -q SURV_UP <<<"$out" || die "death test: no operations running on $N1 before the death: $out"
     say "  n1 set $n1sum, n2 set $n2sum; destroying $N2 (a crash: no unmount, no warning)"
     ssh_n "$N1" "dmesg -C" 10 >/dev/null
     if [ "${DEATH_HOLD_TICKET:-0}" = 1 ]; then
@@ -963,6 +1111,22 @@ step_death_test() {
     grep -q '^RECOVERED' <<<"$(tail -1 <<<"$out")" || die "death test: $N1 did not complete recovery in ${RECOVER_BUDGET}s: $(head -1 <<<"$out")"
     say "  $N1 recovered $N2's slice in $(( $(date +%s) - t0 ))s: $(head -1 <<<"$out" | cut -c1-200)"
     grep -q 'P238-DRBD-FENCE-WITNESSED' "$EVID/death_kernlog" || die "death test: recovery completed without a DRBD witness"
+    # five seconds of operations after the recovery, so the one that waited
+    # on it has returned, then the longest one
+    out=$(ssh_n "$N1" "sleep 5; touch /root/death_ops.stop; sleep 2
+        python3 -I -c '
+import sys
+ops = [l.split() for l in open(\"/root/death_ops\")]
+errs = sum(1 for p in ops if p == [\"ERR\"])
+d = [int(p[1]) - int(p[0]) for p in ops if len(p) == 2]
+print(\"SURVIVOR_OPS n=%d errors=%d max_op_ms=%d\" % (len(d), errs, max(d) if d else -1))'" 30)
+    echo "$out" > "$EVID/death_survivor_ops"
+    grep -q '^SURVIVOR_OPS ' <<<"$out" || die "death test: no survivor operation record on $N1: $out"
+    smax=$(sed -n 's/.*max_op_ms=\([0-9-]*\).*/\1/p' <<<"$out"); serr=$(sed -n 's/.* errors=\([0-9]*\).*/\1/p' <<<"$out")
+    say "  $N1's operations through the death: $(grep '^SURVIVOR_OPS ' <<<"$out")"
+    [ "${serr:-1}" = 0 ] || die "death test: $N1's operations returned errors through $N2's death: $out"
+    [ "${smax:--1}" -ge 0 ] && [ "$smax" -le $((stall * 1000)) ] \
+        || die "death test: an operation on $N1 stalled ${smax} ms through $N2's death, over the ${stall} s limit"
     if [ "${DEATH_HOLD_TICKET:-0}" = 1 ]; then
         out=$(ssh_n "$N1" "dmesg | grep -ac 'P-DRBD-CAS-PEER-EXCLUDED'; dmesg | grep -ac 'P163-WITHDRAW-STAMP'" 20)
         [ "$(sed -n 1p <<<"$out")" -ge 1 ] 2>/dev/null || die "death test: the dead peer's ticket was not cleared by exclusion: $out"
@@ -1253,6 +1417,146 @@ step_self_death_test() {
     say "  cold chk_mxfs clean"
     install_fencing
     say "self death test: passed (the rig's node fence is configured again; MXFS left unmounted)"
+}
+
+# ── one node offline and back while its peer serves ─────────────────────────
+# What a module upgrade on a PVE pair needs from an admin's maintenance: one
+# node takes the volume offline on its own (clean unmount, DRBD demoted and
+# taken down on that node only), reloads the module with no DRBD link up, and
+# brings the volume back (DRBD up, resynced, promoted, mounted), while its peer
+# stays Primary and mounted with VM-like loads running.  Nothing may be fenced:
+# neither node restarts, neither node's authority records an exclusion, the
+# peer's MXFS recovers nothing and shuts nothing down, the peer stays Primary
+# throughout, and its loads see no I/O error.  It runs under the built-in
+# authority, the PVE pair's setup.  The node taken offline defaults to
+# participant 0, the one a lost link would leave standing: if its departure
+# were taken for a split, the peer that stays is the one that would lose.
+OFFLINE_LOAD_S=150   # 10 s before the cycle, the cycle's budget, 60 s after
+# unmount ~5 s, demote and down ~2 s, rmmod ~2 s, load ~3 s, DRBD up and a
+# resync of only what the loads changed ~10 s, promote and mount ~15 s: ~40 s
+OFFLINE_CYCLE_BUDGET=80
+# the ssh bounds of the two commands, from their own: offline's unmount
+# (170 s) and two DRBD steps (30 s each); online's connect (30 s), a resync
+# stalled 30 s, its promotion (60 s) and mount (300 s)
+OFFLINE_ADMIN_OFF_S=230
+OFFLINE_ADMIN_ON_S=420
+OFFLINE_STALL_MAX_S=30   # a file operation stalled longer is a stability defect (data/release_policy.json)
+OFFLINE_FENCE_TAGS='P238-DRBD-FENCE|P236-FENCE|P163-RECOVERY|P131-SELF-FENCE|P290-AUTH-CLOSED|P-WITHDRAW|P-SESSION-POISON|xfs_do_force_shutdown|Filesystem has been shut down|mxfs-drbd-fence'
+step_offline_test() {
+    local off=${1:-} stay a1 a2 out n i pids=() bad=0 t0 tc ssum osum stall
+    need_dual_primary
+    need_mounted || die "offline test: MXFS is not mounted on both nodes (scripts/drbd_rig.sh mxfs)"
+    a1=$(lab_addr "$N1"); a2=$(lab_addr "$N2")
+    if [ -z "$off" ]; then
+        if python3 -I -c 'import ipaddress, sys; sys.exit(0 if ipaddress.ip_address(sys.argv[1]) < ipaddress.ip_address(sys.argv[2]) else 1)' "$a1" "$a2"; then
+            off=$N1
+        else
+            off=$N2
+        fi
+    fi
+    case "$off" in
+        "$N1") stay=$N2 ;;
+        "$N2") stay=$N1 ;;
+        *) die "offline test: $off is not $N1 or $N2" ;;
+    esac
+    install_self_authority
+    say "offline test: $off takes the volume offline, reloads mxfs and comes back; $stay stays Primary and mounted under VM loads"
+    for n in "$stay" "$off"; do self_dyndbg "$n" narrow || die "offline test: cannot narrow the debug sites on $n"; done
+
+    out=$(ssh_n "$stay" "mkdir -p $MNT/offline/s && for i in \$(seq 1 64); do head -c 65536 /dev/urandom > $MNT/offline/s/f\$i; done && sync -f $MNT && cd $MNT/offline/s && md5sum f* | sort -k2 | md5sum | cut -c1-32" 60)
+    ssum=$(tail -1 <<<"$out")
+    out=$(ssh_n "$off" "mkdir -p $MNT/offline/o && for i in \$(seq 1 64); do head -c 65536 /dev/urandom > $MNT/offline/o/f\$i; done && sync -f $MNT && cd $MNT/offline/o && md5sum f* | sort -k2 | md5sum | cut -c1-32" 60)
+    osum=$(tail -1 <<<"$out")
+    [ ${#ssum} = 32 ] && [ ${#osum} = 32 ] || die "offline test: could not record checksums ($ssum / $osum)"
+    out=$(ssh_n "$stay" "for i in 1 2; do fio --name=fill --filename=$MNT/offline/img-\$i.raw --size=256M --bs=1M --rw=write --direct=1 --ioengine=psync --output=/dev/null >/dev/null 2>&1 || { echo FILL_FAIL \$i; exit 1; }; done; echo FILL_OK" 120)
+    grep -q FILL_OK <<<"$out" || die "offline test: images on $stay: $out"
+
+    # Each node's state before: its boot (a restart changes it), its authority's
+    # record (an exclusion or a release appends to it) and its DRBD role.
+    for n in "$stay" "$off"; do
+        ssh_n "$n" "echo boot_id=\$(cat /proc/sys/kernel/random/boot_id) fence_lines=\$(cat /var/lib/mxfs/drbd-fence.$RES 2>/dev/null | wc -l) role=\$(drbdadm role $RES); echo '<5>mxfs-test: offline-test start $off' > /dev/kmsg" 20 > "$EVID/offline_before.$n"
+        grep -qE '^boot_id=[0-9a-f-]{36} fence_lines=[0-9]+ role=Primary/Primary$' "$EVID/offline_before.$n" \
+            || die "offline test: cannot read $n's state before: $(cat "$EVID/offline_before.$n")"
+    done
+    # The peer's DRBD state every second: proof the departure was seen, and
+    # that the peer stayed Primary through it.
+    ( ssh_n "$stay" "for i in \$(seq 1 $OFFLINE_LOAD_S); do echo \"\$(date +%s) \$(drbdadm role $RES) \$(drbdadm cstate $RES) \$(drbdadm dstate $RES)\"; sleep 1; done" $((OFFLINE_LOAD_S + 30)) > "$EVID/offline_watch" ) &
+    pids+=($!)
+    for i in o1 o2; do
+        ( ssh_n "$stay" "$(self_load_cmd "$MNT/offline/img-${i#o}.raw" "$OFFLINE_LOAD_S" "$i")" $((OFFLINE_LOAD_S + 60)) > "$EVID/offline_load.$i" ) &
+        pids+=($!)
+    done
+    say "  VM loads on img-1 img-2 on $stay (${OFFLINE_LOAD_S}s); $off goes offline at +10 s"
+    sleep 10
+
+    # The admin's maintenance, as a user runs it: mxfs_admin offline, the
+    # module reloaded, mxfs_admin online.  Only the rig's own parts differ: its
+    # boot unit is stopped (a user's node has mxfs-drbd@, which offline stops
+    # itself), and the module is this tree's, loaded by load_mxfs_node where a
+    # user's node runs modprobe.
+    t0=$(date +%s)
+    ssh_n "$off" "systemctl stop mxfs-rig-boot 2>/dev/null; $NODE_REPO/tools/mxfs_admin offline $DRBD_DEV 2>&1; echo ADMIN_RC=\$?; echo MARKERS \$(ls /var/lib/mxfs/offline 2>/dev/null)" $((OFFLINE_ADMIN_OFF_S + 10)) > "$EVID/offline_admin_off.$off"
+    sed 's/^/    /' "$EVID/offline_admin_off.$off"
+    grep -q '^ADMIN_RC=0$' "$EVID/offline_admin_off.$off" || die "offline test: mxfs_admin offline failed on $off"
+    grep -qE '^MARKERS [0-9a-f-]{36}$' "$EVID/offline_admin_off.$off" || die "offline test: no offline marker on $off"
+    grep -q '^mxfs can be reloaded on this node now' "$EVID/offline_admin_off.$off" || die "offline test: mxfs_admin offline did not clear $off for a reload"
+    out=$(ssh_n "$off" "rmmod mxfs && echo RMMOD_OK" 30)
+    grep -q RMMOD_OK <<<"$out" || die "offline test: rmmod on $off: $out"
+    say "  $off offline and mxfs unloaded ($(( $(date +%s) - t0 ))s)"
+    load_mxfs_node "$off" "$DRBD_DEV"
+    # the load turns every debug site on again, which would roll the start mark out of the ring
+    self_dyndbg "$off" narrow || die "offline test: cannot narrow the debug sites on $off after the reload"
+    ssh_n "$off" "$NODE_REPO/tools/mxfs_admin online $DRBD_DEV 2>&1; echo ADMIN_RC=\$?; echo MARKERS \$(ls /var/lib/mxfs/offline 2>/dev/null)" $((OFFLINE_ADMIN_ON_S + 10)) > "$EVID/offline_admin_on.$off"
+    sed 's/^/    /' "$EVID/offline_admin_on.$off"
+    grep -q '^ADMIN_RC=0$' "$EVID/offline_admin_on.$off" || die "offline test: mxfs_admin online failed on $off"
+    # echo prints a bare MARKERS when the directory is empty
+    grep -qx 'MARKERS' "$EVID/offline_admin_on.$off" || die "offline test: the offline marker is still on $off after online"
+    tc=$(( $(date +%s) - t0 ))
+    say "  $off back: module reloaded, DRBD resynced and Primary/Primary, MXFS mounted (${tc}s, budget ${OFFLINE_CYCLE_BUDGET}s)"
+
+    wait "${pids[@]}"
+    for n in "$stay" "$off"; do
+        ssh_n "$n" "echo boot_id=\$(cat /proc/sys/kernel/random/boot_id) fence_lines=\$(cat /var/lib/mxfs/drbd-fence.$RES 2>/dev/null | wc -l) role=\$(drbdadm role $RES)" 20 > "$EVID/offline_after.$n"
+        # a ring that rolled past the start mark reads as no lines at all: say so
+        ssh_n "$n" "dmesg | grep -q 'mxfs-test: offline-test start' || echo 'MARK_LOST: the kernel ring no longer holds the start mark'; dmesg | sed -n '/mxfs-test: offline-test start/,\$p' | grep -aE '$OFFLINE_FENCE_TAGS' | cut -c1-240" 30 > "$EVID/offline_kmsg.$n"
+        ssh_n "$n" "tail -n +\$(( $(sed -n 's/.*fence_lines=\([0-9]*\).*/\1/p' "$EVID/offline_before.$n") + 1 )) /var/lib/mxfs/drbd-fence.$RES 2>/dev/null" 20 > "$EVID/offline_authority.$n"
+    done
+    ssh_n "$stay" "set -- o1 o2; $SELF_LOAD_SUMMARY" 60 > "$EVID/offline_loads"
+
+    # Verdicts, every one reported before the run is judged.
+    offline_fail() { say "  FAIL: $*"; bad=$((bad + 1)); }
+    for n in "$stay" "$off"; do
+        [ "$(sed -n 's/^boot_id=\([^ ]*\).*/\1/p' "$EVID/offline_before.$n")" = "$(sed -n 's/^boot_id=\([^ ]*\).*/\1/p' "$EVID/offline_after.$n")" ] \
+            || offline_fail "$n restarted (boot_id changed)"
+        [ -s "$EVID/offline_authority.$n" ] && offline_fail "$n's authority recorded: $(tr '\n' ' ' < "$EVID/offline_authority.$n" | cut -c1-240)"
+        [ -s "$EVID/offline_kmsg.$n" ] && offline_fail "$n logged fence/recovery/shutdown lines: $(head -3 "$EVID/offline_kmsg.$n" | tr '\n' ' ' | cut -c1-300)"
+        grep -q 'role=Primary/Primary$' "$EVID/offline_after.$n" || offline_fail "$n is not Primary/Primary after: $(cat "$EVID/offline_after.$n")"
+    done
+    [ -s "$EVID/offline_watch" ] || offline_fail "no DRBD watch samples from $stay"
+    awk '$2 != "Primary/Secondary" && $2 != "Primary/Unknown" && $2 != "Primary/Primary" { bad = 1 } END { exit bad }' "$EVID/offline_watch" \
+        || offline_fail "$stay left Primary during the cycle: $(awk '$2 !~ /^Primary\// { print; exit }' "$EVID/offline_watch")"
+    # the departure must have been seen, or the test measured nothing
+    grep -qv ' Connected ' "$EVID/offline_watch" || offline_fail "$stay's DRBD never saw $off leave: the cycle was not exercised"
+    say "  $stay DRBD during the cycle: $(awk '{ s = $2 " " $3 " " $4; if (s != last) { printf "%s%s", sep, s; sep = " -> " } last = s }' "$EVID/offline_watch")"
+    i=0
+    while read -r line; do
+        say "    $stay ${line#LOAD }"
+        case "$line" in "LOAD "*" error=0 "*) i=$((i + 1)) ;; esac
+        stall=$(sed -n 's/.* stall_s=\([0-9.]*\) .*/\1/p' <<<"$line")
+        awk -v s="${stall:-0}" -v m="$OFFLINE_STALL_MAX_S" 'BEGIN { exit !(s >= m) }' && offline_fail "a load on $stay stalled ${stall}s (>= ${OFFLINE_STALL_MAX_S}s)"
+    done < <(grep -a '^LOAD ' "$EVID/offline_loads")
+    [ "$i" = 2 ] || offline_fail "$((2 - i)) of $stay's 2 VM loads saw an I/O error or gave no result"
+    [ "$tc" -le "$OFFLINE_CYCLE_BUDGET" ] || offline_fail "the offline/online cycle took ${tc}s, over its ${OFFLINE_CYCLE_BUDGET}s budget"
+    for n in "$stay" "$off"; do
+        out=$(ssh_n "$n" "cd $MNT/offline/s && md5sum f* | sort -k2 | md5sum | cut -c1-32; cd $MNT/offline/o && md5sum f* | sort -k2 | md5sum | cut -c1-32" 60)
+        [ "$(sed -n 1p <<<"$out")" = "$ssum" ] && [ "$(sed -n 2p <<<"$out")" = "$osum" ] || offline_fail "$n reads different data after the cycle: $out"
+    done
+    need_mounted || offline_fail "MXFS is not mounted on both nodes after the cycle"
+
+    for n in "$stay" "$off"; do self_dyndbg "$n" all; done
+    install_fencing
+    [ "$bad" = 0 ] || die "offline test: $bad check(s) failed (evidence $EVID)"
+    say "offline test: passed: $off went offline, reloaded mxfs and came back in ${tc}s with nothing fenced; $stay served throughout (the rig's node fence is configured again; MXFS left mounted)"
 }
 
 # ── the built-in authority deciding by a vote (authority=quorum) ────────────
@@ -1602,7 +1906,7 @@ SRC_UP='mountpoint -q /src || { mkdir -p /src; timeout 20 mount -t nfs 192.168.1
 multi_mount_node() {  # <node> <evidence tag> [1: leave the last resource unmounted]
     local n=$1 tag=$2 k out last=$MULTI_N
     [ "${3:-0}" = 1 ] && last=$((MULTI_N - 1))
-    ssh_n "$n" "$SRC_UP; MXFS_KEEP_LOADED=1 MXFS_DEV=$(mdev 1) MXFS_MOUNT=$(mmnt 1) MXFS_KO_MD5=$(md5sum "$REPO/mxfs.ko" | awk '{print $1}') MXFS_REPO=$NODE_REPO bash $NODE_REPO/tests/setup/prep_node.sh tcp 2>&1" 180 > "$EVID/$tag.$n"
+    ssh_n "$n" "$SRC_UP; MXFS_KEEP_LOADED=1 MXFS_DEV=$(mdev 1) MXFS_MOUNT=$(mmnt 1) MXFS_KO_MD5=$(md5sum "$KO" | awk '{print $1}') MXFS_KO=$NODE_KO MXFS_REPO=$NODE_REPO bash $NODE_REPO/tests/setup/prep_node.sh tcp 2>&1" 180 > "$EVID/$tag.$n"
     grep -aq '^NODE_PREP_OK' "$EVID/$tag.$n" || die "$n: MXFS will not mount $(mdev 1): $(grep -a FAIL "$EVID/$tag.$n" | tail -1)"
     for k in $(seq 2 "$last"); do
         # judged on this mount's own output: a mount whose ssh returns
@@ -1684,11 +1988,19 @@ step_multi_death_test() {
     fi
     both src "$SRC_UP; mountpoint -q /src && echo SRC_OK" 40
     for n in "${NODES[@]}"; do grep -aq '^SRC_OK' "$EVID/src.$n" || die "$n: /src (NFS) not mounted"; done
+    # mkfs_mxfs refuses a DRBD device whose peer is Primary (it could start a mount mid-format;
+    # DRBD has no reservation to stop it: tools/mxfs_offline.h mxfs_off_device_writers), so the
+    # peer steps down for the formats and back up after, as step_mxfs does
+    out=$(ssh_n "$N2" "for r in $(mall mres); do drbdadm secondary \$r 2>&1 | tail -1; echo \"ROLE \$r \$(drbdadm role \$r)\"; done" 30)
+    echo "$out" > "$EVID/demote.$N2"
+    [ "$(grep -c '^ROLE .* Secondary/Primary$' <<<"$out")" = "$MULTI_N" ] || die "$N2 did not step down to Secondary on every resource for the formats: $(grep '^ROLE' <<<"$out" | tr '\n' ' ')"
     for k in $(seq 1 "$MULTI_N"); do
         out=$(ssh_n "$N1" "MXFS_DEV=$(mdev "$k") MXFS_MOUNT=$(mmnt "$k") MXFS_LOG_SLICES=$LOG_SLICES MXFS_REPO=$NODE_REPO bash $NODE_REPO/tests/setup/prep_fs.sh 2>&1" 60)
         echo "$out" > "$EVID/mkfs.$k"
         grep -q '^FS_PREP_OK' <<<"$out" || die "mkfs $(mdev "$k") on $N1: $(tail -1 <<<"$out")"
     done
+    ssh_n "$N2" "for r in $(mall mres); do drbdadm primary \$r 2>&1 | tail -1; done" 30 > "$EVID/repromote.$N2"
+    multi_need_dual_primary
     say "  formatted $(mall mdev)on $N1"
     a1=$(lab_addr "$N1"); a2=$(lab_addr "$N2")
     if python3 -I -c 'import ipaddress, sys; sys.exit(0 if ipaddress.ip_address(sys.argv[1]) < ipaddress.ip_address(sys.argv[2]) else 1)' "$a1" "$a2"; then
@@ -1997,13 +2309,13 @@ step_self_outage_test() {
     # What a PVE host has at boot before mxfs-drbd@ starts: DRBD's resource up
     # (still Secondary), the module loaded, no mount.  Then the boot program on
     # both at once, as two hosts powered on together start it.
-    local KO_MD5; KO_MD5=$(md5sum "$REPO/mxfs.ko" | awk '{print $1}')
+    local KO_MD5; KO_MD5=$(md5sum "$KO" | awk '{print $1}')
     local resume_args=""
     [ "${SELF_OUTAGE_RESUME:-0}" = 1 ] && resume_args=bootstrap_inject=4
     both soutprep "$NODE_DRBD_UP
         mountpoint -q /src || { mkdir -p /src; timeout 20 mount -t nfs 192.168.120.1:/src /src -o rw,vers=4.1,hard,timeo=600,retrans=2,tcp; }
         x='$TIEBREAK_MODARGS'; [ \"\$(hostname)\" = $p0 ] && x='$TIEBREAK_MODARGS $resume_args'
-        MXFS_EXTRA_MODARGS=\$x MXFS_NO_MOUNT=1 MXFS_DEV=$DRBD_DEV MXFS_KO_MD5=$KO_MD5 MXFS_REPO=$NODE_REPO bash $NODE_REPO/tests/setup/prep_node.sh tcp 2>&1 | grep -a NODE_PREP" 150
+        MXFS_EXTRA_MODARGS=\$x MXFS_NO_MOUNT=1 MXFS_DEV=$DRBD_DEV MXFS_KO_MD5=$KO_MD5 MXFS_KO=$NODE_KO MXFS_REPO=$NODE_REPO bash $NODE_REPO/tests/setup/prep_node.sh tcp 2>&1 | grep -a NODE_PREP" 150
     for n in "${NODES[@]}"; do
         grep -aq '^NODE_PREP_OK' "$EVID/soutprep.$n" || die "self outage test: $n: $(tail -1 "$EVID/soutprep.$n")"
         self_dyndbg "$n" narrow || die "self outage test: cannot narrow the debug sites on $n"
@@ -2301,10 +2613,10 @@ step_promoter_test() {
         out=$(ssh_n "$p1" "drbdadm dump $RES | grep -c become-primary-on" 15)
         [ "${out:-0}" -ge 1 ] 2>/dev/null || die "promoter test: become-primary-on is not in $p1's resource after the outage (${out:-no answer})"
     fi
-    local KO_MD5; KO_MD5=$(md5sum "$REPO/mxfs.ko" | awk '{print $1}')
+    local KO_MD5; KO_MD5=$(md5sum "$KO" | awk '{print $1}')
     both promprep "$NODE_DRBD_UP
         mountpoint -q /src || { mkdir -p /src; timeout 20 mount -t nfs 192.168.120.1:/src /src -o rw,vers=4.1,hard,timeo=600,retrans=2,tcp; }
-        MXFS_NO_MOUNT=1 MXFS_DEV=$DRBD_DEV MXFS_KO_MD5=$KO_MD5 MXFS_REPO=$NODE_REPO bash $NODE_REPO/tests/setup/prep_node.sh tcp 2>&1 | grep -a NODE_PREP" 150
+        MXFS_NO_MOUNT=1 MXFS_DEV=$DRBD_DEV MXFS_KO_MD5=$KO_MD5 MXFS_KO=$NODE_KO MXFS_REPO=$NODE_REPO bash $NODE_REPO/tests/setup/prep_node.sh tcp 2>&1 | grep -a NODE_PREP" 150
     for n in "${NODES[@]}"; do
         grep -aq '^NODE_PREP_OK' "$EVID/promprep.$n" || die "promoter test: $n: $(tail -1 "$EVID/promprep.$n")"
         self_dyndbg "$n" narrow || die "promoter test: cannot narrow the debug sites on $n"
@@ -2508,11 +2820,11 @@ step_self_restart_test() {
     "$REPO/scripts/lab_power.sh" up "$surv" > "$EVID/srestart_power.$surv" 2>&1 || die "self restart test: $surv did not boot: $(tail -1 "$EVID/srestart_power.$surv")"
     # What a PVE host starts at boot, in its order: the guard (before DRBD:
     # it re-applies a held isolation), DRBD's resource, then the boot program.
-    local KO_MD5; KO_MD5=$(md5sum "$REPO/mxfs.ko" | awk '{print $1}')
+    local KO_MD5; KO_MD5=$(md5sum "$KO" | awk '{print $1}')
     out=$(ssh_n "$surv" "systemd-run --unit=mxfs-rig-guard --collect /usr/sbin/mxfs-drbd-fence-self guard >/dev/null 2>&1 && echo GUARD_OK
         $NODE_DRBD_UP
         mountpoint -q /src || { mkdir -p /src; timeout 20 mount -t nfs 192.168.120.1:/src /src -o rw,vers=4.1,hard,timeo=600,retrans=2,tcp; }
-        MXFS_NO_MOUNT=1 MXFS_DEV=$DRBD_DEV MXFS_KO_MD5=$KO_MD5 MXFS_REPO=$NODE_REPO bash $NODE_REPO/tests/setup/prep_node.sh tcp 2>&1 | grep -a NODE_PREP" 150)
+        MXFS_NO_MOUNT=1 MXFS_DEV=$DRBD_DEV MXFS_KO_MD5=$KO_MD5 MXFS_KO=$NODE_KO MXFS_REPO=$NODE_REPO bash $NODE_REPO/tests/setup/prep_node.sh tcp 2>&1 | grep -a NODE_PREP" 150)
     echo "$out" > "$EVID/srestart_prep.$surv"
     grep -q GUARD_OK <<<"$out" && grep -aq '^NODE_PREP_OK' <<<"$out" || die "self restart test: $surv's boot: $(tail -2 <<<"$out" | tr '\n' ' ')"
     self_dyndbg "$surv" narrow || die "self restart test: cannot narrow the debug sites on $surv"
@@ -2549,7 +2861,7 @@ step_self_restart_test() {
     fi
     out=$(ssh_n "$vict" "$NODE_DRBD_UP
         mountpoint -q /src || { mkdir -p /src; timeout 20 mount -t nfs 192.168.120.1:/src /src -o rw,vers=4.1,hard,timeo=600,retrans=2,tcp; }
-        MXFS_NO_MOUNT=1 MXFS_DEV=$DRBD_DEV MXFS_KO_MD5=$KO_MD5 MXFS_REPO=$NODE_REPO bash $NODE_REPO/tests/setup/prep_node.sh tcp 2>&1 | grep -a NODE_PREP
+        MXFS_NO_MOUNT=1 MXFS_DEV=$DRBD_DEV MXFS_KO_MD5=$KO_MD5 MXFS_KO=$NODE_KO MXFS_REPO=$NODE_REPO bash $NODE_REPO/tests/setup/prep_node.sh tcp 2>&1 | grep -a NODE_PREP
         systemctl reset-failed mxfs-rig-boot 2>/dev/null
         systemd-run --unit=mxfs-rig-boot --property=RemainAfterExit=yes --setenv=GUEST_WAIT=0 /usr/sbin/mxfs-drbd-fence-self boot $RES $MNT 2>&1 | tail -1
         echo BOOT_STARTED" 180)
@@ -2639,11 +2951,11 @@ step_promotion_race_test() {
     say "  $p1 restarted; the link is back"
     # Both come back through their boot programs, as PVE hosts do: DRBD's
     # resource up, the module loaded, then the boot program.
-    KO_MD5=$(md5sum "$REPO/mxfs.ko" | awk '{print $1}')
+    KO_MD5=$(md5sum "$KO" | awk '{print $1}')
     for n in "$p0" "$p1"; do
         out=$(ssh_n "$n" "$NODE_DRBD_UP
             mountpoint -q /src || { mkdir -p /src; timeout 20 mount -t nfs 192.168.120.1:/src /src -o rw,vers=4.1,hard,timeo=600,retrans=2,tcp; }
-            MXFS_NO_MOUNT=1 MXFS_DEV=$DRBD_DEV MXFS_KO_MD5=$KO_MD5 MXFS_REPO=$NODE_REPO bash $NODE_REPO/tests/setup/prep_node.sh tcp 2>&1 | grep -a NODE_PREP
+            MXFS_NO_MOUNT=1 MXFS_DEV=$DRBD_DEV MXFS_KO_MD5=$KO_MD5 MXFS_KO=$NODE_KO MXFS_REPO=$NODE_REPO bash $NODE_REPO/tests/setup/prep_node.sh tcp 2>&1 | grep -a NODE_PREP
             systemctl reset-failed mxfs-rig-boot 2>/dev/null
             systemd-run --unit=mxfs-rig-boot --property=RemainAfterExit=yes --setenv=GUEST_WAIT=0 /usr/sbin/mxfs-drbd-fence-self boot $RES $MNT 2>&1 | tail -1
             echo BOOT_STARTED" 180)
@@ -2671,6 +2983,130 @@ step_promotion_race_test() {
     say "  cold chk_mxfs clean"
     install_fencing
     say "promotion race test: passed (the rig's node fence is configured again; MXFS left unmounted)"
+}
+
+# The loser of a split restarts itself when it is Primary with nothing of MeshXFS on it
+# (D-DRBD-PAIR-LOSER-FROZEN-FOR-HOURS-AFTER-A-DRBD-PROTOCOL-ERROR-SPLIT).  On the physical pair on
+# 2026-10-27 GFS2, not MeshXFS, was on the resource when its replication link failed with both
+# hosts up; pve2 lost the tie-break and, with no MeshXFS mount and no module reference on it, its
+# fence handler did not restart it: its I/O stayed frozen ~11 h with tasks in D state.  Here both
+# nodes are Primary with MeshXFS unmounted and unloaded, a raw O_DIRECT reader of the device on
+# participant 1 stands in for the other filesystem (DRBD 8.4 holds every bio, reads too, while the
+# device is suspended: drbd_submit_bio -> inc_ap_bio), and the link is cut on participant 1's
+# side alone, ssh up.  Participant 1's /etc/mxfs/drbd-fence.conf carries
+# loser_restart=$LOSER_RESTART (default primary):
+#   primary  the fix: participant 1 must restart within LRT_BOOT_BUDGET of the cut
+#   mxfs     the control, the handler's behaviour before the fix: participant 1 is still up at
+#            the end of that budget with its reader in D state; the rig then destroys and
+#            starts it
+#   default  no loser_restart= line at all: what the handler ships (primary since the fix)
+# Either way participant 0 excludes it and releases it once it is back with DRBD down (the release
+# the guard makes), and the pair resyncs to Primary/Primary, MeshXFS left unmounted.  The verdict,
+# printed by both arms, is one line:
+#   LOSER_RESTART_TEST mode=<m> p1=<node> decided=<TIEBREAK_LOST|EXCLUDED|none>
+#       handler=<restarting|not-restarting|none> restarted=<yes|no> restart_s=<n|->
+#       reader_d=<D-state dd tasks on participant 1 when it had not restarted, - otherwise>
+#       rejoined=<yes|no>
+LRT_BUDGET=40        # DRBD notices the cut and the handler decides (as PRACE_BUDGET)
+LRT_BOOT_BUDGET=120  # the restart comes 10 s after the decision; a rig node boots in ~30 s (as PRACE_BOOT_BUDGET)
+step_loser_restart_test() {
+    local out a1 a2 p0 p1 b1 tcut ep n i t0 mode=${LOSER_RESTART:-primary}
+    local decided=none handler=none restarted=no restart_s=- reader_d=- rejoined=no
+    local confline="echo loser_restart=$mode >> /etc/mxfs/drbd-fence.conf" confwant="loser_restart=$mode"
+    case "$mode" in
+        primary|mxfs) ;;
+        default) confline=true; confwant="" ;;
+        *) die "loser restart test: LOSER_RESTART must be primary, mxfs or default" ;;
+    esac
+    need_dual_primary
+    a1=$(lab_addr "$N1"); a2=$(lab_addr "$N2")
+    if python3 -I -c 'import ipaddress, sys; sys.exit(0 if ipaddress.ip_address(sys.argv[1]) < ipaddress.ip_address(sys.argv[2]) else 1)' "$a1" "$a2"; then
+        p0=$N1; p1=$N2
+    else
+        p0=$N2; p1=$N1
+    fi
+    install_self_authority
+    say "loser restart test ($mode): participant 0 $p0, participant 1 $p1"
+    # MeshXFS off both nodes and its module unloaded; DRBD stays Primary/Primary
+    both lrtstop "$NODE_UNMOUNT
+        echo \"LRT_STATE \$(drbdadm role $RES) \$(drbdadm cstate $RES) \$(drbdadm dstate $RES)\"
+        echo STOP_OK" 120
+    for n in "${NODES[@]}"; do
+        grep -aq '^STOP_OK' "$EVID/lrtstop.$n" || die "loser restart test: $n would not release mxfs: $(tail -1 "$EVID/lrtstop.$n")"
+        grep -aq '^LRT_STATE Primary/Primary Connected UpToDate/UpToDate' "$EVID/lrtstop.$n" \
+            || die "loser restart test: $n is not Primary/Primary, Connected and UpToDate: $(grep -a '^LRT_STATE' "$EVID/lrtstop.$n")"
+    done
+    # the arm, the reader, the cut: participant 1 alone, in one session
+    out=$(ssh_n "$p1" "sed -i '/^loser_restart=/d' /etc/mxfs/drbd-fence.conf && $confline
+        echo \"CONF \$(tr '\n' ' ' < /etc/mxfs/drbd-fence.conf)\"
+        [ -e /sys/module/mxfs ] && echo MXFS_LOADED || echo MXFS_ABSENT
+        setsid sh -c 'while :; do dd if=$DRBD_DEV of=/dev/null bs=1M iflag=direct 2>/dev/null; done' < /dev/null > /dev/null 2>&1 &
+        sleep 2
+        echo \"BOOT \$(cat /proc/sys/kernel/random/boot_id)\"
+        echo \"TCUT \$(date +%s)\"
+        echo '<5>mxfs-test: loser restart test ($mode): cutting the link on $p1' > /dev/kmsg
+        iptables -I INPUT -p tcp --dport $DRBD_PORT -j DROP && iptables -I INPUT -p tcp --sport $DRBD_PORT -j DROP && echo CUT" 20)
+    echo "$out" > "$EVID/lrt_cut.$p1"
+    t0=$(date +%s)
+    if [ -n "$confwant" ]; then
+        grep -q "^CONF .*$confwant" <<<"$out" || die "loser restart test: $p1's fence conf does not carry $confwant: $(grep '^CONF' <<<"$out")"
+    else
+        grep -q '^CONF ' <<<"$out" && ! grep -q '^CONF .*loser_restart=' <<<"$out" \
+            || die "loser restart test: $p1's fence conf still names loser_restart: $(grep '^CONF' <<<"$out")"
+    fi
+    grep -q '^MXFS_ABSENT' <<<"$out" || die "loser restart test: mxfs is still loaded on $p1 (the arm needs no MeshXFS state there)"
+    grep -q '^CUT' <<<"$out" || die "loser restart test: could not cut the link on $p1: $(tail -2 <<<"$out" | tr '\n' ' ')"
+    b1=$(sed -n 's/^BOOT //p' <<<"$out"); tcut=$(sed -n 's/^TCUT //p' <<<"$out")
+    [ ${#b1} = 36 ] && [ -n "$tcut" ] || die "loser restart test: no boot id or cut time from $p1: $(tr '\n' ' ' <<<"$out")"
+    say "  $p1: MeshXFS unloaded, a raw reader on $DRBD_DEV, the replication link cut on $p1 alone (ssh up)"
+    # participant 1's decision, and what its handler said about restarting (it restarts 10 s after it)
+    out=$(ssh_n "$p1" "r=''; for i in \$(seq 1 $LRT_BUDGET); do r=\$(awk -v t=$tcut '\$1 >= t && / result=(TIEBREAK_LOST|EXCLUDED) / {print \$5}' /var/lib/mxfs/drbd-fence.$RES 2>/dev/null | tail -1); [ -n \"\$r\" ] && break; sleep 1; done
+        echo \"P1_DECIDED \${r:-none}\"; sleep 1
+        dmesg | grep -a 'mxfs-drbd-fence-self: ' | grep -aE 'restarting|loses the' | tail -3" $((LRT_BUDGET + 15)))
+    echo "$out" > "$EVID/lrt_decide.$p1"
+    decided=$(sed -n 's/^P1_DECIDED result=//p' <<<"$out"); [ -n "$decided" ] || decided=none
+    if grep -aq 'not restarting' <<<"$out"; then handler=not-restarting
+    elif grep -aq 'restarting' <<<"$out"; then handler=restarting; fi
+    say "  $p1 decided: $decided; its handler: $handler"
+    for i in $(seq 1 $((LRT_BOOT_BUDGET / 5))); do
+        out=$(ssh_n "$p1" "cat /proc/sys/kernel/random/boot_id" 10 | grep -E '^[0-9a-f-]{36}$')
+        if [ -n "$out" ] && [ "$out" != "$b1" ]; then restarted=yes; restart_s=$(( $(date +%s) - t0 )); break; fi
+        [ $(( $(date +%s) - t0 )) -ge "$LRT_BOOT_BUDGET" ] && break
+        sleep 5
+    done
+    if [ "$restarted" = no ]; then
+        # still up: what it is in, and every dd task in D state (from /proc/<pid>/stat alone)
+        out=$(ssh_n "$p1" "echo \"P1_STATE \$(drbdadm role $RES) \$(drbdadm cstate $RES) \$(drbdadm dstate $RES)\"
+            grep -a ' cs:' /proc/drbd | head -1
+            n=0; for s in /proc/[0-9]*/stat; do read -r l < \$s 2>/dev/null || continue; case \$l in *' (dd) D '*) n=\$((n + 1)) ;; esac; done
+            echo \"READER_D \$n\"" 20)
+        echo "$out" > "$EVID/lrt_frozen.$p1"
+        reader_d=$(sed -n 's/^READER_D //p' <<<"$out"); [ -n "$reader_d" ] || reader_d=-
+        say "  $p1 had not restarted ${LRT_BOOT_BUDGET}s after the cut: $(head -2 <<<"$out" | tr '\n' ' ') D-state readers $reader_d; destroying and starting it"
+        timeout 60 virsh -c qemu:///system destroy "$p1" >/dev/null 2>&1 || die "loser restart test: virsh destroy $p1 failed"
+    else
+        say "  $p1 restarted ${restart_s}s after the cut"
+    fi
+    "$REPO/scripts/lab_power.sh" up "$p1" > "$EVID/lrt_power.$p1" 2>&1 || die "loser restart test: $p1 did not come back: $(tail -1 "$EVID/lrt_power.$p1")"
+    # participant 0 excluded it; released on its evidence (back, DRBD down, nothing mounted)
+    ep=$(ssh_n "$p0" "sed -n 's/.*\"episode\": *\"\\([^\"]*\\)\".*/\\1/p' /var/lib/mxfs/drbd-inhibit.$RES.json" 10)
+    if [ -n "$ep" ]; then
+        out=$(ssh_n "$p0" "/usr/sbin/mxfs-drbd-fence-self release $p1 $ep" 60)
+        echo "$out" > "$EVID/lrt_release.$p0"
+        grep -q "^RELEASED $p1 episode=$ep" <<<"$out" || say "  $p0 would not release $p1: $(tail -1 <<<"$out")"
+    else
+        say "  $p0 holds no inhibit of $p1"
+    fi
+    out=$(ssh_n "$p1" "$NODE_DRBD_UP
+        for i in \$(seq 1 $REJOIN_BUDGET); do [ \"\$(drbdadm dstate $RES 2>/dev/null)\" = UpToDate/UpToDate ] && break; sleep 1; done
+        $NODE_PROMOTE
+        echo \"REJOIN \$(drbdadm role $RES) \$(drbdadm cstate $RES) \$(drbdadm dstate $RES)\"" $((REJOIN_BUDGET + 60)))
+    echo "$out" > "$EVID/lrt_rejoin.$p1"
+    grep -q '^REJOIN Primary/Primary Connected UpToDate/UpToDate' <<<"$out" && rejoined=yes
+    echo "LOSER_RESTART_TEST mode=$mode p1=$p1 decided=$decided handler=$handler restarted=$restarted restart_s=$restart_s reader_d=$reader_d rejoined=$rejoined evidence=$EVID"
+    [ "$rejoined" = yes ] || die "loser restart test: $p1 did not rejoin: $(grep '^REJOIN' <<<"$out")"
+    install_fencing
+    say "loser restart test ($mode): done (the rig's node fence is configured again; MXFS left unmounted)"
 }
 
 # Both handlers race: delay 0 on both nodes, the link cut on both sides at
@@ -2752,7 +3188,7 @@ step_resolve_test() {
     local out sd sdh ko devt_scsi
     need_dual_primary
     need_mounted || die "resolve test: MXFS is not mounted on both nodes (scripts/drbd_rig.sh mxfs)"
-    ko=$(modinfo -F srcversion "$REPO/mxfs.ko")
+    ko=$(modinfo -F srcversion "$KO")
     out=$(ssh_n "$N1" "cat /sys/module/mxfs/srcversion; test -w /proc/fs/mxfs/sdev_resolve_probe && echo PROBE_OK" 15)
     [ "$(sed -n 1p <<<"$out")" = "$ko" ] || die "resolve test: $N1 runs $(sed -n 1p <<<"$out"), the tree is $ko (scripts/drbd_rig.sh mxfs)"
     grep -q PROBE_OK <<<"$out" || die "resolve test: $N1's module has no sdev_resolve_probe"
@@ -2813,7 +3249,7 @@ step_resolve_test() {
         local o
         o=$(ssh_n "$N1" "
             lsmod | grep -q '^mxfs ' && rmmod mxfs
-            insmod $NODE_REPO/mxfs.ko $2 || { echo INSMOD_FAIL; exit 0; }
+            insmod $NODE_KO $2 || { echo INSMOD_FAIL; exit 0; }
             truncate -s 2G /root/mxfs_cas_test.img
             L=\$(losetup -f --show /root/mxfs_cas_test.img)
             if ! m=\$($NODE_REPO/tools/mkfs_mxfs -f -n $LOG_SLICES \$L 2>&1); then
@@ -2869,8 +3305,8 @@ step_misconfig_test() {
     a1=$(lab_addr "$N1"); a2=$(lab_addr "$N2")
     both mmum "$NODE_UNMOUNT; echo UM_OK" 120
     for n in "${NODES[@]}"; do grep -q UM_OK "$EVID/mmum.$n" || die "misconfig test: $n would not unmount: $(tail -1 "$EVID/mmum.$n")"; done
-    out=$(ssh_n "$N1" "insmod $NODE_REPO/mxfs.ko $(grep -v -E '^\s*(#|$)' "$REPO/packaging/mxfs-modprobe.conf" | sed 's/^options mxfs //' | tr '\n' ' ') && cat /sys/module/mxfs/srcversion" 30)
-    [ "$out" = "$(modinfo -F srcversion "$REPO/mxfs.ko")" ] || die "misconfig test: could not load the tree's module with the shipped options on $N1: $out"
+    out=$(ssh_n "$N1" "insmod $NODE_KO $(grep -v -E '^\s*(#|$)' "$REPO/packaging/mxfs-modprobe.conf" | sed 's/^options mxfs //' | tr '\n' ' ') && cat /sys/module/mxfs/srcversion" 30)
+    [ "$out" = "$(modinfo -F srcversion "$KO")" ] || die "misconfig test: could not load the tree's module with the shipped options on $N1: $out"
     say "misconfig test on $N1 (build $out, shipped module options)"
     for spec in "${MISCONFIG_ARMS[@]}"; do
         IFS='|' read -r label net fencing handler sb0 want <<<"$spec"
@@ -2884,15 +3320,21 @@ step_misconfig_test() {
         out=$(ssh_n "$N1" "truncate -s 2G /root/mxfs_mis.img; L=\$(losetup -f --show /root/mxfs_mis.img)
             echo '$(base64 -w0 <<<"$res")' | base64 -d | sed \"s|LOOPDEV|\$L|\" > /etc/drbd.d/mxfsmis.res
             if drbdadm -- --force create-md mxfsmis </dev/null >/dev/null 2>&1 && drbdadm up mxfsmis 2>/root/mxfs_mis.err && drbdadm primary --force mxfsmis 2>>/root/mxfs_mis.err; then
-                $NODE_REPO/tools/mkfs_mxfs -f -n $LOG_SLICES /dev/drbd1 >/dev/null 2>&1 || echo MKFS_FAIL
+                MKFS_MXFS_RUN_EXCLUSION=0 $NODE_REPO/tools/mkfs_mxfs -f -n $LOG_SLICES /dev/drbd1 >/root/mxfs_mis.mkfs 2>&1 || echo \"MKFS_FAIL \$(tail -1 /root/mxfs_mis.mkfs)\"
                 mkdir -p /mnt/mxfs_mis; dmesg -C
                 if timeout 60 mount -t mxfs /dev/drbd1 /mnt/mxfs_mis 2>/dev/null; then echo MIS_MOUNTED; timeout 30 umount /mnt/mxfs_mis; else echo MIS_REFUSED; fi
                 dmesg | grep -a -m1 'P-DRBD-ARM-REFUSED' | sed 's/^.*mxfs: //'
             else
                 echo \"DRBD_REFUSED \$(tail -1 /root/mxfs_mis.err)\"
             fi
-            drbdadm down mxfsmis >/dev/null 2>&1; rm -f /etc/drbd.d/mxfsmis.res; losetup -d \$L; rm -f /root/mxfs_mis.img /root/mxfs_mis.err" 150)
+            drbdadm down mxfsmis >/dev/null 2>&1; rm -f /etc/drbd.d/mxfsmis.res; losetup -d \$L; rm -f /root/mxfs_mis.img /root/mxfs_mis.err /root/mxfs_mis.mkfs" 150)
         echo "$out" > "$EVID/misconfig_$label"
+        # The format runs without mkfs_mxfs's run exclusion (MKFS_MXFS_RUN_EXCLUSION=0, the
+        # tool's control): this resource has no peer by design (its peer disk is /dev/null, the
+        # link never connects), which the exclusion rightly refuses as 'a writer on the peer
+        # cannot be ruled out'; what this test grades is the MOUNT's DRBD arm, which needs a
+        # formatted device to reach.  A format that fails voids the arm, never passes it.
+        grep -q '^MKFS_FAIL' <<<"$out" && die "misconfig test ($label): the format failed, so the mount's DRBD arm was never reached: $(grep -a '^MKFS_FAIL' <<<"$out" | head -1)"
         reason=$(grep -a 'P-DRBD-ARM-REFUSED' <<<"$out" | head -1)
         if grep -q '^DRBD_REFUSED' <<<"$out"; then
             [ "$label" = control ] && die "misconfig test: DRBD would not bring up the guide's own resource: $out"
@@ -3039,9 +3481,9 @@ step_outage_test() {
     # roles read only after both promotions: each node's view of its peer lags its own
     need_dual_primary
     say "  both booted; DRBD Primary/Primary UpToDate/UpToDate Connected"
-    local KO_MD5; KO_MD5=$(md5sum "$REPO/mxfs.ko" | awk '{print $1}')
+    local KO_MD5; KO_MD5=$(md5sum "$KO" | awk '{print $1}')
     # MXFS_KEEP_LOADED: mount on the module loaded above, never reload it with the link up
-    local PREP="MXFS_KEEP_LOADED=1 MXFS_DEV=$DRBD_DEV MXFS_KO_MD5=$KO_MD5 MXFS_REPO=$NODE_REPO bash $NODE_REPO/tests/setup/prep_node.sh tcp 2>&1"
+    local PREP="MXFS_KEEP_LOADED=1 MXFS_DEV=$DRBD_DEV MXFS_KO_MD5=$KO_MD5 MXFS_KO=$NODE_KO MXFS_REPO=$NODE_REPO bash $NODE_REPO/tests/setup/prep_node.sh tcp 2>&1"
     # ── A ──
     h0=$(ssh_n "$N1" "$HASH" 30)
     # the kept module takes no load arguments, so the injection is set through sysfs
@@ -3163,8 +3605,8 @@ step_takeover_test() {
         $NODE_PROMOTE
         mountpoint -q /src || { mkdir -p /src; timeout 20 mount -t nfs 192.168.120.1:/src /src -o rw,vers=4.1,hard,timeo=600,retrans=2,tcp; }" $((REJOIN_BUDGET + 45))
     need_dual_primary
-    local KO_MD5; KO_MD5=$(md5sum "$REPO/mxfs.ko" | awk '{print $1}')
-    local PREP="MXFS_KEEP_LOADED=1 MXFS_DEV=$DRBD_DEV MXFS_KO_MD5=$KO_MD5 MXFS_REPO=$NODE_REPO bash $NODE_REPO/tests/setup/prep_node.sh tcp"
+    local KO_MD5; KO_MD5=$(md5sum "$KO" | awk '{print $1}')
+    local PREP="MXFS_KEEP_LOADED=1 MXFS_DEV=$DRBD_DEV MXFS_KO_MD5=$KO_MD5 MXFS_KO=$NODE_KO MXFS_REPO=$NODE_REPO bash $NODE_REPO/tests/setup/prep_node.sh tcp"
     # ── the owner: claims (its startup fence holds $N2 off), seals, adopts K
     if [ "$arm" = self ]; then
         out=$(ssh_n "$owner" "dmesg -C; echo 13 > /sys/module/mxfs/parameters/bootstrap_inject; nohup env $PREP > /run/tk_owner.log 2>&1 < /dev/null &
@@ -3377,9 +3819,17 @@ fourkn_arm() {  # <sector size>
     done
     say "  DRBD Primary/Primary UpToDate/UpToDate Connected on $dev, logical block $ss on both"
 
+    # mkfs_mxfs refuses while the peer is Primary (tools/mxfs_offline.h mxfs_off_device_writers):
+    # the peer steps down for the format and back up after, as step_mxfs does
+    out=$(ssh_n "$N2" "drbdadm secondary $FOURKN_RES 2>&1 | tail -1; drbdadm role $FOURKN_RES" 20)
+    echo "$out" > "$EVID/${tag}_secondary2"
+    grep -q '^Secondary/Primary$' <<<"$out" || die "fourkn-test $ss: $N2 did not step down to Secondary for the format: $(tr '\n' ' ' <<<"$out")"
     out=$(ssh_n "$N1" "$NODE_REPO/tools/mkfs_mxfs -f -n $LOG_SLICES $dev 2>&1 | tail -2; echo MKFS_RC=\${PIPESTATUS[0]}" 120)
     echo "$out" > "$EVID/${tag}_mkfs"
     grep -q '^MKFS_RC=0$' <<<"$out" || die "fourkn-test $ss: mkfs on $N1: $(tr '\n' ' ' <<<"$out")"
+    out=$(ssh_n "$N2" "drbdadm primary $FOURKN_RES 2>&1 | tail -1; drbdadm role $FOURKN_RES" 20)
+    echo "$out" > "$EVID/${tag}_reprimary2"
+    grep -q '^Primary/Primary$' <<<"$out" || die "fourkn-test $ss: $N2 did not come back Primary after the format: $(tr '\n' ' ' <<<"$out")"
     for n in "${NODES[@]}"; do
         out=$(ssh_n "$n" "mkdir -p $FOURKN_MNT; timeout 110 mount -t mxfs $dev $FOURKN_MNT; echo MOUNT_RC=\$?" 120)
         echo "$out" > "$EVID/${tag}_mount.$n"
@@ -3478,7 +3928,7 @@ fourkn_arm() {  # <sector size>
 step_fourkn_test() {
     local n rc512 rc4096
     "$REPO/scripts/clyde_preflight.sh" > "$EVID/preflight" 2>&1 || die "host preflight: $(tail -1 "$EVID/preflight")"
-    say "fourkn-test on $N1 $N2 (build $(modinfo -F srcversion "$REPO/mxfs.ko")); $(tail -1 "$EVID/preflight")"
+    say "fourkn-test on $N1 $N2 (build $(modinfo -F srcversion "$KO")); $(tail -1 "$EVID/preflight")"
     "$REPO/scripts/lab_power.sh" up "${NODES[@]}" > "$EVID/power" 2>&1 || die "power up: $(tail -1 "$EVID/power")"
     # an earlier run's resource first: the module is unloaded and loaded
     # below, and never with a DRBD link up (a load holds a CPU past DRBD's
@@ -3492,7 +3942,7 @@ step_fourkn_test() {
     for n in "${NODES[@]}"; do load_mxfs_node "$n" /dev/null; done
     both srcv "cat /sys/module/mxfs/srcversion" 20
     for n in "${NODES[@]}"; do
-        [ "$(tr '\n' ' ' < "$EVID/srcv.$n")" = "$(modinfo -F srcversion "$REPO/mxfs.ko") " ] || die "$n: module not loaded as built: $(tr '\n' ' ' < "$EVID/srcv.$n")"
+        [ "$(tr '\n' ' ' < "$EVID/srcv.$n")" = "$(modinfo -F srcversion "$KO") " ] || die "$n: module not loaded as built: $(tr '\n' ' ' < "$EVID/srcv.$n")"
     done
     # each arm in a subshell, so a refusal in the control still runs the arm
     # under test; a subshell runs no EXIT trap, so whatever an arm that died
@@ -3542,6 +3992,210 @@ fourkn_down_or_die() {  # <whose>
     for n in "${NODES[@]}"; do
         grep -aq '^FKDOWN_OK' "$EVID/fkdown.$n" || die "fourkn-test: $1 resource or worker is still up on $n: $(tail -1 "$EVID/fkdown.$n")"
     done
+}
+
+# ── thin-resync-test ────────────────────────────────────────────────────────
+# GitHub issue #2: the tester's SyncTarget logged 'ASSERTION __dec_unacked(device)
+# >= 0 FAILED in e_end_resync_block' throughout a resync.  This step measures
+# whether DRBD logs it with no MeshXFS code anywhere: mxfs.ko is unloaded and
+# never loaded, and the resource names no MeshXFS program (no fence handler,
+# fencing left at DRBD's default).  In the in-kernel 8.4 driver a SyncTarget
+# whose rs-discard-granularity is non-zero, on a backing disk that takes
+# discards, asks for blocks of exactly that size with P_RS_THIN_REQ; the
+# SyncSource answers an all-zero block with P_RS_DEALLOCATED, and the
+# SyncTarget's receive_rs_deallocated() submits the discard, which completes and
+# hands the request to the ack sender's e_end_resync_block() (dec_unacked)
+# before drbd_submit_peer_request() returns, and only then counts the request
+# unacked (inc_unacked).
+# Arms, each on a throwaway loop-backed resource over sparse images, so the
+# resync reads holes and discards them with next to no disk I/O on the host:
+#   gran   rs-discard-granularity THINRS_GRAN (default 65536) on both nodes
+#   zero   rs-discard-granularity 0, DRBD's default: the control
+# THINRS_ARMS orders them.  Each arm: up and connect, new-current-uuid
+# --clear-bitmap, $N1 Primary writes THINRS_DATA_MB of random data at the start
+# of the device (the rest stays zero), $N2 `drbdadm invalidate` (every block
+# resynced to it), UpToDate/UpToDate inside THINRS_SYNC_BUDGET, the data area's
+# md5 on both backing devices (read O_DIRECT: udev's probe of a new loop device
+# leaves its page cache holding what DRBD's writes since replaced), then $N2's
+# kernel log since the arm's mark.  One verdict line an arm:
+#   THINRS_RESULT arm= gran= asserts= any_assert= suppressed= began= done=
+#                 thin_flag= gran_conf= discard_max= mxfs_loaded= md5_match= resync_ms=
+# An arm returns 1 when it could not measure (no resync, data areas differ, the
+# module loaded); the assertion count is the measurement, never the arm's rc.
+THINRS_MINOR=21
+THINRS_PORT=7821
+THINRS_RES=mxfsthin
+THINRS_IMG=/root/mxfs_thinrs.img
+# The SyncTarget's image fills to the whole size in arm zero (the resync writes
+# every zero block), so its root filesystem needs that much free; the rig's
+# guests have ~1.4 GiB.
+THINRS_SIZE_MB=${THINRS_SIZE_MB:-512}
+THINRS_GRAN=${THINRS_GRAN:-65536}
+THINRS_DATA_MB=${THINRS_DATA_MB:-64}
+THINRS_ARMS=${THINRS_ARMS:-zero gran zero gran}
+THINRS_FREE_MARGIN_MB=256
+# Not the pool LUN's 148 MiB/s: the SyncTarget writes (or discards) into a
+# loop device over its root image, and 512 MiB was not done in 10 s
+# (20261105T082248Z-thin-resync-test).  Measured with a 120 s bound
+# (20261105T082540Z-thin-resync-test, test29/test30): arm zero 'Resync done
+# (total 13 sec; ... 40324 K/sec)', arm gran 'total 24 sec ... 21840 K/sec'.
+# The budget is twice the slower arm's time at that rate, and 2 s for the
+# invalidate's state change and the 0.1 s poll.
+THINRS_RATE_KS=21840
+THINRS_SYNC_BUDGET=$(( (2 * THINRS_SIZE_MB * 1024 + THINRS_RATE_KS - 1) / THINRS_RATE_KS + 2 ))
+thinrs_teardown() {  # the resource, its loop device and its image, on both nodes
+    both thdown "for t in 1 2 3; do
+            grep -q '^ *$THINRS_MINOR: ' /proc/drbd 2>/dev/null || break  # harness-lint: ok - inside the double-quoted remote command, so the minor expands on this host before ssh
+            [ -e /etc/drbd.d/$THINRS_RES.res ] && timeout 30 drbdadm down $THINRS_RES >/dev/null 2>&1
+            grep -q '^ *$THINRS_MINOR: ' /proc/drbd 2>/dev/null && sleep 1  # harness-lint: ok - inside the double-quoted remote command, so the minor expands on this host before ssh
+        done
+        if grep -q '^ *$THINRS_MINOR: ' /proc/drbd 2>/dev/null; then echo \"THDOWN_FAIL minor $THINRS_MINOR still up: \$(grep '^ *$THINRS_MINOR: ' /proc/drbd)\"; exit 1; fi
+        rm -f /etc/drbd.d/$THINRS_RES.res
+        for l in \$(losetup -j $THINRS_IMG 2>/dev/null | cut -d: -f1); do losetup -d \$l; done
+        rm -f $THINRS_IMG
+        echo THDOWN_OK" 90
+}
+thinrs_down_or_die() {  # <whose>
+    local n
+    thinrs_teardown
+    for n in "${NODES[@]}"; do
+        grep -aq '^THDOWN_OK' "$EVID/thdown.$n" || die "thin-resync-test: $1 resource is still up on $n: $(tail -1 "$EVID/thdown.$n")"
+    done
+}
+thinrs_res() {  # <rs-discard-granularity> <disk N1> <disk N2>: the resource file, identical on both nodes
+    local a1 a2
+    a1=$(lab_addr "$N1"); a2=$(lab_addr "$N2")
+    cat <<EOF
+# written by scripts/drbd_rig.sh thin-resync-test: DRBD alone, no MeshXFS program
+resource $THINRS_RES {
+    net {
+        protocol C;
+    }
+    disk {
+        c-plan-ahead 0;
+        resync-rate 1000M;
+        rs-discard-granularity $1;
+    }
+    on $N1 {
+        device /dev/drbd$THINRS_MINOR minor $THINRS_MINOR;
+        disk "$2";
+        address $a1:$THINRS_PORT;
+        meta-disk internal;
+    }
+    on $N2 {
+        device /dev/drbd$THINRS_MINOR minor $THINRS_MINOR;
+        disk "$3";
+        address $a2:$THINRS_PORT;
+        meta-disk internal;
+    }
+}
+EOF
+}
+thinrs_arm() {  # <gran|zero> <index>: the index keeps each arm's evidence apart
+    local arm=$1 tag="thinrs_$2_$1" gran n out mark t0 t1 ms sz mx=0 m1 m2 need rsline prog fails=0
+    local asserts any suppressed began ended thin conf dmax
+    declare -A LOOP
+    case "$arm" in
+        gran) gran=$THINRS_GRAN ;;
+        zero) gran=0 ;;
+        *) die "thin-resync-test: no arm '$arm' (gran or zero)" ;;
+    esac
+    mark="THINRS-$arm-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+    say "thin-resync-test arm $arm (rs-discard-granularity $gran): $THINRS_RES on sparse loop images ($mark)"
+    for n in "${NODES[@]}"; do
+        out=$(ssh_n "$n" "echo $mark > /dev/kmsg; truncate -s ${THINRS_SIZE_MB}M $THINRS_IMG && l=\$(losetup -f --show $THINRS_IMG) && echo LOOP_OK \$l \$(cat /sys/block/\${l#/dev/}/queue/discard_max_bytes) \$(df --output=avail -B1M /root | tail -1 | tr -d ' ') \$([ -d /sys/module/mxfs ] && echo 1 || echo 0)" 20)
+        echo "$out" > "$EVID/${tag}_loop.$n"
+        [ "$(grep -c '^LOOP_OK /dev/loop[0-9]* [0-9]* [0-9]* [01]$' <<<"$out")" = 1 ] || die "thin-resync-test $arm: $n has no loop device: $out"
+        LOOP[$n]=$(awk '$1 == "LOOP_OK" {print $2}' <<<"$out")
+        if [ "$n" = "$N2" ]; then need=$((THINRS_SIZE_MB + THINRS_FREE_MARGIN_MB)); else need=$((THINRS_DATA_MB + THINRS_FREE_MARGIN_MB)); fi
+        [ "$(awk '$1 == "LOOP_OK" {print $4}' <<<"$out")" -ge "$need" ] || die "thin-resync-test $arm: $n's root filesystem has under $need MiB free: $out"
+        [ "$(awk '$1 == "LOOP_OK" {print $5}' <<<"$out")" = 0 ] || mx=1
+        [ "$n" = "$N2" ] && dmax=$(awk '$1 == "LOOP_OK" {print $3}' <<<"$out")
+    done
+    out=$(thinrs_res "$gran" "${LOOP[$N1]}" "${LOOP[$N2]}")
+    echo "$out" > "$EVID/${tag}.res"
+    both "${tag}_md" "
+        echo '$(base64 -w0 <<<"$out")' | base64 -d > /etc/drbd.d/$THINRS_RES.res
+        drbdadm dump $THINRS_RES >/tmp/drbd_rig_th_dump.log 2>&1 || { echo \"MD_FAIL dump: \$(tail -1 /tmp/drbd_rig_th_dump.log)\"; exit 1; }
+        drbdadm -- --force create-md $THINRS_RES </dev/null >/tmp/drbd_rig_th_md.log 2>&1 || { echo \"MD_FAIL \$(tail -1 /tmp/drbd_rig_th_md.log)\"; exit 1; }
+        drbdadm up $THINRS_RES >/tmp/drbd_rig_th_up.log 2>&1 || { echo \"MD_FAIL up: \$(tail -1 /tmp/drbd_rig_th_up.log)\"; exit 1; }
+        echo MD_OK" 60
+    for n in "${NODES[@]}"; do grep -aq '^MD_OK' "$EVID/${tag}_md.$n" || die "thin-resync-test $arm: $n: $(tail -1 "$EVID/${tag}_md.$n")"; done
+    out=$(ssh_n "$N1" "for i in \$(seq 1 $CONNECT_BUDGET); do [ \"\$(drbdadm cstate $THINRS_RES)\" = Connected ] && break; sleep 1; done
+        drbdadm -- --clear-bitmap new-current-uuid $THINRS_RES 2>&1 | tail -1
+        for i in \$(seq 1 10); do [ \"\$(drbdadm dstate $THINRS_RES)\" = UpToDate/UpToDate ] && break; sleep 1; done
+        drbdadm primary $THINRS_RES 2>&1 | tail -1
+        echo \"STATE \$(drbdadm cstate $THINRS_RES) \$(drbdadm dstate $THINRS_RES) \$(drbdadm role $THINRS_RES)\"" $((CONNECT_BUDGET + 30)))
+    echo "$out" > "$EVID/${tag}_connect"
+    grep -q '^STATE Connected UpToDate/UpToDate Primary/Secondary$' <<<"$out" || die "thin-resync-test $arm: the fresh pair did not connect UpToDate with $N1 Primary: $(tail -2 <<<"$out" | tr '\n' ' ')"
+    # 64 MiB at the 148 MiB/s replication rate is under a second
+    out=$(ssh_n "$N1" "dd if=/dev/urandom of=/dev/drbd$THINRS_MINOR bs=1M count=$THINRS_DATA_MB oflag=direct status=none; echo DD_RC=\$?; blockdev --getsize64 /dev/drbd$THINRS_MINOR" 20)
+    echo "$out" > "$EVID/${tag}_write"
+    grep -q '^DD_RC=0$' <<<"$out" || die "thin-resync-test $arm: $N1's write: $(tr '\n' ' ' <<<"$out")"
+    sz=$(grep -E '^[0-9]+$' <<<"$out" | tail -1)
+    [ -n "$sz" ] && [ "$sz" -gt 0 ] || die "thin-resync-test $arm: no size for /dev/drbd$THINRS_MINOR: $(tr '\n' ' ' <<<"$out")"
+    # Inconsistent first, so a state read before the invalidate lands is not
+    # taken for the resync's end
+    t0=$(date +%s%N)
+    out=$(ssh_n "$N2" "drbdadm invalidate $THINRS_RES 2>&1 | tail -1
+        for i in \$(seq 1 50); do case \"\$(drbdadm dstate $THINRS_RES)\" in Inconsistent/*) break ;; esac; [ \"\$(drbdadm dstate $THINRS_RES)\" = UpToDate/UpToDate ] && grep -q 'Resync done' <(dmesg | awk -v m='$mark' 'f; index(\$0, m) {f=1}') && break; sleep 0.1; done
+        for i in \$(seq 1 $((THINRS_SYNC_BUDGET * 10))); do [ \"\$(drbdadm dstate $THINRS_RES)\" = UpToDate/UpToDate ] && break; sleep 0.1; done
+        echo \"STATE \$(drbdadm cstate $THINRS_RES) \$(drbdadm dstate $THINRS_RES)\"" $((THINRS_SYNC_BUDGET + 30)))
+    t1=$(date +%s%N); ms=$(( (t1 - t0) / 1000000 ))
+    echo "$out" > "$EVID/${tag}_resync"
+    if ! grep -q '^STATE Connected UpToDate/UpToDate$' <<<"$out"; then
+        ssh_n "$N2" "cat /proc/drbd" 20 > "$EVID/${tag}_proc_drbd"
+        prog=$(grep -ao "sync'ed: *[0-9.]*%[^)]*([0-9/]*)K" "$EVID/${tag}_proc_drbd" | head -1)
+        say "  FAIL $N2's resync did not end UpToDate/UpToDate inside ${THINRS_SYNC_BUDGET} s: $(tail -2 <<<"$out" | tr '\n' ' ')(${prog:-no progress line})"
+        fails=$((fails + 1))
+    fi
+    both "${tag}_md5" "l=\$(losetup -j $THINRS_IMG | cut -d: -f1 | head -1); dd if=\$l bs=1M count=$sz iflag=direct,count_bytes status=none | md5sum | cut -d' ' -f1; echo MXFS=\$([ -d /sys/module/mxfs ] && echo 1 || echo 0)" 60
+    m1=$(grep -E '^[0-9a-f]{32}$' "$EVID/${tag}_md5.$N1" | tail -1)
+    m2=$(grep -E '^[0-9a-f]{32}$' "$EVID/${tag}_md5.$N2" | tail -1)
+    for n in "${NODES[@]}"; do grep -q '^MXFS=0$' "$EVID/${tag}_md5.$n" || mx=1; done
+    # the arm's kernel log on both nodes, the SyncTarget's read for the verdict
+    for n in "${NODES[@]}"; do
+        ssh_n "$n" "dmesg | awk -v m='$mark' 'f; index(\$0, m) {f=1}'" 30 > "$EVID/${tag}_kmsg.$n"
+    done
+    out=$(ssh_n "$N2" "drbdsetup show $THINRS_RES 2>/dev/null | grep -o 'rs-discard-granularity *[0-9]*' | tr -s ' ' _ | head -1" 20)
+    conf=${out:-none}
+    asserts=$(grep -ac 'ASSERTION __dec_unacked(device) >= 0 FAILED in e_end_resync_block' "$EVID/${tag}_kmsg.$N2")
+    any=$(grep -ac 'ASSERTION' "$EVID/${tag}_kmsg.$N2")
+    suppressed=$(grep -ac 'callbacks suppressed' "$EVID/${tag}_kmsg.$N2")
+    began=$(grep -ac 'Began resync as SyncTarget' "$EVID/${tag}_kmsg.$N2")
+    ended=$(grep -ac 'Resync done' "$EVID/${tag}_kmsg.$N2")
+    thin=$(grep -ac 'Feature flags enabled on protocol level: .*THIN_RESYNC' "$EVID/${tag}_kmsg.$N2")
+    rsline=$(grep -ao 'Resync done (total [0-9]* sec; paused [0-9]* sec; [0-9]* K/sec)' "$EVID/${tag}_kmsg.$N2" | head -1 | tr ' ' _)
+    say "THINRS_RESULT arm=$arm gran=$gran asserts=$asserts any_assert=$any suppressed=$suppressed began=$began done=$ended thin_flag=$thin gran_conf=$conf discard_max=${dmax:-none} mxfs_loaded=$mx md5_match=$([ -n "$m1" ] && [ "$m1" = "$m2" ] && echo 1 || echo 0) resync_ms=$ms drbd=${rsline:-none}"
+    [ "$began" = 1 ] && [ "$ended" = 1 ] || { say "  FAIL $N2 logged began=$began done=$ended, not one resync as SyncTarget"; fails=$((fails + 1)); }
+    [ -n "$m1" ] && [ "$m1" = "$m2" ] || { say "  FAIL the data areas differ after the resync ($N1 ${m1:-none}, $N2 ${m2:-none})"; fails=$((fails + 1)); }
+    [ "$mx" = 0 ] || { say "  FAIL mxfs.ko was loaded on a node during the arm"; fails=$((fails + 1)); }
+    [ "$fails" = 0 ]
+}
+step_thin_resync_test() {
+    local a i n rc rcs=""
+    "$REPO/scripts/clyde_preflight.sh" > "$EVID/preflight" 2>&1 || die "host preflight: $(tail -1 "$EVID/preflight")"
+    say "thin-resync-test on $N1 $N2 (DRBD alone; arms: $THINRS_ARMS); $(tail -1 "$EVID/preflight")"
+    "$REPO/scripts/lab_power.sh" up "${NODES[@]}" > "$EVID/power" 2>&1 || die "power up: $(tail -1 "$EVID/power")"
+    trap 'thinrs_teardown; end_holders' EXIT
+    thinrs_down_or_die "an earlier run's"
+    # unmounts every MXFS mount, unloads mxfs.ko and takes the rig's own resource down
+    stop_nodes
+    both install "$DRBD_INSTALL" "$APT_BUDGET"
+    for n in "${NODES[@]}"; do grep -aq '^INSTALL_OK' "$EVID/install.$n" || die "$n: $(tail -1 "$EVID/install.$n")"; done
+    say "  $(grep -ah '^INSTALL_OK' "$EVID/install.$N2" | head -1); mxfs.ko unloaded on both"
+    # each arm in a subshell, so one that cannot measure still lets the rest run;
+    # a subshell runs no EXIT trap, so its resource is taken down here
+    i=0
+    for a in $THINRS_ARMS; do
+        i=$((i + 1))
+        ( thinrs_arm "$a" "$i" ); rc=$?
+        rcs="$rcs $a:$rc"
+        thinrs_down_or_die "the $a arm's"
+    done
+    say "thin-resync-test: arms$rcs (0 measured, 1 the arm could not measure); evidence $EVID"
+    case "$rcs" in *:1*) return 1 ;; esac
+    return 0
 }
 
 step_status() {
@@ -3597,9 +4251,9 @@ step_third_vote_test() {
     say "third vote test: module kept loaded across the step: $keep (TV_KEEP_LOADED)"
     say "third vote test (arm $arm): participant 0 $p0, participant 1 $p1; drbd-fence.conf agent=self alone on both"
     mark="mxfs-test: third-vote-test arm=$arm $$"
-    local KO_MD5; KO_MD5=$(md5sum "$REPO/mxfs.ko" | awk '{print $1}')
+    local KO_MD5; KO_MD5=$(md5sum "$KO" | awk '{print $1}')
     for n in "$p0" "$p1"; do
-        ssh_n "$n" "echo '<5>$mark' > /dev/kmsg; ${prep_keep}MXFS_EXTRA_MODARGS='$TIEBREAK_MODARGS' MXFS_DEV=$DRBD_DEV MXFS_KO_MD5=$KO_MD5 MXFS_REPO=$NODE_REPO bash $NODE_REPO/tests/setup/prep_node.sh tcp 2>&1" 150 > "$EVID/tvmount.$n"
+        ssh_n "$n" "echo '<5>$mark' > /dev/kmsg; ${prep_keep}MXFS_EXTRA_MODARGS='$TIEBREAK_MODARGS' MXFS_DEV=$DRBD_DEV MXFS_KO_MD5=$KO_MD5 MXFS_KO=$NODE_KO MXFS_REPO=$NODE_REPO bash $NODE_REPO/tests/setup/prep_node.sh tcp 2>&1" 150 > "$EVID/tvmount.$n"
         ssh_n "$n" "dmesg | sed -n '/$mark/,\$p' | grep -a 'P-DRBD-ARM-' | cut -c1-400" 20 > "$EVID/tvarm.$n"
     done
     both thirdvote "cat /sys/module/mxfs/parameters/drbd_third_vote" 15
@@ -3620,7 +4274,7 @@ step_third_vote_test() {
         install_fencing
         local remounted=0
         for n in "$p0" "$p1"; do
-            ssh_n "$n" "${prep_keep}MXFS_DEV=$DRBD_DEV MXFS_KO_MD5=$KO_MD5 MXFS_REPO=$NODE_REPO bash $NODE_REPO/tests/setup/prep_node.sh tcp 2>&1" 150 > "$EVID/tvremount.$n"
+            ssh_n "$n" "${prep_keep}MXFS_DEV=$DRBD_DEV MXFS_KO_MD5=$KO_MD5 MXFS_KO=$NODE_KO MXFS_REPO=$NODE_REPO bash $NODE_REPO/tests/setup/prep_node.sh tcp 2>&1" 150 > "$EVID/tvremount.$n"
             if grep -aq '^NODE_PREP_OK' "$EVID/tvremount.$n"; then
                 remounted=$((remounted + 1))
             else
@@ -3691,11 +4345,14 @@ case "$CMD" in
     split-test)  evid; take_locks; hold_luns adopt; step_split_test ;;
     death-test)  evid; take_locks; hold_luns adopt; step_death_test ;;
     self-death-test) evid; take_locks; hold_luns adopt; step_self_death_test ;;
+    offline-test) evid; take_locks; hold_luns adopt; step_offline_test "$@" ;;
     multi-death-test) evid; take_locks; step_multi_death_test ;;
     resolve-test) evid; take_locks; hold_luns adopt; step_resolve_test ;;
     misconfig-test) evid; take_locks; hold_luns adopt; step_misconfig_test ;;
     fourkn-test) evid; exec > >(tee -a "$EVID/fourkn-test.log") 2>&1; take_locks; step_fourkn_test ;;
+    thin-resync-test) evid; exec > >(tee -a "$EVID/thin-resync-test.log") 2>&1; take_locks; step_thin_resync_test ;;
     promotion-race-test) evid; take_locks; hold_luns adopt; step_promotion_race_test ;;
+    loser-restart-test) evid; take_locks; hold_luns adopt; step_loser_restart_test ;;
     remount-test) evid; take_locks; hold_luns adopt; step_remount_test ;;
     outage-test) evid; take_locks; hold_luns adopt; step_outage_test ;;
     self-outage-test) evid; take_locks; hold_luns adopt; step_self_outage_test ;;

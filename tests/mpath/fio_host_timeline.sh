@@ -13,7 +13,7 @@
 #
 # Usage: tests/mpath/fio_host_timeline.sh <config> <group> <row> [<row> ...]
 #   e.g. tests/mpath/fio_host_timeline.sh 4/disk/caw/mpath g4 fio_perf
-# Output: tests/evidence/fio_host_timeline_<stamp>/{run.log,host.txt}; the
+# Output: /mxfs/evidence/fio_host_timeline_<stamp>/{run.log,host.txt}; the
 # summary on stdout.  run.sh owns each row's budget; the sampler's lifetime
 # only bounds a call that never returns.
 set -u
@@ -21,7 +21,7 @@ CFG=${1:?config}; GRP=${2:?group}; shift 2
 [ $# -ge 1 ] || { echo "usage: $0 <config> <group> <row> [<row> ...]"; exit 2; }
 MIN_MIBS=${MIN_MIBS:-50}
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd); cd "$REPO" || exit 1
-OUT=tests/evidence/fio_host_timeline_$(date -u +%Y%m%dT%H%M%SZ)
+OUT=/mxfs/evidence/fio_host_timeline_$(date -u +%Y%m%dT%H%M%SZ)
 mkdir -p "$OUT"
 DEV=$(basename "$(findmnt -n -o SOURCE -T "$(tools/mxfs_lab.sh get paths pool)")")
 # a whole row with its prep and host waits: the longest seen was 11 min

@@ -1,108 +1,24 @@
 ---
 name: compiled-verify-batch-attempt-freshness
-description: Assorted defects.py/rig-lane gates: verify batch freshness vs freeze, remove --fixed prerequisites and reviewer checks, lap design, lane queue and bo…
+description: Assorted defects.py/rig-lane/rig traps plus harness-measurement traps: budgets from printed bounds, knob mechanism buckets, ratio-to-median blindness.
 metadata:
   type: feedback
-tags: [compiled, defects, verify, release-candidate, tools, release-gate, release-reviewer, lap-design, rig_lane, lanes, harness_batch, trap]
+tags: [compiled, defects, tools, lap-design, rig_lane, lanes, rig, lab, libvirt, dkms, scst, timing, trap, harness, measurement, budget, detector-design]
 ---
 
-Assorted group (merged articles sharing no single topic beyond the release-gate and rig-lane tooling): (1) when a defects.py verification batch can still be applied; (2) how `tools/defects.py remove --fixed` is gated and what to check before dispatching release-reviewer; (3) lap design (one directory per worker); (4) lane queue files under tests/evidence/lanes/ and `harness_batch.py --board` prep. Absorbed articles: `compiled-defects-remove-fixed-prerequisites` (sections 2-3, 5-7 and lap design 3, lane queue label 4a) and `compiled-rig-lane-queue-copy-trap` (sections 4b-4c). Source slugs they themselves cited are kept below as plain slugs.
+Assorted group (merged articles sharing no single topic beyond the defect queue, rig/lane tooling and harness measurement): (2f) a `tools/defects.py remove` publishes the record's summary; (2g) old incidents may already be named by a CHANGELOG removal; (3) lap design (one directory per worker); (4) lane queue files under tests/evidence/lanes/ and filtered-row prep; (5) building and powering the lab rig (DKMS oversubscription, virt-clone serial log, stale addr pins); (6) lanes sharing the SCST target double CAW latency; (7) harness measurement traps: budgets from printed bounds, knob mechanism vs fallback, ratio-to-median detectors. Absorbed: `compiled-harness-budgets-and-detectors-must-derive-from-printed-bounds-and-absolute-baselines` (section 7), `compiled-lab-rig-scheduling-clone-and-address-pin-traps` (sections 5 and 6) and earlier `compiled-defects-remove-fixed-prerequisites` and `compiled-rig-lane-queue-copy-trap`. Source slugs they themselves cited are kept below as plain slugs. Related: [[compiled-make-modules-under-running-lanes-trap]] (building `mxfs.ko` in place under running lanes).
 
-# 1. Verify batch freshness vs freeze
-
-- A verification batch can only be applied (`propose verify`) while the attempt its laps ran on is current; after a re-freeze it is dead. `verify-batch-must-be-applied-on-the-attempt-it-ran`
-- `tools/defects.py` `unplanned_variant` (:994-996) treats any lap stamped before the candidate's current attempt began (`criteria.attempt_began`) as run on another tree. So a `verify` proposal for a batch whose laps ran on an earlier attempt of the same version is rejected. Case: review P20261024-b148a3 rejected b20261023-756620 (6 of 6 PASS on attempt 2026-10-23T20:41:09Z), proposed after seven later freezes. `verify-batch-must-be-applied-on-the-attempt-it-ran`
-- Laps that ran after their attempt was marked INVALID (drift) also do not count, even before the next freeze. `verify-batch-must-be-applied-on-the-attempt-it-ran`
-- An APPLIED verify (batch state `passed`) is not re-checked against the attempt at `remove --fixed` (cmd_remove only checks kind/state and the control link), so applied verifies survive later freezes. `verify-batch-must-be-applied-on-the-attempt-it-ran`
-- How to apply: before `tools/release_candidate.py create` freezes a new attempt, propose and get reviewed a `verify` for every verification batch that passed on the current attempt. Never leave a passed batch unapplied across a freeze, or it must be rerun (and its control re-shown on the new build via a fresh control or a checkable `--transfer`). `verify-batch-must-be-applied-on-the-attempt-it-ran`
-
-# 2. Defect-queue workflow: gates and checks before release-reviewer (`compiled-defects-remove-fixed-prerequisites`)
-
-Source of this section: `remove-fixed-needs-reproducer-and-approved-verify-first`. Each review costs about 340K tokens, the same whether it approves or rejects, so the check is cheaper than the rejection (`compiled-verify-and-removal-review-cell-coverage`).
-
-## 2a. remove --fixed needs a reproducer and an applied verify
-
-`tools/defects.py remove <id> --fixed --control C --fixon F --approval P` refused even after the release-reviewer approved the remove-fixed proposal (P20261024-f84fc6, 2026-10-24), for two reasons:
-
-- `no reproducer: name the test that reaches the cause (update --reproducer)`
-- `<fixon> is not a verification batch that passed (defects.py verify)`
-
-`defects.py verify <id> --batch F --approval P` then refused: `proposal P... is for remove-fixed, not verify`. The removal applies only after a verify proposal (`propose verify --record --batch --at --argument --evidence`) has been reviewed in its own right.
-
-How to apply: before dispatching the reviewer for a removal, (1) run `update <id> --reproducer "..."`, then (2) file both `propose verify` for the fix-on batch and `propose remove-fixed`, and send both proposal ids to ONE release-reviewer call. That saves a review round trip. (Caveat from 2b: the reproducer/verify pair filed together can go to one reviewer call, but the removal can only be applied after the verify has been applied.)
-
-## 2b. Order: verify first, then remove, and where the verify lap runs
-
-`compiled-defect-removal-verify-order-and-lap-location` (source `removal-needs-applied-verify-and-a-lap-where-the-defect-lives`): four `remove --fixed` proposals were rejected in one sitting (2026-10-23, P20261023-9b6f3f, -1bcf31, -b32dc8, -7bd24f).
-
-Order:
-- `tools/defects.py remove --fixed` refuses unless the fix-on batch is `passed` (defects.py:1752).
-- Only an approved, applied `verify` sets `passed`: `propose verify` -> release-reviewer -> `defects.py verify --batch B --approval P`.
-- A `harness_batch.py verify` run leaves the batch `open`; it does not set `passed`.
-- So file the verify proposal FIRST, apply it, then file the removal. Filing both at once wastes a review.
-- Also check the record has a `reproducer` field (defects.py:1736 refuses without one).
-
-Where the lap runs:
-- A harness defect whose failure happens on a rig node is not proven by a host-only lap. Examples: fsx files moved off an mxfs mount to /root; a rejoined victim's loaded module parameters.
-- A host-only lap that runs on /dev/shm, or records the argv a node's shell would get, is rejected by the reviewer: the fix never ran on the path the defect lives on (cross-filesystem copy, CAW vs TCP branch, real module load).
-- Design the lap to run on the node, on the configuration the failures were seen on.
-- File its ledger rows at the configuration it actually ran. A lap that ran MXFS_CONFIG=8/net/mesh/mpath but recorded 2/net/mesh/direct was also cited.
-- Host-only laps are fine for defects that live on the host (tools/*.py, criteria/defects logic).
-
-## 2c. Stale pending proposals
-
-Source note `pending-proposal-may-be-stale-read-record-next-first` (article `compiled-pending-proposal-staleness-before-review`).
-
-A proposal left `pending` by an earlier session is not necessarily ready for review. Two verify proposals (P20261023-0344fd, P20261023-495519) sat pending while their records' `next` fields had since been updated after rejected removals, saying the very laps those verifies rest on measured nothing at the configuration (host-only laps, no VM, wrong MXFS_CONFIG). Both release-reviewer runs came back REJECT, two agent runs spent for nothing.
-
-**Why:** the reviewer checks the record's own `next`, and a rejection's findings are written there first; a proposal drafted before it does not know.
-
-**How to apply:** before dispatching release-reviewer on a pending proposal, read the last `=====` section of the record's `next` (and any `data/reviews/` file newer than the proposal). If it says the proposal's batch or lap is unfit, do not send it; rework the lap first. `tools/release_blockers.py --pending` lists the pending ones; `tools/defects.py show <id>` gives the `next`.
-
-## 2d. A verify retires every cell the record names
-
-`compiled-verify-and-removal-review-cell-coverage` (source `verify-proposal-retires-every-cell-at-its-configuration`).
-
-- Applying a verify (`tools/defects.py verify`) calls `retire_cells` for every run the record names at the batch's configuration (tools/defects.py:1292-1295), and the release process counts that as a reviewed disposition. So the release-reviewer checks every such cell, not just the batch.
-- Evidence: P20261023-b45350 (open-EFI verify, 2026-10-23) met all five verify checks and was still REJECTED. One cell, a control lap at 2/net/mesh/direct, was a FAIL "elapsed>360s: the harness overran its bound" after a 207 s pair rebuild. Nothing tied that to the defect, so approving would have marked an unexplained timeout as verified. The fix was a record of its own naming that run, then resubmitting the same batch (nothing re-run). Cost: one ~340K-token review.
-- Before proposing a verify or a removal, list every cell of the record from data/criteria.runs.jsonl: outcome, reason, measured.
-- Any cell whose reason is not this record's cause (bound overrun, stall, mount timeout, another check) first goes to a record of its own (`defects.py add --cell`), or its log must prove this cause.
-- A removal's scope is every configuration the record reaches. A record left at its fail-closed default (1/any) needs runs at each lock manager, attachment and node count it claims, or a reviewed narrowing first. Code reading does not count (P20261023-2ed8d3 rejected the last-member-unmount removal for this).
-
-## 2e. remove-fixed rejection checklist
-
-`compiled-remove-fixed-proposal-review-checklist` (source `removal-proposal-must-cover-every-cell-and-fix-site`): read from 13 rejected reviews (`data/reviews/P2026102{2,3}-*.md`, 2026-10-23 sweep). Check every item or the proposal comes back REJECT.
-
-Every cell is retired as `fixed`:
-- Each run in the record's `cells` must show THIS cause in its own log.
-- A cell whose log shows another failure (a stall, a mount timeout, a different contract check) must first move to the record that owns it, or to a new one. Rejected for this: D-RELEASE-RUN-BOARD-VERDICT's `release:drbd` cell; D-8NETMESH-FALSE-FRESH's 75 s stall + rejoin timeout; D-PRESTEPS' three presteps runs.
-
-Every fix site/hunk is exercised:
-- A record holding several sites needs control+verify per site, or a split into records of their own first. Multi-site records seen: LUN pool (single-path, multipath and `--also` logins); EUI64 (rig.sh hunks plus contract 11b and 13j); BOARD-VERDICT (plus a `check_cells` fix).
-- The summary text becomes the CHANGELOG line and may state only what was proven.
-
-The control:
-- Control = the candidate's source with only the fix reverted, hash-proven. Two accepted forms: in place immediately before a fresh freeze (nothing written in between; `harness_batch.py proof`), or in a copy of the frozen file list.
-- A control on a dev tree fails. A control with any lap input changed after it fails.
-- A knob control must restore the pre-fix behaviour exactly. `FORCE_MS=0` left the fix's unheld workload in place, so it was rejected.
-- The control must reproduce the record's failure with evidence in each failing lap. Laps killed by a bound (rc=124) with no abort/activation line are not the failure.
-
-Exposure and per-op grading:
-- Product (kernel/dlm) records need exposure at the configuration cleared, on the candidate's module (board-row laps, kernel-log probe). In-process tauth simulations are supporting evidence only, unless a `--transfer` is accepted.
-- Every op in a lap is graded against `stall_limit_s`. A 31 s last-member unmount inside a PASS lap failed the verify.
-
-Ordering: a verify batch must be applied (`defects.py verify` with its own approved proposal) before a removal can use it.
+# 2. Defect-queue traps
 
 ## 2f. The record summary is what gets published
 
 `compiled-defects-removal-changelog-summary-narrowing` (source `trap-removal-changelog-prints-the-record-summary-so-narrow-it-before-proposing`).
 
-- A `tools/defects.py remove --fixed` prints its CHANGELOG entry as the record's **summary** in bold plus `--why` (tools/defects.py:1773); the approved `--cause` is not printed. The release-reviewer therefore rejects a removal whose record summary claims anything the control and fix-on laps did not observe, even when `--cause` and `--argument` were trimmed to the measurement.
-- Seen 2026-10-23 (session 900576df's successor): the fsx `/tmp` log record was rejected twice (P20261023-564a5c, P20261023-0a53fb) until `defects.py update -m` replaced the summary with the measured claim; P20261023-44869d then passed with the same batches and nothing re-run. A drafting agent then found five of seven tooling records with over-claiming summaries; each needed the same narrowing.
-- Before proposing any removal, read the record's summary next to the control's FAIL lines; if it names a mechanism, a consequence or a scope the laps did not show, `update -m` it to the measured claim first.
-- If a failure the summary describes is not what the control reproduced (e.g. the jdt 31 s unmount that prints `ms=` and reaches no grader), open a separate record for it before narrowing, so nothing observed leaves the queue silently.
-- The `--why` given at `remove` time is not reviewed but is published: keep it to the measured numbers.
-- A removal also needs `--reproducer` set on the record (`update --reproducer`), or `remove` refuses.
+- A `tools/defects.py remove` prints its CHANGELOG entry as the record's **summary** in bold plus `--why` (tools/defects.py `cmd_remove`).
+- Seen 2026-10-23 (session 900576df's successor): the fsx `/tmp` log record's summary claimed more than the laps observed until `defects.py update -m` replaced it with the measured claim. A drafting agent then found five of seven tooling records with over-claiming summaries; each needed the same narrowing.
+- Before any removal, read the record's summary next to the evidence's FAIL lines; if it names a mechanism, a consequence or a scope the laps did not show, `update -m` it to the measured claim first.
+- If a failure the summary describes is not what was reproduced (e.g. the jdt 31 s unmount that prints `ms=` and reaches no grader), open a separate record for it before narrowing, so nothing observed leaves the queue silently.
+- The `--why` given at `remove` time is published: keep it to the measured numbers.
 
 ## 2g. Old incidents may already be named by a CHANGELOG removal
 
@@ -118,11 +34,7 @@ The miss: session 9123eb8f's sweep (evidence file `tests/evidence/incident_preas
 - Group b (2/net/mesh/mpath 2026-10-20) was likewise named by the removals of D-TCP-CAPACITY-WAIT-NEVER-ENDS-HANGS-JOIN-FREEZE and D-FAILED-MOUNT-UNWIND-RACES-REAP-WORKER-FREES-AG-AND-HANGS.
 - Cost avoided: new records there would have re-opened fixed defects.
 
-Apply:
-1. Before recording an old incident, `grep -n '<ISO stamp>' CHANGELOG.md`. A hit inside a paragraph headed `**Removed from the queue, fixed and verified|disproved: <ID>.**` means the run is accounted for.
-2. Settle it with `tools/defects.py propose retire --record <removed ID> --run CONFIG:ROW:ISO ... --argument ... --evidence CHANGELOG.md ...`, have the release-reviewer approve it, then `tools/defects.py retire <ID> --approval <P>`. The tool refuses a record still in the queue, a run already settled, and a run the paragraph does not name by configuration, row and stamp.
-3. What does not match: a paragraph in the older format ("D-X is removed from the defect queue", e.g. the 0.90.124 D-DIR-RELOAD-CHILD-INACTIVATION-DEADLOCK entry), and an entry that names the failing row but not its PRE-ASSERT collateral (it does not retire the collateral).
-4. The release-reviewer's definition is registered at session start, so a decision kind added mid-session must be spelled out in the reviewer's prompt.
+Apply: before recording an old incident, `grep -n '<ISO stamp>' CHANGELOG.md`. A hit inside a paragraph headed `**Removed from the queue, fixed and verified|disproved: <ID>.**` means the run is accounted for.
 
 # 3. Lap design: one directory per worker (`compiled-defects-remove-fixed-prerequisites`)
 
@@ -140,7 +52,7 @@ Second trap:
 How to apply:
 - For node-local concurrency in a lap, give each worker its own directory; share the directory across nodes, not across a node's workers.
 - Count what the lap means to trigger (a counter of calls and of overlaps) before reading a zero result as "fixed".
-- A hold that widens a window goes on both arms alike, at runtime (not in the prep's module arguments, which make the lap a variant tools/batch_lap.py refuses to count toward a verification), and is declared in the lap header and the proposal.
+- A hold that widens a window goes on both arms alike, at runtime, and is declared in the lap header.
 
 # 4. Rig lane queues and board laps
 
@@ -160,28 +72,92 @@ Source article `compiled-lane-queue-label-reuse-overwrites-evidence` (raw note `
 
 Source `trap-editing-a-lane-queue-file-does-not-change-a-running-lane`.
 
-- A session rewrote a pending verify line in `tests/evidence/lanes/queue_g8b_w12b.txt` (adding `HOLD_A_MS=4000`) while the lane was on step 1, and concluded "the verification line changed before step 2 started".
-- `scripts/rig_lane.sh:55` copies the queue into the lane directory at start (`cp "$QUEUE" "$OUT/queue"`) and reads only that copy (`:101 done < "$OUT/queue"`). The verification ran with the old line, `HOLD_A_MS` at its default 8000.
-- The next session wrote the verify proposal from the edited original and cited `HOLD_A_MS=4000`. The release-reviewer read the lap logs (`hold_a_ms=8000`) and rejected it (P20261024-0801cb, one review spent).
+- A session rewrote a pending line in `tests/evidence/lanes/queue_g8b_w12b.txt` (adding `HOLD_A_MS=4000`) while the lane was on step 1, and concluded "the verification line changed before step 2 started".
+- `scripts/rig_lane.sh:55` copies the queue into the lane directory at start (`cp "$QUEUE" "$OUT/queue"`) and reads only that copy (`:101 done < "$OUT/queue"`). The step ran with the old line, `HOLD_A_MS` at its default 8000; the lap logs show `hold_a_ms=8000`.
 
 How to apply:
-- A running lane's commands are in `tests/evidence/lanes/<lane>_<stamp>/queue`, never the queue file it was started from. Cite that copy, and read each lap log's own header for the parameters that ran, before writing a proposal.
+- A running lane's commands are in `tests/evidence/lanes/<lane>_<stamp>/queue`, never the queue file it was started from. Cite that copy, and read each lap log's own header for the parameters that ran.
 - To change a step that has not run yet, stop the lane at a step boundary and start a new lane with a new label; an in-place edit of the original has no effect.
 
-## 4c. Board batch on a new module needs a prep step in the lane queue (`compiled-rig-lane-queue-copy-trap`)
+## 4c. A filtered board row needs a prepped group (`compiled-rig-lane-queue-copy-trap`)
 
 Article `compiled-harness-batch-board-lane-prep`, source note `trap-board-batch-on-a-new-module-needs-a-prep-step-in-the-lane-queue`.
 
-Mechanism: `tools/harness_batch.py control|verify ... --board` runs each lap as `MXFS_BATCH=<b> ./run.sh <config> <row>`, a filtered row. A filtered row refuses an unprepped group ("Run './run.sh <config> prep_cluster' first"). harness_batch then stops with "the lap recorded nothing (refused?); stopping", and the verify that follows dies on "no measured rate".
-
-Two ways it bit (2026-10-24, session 67, path_mount_degraded controls, module BE3695D2590A65F742F9816):
-1. New module. queue_g2b_w12's control b20261024-544904 at 2/disk/caw/mpath recorded nothing in 21 s, right after a fresh `make modules` + freeze. The queue had been written when the group was prepped on the old module.
-2. A failing lap leaves the group down. g4c_w12's control b20261024-239fb6 at 4/disk/caw/mpath ran 3 FAIL laps (late_stall_ms 35-42 s), then lap 4 was refused. A failing path row leaves the victim unmounted, and a board lap never re-forms the group. Every control of a defect that fails a node-killing row hits this after its first exposed lap.
-
-How to apply:
-- Before a `--board` control, put `MXFS_EXTRA_MODARGS=<arm's args> MXFS_FORCE_PREP=1 ./run.sh <config> --group <g> prep_cluster`. Before the `--board` verify, put a plain prep, so the marker matches what each arm loads.
-- For a control whose laps fail on a row that takes a node down, choose one of:
-  - declare the batch yourself with `tools/defects.py batch <id> --kind control ... --leaves-cluster`, so run.sh re-forms the group before every lap, then drive it with `harness_batch.py control --batch <b> --board`;
-  - or alternate a prep with `harness_batch.py control --batch <b> --board` (it continues the declared batch until a lap is refused). queue_g4c_w12b.txt and queue_g2b_w12c.txt do this.
-- Lane queue files (tests/evidence/lanes/queue_*.txt) are not in the candidate's frozen list, so a queue that has not started can be fixed after a freeze. Never edit a running lane's queue: rig_lane.sh runs its own copy (see 4b).
+- A filtered row (`./run.sh <config> <row>`) refuses an unprepped group ("Run './run.sh <config> prep_cluster' first").
+- A failing path row leaves the victim unmounted, and a board lap never re-forms the group.
+- How to apply: before filtered board rows on a new module, put `MXFS_FORCE_PREP=1 ./run.sh <config> --group <g> prep_cluster` in the lane queue, and re-prep after a row that takes a node down.
+- Never edit a running lane's queue: rig_lane.sh runs its own copy (see 4b).
 - A follow-on lane on the same configuration cannot start until the first lane exits, because rig_lane.sh holds each configuration it names for its whole life. Two lanes on overlapping node groups (g4c test7-10 vs g8 test7-14) are not caught by that hold: order them with scripts/lane_after.sh.
+
+# 5. Building and powering the lab rig (from `compiled-lab-rig-scheduling-clone-and-address-pin-traps`)
+
+Three traps, each a case of the rig's configuration silently disagreeing with the host or the resolver. The first is a scheduling error; the other two are stale or copied configuration.
+
+## 5a. Host oversubscription: concurrent DKMS compiles
+Source: `trap-two-8-node-platform-sets-compiling-dkms-at-once-oversubscribe-clyde-and-overrun-the-install-budget` (0.90.36).
+- The packaged round's install step is a DKMS compile of the whole module on every guest. It is budgeted per guest at 45 core-minutes on a 4-vCPU guest, which is 660 s (`tests/packaged_round.sh`).
+- `tests/full_verify.sh` (POWER=1) ran two platform sets per group. At 8 nodes, rhel9 and ubuntu2404 compiled together: 16 guests x 4 vCPUs = 64 vCPUs on clyde's 56 cores.
+- Six of eight alma9 nodes were still in the %post DKMS build at 660 s (rc 124, `install_*.log` ends at "Running scriptlet"), and the round failed. At 4 nodes the same pairing is 32 vCPUs and installed in 426-527 s.
+- Fix: one set per group at 8 nodes, `PLATFORM_GROUPS="pve9 debian13 rhel9 ubuntu2404"`.
+- Do not widen INSTALL_S. The per-guest budget is right and the schedule oversubscribed the host. At any new node count, compute concurrent compile vCPUs (sets x nodes x 4) against `nproc` on clyde before choosing groups.
+
+## 5b. virt-clone copies the source's serial log path
+Source: `trap-virt-clone-copies-the-sources-serial-log-path-so-no-clone-starts-while-the-source-runs` (0.90.25).
+- `scripts/lab_clone_node.sh test5 ubuntu2404-1 ... ubuntu2404-8` cloned the images, restarted test5, then died at the first clone's start with `Cannot open log file: '/var/log/libvirt/qemu/test5-serial.log': Device or resource busy`.
+- The rig VM definitions carry `<log file='/var/log/libvirt/qemu/<name>-serial.log' append='on'/>` under both `<serial>` and `<console>`. `virt-clone` rewrites only name, UUID, MAC and disk, so every clone names the source's log file, which the running source holds open.
+- It had never appeared because the osimager-built platform VMs (pve9-*, alma9-*, debian13-*) have a bare `<serial type='pty'>` with no log line, and every earlier clone was of one of those.
+- Repair of clones already made: `virsh dumpxml --inactive <clone> | sed "s#<source>-serial.log#<clone>-serial.log#g" > file; virsh define file`. The images need nothing, since identity rewrite happens before first start.
+- After any `virt-clone`, grep the clone's definition for the source's NAME. Anything still carrying it (log files, sockets, channel paths, nvram) is shared with the source and will either refuse to open or be written by both.
+
+## 5c. Stale `addr` pins in the lab file
+Source: `trap-a-stale-addr-line-in-the-lab-file-fails-lab-power-up-while-ssh-by-name-still-works` (0.90.35).
+- `~/.config/mxfslab/lab*` still pinned `pve9-1=192.168.120.194 pve9-2=192.168.120.138` from the two-node era. DHCP had moved the guests to .192 and .137.
+- `scripts/lab_power.sh up pve9` waits on `lab_addr <node>`, which prefers the lab file's `addr` over the resolver. It reported "NOT UP within 240 s" and exited 1, while `tools/mxfs_sshpass.sh pve9-1 ...` by name answered at once because DNS had the current address. A POWER=1 chain (`tests/full_verify.sh`, `tests/release_verify_chain.sh`) would have failed at its first platform step.
+- Diagnosis when a node is "not up" but reachable by name: compare `getent hosts <node>` and `ip neigh show dev br0 | grep -i <mac from virsh domiflist>` with `lab_addr <node>`.
+- An `addr` entry is needed only for a node the resolver does not know. Here alma9-* and debian13-* have no DNS names; pve9-* and ubuntu2404-* do. Delete entries the resolver covers instead of re-pinning them, because `lab_addr` falls back to `getent ahostsv4`. Leave `lab.backup` alone.
+
+# 6. Lanes sharing the SCST target double CAW latency
+Source: `trap-lanes-sharing-the-scst-target-double-caw-latency-and-overrun-tight-lap-bounds`, via `compiled-scst-shared-target-caw-latency-lap-bounds`.
+
+## Trap
+All rig groups reach pool LUNs on ONE SCST target on clyde. When create-heavy lanes run at the same time (a 40000-create stage on disk/caw, a TCP ledger-heavy unmount lap, even a local-disk create loop on a node), every COMPARE AND WRITE another lane issues takes about twice as long. In tests/fourkn_merge_2node.sh the kernel's CAW-ILOCK avg went from ~1.5 ms to 3.0-3.7 ms, the worker from a 7.8 s median to 15.4 s, and its 16 s client bound (WBOUND) cut the other node's half. Lap 104 of a 298-lap run failed that way (D-FOURKN-MERGE-WORKLOAD-OVERRAN-16S-WHEN-EVERY-CAW-TOOK-TWICE-AS-LONG).
+
+## How to apply
+- Before a long run of a lap whose bound is near 2x its own median wall, check what else will load the target while it runs; keep create-heavy lanes (lmu traces, alloc fills, rsync) off it, or schedule the run when nothing else runs.
+- When a timing-graded lap fails with no error in its kernel log, compare the per-op CAW latency counters (CAW-ILOCK n/tot_ms/avg_us lines) against a passing lap before suspecting the filesystem, and list every lane running in the window (tests/evidence/lanes/*/summary.log step times).
+- Single-writer creates on 2/disk/caw/direct cost 6-18 ms each (D-SINGLE-WRITER-CREATE-PACE-...), against the ~2.2 ms tests/last_member_umount_lap.sh assumed from the TCP lock manager: a lap bound derived on net/mesh overruns on disk/caw in its setup stage. Derive per lock manager.
+- Do not run your own ad-hoc load probes on rig nodes while another lane's timing-graded laps run.
+
+# 7. Harness measurement traps (from `compiled-harness-budgets-and-detectors-must-derive-from-printed-bounds-and-absolute-baselines`)
+
+Three lessons sharing one failure: a number or verdict derived from the wrong source (design prose, a knob's comment, the sample under test) reads as evidence while measuring something else.
+
+## 7a. Mount budgets come from the barrier's printed bound
+
+`technique-derive-a-mount-budget-from-the-barriers-printed-bound-not-from-the-windows-it-is-built-from`: `tests/fence_kind_matrix.sh` set a 96 s mount budget summed from observation windows in design comments (abandon observation, takeover observation, 45 s stability proof, refused claims). Seven of eight arms FAILed with rc=TIMEOUT at 96 s. The code was fine.
+
+- The mount barrier prints its own deadline when it extends it: `P-BARRIER-GHOST-EXTEND undeclared=1 window_ms=62000 bound_ms=122000`. Read that line from the evidence capture.
+- Derivation: `MXFS_BARRIER_ADMISSION_WAIT_MS` (30 s) + dead window (`MXFS_DISKLOCK_DEAD_THRESHOLD` 31 heartbeats x 2 s = 62 s) + admission wait again = 122 s, granted once from the loop start.
+- Derive the budget from the constants or the printed `bound_ms`, and name them in the budget comment so it is re-derivable when a constant moves. A budget summed from prose is an estimate dressed as a derivation.
+- A forged or leftover GUARD slot is an undeclared death: any harness that plants one gets the 122 s bound, not 30 s. A mount budget under ~140 s fails such a lap on the harness's own assertion.
+- Contrast: a descriptor whose VERSION the build cannot validate was refused in 1 s with rc=32. The barrier waits for a class-refused certificate (a prover may appear) and does not wait for one it cannot parse.
+
+## 7b. A knob's designed mechanism can fail while its fallback produces the shape
+
+`trap-a-knobs-designed-mechanism-can-fail-every-time-while-its-fallback-still-produces-the-shape-and-a-per-load-print-budget-is-spent-before-the-first-round` (D-0948 verification, 2-node TCP):
+
+- `dbg_force_sparse_carve=2` requests the upper half of the next chunk-aligned region as an exact allocation; every request was refused (`P-DIALLOC-FORCE-SPARSE ... got=no`, 110/110). Holes-below records (holemask 0xff) appeared anyway, because `=1|2` also forces every carve sparse and the ordinary near-bno search lands a half-chunk extent in the upper half of any region whose lower half is occupied. A verdict keyed on `got=yes` would have called the lap vacuous; trusting the design doc would have attributed the shape to the wrong mechanism. Bucket probe lines by the field that says which mechanism produced the record (holemask value, got=yes/no) before crediting a knob.
+- A "first N per load" print budget is consumed by whatever runs first, usually not the measured window. Knobs armed before the harness started let the aging phase (1200 fallocates) spend all 200 `P-DIALLOC-HOLEPICK` lines; rounds read `HOLEPICKLINES=0` while the exact resettable counter read 176383. Zero lines next to a nonzero counter is the budget, not a contradiction. The counter is the evidence; the line count is not. The ring also retained under 10 s at that logging rate.
+
+## 7c. A ratio-to-median detector goes blind when the baseline degraded
+
+`trap-ratio-to-median-detector-goes-blind-when-the-baseline-is-what-degraded`: chain 129 swept files/node F at P=32 and flagged an op index as a spike if its mean was >= 10x the median of per-index means. Output said spikes vanish as F grows (`spike_indices=none` at F=64 and 128) while the same run's per-index means included 2056, 2816, 1581, 2114 ms. The median had climbed into the hundreds of ms, so a 2.8 s create was under 10x. The detector measured dispersion; the failure was a uniform shift of the whole distribution.
+
+- Before writing any threshold as a ratio to a statistic of the same sample, ask whether the thing hunted can move the denominator. If it can, the detector goes blind at exactly the severity that matters, in the direction of good news.
+- Use an absolute budget when one exists (per-criterion budgets derived from native XFS; `mean >= 200 ms` would have fired on every one of those indices), or fix the denominator to a known-good baseline measured elsewhere (private-directory arm, earlier F, native XFS), never the run under test.
+- A detector's verdict line must never be the only thing it emits; the printed per-index means are the only reason the miss was catchable.
+- The run's real result: shared-directory create cost at P=32 for F = 8/16/32/64/128 was 193, 169, 550, 1558, 2151 ms, rising with outstanding work. Filed against `D-32NODE-SHARED-DIR-CREATE-PACE`. The F=128 arm was cut off by its own guard (3611 of 4096 samples), recorded as a result rather than widened.
+
+## 7d. Common rule
+
+Take the figure from the system's own printed value or a fixed absolute baseline, and cross-check any verdict against a second emission (counter, field bucket, raw distribution). A budget, knob credit or detector that cannot be re-derived from something the system printed is a guess.

@@ -41,7 +41,7 @@ SSH=tools/mxfs_sshpass.sh
 # mxfs_dev_resolve (tests/lib/rig.sh) ABORTs on anything else, never defaults
 . "$(dirname "$0")/lib/rig.sh"
 mxfs_dev_resolve "$A"; LUN=$MXFS_DEV_RESOLVED
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d379b_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d379b_$LABEL
 mkdir -p "$OUT"
 MARK="D379B-$LABEL-$$"
 T0=$(date +%s)

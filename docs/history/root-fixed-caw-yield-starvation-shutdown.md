@@ -6,7 +6,7 @@ dirent_durability 32/caw: 10 nodes (test3,5,7,11,20,22,23,25,27,29) each logged
 `DLM inode lock unrecoverable: ino=139 mode=3(PR) rc=-110 comm=mkdir` within
 1.8s (04:28:08.6–04:28:10.3Z) and force-shut-down their FS; withdrawal recovery
 froze grants; 22 peers hit NO_TERMINAL_RECORD. Evidence preserved:
-`tests/evidence/sess31_dd_shutdown_043430/` (full dmesg all 32 + btime).
+`/mxfs/evidence/sess31_dd_shutdown_043430/` (full dmesg all 32 + btime).
 
 ## Root (code + measured)
 `dlm_caw.c` acquire loop: a mode-COMPATIBLE fresh acquire (our_mode=NL) that

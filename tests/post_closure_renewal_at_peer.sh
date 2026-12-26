@@ -146,7 +146,7 @@ OBSERVE_S=${OBSERVE_S:-30}
 SUSPECT_FIRST=${SUSPECT_FIRST:-0}
 MNT=/mnt/shared
 DUMP=/src/mxfs/tools/disklock_hb_dump.py
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_pcren_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_pcren_$LABEL
 mkdir -p "$OUT"
 fails=0
 . "$(dirname "$0")/lib/rig.sh"

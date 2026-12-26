@@ -161,7 +161,7 @@ AFILES=${AFILES:-2000}
 SLICETOOL=/src/mxfs/tools/slice_image.py
 FIND_T=${FIND_T:-90}
 UMOUNT_BOUND=${UMOUNT_BOUND:-$(( PARK_MS / 1000 + 180 ))}
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_admumnt_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_admumnt_$LABEL
 mkdir -p "$OUT"
 fails=0
 . "$(dirname "$0")/lib/rig.sh"

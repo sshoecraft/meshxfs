@@ -491,6 +491,12 @@ xfs_btree_free_block(
 
 	error = cur->bc_ops->free_block(cur, bp);
 	if (!error) {
+		/*
+		 * mxfs: a block this transaction read and frees unlogged (the
+		 * right sibling a join absorbs, the child an inode root absorbs)
+		 * may have no type; its CANCEL proof needs one.
+		 */
+		mxfs_binval_type_freed_block(cur->bc_tp, bp, XFS_BLFT_BTREE_BUF);
 		xfs_trans_binval(cur->bc_tp, bp);
 		XFS_BTREE_STATS_INC(cur, free);
 	}

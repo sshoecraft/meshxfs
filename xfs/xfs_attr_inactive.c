@@ -18,6 +18,7 @@
 #include "xfs_attr.h"
 #include "xfs_attr_remote.h"
 #include "xfs_trans.h"
+#include "xfs_buf_item.h"
 #include "xfs_bmap.h"
 #include "xfs_attr_leaf.h"
 #include "xfs_quota.h"
@@ -124,6 +125,44 @@ err:
 }
 
 /*
+ * Invalidate an attribute-fork block this inactivation read, verified and
+ * released earlier (docs/rulings/getbuf-binval-operation-bound-cancel-
+ * authority.md).  The buffer xfs_trans_get_buf hands back carries a fresh,
+ * untyped log item, so its CANCEL proof is the binding this walk established:
+ * the block is mapped at `dablk` of dp's attribute fork, under dp's
+ * ILOCK_EXCL, with the type its verified read found (`magic`, saved before that
+ * read's buffer was released); mxfs_trans_binval_bound re-checks the mapping.
+ */
+static void
+mxfs_attr_inactive_binval(
+	struct xfs_trans	*tp,
+	struct xfs_inode	*dp,
+	struct xfs_buf		*bp,
+	xfs_dablk_t		dablk,
+	__be16			magic,
+	const char		*site)
+{
+	struct mxfs_binval_bind	bind = {
+		.kind		= MXFS_BIND_INODE_FORK,
+		.owner		= dp,
+		.fork_ip	= dp,
+		.whichfork	= XFS_ATTR_FORK,
+		.fileoff	= dablk,
+		.site		= site,
+	};
+
+	if (magic == cpu_to_be16(MXFS_DA3_NODE_MAGIC) ||
+	    magic == cpu_to_be16(MXFS_DA_NODE_MAGIC)) {
+		bind.blft = XFS_BLFT_DA_NODE_BUF;
+		bind.ops = &xfs_da3_node_buf_ops;
+	} else {
+		bind.blft = XFS_BLFT_ATTR_LEAF_BUF;
+		bind.ops = &xfs_attr3_leaf_buf_ops;
+	}
+	mxfs_trans_binval_bound(tp, bp, &bind);
+}
+
+/*
  * Recurse (gasp!) through the attribute nodes until we find leaves.
  * We're doing a depth-first traversal in order to invalidate everything.
  */
@@ -136,6 +175,7 @@ xfs_attr3_node_inactive(
 {
 	struct xfs_mount	*mp = dp->i_mount;
 	struct xfs_da_blkinfo	*info;
+	__be16			child_magic;
 	xfs_dablk_t		child_fsb;
 	xfs_daddr_t		parent_blkno, child_blkno;
 	struct xfs_buf		*child_bp;
@@ -186,6 +226,7 @@ xfs_attr3_node_inactive(
 		 * Invalidate the subtree, however we have to.
 		 */
 		info = child_bp->b_addr;
+		child_magic = info->magic;	/* the buffer is released below */
 		switch (info->magic) {
 		case cpu_to_be16(MXFS_DA_NODE_MAGIC):
 		case cpu_to_be16(MXFS_DA3_NODE_MAGIC):
@@ -215,7 +256,8 @@ xfs_attr3_node_inactive(
 				&child_bp);
 		if (error)
 			return error;
-		xfs_trans_binval(*trans, child_bp);
+		mxfs_attr_inactive_binval(*trans, dp, child_bp, child_fsb,
+					  child_magic, "attr-child");
 		child_bp = NULL;
 
 		/*
@@ -259,6 +301,7 @@ xfs_attr3_root_inactive(
 {
 	struct xfs_mount	*mp = dp->i_mount;
 	struct xfs_da_blkinfo	*info;
+	__be16			root_magic;
 	struct xfs_buf		*bp;
 	xfs_daddr_t		blkno;
 	int			error;
@@ -279,6 +322,7 @@ xfs_attr3_root_inactive(
 	 * This is a depth-first traversal!
 	 */
 	info = bp->b_addr;
+	root_magic = info->magic;	/* the buffer is released below */
 	switch (info->magic) {
 	case cpu_to_be16(MXFS_DA_NODE_MAGIC):
 	case cpu_to_be16(MXFS_DA3_NODE_MAGIC):
@@ -305,7 +349,8 @@ xfs_attr3_root_inactive(
 			XFS_FSB_TO_BB(mp, mp->m_attr_geo->fsbcount), 0, &bp);
 	if (error)
 		return error;
-	xfs_trans_binval(*trans, bp);	/* remove from cache */
+	/* remove from cache */
+	mxfs_attr_inactive_binval(*trans, dp, bp, 0, root_magic, "attr-root");
 	/*
 	 * Commit the invalidate and start the next transaction.
 	 */

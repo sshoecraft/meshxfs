@@ -540,6 +540,9 @@ xfs_attr_rmtval_set_value(
 			return error;
 		bp->b_ops = &xfs_attr3_rmt_buf_ops;
 
+		/* the copy below is unlogged content owed to the platter until
+		 * xfs_bwrite completes (b_mxfs_dirty_gen, xfs_buf.h) */
+		WRITE_ONCE(bp->b_mxfs_dirty_gen, bp->b_mxfs_dirty_gen + 1);
 		xfs_attr_rmtval_copyin(mp, bp, args->owner, &offset, &valuelen,
 				&src);
 

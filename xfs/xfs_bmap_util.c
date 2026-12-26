@@ -813,6 +813,36 @@ xfs_unmap_extent(
 	if (error)
 		return error;
 
+	/*
+	 * MXFS (D-2CAW-SOAK-FREE-FROM-A-STALE-EXTENT-MAP-..., C1): fallocate
+	 * gated the poisoned shell before any lock; the acquire inside this
+	 * ILOCK may have reloaded it and found another incarnation on the
+	 * platter.  Its extent map is then a dead life's: the blocks below
+	 * are no longer its own.  Counted in both settings; refused with
+	 * unmap_incarn_refuse.
+	 */
+	if (mp->m_mxfs_dlm && xfs_iflags_test(ip, MXFS_IF_INCARN_STALE)) {
+		extern int mxfs_unmap_incarn_refuse;
+		extern atomic_t mxfs_unmap_incarn_seen;
+		static atomic_t pui_n = ATOMIC_INIT(0);
+		bool refuse = READ_ONCE(mxfs_unmap_incarn_refuse) != 0;
+
+		atomic_inc(&mxfs_unmap_incarn_seen);
+		if (atomic_inc_return(&pui_n) <= 500)
+			pr_warn("mxfs: P-UNMAP-INCARN-STALE ino=%llu gen=%u off=%llu len=%llu refuse=%d comm=%s -- punch/zero/collapse found the shell poisoned after its lock; %s\n",
+				(unsigned long long)ip->i_ino,
+				VFS_I(ip)->i_generation,
+				(unsigned long long)startoffset_fsb,
+				(unsigned long long)len_fsb, refuse ? 1 : 0,
+				current->comm,
+				refuse ? "refused before anything is freed" :
+				"freeing from its extent map (unmap_incarn_refuse 0)");
+		if (refuse && mxfs_incarn_refused_locked(ip, "unmap_extent")) {
+			error = -ESTALE;
+			goto out_trans_cancel;
+		}
+	}
+
 	error = xfs_iext_count_extend(tp, ip, XFS_DATA_FORK,
 			XFS_IEXT_PUNCH_HOLE_CNT);
 	if (error)

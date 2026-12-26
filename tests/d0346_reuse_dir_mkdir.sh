@@ -3,7 +3,7 @@
 # just removed and recreated must not answer ESTALE.
 #
 # THE SHAPE (measured on the 2026-09-12 2/net/mesh/direct board, evidence
-# tests/evidence/run_fence_during_write_20260912T221211Z, both nodes' kernel
+# /mxfs/evidence/run_fence_during_write_20260912T221211Z, both nodes' kernel
 # logs, 22:19:53-55, ino 10594):
 #   1. the READER (A) holds a live in-core inode for a directory, cached from a
 #      lookup while it existed;
@@ -79,7 +79,7 @@ SSH=tools/mxfs_sshpass.sh
 MNT=${MNT:-/mnt/shared}
 P=/sys/module/mxfs/parameters
 D=$MNT/d0346_$LABEL
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0346reuse_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0346reuse_$LABEL
 mkdir -p "$OUT"
 
 filt() { grep -av '^Unauthorized\|^Warning:\|^If you\|^$'; }

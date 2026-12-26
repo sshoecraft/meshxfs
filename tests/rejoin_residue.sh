@@ -85,7 +85,7 @@ HELD_ARM=0
 KO=/root/mxfs.ko.prep
 P=/sys/module/mxfs/parameters
 JOIN_BOUND=40
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_rejoin_residue_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_rejoin_residue_$LABEL
 mkdir -p "$OUT"
 fails=0
 ck() { if [ "$2" = "$3" ]; then echo "  PASS $1 ($2)"; else echo "  FAIL $1 got=$2 want=$3"; fails=$((fails+1)); fi; }

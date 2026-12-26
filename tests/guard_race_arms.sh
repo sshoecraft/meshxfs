@@ -377,7 +377,7 @@ elif [ "$ARM" = peerloss ]; then
   #   peer-loss detection = dead window 62 s (31 x 2 s) after the destroys;
   #   bootstrap survivor scan = one dead window + early poll ~62 s; owner
   #   replay of 31 victim slices: 288 s measured for 32 victims on 0.47.0
-  #   (tests/evidence/sess441_chain27_0470_bootstrap_full_restart_s441d.log
+  #   (/mxfs/evidence/sess441_chain27_0470_bootstrap_full_restart_s441d.log
   #   'mount attempt rc=32 wall=288s')  => mount cap 480 s.  Then the fleet
   #   restore: 31 parallel boot_rejoin ~150 s (abandoned arm measurement).
   say "booting $NB back INTO the hold window (peerloss arm)"

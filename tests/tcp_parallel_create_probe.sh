@@ -25,7 +25,7 @@ LABEL=${1:?label}; T=${2:?threads}; F=${3:?files per thread}; GC=${4:?group_comm
 A=${5:-test1}; B=${6:-test2}
 cd "$(dirname "$0")/.." || exit 2
 SSH=tools/mxfs_sshpass.sh
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_tcp_parallel_create_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_tcp_parallel_create_$LABEL
 mkdir -p "$OUT"
 MARK="TPC-$LABEL-$$"
 # pool VMs nobody holds are shut off by release helpers: hold both for the probe

@@ -1,0 +1,6 @@
+{
+  "store": {
+    "criteria": "data/criteria.json",
+    "defects": "data/defects.json"
+  }
+}

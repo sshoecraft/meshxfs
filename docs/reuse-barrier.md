@@ -118,6 +118,58 @@ the grant-time reload is what settles its freshness.  The consumer also
 poisons an open or mapped shell of the freed incarnation (open-holder marks,
 D-0977), which is exactly why it must never act on a guess.
 
+### 7. Lookup binding
+
+The barrier above holds a number while some node holds its resource.  A
+lookup holds none for the number it is resolving: `xfs_lookup` reads the
+name's entry under the PARENT's grant, then gets the inode the entry names,
+and nothing keeps the parent's grant between the two.  In that interval a
+peer may remove the name, free the number and reuse it for another file —
+every step legal, the barrier satisfied — and the inode the lookup then
+gets is the other file, returned under the removed name.  A read through it
+returns the other file's data.  The interval is microseconds on a cached
+inode and as long as any retry arm of the lookup waits otherwise (a
+poisoned-shell retirement's escalating sleep, an iget miss's nudges, a
+same-type reload's rounds).
+
+A dirent carries no generation, so nothing in the entry can say which
+incarnation it named.  What can say whether the entry still named the
+inode is the parent's grant: a peer changes an entry only under the
+parent's exclusive grant, which this node must first lose, and
+`i_dlm_epoch` moves on every loss (and every stale mark) in the same
+critical section as the NL store, before the wire release that lets the
+peer in.  So the lookup reads the parent's epoch under the lock it reads
+the entry under, before the entry, and again once the inode is in hand
+(when the drop of the parent's cached blocks under that lock had to leave
+one behind, the first reading is one from before the lock, so a grant lost
+in between counts too): unchanged, no peer can have changed
+the entry in between, and the inode is the one it named throughout — the
+predicate `d_revalidate`'s zero-I/O path already rests on.  Changed, the
+lookup reads the entry again exactly as a fresh lookup would, so the
+answer is the name's state at the second reading: gone (ENOENT), another
+number, or the same one.
+
+A peer that always has an exclusive request queued on the directory takes
+the grant back the moment each reading's hold ends, so under that
+contention the epoch moves during every pass however often the entry is
+read.  A reading that names the same number as the pass before it, whose
+inode is the same incarnation, therefore settles the lookup too: two
+readings under the grant, one on each side of getting the inode, name the
+inode in hand.  The case that leaves open is a name recreated on a number
+reused twice between the two readings while this node's cached shell of it
+stayed unflagged, which is the exposure any cached lookup has and which
+the eviction ring and the open's protective reload exist for.  A lookup
+whose answer changes at every reading is bounded (`lookup_rebind_max`);
+past the bound it fails `-ESTALE`, which the VFS answers with one more
+walk, rather than return an inode no reading confirmed.
+
+The alternative GFS2 and OCFS2 take — keep the parent's lock across the
+child's iget — needs a parent-before-child lock order that MXFS's
+inode-number-ordered pair locking (`xfs_lock_two_inodes`) does not give, so
+holding the parent's grant across an iget that may itself acquire the
+child's resource is an ABBA against a peer's unlink.  The epoch check needs
+no lock at all and costs one load on the common path.
+
 ## Open holes (ruling, in hazard order — ledgered under D-512)
 
 1. **Extent-free publication audit** (critical #1) — AUDITED sess415:

@@ -4,8 +4,8 @@
 #   burst ~115 s (bound 180); clean ~110 s (bound 180); prep ~130 s (bound 300)
 cd /src/mxfs || exit 1
 LABEL=${1:-s436d}
-LOG=tests/evidence/sess436_chain4_intents_laps_$LABEL.log
-GATE=tests/evidence/sess436_chain3_0418_intents_s436c.log
+LOG=/mxfs/evidence/sess436_chain4_intents_laps_$LABEL.log
+GATE=/mxfs/evidence/sess436_chain3_0418_intents_s436c.log
 {
   echo "=== sess436 chain4 start $(date -u +%FT%TZ) sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') ==="
   for t in $(seq 1 600); do grep -q '^DONE' "$GATE" 2>/dev/null && break; sleep 10; done

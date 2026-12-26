@@ -45,22 +45,48 @@ lifetimes.
 ## What MXFS accepts as a basis
 
 **A completed target operation whose own abort scope covered the victim's
-tasks.** Today that means a PERSISTENT RESERVE OUT / PREEMPT AND ABORT that
-named a registration still present on the target and completed. The abort scope
-is the one the standard defines for that service action; it is a witness rather
-than an assertion.
+tasks, from an implementation that keeps that scope.** That means a PERSISTENT
+RESERVE OUT / PREEMPT AND ABORT that named a registration still present on the
+target and completed. The abort scope is the one the standard defines for that
+service action, so its completion is a witness rather than an assertion — but
+only from an implementation that keeps the definition, and two open ones do not:
+
+- LIO picks the commands a PREEMPT AND ABORT aborts by the reservation
+  holder's key, so it can abort none of the victim's;
+- FreeBSD's CTL handles PREEMPT AND ABORT as a plain PREEMPT and aborts
+  nothing, and its LOGICAL UNIT RESET answers before the commands it flags have
+  finished.
+
+Each answers PERSISTENT RESERVE IN / REPORT CAPABILITIES from compiled-in
+constants, so the answer identifies the implementation even when the unit's
+vendor and product strings have been renamed. MXFS reads that answer and the
+shipped identities on every path, before the command and after it, and refuses
+on either implementation's evidence. `tgt` rejects the service action, so a
+fence there never completes one. What this basis cannot catch is an
+implementation that accepts the service action, answers GOOD without aborting,
+and carries neither implementation's evidence.
+
+**A target's own statement of what it retires.** A target that answers the
+vendor-specific page 0xC9 the same way on every path, about the same unit,
+states which operation retires a fenced node's commands: PREEMPT AND ABORT
+aborting every command of every session of each preempted I_T nexus before its
+status, or a LOGICAL UNIT RESET's response following every command on the unit.
+A target that serves the page without an operation's bit has said that operation
+does not retire, and that settles it: the standard's scope is not read over it.
 
 That is the whole list. A deployment assertion is not on it — see below. A
 successful local error-handler return is not on it either: the useful event is
 the initiator receiving a response matched to its own request, not a function
 returning success.
 
-**A LOGICAL UNIT RESET carrying a matched target response** would be the general
+**A LOGICAL UNIT RESET carrying a matched target response** is the general
 mechanism, because its scope covers the logical unit across its I_T nexuses and
-so does not depend on the victim's registration surviving. MXFS cannot issue
-one: every command it sends goes out as an ordinary CDB, and a task-management
-function is not a CDB. Two further constraints apply whenever that route is
-built: the reset destroys any other live initiator that has a command
+so does not depend on the victim's registration surviving. MXFS issues one only
+where the target's page states the reset's capability: its standard scope is
+not enough, because LIO lets a COMPARE AND WRITE's write phase, a session being
+torn down and an ABORT TASK's command finish after the response, and CTL answers
+before the aborted commands finish. Two further constraints apply to that
+route: the reset destroys any other live initiator that has a command
 outstanding to the LU — it is aborted at the target and never told, so it waits
 on a completion that never arrives — and task retirement is not media
 quiescence, so a reset is neither a flush nor a durability certificate. The

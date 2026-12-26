@@ -10,7 +10,7 @@ root found as a side effect of exercising the first.
 
 ## D-FOREIGN-SLICE-INTENTS-ABANDONED — interim fix verified
 
-Root cause (proven, `tests/evidence/20260829T012712Z_intents_burst/journal_test1.txt`):
+Root cause (proven, `/mxfs/evidence/20260829T012712Z_intents_burst/journal_test1.txt`):
 the recovery window was 2 txns, both ATOMIC-SKIP whole, and
 `mxfs_icensus_note` lived *inside* the item loop, after the verdict's
 early-return (`xfs_log_recover.c` ~4103) — so the census never ran on a
@@ -35,7 +35,7 @@ were previously losing evidence.
 
 ## D-401 / D-32NODE-SHARED-DIR-CREATE-PACE — measured, ruled, decided
 
-Anatomy (`tests/evidence/sess436_tenure_modesplit/report.txt`,
+Anatomy (`/mxfs/evidence/sess436_tenure_modesplit/report.txt`,
 `tests/cc_tenure_modesplit.py`, 0.41.6): 62s/node of a ~70s create wall lives
 inside INODE-class DLM acquire of the shared dir. EX grants rotate strictly
 every ~310ms fleet-wide (~9s/rev, 32 nodes) — that period is exactly
@@ -139,14 +139,14 @@ unverified at session end.
 Tree ran ahead of fleet the whole session (fleet pinned 0.41.8 sv B37DDC30,
 tree climbing 0.41.8->0.41.9->0.41.10) via a strict gated chain (2 through 11,
 each `setsid`-launched, gated on the previous chain's DONE, logs in
-`tests/evidence/sess436_chain<N>_*.log`). Chain 9 is the one that builds the
+`/mxfs/evidence/sess436_chain<N>_*.log`). Chain 9 is the one that builds the
 tree — the explicit rule threaded through every checkpoint this session is
 **never `make modules` by hand while chains 7-11 are running**; keep the tree
 buildable and let chain 9 build it.
 `docs/history/docs/history/docs/history/compiled-sess436-pace-sharding-campaign.md`
 
 Outstanding at session end (67 open on the ledger): chain 7's radv TAKEOVER
-result (fails=4, not yet read — `tests/evidence/20260829T024351Z_radv_takeover`)
+result (fails=4, not yet read — `/mxfs/evidence/20260829T024351Z_radv_takeover`)
 needs a D-RECOV-ADVANCE record; no_survivor result needs a D-OWN-CRASH record;
 chains 8-11 (ubsweep rerun, 0.41.10 build + zeroinc/openunlink verification,
 dir_recreate_estale + dlm_scaling loop for D-380, fence_live_node churn for

@@ -7,8 +7,8 @@
 # NEVER `make modules` before this prints DONE.
 cd /src/mxfs || exit 1
 LABEL=${1:-s434g}
-LOG=tests/evidence/sess434_chain4_0410_$LABEL.log
-GATE=tests/evidence/sess434_chain3_0410_s434e.log
+LOG=/mxfs/evidence/sess434_chain4_0410_$LABEL.log
+GATE=/mxfs/evidence/sess434_chain3_0410_s434e.log
 {
   echo "=== sess434 chain4 start $(date -u +%FT%TZ) ==="
   for t in $(seq 1 360); do grep -q '^DONE' "$GATE" 2>/dev/null && break; sleep 10; done

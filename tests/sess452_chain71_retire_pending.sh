@@ -28,7 +28,7 @@
 cd /src/mxfs || exit 1
 LABEL=${1:-s452a}
 EXPECT_SV=${2:-}
-LOG=tests/evidence/sess452_chain71_retire_pending_$LABEL.log
+LOG=/mxfs/evidence/sess452_chain71_retire_pending_$LABEL.log
 lap() { # <budget_s> <label> <cmd...>
   local b="$1" l="$2"; shift 2
   local T0=$(date +%s)

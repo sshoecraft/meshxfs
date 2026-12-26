@@ -70,6 +70,18 @@ xfs_iomap_inode_sequence(
 }
 
 /*
+ * iomap_valid_refused (read-only): mappings xfs_iomap_valid found stale and made
+ * iomap remap, since load.  An exact count, where P312-IOMAP-STALE is
+ * ratelimited: it is the exposure census for the dbg_iomap_valid_skip A/B (each
+ * refusal is a write that, without the hook, would have gone through a stale
+ * mapping).
+ */
+static atomic_t mxfs_iomap_valid_refused = ATOMIC_INIT(0);
+module_param_named(iomap_valid_refused, mxfs_iomap_valid_refused.counter, int, 0444);
+MODULE_PARM_DESC(iomap_valid_refused,
+	"Cached iomaps the revalidation hook found stale and made iomap remap, since load (read-only)");
+
+/*
  * Check that the iomap passed to us is still valid for the given offset and
  * length.
  */
@@ -94,6 +106,7 @@ xfs_iomap_valid(
 	 */
 	if (iomap->validity_cookie !=
 			xfs_iomap_inode_sequence(ip, iomap->flags)) {
+		atomic_inc(&mxfs_iomap_valid_refused);
 		trace_xfs_iomap_invalid(ip, iomap);
 		mxfs_probe_ratelimited(
 		    "mxfs: P312-IOMAP-STALE ino=%llu pos=%lld len=%llu type=%u flags=0x%x cookie=0x%llx now=0x%llx -- the cached mapping no longer describes this inode's extents; iomap must remap before writing\n",
@@ -157,6 +170,27 @@ static const struct iomap_page_ops xfs_iomap_page_ops = {
 #endif
 const struct iomap_write_ops xfs_iomap_write_ops = { NULL };
 #endif
+
+/*
+ * D-32CAWMPATH-DIR-REUSE-ROUND7-RANK9-FAILED-WITH-READDIR-AND-LOOKUPS-WHOLE, the
+ * 0.89.60 revert control.  dbg_iomap_valid_skip (TEST ONLY, default 0): 1 leaves
+ * iomap->folio_ops (page_ops before 6.4) unset in xfs_bmbt_to_iomap, as every
+ * build before 0.89.60 did below 6.15, so iomap never calls xfs_iomap_valid and
+ * a buffered write keeps writing through a cached mapping after the inode's
+ * extent map moved under it.  The validity cookie is still stamped.  From 6.15
+ * the hook is delivered by the write call itself (that delivery was never
+ * missing), so the switch changes nothing there.  A revert control for a
+ * same-build A/B, never a setting to run with; iomap_valid_skipped counts the
+ * mappings handed out without the hook.
+ */
+static int mxfs_dbg_iomap_valid_skip;
+module_param_named(dbg_iomap_valid_skip, mxfs_dbg_iomap_valid_skip, int, 0644);
+MODULE_PARM_DESC(dbg_iomap_valid_skip,
+	"TEST ONLY: 1 = buffered-write mappings carry no revalidation hook (the pre-0.89.60 path below 6.15); control arm only (default 0)");
+static atomic_t mxfs_iomap_valid_skipped = ATOMIC_INIT(0);
+module_param_named(iomap_valid_skipped, mxfs_iomap_valid_skipped.counter, int, 0444);
+MODULE_PARM_DESC(iomap_valid_skipped,
+	"Mappings xfs_bmbt_to_iomap returned without the revalidation hook because dbg_iomap_valid_skip=1, since load (read-only)");
 
 int
 xfs_bmbt_to_iomap(
@@ -234,11 +268,20 @@ xfs_bmbt_to_iomap(
 	 * where the mapping used to point.  Above 6.15 the same function is
 	 * delivered as iomap_write_ops by the write call itself.
 	 */
+	if (unlikely(READ_ONCE(mxfs_dbg_iomap_valid_skip))) {
 #ifdef MXFS_HAVE_IOMAP_FOLIO_OPS
-	iomap->folio_ops = &xfs_iomap_folio_ops;
+		iomap->folio_ops = NULL;
 #else
-	iomap->page_ops = &xfs_iomap_page_ops;
+		iomap->page_ops = NULL;
 #endif
+		atomic_inc(&mxfs_iomap_valid_skipped);
+	} else {
+#ifdef MXFS_HAVE_IOMAP_FOLIO_OPS
+		iomap->folio_ops = &xfs_iomap_folio_ops;
+#else
+		iomap->page_ops = &xfs_iomap_page_ops;
+#endif
+	}
 #endif
 	return 0;
 }
@@ -341,6 +384,7 @@ xfs_iomap_eof_align_last_fsb(
 int
 xfs_iomap_write_direct(
 	struct xfs_inode	*ip,
+	xfs_agnumber_t		*ag_asked,
 	xfs_fileoff_t		offset_fsb,
 	xfs_fileoff_t		count_fsb,
 	unsigned int		flags,
@@ -407,6 +451,7 @@ xfs_iomap_write_direct(
 	 * -MXFS_ERESTART_AG instead of blocking with ILOCK+trans held.
 	 */
 	tp->t_mxfs_ag_restart_ok = true;
+	tp->t_mxfs_ag_asked = *ag_asked;
 
 	error = xfs_iext_count_extend(tp, ip, XFS_DATA_FORK, nr_exts);
 	if (error)
@@ -440,6 +485,7 @@ xfs_iomap_write_direct(
 		 * (registers a real waiter -> BASTs the idle cacher), leave
 		 * it cached, and tell the caller to restart.
 		 */
+		*ag_asked = agno;
 		error = xfs_mxfs_ag_pregrant(mp, agno);
 		return error ? error : -MXFS_ERESTART_AG;
 	}
@@ -973,6 +1019,15 @@ xfs_ilock_for_iomap(
 		xfs_ilock(ip, *lockmode);
 	}
 
+	/*
+	 * The callers gate a poisoned shell before this lock; the acquire under
+	 * it may be the one that poisons it, and the mapping that follows would
+	 * read or write the dead incarnation's extents (incarn_refuse_map).
+	 */
+	if (mxfs_incarn_map_refused(ip, "iomap")) {
+		xfs_iunlock(ip, *lockmode);
+		return -ESTALE;
+	}
 	return 0;
 }
 
@@ -1054,6 +1109,7 @@ xfs_direct_write_iomap_begin(
 	bool			needs_alloc;
 	unsigned int		lockmode;
 	u64			seq;
+	xfs_agnumber_t		ag_asked = NULLAGNUMBER;
 
 	ASSERT(flags & (IOMAP_WRITE | IOMAP_ZERO));
 
@@ -1207,7 +1263,7 @@ allocate_blocks:
 		end_fsb = min(end_fsb, imap.br_startoff + imap.br_blockcount);
 	xfs_iunlock(ip, lockmode);
 
-	error = xfs_iomap_write_direct(ip, offset_fsb, end_fsb - offset_fsb,
+	error = xfs_iomap_write_direct(ip, &ag_asked, offset_fsb, end_fsb - offset_fsb,
 			flags, &imap, &seq);
 	if (error == -MXFS_ERESTART_AG) {
 		/*
@@ -2386,6 +2442,12 @@ xfs_read_iomap_begin(
 	seq = xfs_iomap_inode_sequence(ip, shared ? IOMAP_F_SHARED : 0);
 	xfs_iunlock(ip, lockmode);
 
+	/* r7_census class 1: the first data map of a file installed from a
+	 * cached cluster buffer (count-only; reads and clears the marks) */
+	if (unlikely(READ_ONCE(mxfs_r7_census)) &&
+	    unlikely(READ_ONCE(ip->i_flags) & MXFS_IF_R7_CINST))
+		mxfs_r7_cinst_firstmap(ip, false);
+
 	if (error)
 		return error;
 
@@ -2423,6 +2485,10 @@ xfs_read_iomap_begin(
 				(long long)ip->i_df.if_nextents);
 	}
 	trace_xfs_iomap_found(ip, offset, length, XFS_DATA_FORK, &imap);
+	/* TEST ONLY (dbg_withdraw_read_park site 1): the mapping is taken and the
+	 * read's bio follows it; nothing parks with the knob at 0 */
+	if (!(flags & IOMAP_REPORT))
+		mxfs_dbg_read_park_at(ip, 1);
 	return xfs_bmbt_to_iomap(ip, iomap, &imap, flags,
 				 shared ? IOMAP_F_SHARED : 0, seq);
 }
@@ -2461,6 +2527,11 @@ xfs_seek_iomap_begin(
 		return error;
 
 	lockmode = xfs_ilock_data_map_shared(ip);
+	/* the lock's own acquire may have poisoned the shell (incarn_refuse_map) */
+	if (mxfs_incarn_map_refused(ip, "seek")) {
+		error = -ESTALE;
+		goto out_unlock;
+	}
 	error = xfs_iread_extents(NULL, ip, XFS_DATA_FORK);
 	if (error)
 		goto out_unlock;
@@ -2553,6 +2624,12 @@ xfs_xattr_iomap_begin(
 		return error;
 
 	lockmode = xfs_ilock_attr_map_shared(ip);
+
+	/* the lock's own acquire may have poisoned the shell (incarn_refuse_map) */
+	if (mxfs_incarn_map_refused(ip, "xattr_iomap")) {
+		error = -ESTALE;
+		goto out_unlock;
+	}
 
 	/* if there are no attribute fork or extents, return ENOENT */
 	if (!xfs_inode_has_attr_fork(ip) || !ip->i_af.if_nextents) {

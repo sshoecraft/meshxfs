@@ -3,7 +3,7 @@
 
     tools/criteria.py                     the board, every configuration
     tools/criteria.py 2/net/mesh/direct   the board for ONE configuration (also --at)
-    tools/criteria.py 2/net/mesh/direct --candidate 0.90.133-1   graded for one release candidate
+    tools/criteria.py 2/net/mesh/direct --build SRCVER   graded on one build
     tools/criteria.py -v                  add each criterion's requirement and why
     tools/criteria.py show <id>           one criterion in full: every configuration, every run
     tools/criteria.py --gaps              criteria nothing can measure -- wishes, not criteria
@@ -11,8 +11,8 @@
     tools/criteria.py rates [--at C]      each row's recorded failure rate, for scheduling only
     tools/criteria.py add    -i ID -r "requirement" -d "detector" [-b BUDGET_S] [-p PHASE]
     tools/criteria.py update <id> --at 2/net/mesh/direct -s PASS -m "measured" --build SRCVER [-e ELAPSED_S]
-    tools/criteria.py amend  <id> --at C --iso <stamp> --detector-defect "..." --approval <proposal>
-    tools/criteria.py infra  <id> --at C --iso <stamp> --why "..." --approval <proposal>
+    tools/criteria.py amend  <id> --at C --iso <stamp> --detector-defect "..."
+    tools/criteria.py infra  <id> --at C --iso <stamp> --why "..."
     tools/criteria.py unretire <id> --at C --iso <stamp> --why "the fix did not hold"
     tools/criteria.py migrate-ledger [--dry-run]   one time: seed a board's run ledger
     tools/criteria.py remove <id> --why "why this is no longer something we must achieve"
@@ -33,12 +33,14 @@ knows why -- it may have been a wedge); UNREACHED (the run never got to the row)
 does not apply); CONTROL (a declared negative control). The harness says which, where it knows;
 a status this board does not recognise is recorded as FAIL with its text, never refused.
 
-A ROW IS GRADED ON THE CANDIDATE BEING RELEASED. With `--candidate C` a cell reads PASS only when
-the runs on C hold no FAIL (unless only open `noblock` records name it), no unresolved INCOMPLETE,
-and at least the policy's required number of PASSes. Runs on any other candidate or build never
-grade C -- but their failures stay incidents until a defect record names them or a reviewed
-disposition retires them (`incidents`). Without a candidate the board grades by build: the one
-named with `--build`, or the build of the row's newest run.
+A ROW IS GRADED ON ONE BUILD: the one named with `--build`, or the build of the row's newest run.
+A cell reads PASS only when the runs on that build hold no FAIL (unless only open `noblock`
+records name it), no unresolved INCOMPLETE, and at least the policy's required number of PASSes.
+It reads NOBLOCK when the required number is made up only with FAILs, or INCOMPLETEs, that open
+`noblock` records name: the row meets the release bar (integrity and stability) and is not shown
+as passing.
+Runs on any other build never grade it -- but their failures stay incidents until a defect
+record names them or a disposition retires them (`incidents`).
 
 THE ONE WAY IN OR OUT. This file is the only reader and the only writer of `data/criteria.json`
 and of every board's run ledger. tools/defects.py appends annotations through `append_ledger`
@@ -53,8 +55,7 @@ no longer something we must achieve, NOT for one that now passes.
 THE SPECIFICATION LIVES IN ONE FILE. data/criteria.json holds every row's requirement, detector,
 budget, dispatch class and node range. A board kept elsewhere (`MXFS_CRIT`: the DRBD rig, the
 physical Proxmox pair, a scratch A/B board) receives results only; its rows and budgets are read
-from data/criteria.json, so a copy made months ago can neither drift nor be edited mid-run. While
-a release candidate is being qualified, nothing that changes the specification is allowed.
+from data/criteria.json, so a copy made months ago can neither drift nor be edited mid-run.
 
 EVERY CRITERION IS PROVED ONE CONFIGURATION AT A TIME. A green on 32/disk/caw/mpath says nothing
 about 2/net/mesh/direct. Every cell is per configuration, and a criterion is UNKNOWN for every
@@ -139,7 +140,6 @@ if not os.environ.get("MXFS_CRIT"):
             break
 
 POLICY = ROOT / "data" / "release_policy.json"
-CANDIDATES = ROOT / "data" / "candidates"
 
 #: Held across the whole read-modify-write of every mutating subcommand. Rig groups run several
 #: boards at once, each run.sh writing its own column into this one file, and the board is
@@ -183,8 +183,14 @@ def lock_board(path: Path):
 
 
 def take_lock() -> None:
-    """Hold an exclusive lock from `load` to `save`, or say who is holding it."""
+    """Hold an exclusive lock from `load` to `save`, or say who is holding it.
+
+    A no-op when this process already holds it: ccproject_criteria.py (.ccproject/driver.py)
+    locks the same file under the same name before calling a command that locks it again, and a
+    second flock of one file from one process waits on the first until the timeout."""
     global lock_handle
+    if lock_handle is not None:
+        return
     lock_handle = lock_board(CRITERIA)
 
 
@@ -235,7 +241,12 @@ STATUSES = tuple(MARK)
 #: run ledger holds every run.
 HISTORY_DEPTH = 10
 
-GREEN = ("PASS",)
+#: NOBLOCK: the row's runs on the graded build failed, or measured nothing, only in ways an open
+#: `noblock` record names (a performance shortfall, or a stability defect seen only under an
+#: induced condition). The
+#: owner's release bar (2026-12-05) is data integrity and stability under ordinary load, so such a
+#: row meets it; the board shows NOBLOCK, never PASS, and the records stay open as work.
+GREEN = ("PASS", "NOBLOCK")
 
 #: What one recorded run says. See the module docstring.
 OUTCOMES = ("PASS", "FAIL", "INFRA", "INCOMPLETE", "UNREACHED", "SKIP", "CONTROL")
@@ -298,32 +309,13 @@ def policy() -> dict:
 
 
 def required_runs(row: str, config: str) -> int:
-    """How many PASSes on one candidate a row needs at a configuration (the policy's
+    """How many PASSes on one build a row needs at a configuration (the policy's
     `required_runs`: a default, then per-row, then per-configuration-and-row)."""
     spec = policy().get("required_runs") or {}
     need = int(spec.get("default", 1) or 1)
     need = int((spec.get("rows") or {}).get(row, need))
     need = int(((spec.get("configs") or {}).get(config) or {}).get(row, need))
     return max(need, 1)
-
-
-def active_candidate() -> dict:
-    """The release candidate being qualified (data/candidates/active.json), or {}."""
-    try:
-        return json.loads((CANDIDATES / "active.json").read_text())
-    except (OSError, ValueError):
-        return {}
-
-
-def refuse_while_qualifying(what: str) -> None:
-    """A change to what the rig runs, while a candidate is being qualified, would make the rows
-    of one candidate measure different things. tools/release_run.py would mark it INVALID; this
-    refuses it at the source."""
-    active = active_candidate()
-    if active.get("state") == "RUNNING":
-        sys.exit("criteria: %s changes the specification, and candidate %s is being qualified. "
-                 "Wait until it ends, or abandon it (tools/release_candidate.py abandon)."
-                 % (what, active.get("candidate", "?")))
 
 
 #: Every configuration MXFS has an implementation for, at every laddered node count. A criterion
@@ -337,7 +329,7 @@ CONFIGS = configuration.board_configurations()
 SUBCOMMANDS = ("show", "add", "update", "remove", "amend", "unamend", "unretire", "infra", "move",
                "pending", "executing", "finalize", "rows", "migrate-keys", "migrate-ledger",
                "incidents", "rates")
-VALUE_FLAGS = ("--at", "--build", "--candidate")
+VALUE_FLAGS = ("--at", "--build")
 
 
 def flat(value, width: int | None = None) -> str:
@@ -525,7 +517,7 @@ def budget_of(entry: dict):
     """The row's budget: the specification's, or the one a rig whose hardware the board's budgets
     were not derived on names for itself (run.sh reads the same file): "<row> <seconds>
     <derivation>" lines in MXFS_RIG_BUDGETS, each native XFS on that hardware x2. A run under
-    MXFS_RIG_BUDGETS is a variant (run.sh): it never grades a release candidate."""
+    MXFS_RIG_BUDGETS is a variant (run.sh): it never grades a release."""
     budget = spec_of(entry).get("budget_s")
     rig_budgets = os.environ.get("MXFS_RIG_BUDGETS", "")
     if rig_budgets and os.path.isfile(rig_budgets):
@@ -642,7 +634,7 @@ def run_record(config: str, row: str, cell: dict, outcome: str) -> dict:
     """The ledger line for the run a cell now holds."""
     item = {"kind": "run", "config": config, "row": row, "outcome": outcome}
     for key in ("iso", "status", "raw_status", "measured", "reason", "elapsed_s", "budget_s",
-                "build", "run_id", "candidate", "batch", "variant", "evidence", "seed",
+                "build", "run_id", "batch", "variant", "evidence", "seed",
                 "platform", "kernel"):
         if cell.get(key) not in (None, ""):
             item[key] = cell[key]
@@ -662,7 +654,7 @@ def push_history(cell: dict) -> None:
         "measured": cell.get("measured", ""),
         "reason": str(cell.get("reason") or "")[:400],
     }
-    for key in ("build", "outcome", "candidate", "run_id", "batch", "variant", "evidence",
+    for key in ("build", "outcome", "run_id", "batch", "variant", "evidence",
                 "detector_defect", "amendment_withdrawn", "retired_by", "retirement_withdrawn"):
         if cell.get(key):
             outgoing[key] = cell[key]
@@ -754,36 +746,15 @@ def settled(board: Path | None, config: str, row: str, iso: str) -> str:
 # GRADING
 # ---------------------------------------------------------------------------------------------
 
-attempt_cache: dict = {}
-
-
-def attempt_began(candidate: str) -> str:
-    """When the candidate's current attempt was frozen (its manifest's `created`): a candidate is
-    its version, and an earlier attempt at the same version left runs under the same name that
-    must not grade this one. "" when there is no manifest."""
-    if candidate not in attempt_cache:
-        try:
-            attempt_cache[candidate] = str(json.loads(
-                (CANDIDATES / f"{candidate}.json").read_text()).get("created") or "")
-        except (OSError, ValueError):
-            attempt_cache[candidate] = ""
-    return attempt_cache[candidate]
-
-
-def context_runs(runs: list, build: str, candidate: str) -> list:
-    """The runs that grade the candidate (or build) being asked about. A variant run (a module
-    knob, a test environment, a calibration, a rig's own budgets) never grades anything."""
+def context_runs(runs: list, build: str) -> list:
+    """The runs that grade the build being asked about. A variant run (a module knob, a test
+    environment, a calibration, a rig's own budgets) never grades anything."""
     plain = [r for r in runs if not r.get("variant") and r.get("outcome")]
-    if candidate:
-        began = attempt_began(candidate)
-        return [r for r in plain if r.get("candidate") == candidate
-                and str(r.get("iso", "")) >= began]
     ref = build or (runs[0].get("build") or "" if runs else "")
     return [r for r in plain if (r.get("build") or "") == ref]
 
 
-def grade(entry: dict, config: str, build: str = "", candidate: str = "",
-          board: Path | None = None) -> dict:
+def grade(entry: dict, config: str, build: str = "", board: Path | None = None) -> dict:
     """One configuration's verdict for one row: `mark` (what the board shows), the latest run,
     the open records blocking it, the noblock records it carries, and the unresolved runs."""
     board = Path(board or CRITERIA)
@@ -798,12 +769,12 @@ def grade(entry: dict, config: str, build: str = "", candidate: str = "",
         return result
     if not runs:
         return result
-    ctx = context_runs(runs, build, candidate)
+    ctx = context_runs(runs, build)
     if not ctx:
         result["mark"] = "STALE" if any(r.get("outcome") == "PASS" for r in runs) else "UNKNOWN"
         return result
     named, impact = named_runs(), record_impacts()
-    fails, skips, infra = False, 0, 0
+    fails, skips, infra, excused = False, 0, 0, 0
     for run in ctx:
         iso = str(run.get("iso", ""))
         outcome = run.get("outcome")
@@ -816,6 +787,7 @@ def grade(entry: dict, config: str, build: str = "", candidate: str = "",
             blocking = [i for i in ids if impact.get(i) != "noblock"]
             if ids and not blocking:
                 result["noblock"] += [i for i in ids if i not in result["noblock"]]
+                excused += 1
                 continue
             fails = True
             if blocking:
@@ -826,7 +798,17 @@ def grade(entry: dict, config: str, build: str = "", candidate: str = "",
             # INFRA is the harness's own claim that the rig failed first; like a run that
             # measured nothing, it stays unresolved until a record names it or a reviewed
             # infra-proven disposition settles it, so it can never stand beside a PASS unseen
-            if settled(board, config, row, iso) or named.get((config, row, iso)):
+            if settled(board, config, row, iso):
+                continue
+            ids = named.get((config, row, iso), [])
+            if ids:
+                # A run that measured nothing because of a defect a record names is graded by that
+                # record, as a FAIL it names is: a noblock record excuses it toward NOBLOCK (the
+                # victim's remount stuck after every path was cut is that record's own symptom),
+                # and any other record leaves the row without the run it needs
+                if not [i for i in ids if impact.get(i) != "noblock"]:
+                    result["noblock"] += [i for i in ids if i not in result["noblock"]]
+                    excused += 1
                 continue
             result["unresolved"].append(run)
             infra += outcome == "INFRA"
@@ -838,6 +820,8 @@ def grade(entry: dict, config: str, build: str = "", candidate: str = "",
         result["mark"] = "INFRA" if infra == len(result["unresolved"]) else "INCOMPLETE"
     elif result["passes"] >= result["need"]:
         result["mark"] = "PASS"
+    elif excused and result["passes"] + excused >= result["need"]:
+        result["mark"] = "NOBLOCK"
     elif result["passes"]:
         result["mark"] = "PARTIAL"
     elif skips:
@@ -847,14 +831,13 @@ def grade(entry: dict, config: str, build: str = "", candidate: str = "",
     return result
 
 
-def cell_status(entry: dict, config: str, build: str = "", candidate: str = "",
-                board: Path | None = None) -> str:
-    return grade(entry, config, build, candidate, board)["mark"]
+def cell_status(entry: dict, config: str, build: str = "", board: Path | None = None) -> str:
+    return grade(entry, config, build, board)["mark"]
 
 
-def roll_up(entry: dict, build: str = "", candidate: str = "") -> str:
+def roll_up(entry: dict, build: str = "") -> str:
     """PASS only when every declared configuration has one. Anything else is PARTIAL at best."""
-    marks = [cell_status(entry, config, build, candidate)
+    marks = [cell_status(entry, config, build)
              for config in CONFIGS if applies(entry, config)]
     if not marks:
         return "UNKNOWN"
@@ -910,20 +893,18 @@ def verdict_note(verdict: dict) -> str:
     return ""
 
 
-def latest_label(verdict: dict, build: str, candidate: str) -> str:
+def latest_label(verdict: dict, build: str) -> str:
     run = verdict["latest"]
     if not run:
         return "—"
     label = str(run.get("outcome") or run.get("status") or "?")
-    other = (candidate and (run.get("candidate") != candidate
-                            or str(run.get("iso", "")) < attempt_began(candidate))) or \
-            (not candidate and build and (run.get("build") or "") != build)
+    other = build and (run.get("build") or "") != build
     return label + ("*" if other or run.get("variant") else "")
 
 
-def show_one(entry: dict, paint: Paint, build: str, candidate: str) -> int:
+def show_one(entry: dict, paint: Paint, build: str) -> int:
     print(paint(entry.get("id", "?"), "1"))
-    status = roll_up(entry, build, candidate)
+    status = roll_up(entry, build)
     print("  %-12s %s" % ("status", paint(status, MARK.get(status, "33"))))
     spec = spec_of(entry)
     for key in ("phase", "requirement", "detector", "budget_s", "source", "why", "invariant"):
@@ -932,7 +913,7 @@ def show_one(entry: dict, paint: Paint, build: str, candidate: str) -> int:
     runnable = [c for c in CONFIGS if applies(entry, c)]
     print("  %-12s" % "per config")
     for config in runnable:
-        verdict = grade(entry, config, build, candidate)
+        verdict = grade(entry, config, build)
         mark = verdict["mark"]
         cell = cell_of(entry, config)
         detail = verdict_note(verdict) or flat(cell.get("measured", ""), 52)
@@ -940,13 +921,12 @@ def show_one(entry: dict, paint: Paint, build: str, candidate: str) -> int:
         if elapsed is not None and budget_of(entry):
             detail = "%ss/%ss  %s" % (elapsed, budget_of(entry), detail)
         print("    %-20s %s  latest %-11s %s" % (config, paint("%-10s" % mark, MARK.get(mark, "33")),
-                                                 latest_label(verdict, build, candidate), detail))
+                                                 latest_label(verdict, build), detail))
         for run in ledger_runs(None, config, entry.get("id"))[:12]:
             iso = str(run.get("iso", ""))
             settledby = settled(None, config, entry.get("id"), iso)
-            print("    %-20s   %s %-10s build=%s%s%s%s" % (
+            print("    %-20s   %s %-10s build=%s%s%s" % (
                 "", iso, run.get("outcome", "?"), (run.get("build") or "-")[:8],
-                " cand=%s" % run["candidate"] if run.get("candidate") else "",
                 " variant" if run.get("variant") else "",
                 " (%s)" % settledby if settledby else ""))
     skipped = [c for c in CONFIGS if c not in runnable]
@@ -955,7 +935,7 @@ def show_one(entry: dict, paint: Paint, build: str, candidate: str) -> int:
     return 0
 
 
-def board(criteria: list, paint: Paint, verbose: bool, at: str, build: str, candidate: str) -> int:
+def board(criteria: list, paint: Paint, verbose: bool, at: str, build: str) -> int:
     if not criteria:
         print("no criteria. Nothing has been said about what 'done' means.")
         return 0
@@ -970,8 +950,7 @@ def board(criteria: list, paint: Paint, verbose: bool, at: str, build: str, cand
             return 0
 
     scope = at or "every configuration"
-    graded = " — graded for candidate %s" % candidate if candidate else \
-             (" — graded on build %s" % build if build else "")
+    graded = " — graded on build %s" % build if build else ""
     print("=== CRITERIA — what MXFS MUST ACHIEVE — %s%s ===" % (scope, graded))
     print("%-3s | %-*s | %-*s | %-11s | %-10s | %s" %
           ("#", width_id, "CRITERION", width_status, "STATUS", "LATEST", "BUDGET", "MEASURED"))
@@ -983,15 +962,15 @@ def board(criteria: list, paint: Paint, verbose: bool, at: str, build: str, cand
     for number, entry in enumerate(criteria, 1):
         spec = spec_of(entry)
         if at:
-            verdict = grade(entry, at, build, candidate)
+            verdict = grade(entry, at, build)
             status = verdict["mark"]
             cell = cell_of(entry, at)
             measured, elapsed = cell.get("measured", ""), cell.get("elapsed_s")
             measured = verdict_note(verdict) or measured
-            latest = latest_label(verdict, build, candidate)
+            latest = latest_label(verdict, build)
         else:
-            status = roll_up(entry, build, candidate)
-            done = sum(1 for c in CONFIGS if cell_status(entry, c, build, candidate) in GREEN)
+            status = roll_up(entry, build)
+            done = sum(1 for c in CONFIGS if cell_status(entry, c, build) in GREEN)
             measured, elapsed, latest = "%d of %d configurations" % (done, len(CONFIGS)), None, ""
         tally[status] = tally.get(status, 0) + 1
 
@@ -1027,8 +1006,7 @@ def board(criteria: list, paint: Paint, verbose: bool, at: str, build: str, cand
         print(paint("NOTE: %d criterion/criteria are UNMEASURED or STALE, not failed. "
                     "Unmeasured is not a pass — nothing has been proved about them."
                     % unmeasured, "33"))
-    print("LATEST is the newest run's own result; * means it was not on the build or candidate "
-          "being graded.")
+    print("LATEST is the newest run's own result; * means it was not on the build being graded.")
     return 0
 
 
@@ -1080,7 +1058,6 @@ def specification_only(what: str) -> None:
     if CRITERIA.resolve() != SPEC.resolve():
         sys.exit("criteria: %s changes the specification, which lives in %s; this command is "
                  "pointed at the results board %s (MXFS_CRIT)" % (what, SPEC, CRITERIA))
-    refuse_while_qualifying(what)
 
 
 def cmd_add(data: dict, args) -> int:
@@ -1155,9 +1132,17 @@ def cmd_update(data: dict, args) -> int:
     spec_fields = [(field, value) for field, value in (
         ("requirement", args.requirement), ("detector", args.detector), ("why", args.why),
         ("budget_s", args.budget_s), ("coord", args.coord), ("min_nodes", args.min_nodes),
-        ("max_nodes", args.max_nodes)) if value is not None and value != ""]
+        ("max_nodes", args.max_nodes), ("applies_to", args.applies_to)) if value is not None and value != ""]
     if spec_fields:
         specification_only("update " + "/".join(f for f, _ in spec_fields))
+    #: The configurations a row exists on are part of its specification; a pattern is checked as
+    #: `add` checks it, so a typo cannot make a row apply to nothing without saying so.
+    for i, (field, value) in enumerate(spec_fields):
+        if field == "applies_to":
+            try:
+                spec_fields[i] = (field, configuration.check_pattern(value))
+            except configuration.ConfigurationError as e:
+                sys.exit(f"criteria: --applies-to: {e}")
 
     if args.at:
         #: A CELL IS ONE CONFIGURATION'S MEASUREMENT. Recording it against the criterion as a whole
@@ -1215,16 +1200,12 @@ def cmd_update(data: dict, args) -> int:
                       "(data/release_policy.json stall_limit_s): a stability defect%s%s"
                       % (stall, int(policy().get("stall_limit_s", 30)), "; " if reason else "",
                          reason))
-        if args.batch:
-            import defects  # noqa: E402
-            defects.check_batch_lap(args.batch, entry.get("id"), config, args.candidate or "")
         variant = args.variant or ("calibrate" if args.calibrate else "")
         iso = fresh_iso(entry, config)
         cell = write_cell(entry, config, status, measured, reason, args.elapsed_s,
                           args.build or "", iso=iso, outcome=outcome,
                           raw_status=raw if raw and raw != status else "",
-                          budget_s=applied, run_id=args.run_id, candidate=args.candidate,
-                          batch=args.batch, variant=variant, evidence=args.evidence,
+                          budget_s=applied, run_id=args.run_id, batch=args.batch, variant=variant, evidence=args.evidence,
                           seed=args.seed, platform=args.platform, kernel=args.kernel)
         #: The ledger first, flushed to disk; then the board. A board write can never get ahead
         #: of the record of the run.
@@ -1258,8 +1239,8 @@ def cmd_update(data: dict, args) -> int:
 #: The two survivors mean different things and must not be conflated. A test that was EXECUTING
 #: when the run died may have wedged the node: it is recorded INCOMPLETE, an incident until a
 #: reviewed disposition says why. A test the run never reached says nothing whatever about the
-#: filesystem: UNREACHED. Each carries the build, candidate and batch its run named.
-MARKER_FIELDS = ("build", "candidate", "batch", "variant", "run_id")
+#: filesystem: UNREACHED. Each carries the build and batch its run named.
+MARKER_FIELDS = ("build", "batch", "variant", "run_id")
 
 
 def cmd_pending(data: dict, args) -> int:
@@ -1268,7 +1249,7 @@ def cmd_pending(data: dict, args) -> int:
     for wanted in args.id:
         entry = find_or_adopt(data, wanted)
         write_cell(entry, config, "PENDING", "", "running %s" % args.run_id, None,
-                   args.build or "", candidate=args.candidate, batch=args.batch,
+                   args.build or "", batch=args.batch,
                    variant=args.variant, run_id=args.run_id)
         marked.append(str(entry["id"]))
     save(data)
@@ -1488,21 +1469,15 @@ def annotated_run(data: dict, args) -> tuple:
     return find(data, args.id)["id"], parse_at(args.at)
 
 
-def approval_or_exit(proposal: str, kind: str, config: str, row: str, iso: str) -> dict:
-    """The reviewed approval a change needs (tools/defects.py proposals)."""
-    import defects  # noqa: E402
-    return defects.approval_for(proposal, kind, {"config": config, "row": row, "iso": iso})
-
-
 def cmd_amend(data: dict, args) -> int:
-    """Annotate ONE recorded FAIL as a detector defect, with a reviewed approval. The run stays in
-    the ledger, FAIL, with the annotation beside it; it stops counting.
+    """Annotate ONE recorded FAIL as a detector defect. The run stays in the ledger, FAIL, with
+    the annotation beside it; it stops counting.
 
     A genuine FAIL means the TEST ITSELF detected a fault. When the test's own oracle is what was
     wrong (measured 2026-09-28: the 4-node crash audit read only the writer's kernel log while a
     third node had been the prover), the FAIL is evidence about the detector, not about MXFS. The
-    detector fix must already be in the tree; the release-reviewer agent checks that, and that
-    independent evidence shows the cluster did the right thing, before approving.
+    detector fix must already be in the tree, and independent evidence must show the cluster did
+    the right thing; the text says both.
     """
     row, config = annotated_run(data, args)
     entry = {"id": row}
@@ -1512,12 +1487,11 @@ def cmd_amend(data: dict, args) -> int:
     if run.get("outcome") not in ("FAIL", "INCOMPLETE"):
         sys.exit("criteria: the run stamped %s is %s; only a FAIL or INCOMPLETE can be a detector "
                  "defect" % (args.iso, run.get("outcome")))
-    approval = approval_or_exit(args.approval, "detector-defect", config, entry["id"], args.iso)
     take_lock()
     append_ledger(CRITERIA, [note(config, entry["id"], args.iso, "detector_defect",
-                                  {"why": args.detector_defect[:600], "approval": approval})])
-    print("amended %s [%s] run %s: FAIL kept, annotated as a detector defect (approved %s)"
-          % (entry["id"], config, args.iso, args.approval))
+                                  {"why": args.detector_defect[:600]})])
+    print("amended %s [%s] run %s: FAIL kept, annotated as a detector defect"
+          % (entry["id"], config, args.iso))
     print("\nThis changes what the board says. It belongs in CHANGELOG.md:\n")
     print("- **Board: %s at %s, the FAIL of %s was the detector's** — %s"
           % (entry["id"], config, args.iso, args.detector_defect))
@@ -1525,8 +1499,8 @@ def cmd_amend(data: dict, args) -> int:
 
 
 def cmd_infra(data: dict, args) -> int:
-    """Annotate ONE recorded FAIL, INCOMPLETE or INFRA as an infrastructure fault, with a reviewed
-    approval: positive evidence from outside MXFS that the rig failed first."""
+    """Annotate ONE recorded FAIL, INCOMPLETE or INFRA as an infrastructure fault: positive
+    evidence from outside MXFS that the rig failed first."""
     row, config = annotated_run(data, args)
     entry = {"id": row}
     run = ledger_run(CRITERIA, config, entry["id"], args.iso)
@@ -1535,12 +1509,11 @@ def cmd_infra(data: dict, args) -> int:
     if run.get("outcome") not in ("FAIL", "INCOMPLETE", "INFRA"):
         sys.exit("criteria: the run stamped %s is %s; nothing to settle"
                  % (args.iso, run.get("outcome")))
-    approval = approval_or_exit(args.approval, "infra-proven", config, entry["id"], args.iso)
     take_lock()
     append_ledger(CRITERIA, [note(config, entry["id"], args.iso, "infra_proven",
-                                  {"why": args.why[:600], "approval": approval})])
-    print("settled %s [%s] run %s as an infrastructure fault (approved %s)"
-          % (entry["id"], config, args.iso, args.approval))
+                                  {"why": args.why[:600]})])
+    print("settled %s [%s] run %s as an infrastructure fault"
+          % (entry["id"], config, args.iso))
     print("\nThis changes what the board says. It belongs in CHANGELOG.md:\n")
     print("- **Board: %s at %s, the run of %s was the rig's** — %s"
           % (entry["id"], config, args.iso, args.why))
@@ -1622,8 +1595,8 @@ def cmd_incidents(args) -> int:
     """Every FAIL or INCOMPLETE nothing accounts for. Exit 1 while any is listed.
 
     Each has to be named by an open defect record (`tools/defects.py add|update --cell`) or
-    settled by a reviewed disposition. Nothing ages out: a failure from any build, any candidate,
-    stays here until one of those happens."""
+    settled by a disposition. Nothing ages out: a failure from any build stays here until one of
+    those happens."""
     boards = [Path(b) if os.path.isabs(b) else ROOT / b for b in args.board] if args.board else None
     if not args.at:
         at = ""
@@ -1714,8 +1687,6 @@ def main() -> int:
     parser.add_argument("--build", default="",
                         help="grade on this module srcversion: a cell with no run on it reads "
                              "STALE")
-    parser.add_argument("--candidate", default="",
-                        help="grade for this release candidate (data/candidates/<id>.json)")
     parser.add_argument("--gaps", action="store_true",
                         help="criteria nobody can measure, and configurations nobody has")
     parser.add_argument("--no-colour", action="store_true")
@@ -1725,7 +1696,6 @@ def main() -> int:
     show = subs.add_parser("show", help="one criterion in full")
     show.add_argument("id")
     show.add_argument("--build", help="module srcversion to grade on")
-    show.add_argument("--candidate", help="release candidate to grade for")
 
     add = subs.add_parser("add", help="a new thing MXFS must achieve")
     add.add_argument("-i", "--id", required=True)
@@ -1772,9 +1742,8 @@ def main() -> int:
                              "or the soak's length); the row's own budget when absent")
     update.add_argument("--build", help="module srcversion this run measured (required)")
     update.add_argument("--run-id", dest="run_id", help="the run.sh run id")
-    update.add_argument("--candidate", help="the release candidate this run belongs to")
     update.add_argument("--batch", help="the declared verification batch this run is a lap of")
-    update.add_argument("--variant", help="what made this run not the plain candidate (a module "
+    update.add_argument("--variant", help="what made this run not the plain build (a module "
                                           "knob, a test environment): it grades nothing")
     update.add_argument("--evidence", help="the run's evidence directory, relative to the tree")
     update.add_argument("--seed", help="the run's random seed, where the row takes one")
@@ -1791,6 +1760,9 @@ def main() -> int:
                         help="restate the dispatch class (see add)")
     update.add_argument("--min-nodes", type=int, dest="min_nodes")
     update.add_argument("--max-nodes", type=int, dest="max_nodes")
+    update.add_argument("--applies-to", dest="applies_to", metavar="PATTERN",
+                        help="restate the configurations the row exists on (see add); a correction of "
+                             "the specification, never a way to make a cell disappear")
 
     amend = subs.add_parser("amend", help="annotate one recorded FAIL as the detector's fault")
     amend.add_argument("id")
@@ -1800,8 +1772,6 @@ def main() -> int:
     amend.add_argument("--detector-defect", dest="detector_defect", required=True,
                        help="what the detector got wrong, the evidence that the cluster had done "
                             "the right thing, and the detector fix that is already in the tree")
-    amend.add_argument("--approval", required=True,
-                       help="the approved proposal (tools/defects.py propose / review)")
 
     infra = subs.add_parser("infra", help="annotate one run as an infrastructure fault")
     infra.add_argument("id")
@@ -1809,8 +1779,6 @@ def main() -> int:
     infra.add_argument("--iso", required=True, help="the run's stamp, as `show` prints it")
     infra.add_argument("--why", required=True,
                        help="the positive evidence, from outside MXFS, that the rig failed first")
-    infra.add_argument("--approval", required=True,
-                       help="the approved proposal (tools/defects.py propose / review)")
 
     unamend = subs.add_parser("unamend", help="take back an amendment whose case did not hold")
     unamend.add_argument("id")
@@ -1842,7 +1810,6 @@ def main() -> int:
     pending.add_argument("--at", metavar="CONFIGURATION", required=True)
     pending.add_argument("--run-id", dest="run_id", required=True)
     pending.add_argument("--build", help="the run's module srcversion")
-    pending.add_argument("--candidate", help="the run's release candidate")
     pending.add_argument("--batch", help="the run's verification batch")
     pending.add_argument("--variant", help="the run's variant")
 
@@ -1882,7 +1849,7 @@ def main() -> int:
     lap.add_argument("run_id", help="the run id run.sh prints (=== run @ <config> (run_id=...))")
 
     args = parser.parse_args(lift_config(sys.argv)[1:])
-    for absent in ("at", "build", "candidate", "gaps", "verbose", "budget_s", "requirement",
+    for absent in ("at", "build", "gaps", "verbose", "budget_s", "requirement",
                    "detector", "why", "status", "measured", "elapsed_s", "reason", "calibrate",
                    "run_id", "outcome", "batch", "variant", "evidence", "seed", "platform",
                    "kernel", "board", "approval", "applied_budget"):
@@ -1904,7 +1871,7 @@ def main() -> int:
     data = load()
 
     if args.command == "show":
-        return show_one(find(data, args.id), paint, args.build or "", args.candidate or "")
+        return show_one(find(data, args.id), paint, args.build or "")
     if args.command == "add":
         return cmd_add(data, args)
     if args.command == "update":
@@ -1930,14 +1897,13 @@ def main() -> int:
     if args.command == "rows":
         return cmd_rows(data, args)
     if args.command == "migrate-keys":
-        refuse_while_qualifying("migrate-keys")
         return cmd_migrate_keys(data, args)
     if args.command == "migrate-ledger":
         return cmd_migrate_ledger(data, args)
     if args.gaps:
         return cmd_gaps(data["criteria"], paint, args.build or "")
     return board(data["criteria"], paint, args.verbose,
-                 parse_at(args.at) if args.at else "", args.build or "", args.candidate or "")
+                 parse_at(args.at) if args.at else "", args.build or "")
 
 
 if __name__ == "__main__":

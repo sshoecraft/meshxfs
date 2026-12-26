@@ -78,7 +78,7 @@ Every row requires all of these unless it says otherwise:
 | **F5 fence while degraded** | node A is on one path; node B is killed | A fences B, replays B's journal and loses nothing, through its one remaining path |
 | **F6 fenced node's dead path returns** | node B has one path down, then is frozen and fenced by its peers; its path is restored; B is thawed | B is refused on **both** paths, including the one that was down when the fence was issued: no write of B's reaches the platter after the fence, and B stops rather than hanging |
 | **F7 all paths lost** | every path down on one node for longer than the death window, then restored | containment: that node is fenced and stops; the others continue; whatever the node had queued is refused when the paths return; after a remount it rejoins |
-| **F8 mount and unmount while degraded** | mount with one path down; restore; unmount with a different path down | a node can join and leave on one path, uses the second when it appears, and leaves no registration behind on a path that was down at unmount |
+| **F8 mount and unmount while degraded** | mount with one path down; restore; unmount, mount on both; unmount with a different path down | a node can join and leave on one path, registers the path that returns during the mount (the late-path fill) without a refused write and runs on both paths again, has both paths at its next mount, and leaves no registration behind on a path that was down at unmount |
 | **F9 lock command applied, answer lost** (`disk/caw`) | on one node, the target's replies on one path are dropped while the node's commands still arrive, under lock traffic, until the path fails; the path is restored and the same is done on the other path; then, with both paths up, the node is told to treat the answers of its next 40 applied lock swaps as lost | the deliberate form of the hazard described below: a COMPARE AND WRITE that the target applied and the node never heard about is sent again. The dropped replies are the real fault and catch whatever command is in flight; measured, that is the slot read which precedes every swap, not the swap. So the row also puts the lost answer exactly where the fault would have to (a test-only module parameter): the swap is applied on the platter the peers are using, reported to the retry as a transport error, and sent again. The row counts the resends that met their own write and fails if there were none, and fails unless every injected loss ended as either "met its own write" or "a peer had written since". Both paths are muted in turn because the lock commands travel on one path at a time and the row does not assume which |
 | **F10 a peer withdraws** | a node shuts its filesystem down and unmounts; then the same with every survivor on one path | the others recover a node that left without being killed, on two paths and on one, and it joins again. Each recovery must be certified: by a PREEMPT AND ABORT naming the withdrawn node's registration when its key is still on the target (what the unmount of a shut-down filesystem leaves, as measured), or, when the key is already gone and one node survives, by a witnessed reset of the logical unit, which that node may issue only as the sole registrant. The reset's own admission on a key registered once per path is measured by `tests/lu_reset_admit_gate.sh` and `tests/lu_reset_fence.sh` on the `mpath` attachment |
 
@@ -129,33 +129,85 @@ way a path can be absent at the moment a registration is made, preempted or
 retired is a way for the fence to have a hole in it.
 
 **How a node's registrations follow its paths.** MeshXFS registers its key on each
-path separately. At mount, one path that answers is enough. A path that was
-absent then (down, or not yet logged in) is registered when it appears, by the
-node's reservation worker, and only while the node still holds its authority
-lease. That is the one registration made after a mount, so it is the one that
-could follow a fence, and SCSI has no command that registers one nexus only if
-another still holds the key. So the worker reads the key table first and
-registers nothing if the key is gone; after registering it reads the table
-again, and unless the key is still held by another of the node's paths (a
-fence removes it from all of them at once) it unregisters the path immediately
-and the node treats itself as fenced. At unmount a path that cannot be reached
-is retired from one that can: PREEMPT naming the node's own key removes it
-from every other nexus, and the unmount is complete only when the key table no
-longer shows the key.
+path separately at mount; one path that answers is enough. A path that was
+absent then (down, or not yet logged in), or whose registration the
+abandoned-write fence removed when the path failed, holds no registration when
+it answers, and the node's reservation worker registers it (the late-path
+fill, `P-PR-PATH-FILLED`). A registration made after mount is a registration
+made while a peer may fence the node: a REGISTER that timed out at the
+initiator can still execute after a peer's PREEMPT AND ABORT, whose abort does
+not reach a nexus that held no registration, and put the fenced key back on its
+nexus, where no READ KEYS can tell it from a registration that preceded the
+fence. So the fill registers only under three guards:
 
-Two things this does not close, stated so they are not assumed:
+- **The bound.** The REGISTER is issued only if its command timeout ends before
+  the earliest time a peer may fence the node, read from its last landed
+  heartbeat (`P-PR-PATH-FILL-DEFERRED` otherwise).
+- **The hold.** The path is drained and held to the fill's own commands from
+  before the REGISTER until its outcome is known, so nothing of the node is
+  queued on that nexus behind a REGISTER that executes late.
+- **The quarantine.** A path whose REGISTER, or the unregister that undoes it,
+  has no known outcome is taken offline and its SCSI device removed
+  (`P-PR-PATH-QUARANTINED`, `P-PR-PATH-QUARANTINE-REMOVED`); a device that comes
+  back at that address is quarantined again, never adopted.
 
-- Between a returned path being put back in the map by multipathd and the
-  worker registering it (the worker looks twice a second), a write routed to
-  that path is refused by the reservation, which multipath does not treat as
-  a path failure. Under the settings of T4 I/O moves to a returned path only
-  when the path in use fails, so this needs a second path failure inside that
-  half second; the node then stops, without corrupting anything.
-- If a node is fenced between the worker's first read and its REGISTER (it
-  would have to be stalled there for longer than the death window, or be
-  fenced while still heartbeating), the key is back on the late path until
-  the second read undoes it, a few milliseconds. A write of that node already
-  queued below MeshXFS could be delivered down that path in that interval.
+The registration is kept only if READ KEYS then shows the key on another nexus
+as well: a fence between the two reads would have removed the others, so this
+registration preceded any fence and a later fence removes it too. A late
+REGISTER can therefore restore the fenced key only on a nexus the node sends
+nothing through again. A kernel that cannot hold the path (before 5.11) takes
+a late path offline for the rest of the mount instead (`P-PR-PATH-LATE-OFFLINE`).
+A path whose registration outlived its session (an iSCSI session recovered with
+the same ISID) is verified with a REGISTER whose reservation key is the node's
+own, which an unregistered nexus refuses, so it creates nothing; it is counted
+and used. `pr_fill_register=0` takes every late path offline for the rest of
+the mount instead (the same-build control); the node then runs on the paths it
+registered at mount, and loses its storage if the path it mounted on fails
+before it remounts. At unmount a path that cannot be reached is retired from
+one that can: PREEMPT naming the node's own key removes it from every other
+nexus, and the unmount is complete only when the key table no longer shows the
+key.
+
+**The paths a collapse takes the key from.** When a path is lost, the
+abandoned-write fence keeps the node's key on one nexus and removes it from
+every other. The lost path is usually blocked by its transport at that moment
+and still active in dm-multipath, which hears nothing from a blocked device. A
+session that recovers before its replacement timeout would put the path back to
+work without a registration, and multipath would send writes down it. So the
+round gates each such path before it removes the key (`blk_set_pm_only`:
+multipath's request is refused and goes to another path, with no error and no
+wait) and takes it offline after (`P-MPF-LOST-PATH-GATED`: what was already
+queued in the path is rejected and sent down another). The fill holds the
+path, registers it under the guards above, counts it, and only then puts it back
+in service (`P-PR-LOST-PATH-RETURNED`). The gate makes callers that wait, iscsid
+among them, wait in the block layer, so every three seconds it opens for 100 ms
+with the path offline and what waited is rejected (`P-PR-LOST-GATE-PAUSED`,
+said once per loss). A path this node has lost carries none of its writes, so
+the fill's own failed commands on it start no round. `mp_collapse_gate_lost=0` leaves the lost path as its
+transport has it (the same-build control).
+
+**A registration the target lists and does not honour yet.** READ KEYS shows
+that a key is registered, not that the path that asked holds it. A target may
+link a new registration to the per-session record of the session the path had
+before its relogin (SCST does, until that session is torn down), and refuses the
+new session meanwhile. So the fill counts a path only once the path itself
+answers with the key, and parks it as a lost path until then
+(`P-PR-PATH-FILL-UNPROVEN`; `pr_fill_prove=0` is the control). For the same
+reason a registered path's RESERVATION CONFLICT is not a fence by itself. A
+peer's PREEMPT removes the node's key from every nexus, and nothing registers
+such a path again, so the refusal is a fence only if no other registered path
+answers with the key after it (`P-PR-KNOWN-PATH-UNRECOGNISED` otherwise;
+`mp_fence_conflict_ask=0` is the control). Counting the key in READ KEYS would
+not do: a late REGISTER of the node's own is listed too.
+
+What this does not close, stated so it is not assumed: for a path that no
+collapse took the key from (it was down at mount, or logged in since), between
+its being put in the map by multipathd and the worker registering it (the
+worker looks twice a second), a write routed to that path is refused by the
+reservation, which multipath does not treat as a path failure. Under the
+settings of T4 I/O moves to a returned path only when the path in use fails, so
+this needs a second path failure inside that half second; the node then stops,
+without corrupting anything.
 
 **The sole registrant, on more than one path.** A survivor that must recover a
 node whose key is already absent has nothing to preempt, and proves the dead
@@ -168,9 +220,9 @@ so one sent down each path counts the registrations that are this node's, and
 the count must equal the number the target lists. A registration on a path
 that is down cannot be asked. When exactly one path answers, the node removes
 its key from every other nexus (PREEMPT of its own key, as at unmount) and
-proceeds as a single-path node; the path is registered again when it returns,
-under the late-registration check and with the first of the two residuals
-above.
+proceeds as a single-path node; the paths it dropped are taken offline as late
+paths when they return, with the residual above, and are in service again from
+its next mount.
 The reset is sent through one path's session, chosen among the paths of the
 one multipath map that are logged in; it ends this node's own in-flight
 commands on every path, and the node does not replay until a write issued

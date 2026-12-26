@@ -22,7 +22,7 @@
 #        PHYS_CRIT    board file (default data/criteria.<group>.json, started
 #                     from data/criteria.json the first time)
 #        PHYS_NFS_SRC clyde's tree, mounted at /src on a host that lacks it
-#                     (default 192.168.1.166:/src; clyde exports it to the hosts)
+#                     (default 192.168.0.26:/src; clyde exports it to the hosts)
 # The rows run their harnesses from /src/mxfs on each host.
 set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
@@ -39,7 +39,7 @@ read -r -a NODES <<<"$("$REPO/tools/mxfs_lab.sh" group "$GROUP")" || die "no lab
 [ "${#NODES[@]}" -ge 1 ] || die "lab group $GROUP names no hosts"
 
 # clyde's tree at /src on every host: an NFS mount, gone after a host's reboot
-NFS_SRC=${PHYS_NFS_SRC:-192.168.1.166:/src}
+NFS_SRC=${PHYS_NFS_SRC:-192.168.0.26:/src}
 for n in "${NODES[@]}"; do
     timeout 40 "$SSH" "$n" "mountpoint -q /src || { mkdir -p /src; timeout 20 mount -t nfs -o rw,vers=4.1,hard,timeo=600,retrans=2,tcp $NFS_SRC /src; }" </dev/null >/dev/null 2>&1
 done

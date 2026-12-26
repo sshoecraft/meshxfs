@@ -1,9 +1,9 @@
 #!/bin/bash
 # sess424: read-only journal evidence fetch from MXFS test nodes.
 # Usage: sess424_node_journal_fetch.sh <query: A|B|C|D> <host>...
-# Writes raw output to tests/evidence/sess424_node_journal_0340/<host>_<query>.txt
+# Writes raw output to /mxfs/evidence/sess424_node_journal_0340/<host>_<query>.txt
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-OUT="$REPO/tests/evidence/sess424_node_journal_0340"
+OUT="/mxfs/evidence/sess424_node_journal_0340"
 mkdir -p "$OUT"
 SINCE='2026-08-28 08:18'
 UNTIL='2026-08-28 08:36'

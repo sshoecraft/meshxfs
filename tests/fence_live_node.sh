@@ -40,7 +40,7 @@
 # down/unmounted by its own withdrawal (unmount it; the next prep re-forms).
 #
 # Usage: tests/fence_live_node.sh <label> <idle|churn> [victim=test20] [peer=test1] [nodes=32] [--no-prep]
-# Env:   FLN_OUT (evidence dir, under tests/evidence/), FLN_WITHDRAW_S (75 preempt / 90 hbpause),
+# Env:   FLN_OUT (evidence dir, under /mxfs/evidence/), FLN_WITHDRAW_S (75 preempt / 90 hbpause),
 #        FLN_CONFLICT_MAX (200), MXFS_DEV (/dev/mapper/mpatha)
 #        FLN_PARAMS (default "target_cache_protected=1 foreign_replay_token_enforce=1"):
 #          module params set fleet-wide after prep (tests/fleet_set_params.sh).
@@ -317,7 +317,7 @@ fi
 if [ "$INJECT" = preempt ]; then
     # out-of-band key removal: no published fence evidence exists, so the peers'
     # own attempt finds KEY_ABSENT_UNPROVEN and the slice is designed-unreplayable
-    # (sess381 ruling; sess409 evidence tests/evidence/sess409_fln_churn/survivors_sweep:
+    # (sess381 ruling; sess409 evidence /mxfs/evidence/sess409_fln_churn/survivors_sweep:
     # prover P304-FENCE-RETRY x41 with backoff, replayer 'NOT replayed — no proven
     # exclusion' every 30 s).  Reported, not counted.
     echo "preempt mode: survivor recovery=$recov (designed refusal without fence evidence — reported, not counted)"

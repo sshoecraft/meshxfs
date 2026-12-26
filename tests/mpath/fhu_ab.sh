@@ -11,7 +11,7 @@ set -u
 LABEL=${1:?label}; ARMS=${2:?arms}; CONFIG=${3:-2/disk/caw/mpath}; GROUP=${4:-g2b}
 X=${5:-test16}; Y=${6:-test15}
 cd "$(dirname "$0")/../.." || exit 2
-OUT=tests/evidence/fhu_ab_$LABEL
+OUT=/mxfs/evidence/fhu_ab_$LABEL
 mkdir -p "$OUT"
 l=0
 for arm in ${ARMS//,/ }; do

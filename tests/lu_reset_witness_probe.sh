@@ -62,7 +62,7 @@ A=${MXFS_NODE_LIST%%,*}          # where the module runs and the reset is issued
 B=${MXFS_NODE_LIST##*,}
 SSH=tools/mxfs_sshpass.sh
 MNT=/mnt/shared
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_lurw_${LABEL}
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_lurw_${LABEL}
 mkdir -p "$OUT"
 fails=0
 . "$(dirname "$0")/lib/rig.sh"

@@ -75,7 +75,7 @@ DELAY_S=${DELAY_S:-100}
 HOLD_BOUND=${HOLD_BOUND:-200}
 JOIN_BOUND=${JOIN_BOUND:-300}
 CHK=/src/mxfs/tools/chk_mxfs
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_bsr_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_bsr_$LABEL
 mkdir -p "$OUT"
 fails=0
 . "$(dirname "$0")/lib/rig.sh"

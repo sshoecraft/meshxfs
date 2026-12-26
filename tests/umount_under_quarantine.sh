@@ -54,7 +54,7 @@ IMG=$(tools/mxfs_host_image.sh) || { echo "$IMG"; exit 2; }
 RECOVERY_WAIT=${RECOVERY_WAIT:-150}
 PROBE_BUDGET=${PROBE_BUDGET:-20}
 UMOUNT_BUDGET=${UMOUNT_BUDGET:-120}
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_umountquar_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_umountquar_$LABEL
 mkdir -p "$OUT"
 TREE_SV=$(modinfo mxfs.ko 2>/dev/null | awk '/srcversion/{print $2}')
 fails=0

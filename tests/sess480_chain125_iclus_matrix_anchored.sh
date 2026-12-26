@@ -41,9 +41,9 @@
 set -u
 cd /src/mxfs || exit 1
 LABEL=${1:-s480k}
-GATE=${GATE:-tests/evidence/sess480_chain124_pace_s480j.log}
-LOG=tests/evidence/sess480_chain125_iclus_anchored_$LABEL.log
-EV=tests/evidence/sess480_iclus_anchored_$LABEL
+GATE=${GATE:-/mxfs/evidence/sess480_chain124_pace_s480j.log}
+LOG=/mxfs/evidence/sess480_chain125_iclus_anchored_$LABEL.log
+EV=/mxfs/evidence/sess480_iclus_anchored_$LABEL
 LAB_KO=${LAB_KO:?LAB_KO required}
 PROD_KO=${PROD_KO:?PROD_KO required}
 SV=${SV:?SV required}

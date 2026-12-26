@@ -41,14 +41,14 @@ The mount option `fence=` names the method, and with it the attachment:
 |---|---|---|
 | `scsipr` (default) | whatever the device is | PREEMPT AND ABORT |
 | `manual` | `shared` | an operator's confirmation, per incarnation |
-| `vcenter` | `shared` | vCenter: the victim's VM powered off, or booted again |
-| `quorum` | `shared` | corosync's vote held without the victim for the takeover bound, the victim having ended its own boot on losing it; or its host booted again (`docs/quorum-takeover.md`) |
+| `vcenter` | `shared` | vCenter's record of a hard end of the victim's VM: powered off, or a power-off, power-on or reset event after that boot ran |
+| `quorum` | `shared` | refused at mount: a node frozen under its hypervisor host writes again after its peer has taken it over, and a vote cannot certify a storage barrier (`docs/quorum-takeover.md`, `docs/rulings/quorum-on-a-shared-disk-needs-a-storage-barrier.md`) |
 
 A DRBD device keeps its own method whatever `fence=` says, and refuses
 `manual`, `vcenter` and `quorum`: its fence is the replication link's, not the
 node's.
 
-`fence=manual`, `fence=vcenter` and `fence=quorum` mount only on the TCP transport (a disk
+`fence=manual` and `fence=vcenter` mount only on the TCP transport (a disk
 with no COMPARE AND WRITE cannot carry the disk lock manager), and only with
 the whole cluster named: `peers=<this node>/<the other node>`, two IPv4
 addresses, exactly one of them this host's. The list is exclusive, so no
@@ -128,9 +128,20 @@ disk controller, so nothing the earlier kernel submitted is still
 outstanding. Three observations establish it:
 
 - **An earlier boot of this host.** The survivor runs a later boot of the same
-  machine, which ended the earlier one. Both methods accept it.
-- **`fence=vcenter`.** vCenter reports the victim's VM powered off, or tagged
-  by a later boot than the victim's.
+  machine, which ended the earlier one's kernel, but not necessarily its I/O:
+  a later boot reached by a warm reboot (kexec, a kdump crash kernel) never
+  reset the virtual disk controller, so the earlier boot's queued writes can
+  still land after this node replays that boot's slice. Nothing a running boot
+  can observe about itself tells a warm arrival from a cold one, so neither
+  method takes this boot running as proof. `fence=vcenter` (strict, the
+  default) asks for vCenter's record of a hard end of this VM, as for any
+  victim (below). `fence=manual` asks the operator about THAT boot, as for any
+  victim (below). Only an unclean earlier boot is ever judged: a clean unmount
+  leaves no slot, record or swap flag behind, so the operator is asked only
+  after a crash.
+- **`fence=vcenter`.** vCenter records a hard end of the victim's VM: powered
+  off, or a power-off, power-on or reset event after the victim's boot was
+  running.
 - **`fence=manual`.** An operator confirmed the request naming exactly that
   incarnation.
 
@@ -152,16 +163,31 @@ recovery until a person says the victim is gone.
   request carries a random id drawn when it is posted. The dead node's locks
   stay frozen; once the fence series is BLOCKED, operations that need them
   fail fast.
+- **This host's own earlier boot.** A node whose earlier boot crashed, judging
+  that boot when it mounts again (alone, with its peer not mounted), posts the
+  request itself, naming its own host and the earlier boot, and logs
+  `P-FENCE-OWN-BOOT-CONFIRM-NEEDED` with the request id and the command,
+  repeating while it waits. The mount does not wait silently: within its
+  bound it either mounts with that boot's recovery still waiting, or is
+  refused, saying what it waits for; after the confirmation the next attempt
+  proceeds. (Module parameter `manual_own_boot_confirm`, default 1; 0 restores
+  the old rule, this boot running certifies the earlier one, as a test control.)
 - **Evidence.** `echo 'confirm <id>' > /proc/fs/mxfs/fence_confirm`. Reading
-  the file lists every request, waiting or confirmed. A confirmation can only
-  name a request the operator read: a later death is given a new id.
-  It produces proof kind 28 (`SHARED_MANUAL_V1`).
+  the file lists every request, waiting or confirmed. There is one request per
+  boot: the fence leg and the own-boot check asking about the same boot find
+  the same request. A confirmation can only name a request the operator read:
+  a later death is given a new id. It produces proof kind 28
+  (`SHARED_MANUAL_V1`).
 
 What the confirmation asserts, and what the operator must establish before
 writing it: the victim's machine is powered off, or its access to the disk
 is cut, and it will not resume in that boot. A hung VM that is still powered
 on is not dead, and confirming it is the corruption this method exists to
-prevent. A VM that has since been restarted has ended that boot.
+prevent. A VM that has since been restarted COLD (powered off and on, or
+reset by its hypervisor) has ended that boot; one that rebooted warm (kexec,
+a kdump crash kernel) has not shown that its queued writes are gone. For this
+host's own earlier boot that is the whole question: confirm it only when the
+machine was power-cycled or reset.
 
 ### Method: `vcenter`
 
@@ -172,8 +198,8 @@ witness speaks to DRBD (`/usr/sbin/mxfs_fence_vcenter.py`, from
 
 - **Configuration.** `/etc/mxfs/vcenter.conf`, root-owned: `server=`, `user=`,
   `password_file=` (root-owned, mode 0600) and optionally `insecure=1`. The
-  account needs the privileges to read VMs, set a custom attribute (and
-  define one, the first time) and power a VM off.
+  account needs the privileges to read VMs and events, set a custom attribute
+  (and define one, the first time), and power a VM off, on, and reset it.
 - **Arm (mount).** The helper finds this node's own VM by the BIOS UUID the
   guest reads from `/sys/class/dmi/id/product_uuid`, and sets the custom
   attributes `mxfs.host` and `mxfs.boot` on it to this node's host and boot
@@ -184,14 +210,114 @@ witness speaks to DRBD (`/usr/sbin/mxfs_fence_vcenter.py`, from
   which no tag could tell apart from the boot that tagged it. The mapping from
   a MeshXFS host to a VM is therefore written by the node itself, from inside
   the VM, and is unique.
+- **The anchor.** Every tag also records the boot in `mxfs.bootlog` (the last
+  eight boots, newest first) as `<boot>@<T>@<ESXi host>@<K>@<flags>`: `T` is
+  vCenter's own clock (`ServiceInstance.CurrentTime()`) and `K` vCenter's newest
+  event key (`eventManager.latestEvent`), both read from inside that boot, and
+  only while the VM and its ESXi host read connected; otherwise both are `x`
+  and the entry orders nothing. Flag `R` says the boot asked vCenter to reset
+  its VM (below).
 - **Fence (death).** The survivor passes the victim's host and boot (from its
   frozen identity block). The helper finds exactly one VM tagged with that
-  host. Its boot has ended if the VM is powered off, or if a later boot has
-  rewritten `mxfs.boot` (and the VM holds no memory snapshot). Otherwise the
-  helper powers the VM off and reads its state again after the task
-  completes.
-- **Evidence.** vCenter's state of that VM, read in this attempt. It produces
-  proof kind 29 (`SHARED_VCENTER_V1`).
+  host. The victim's boot has ended only on vCenter's record of a **hard end**
+  of that VM:
+  - `POWERED_OFF`: vCenter reads it powered off with the VM and its ESXi host
+    connected (a disconnected host's power state is a last-known value, not an
+    observation), or a power-off this attempt asked for completed;
+  - `HARD_END_EVENT`: vCenter holds a `VmPoweredOffEvent`, `VmPoweredOnEvent`,
+    `DrsVmPoweredOnEvent` or `VmResettingEvent` on that VM whose event key is
+    above, and whose `createdTime` is after, the anchor of the victim's boot or
+    of a later boot of the same VM. An event after a later boot's anchor ends
+    the earlier boot too: one kernel runs in a VM, so the earlier kernel had
+    stopped before the later boot ran, and the hard end killed whatever it had
+    left queued.
+
+  Otherwise, with nothing recorded:
+  - **a peer's VM is power-cycled**: powered off, certified when the power-off
+    task succeeds (or a connected `poweredOff` reads back), then powered on
+    again after the helper has reported, so the peer comes back by itself and
+    rejoins. A VM found already off is certified and left off: the helper
+    restores power only where it removed it.
+  - **this node's own earlier boot**, met while this node is mounting (a
+    whole-cluster or lone-node restart's bootstrap), is ended by vCenter
+    resetting **this** VM: the helper first rewrites this boot's log entry with
+    a fresh anchor and the flag `R`, reads it back, then asks for
+    `ResetVM_Task`. The next boot finds the reset's event after that anchor and
+    certifies every earlier boot from it. A boot asks at most once (its own
+    entry carries `R`), never while this node is mounted, and never when
+    `RESET_STRIKES` (2) earlier boots asked and no event followed — then
+    vCenter is not recording resets and an operator decides. A node never
+    powers itself off.
+- **Why a later boot is never enough.** A warm reboot (kexec, or a kdump crash
+  kernel) starts a new boot with the VM still powered on and its virtual
+  hardware never reset, so commands the old boot queued on the virtual disk can
+  still complete after the new boot tags its VM, and vSphere records no event
+  for it. Nothing vCenter reports about the later boot itself separates a warm
+  reboot from a reset: `runtime.bootTime` is not shown to move only on a reset
+  (a management-agent restart, a reconnect or a vMotion round trip may rewrite
+  it), and comparing it with anything the guest records crosses two clocks. So
+  no tag, guest clock or `bootTime` is read, and a guest-initiated reboot event
+  (`VmGuestRebootEvent`) is not a hard end.
+- **One clock.** The anchor and the events are both vCenter's: its clock
+  (`T` against `createdTime`) and its event sequence (`K` against the event's
+  key). An event counts only when both say it came after. The key carries the
+  order when vCenter's clock steps; the clock rules out an event vCenter
+  records late for an action before the anchor. vCenter records late, at the
+  host's reconnect, what happened while a host was disconnected (an HA restart
+  with vCenter down is one such case); an anchor is taken only while the host
+  reads connected, so that reconnect was already processed and its events
+  carry an earlier `createdTime`. If vCenter's newest key is below a key in the
+  log, its event store went backwards (a restore from backup): no event is
+  evidence, and only a power-off certifies.
+- **This is `vcenter_fence_reset_only=1`**, the default, fixed when the module
+  loads. 0 restores the older rule (any later boot's tag ends the victim's
+  boot) and exists only as the same-build control.
+- **Evidence.** vCenter's state and event record of that VM, read in this
+  attempt. Strict produces proof kind 31 (`SHARED_VCENTER_STRICT_V1`); the
+  control produces kind 29 (`SHARED_VCENTER_V1`). A mount accepts only the kind
+  its own setting mints, so a node at 0, whose certificate may stand on a warm
+  reboot's tag, cannot hand one to a node at 1.
+
+Why this shape (consulted 2026-11-13, then decided here). The power-off-only
+rule it replaces never ended a node's own earlier boot, and powered off every
+peer VM that had booted again: after a whole-cluster outage the bootstrap
+claimant powered off its healthy peer and was itself refused, and no node
+mounted until a person acted. The alternatives considered:
+
+- *Power-cycle only, no events.* Brings a peer back, but still cannot end a
+  node's own earlier boot, so a lone node that crashed never remounts, and
+  every bootstrap kills a healthy booting peer.
+- *Defer a peer's slot to the peer's own replay.* Moves the warm-reboot
+  question to the peer, where it is answered the same way, and leaves the
+  claimant waiting forever on a peer that never comes back. It could front
+  the power cycle as a bounded wait; it is not built.
+- *Compare event times with a stamp from a guest or host clock.* Crosses clock
+  domains: the defect class this replaces.
+
+Hazards this shape keeps, and what bounds each:
+
+- **A reset is weaker than a power-off.** A reset leaves the VM's disk open and
+  aborts its outstanding commands, where a power-off closes the disk, which
+  drains it. On a block-backed datastore (VMFS on FC, iSCSI or local disk, or
+  vSAN) an abort that completed is final: the command does not execute later.
+  The ESXi NFS client may not be able to cancel a write already on the wire, so
+  the shared disk must sit on a block-backed datastore; the lab's sits on VMFS
+  over an iSCSI LUN. That a reset leaves no late write is not yet measured
+  (`tests/vsphere_poweroff_quiesce.sh` measures the power-off). The successor
+  boot replays tens of seconds after the reset (firmware, kernel, tag, mount),
+  which narrows that window but does not close it.
+- **A whitelisted event recorded late.** Whether vCenter ever synthesizes a
+  power-on or reset event at a host's reconnect with a reconnect-time stamp is
+  not established; the connected-at-anchor rule assumes it does so before the
+  host reads connected. To be tested on the lab's vCenter.
+- **Event retention** (30 days by default) and **events lost while vCenter
+  was down** leave no record: the power cycle or the self-reset then supplies
+  one.
+- **vMotion** keeps the VM's managed object, and logs migration events, none
+  of which is a hard end. Re-registering a VM loses its attributes; the
+  helper then finds no tagged VM and certifies nothing.
+- **A boot older than the eight entries** in its VM's log has no anchor; only a
+  power-off ends it, and for this node's own boot an operator.
 
 What the evidence rests on: a powered-off VM issues no further I/O, and ESXi
 does not report a VM powered off while its virtual disk still has commands
@@ -203,18 +329,25 @@ fast as eight threads can, the survivor reads the victim's whole region in a
 loop, powers the victim off through vCenter itself, and any sequence number
 that appears after the task reported success is a write that landed late.
 
-A whole-cluster restart needs no power-off when the VMs have booted again.
-Each node tags its VM with its new boot twice before it waits for the
-cluster: at boot, from `mxfs-vcenter-tag.service` (the helper's `boot` mode,
-the same refusals as a mount's arm), and again at mount. The first node to
-take the bootstrap waits out two frozen-table windows before phase 3, so by
-then every VM that has booted is tagged by its new boot, and its earlier boot
-is ended by that tag. A VM still off is ended by being off; only a VM booting
-so slowly that its unit has not run yet is powered off when phase 3 reaches
-it. The VM's
-`runtime.bootTime` is not used: it changes on a guest reboot as well as on a
-power-on (measured), and whether anything else, such as a migration, changes
-it while the same boot runs on was not established.
+A whole-cluster restart mounts with no person involved. Each node tags its VM
+with its new boot, and its anchor, twice before it waits for the cluster: at
+boot, from `mxfs-vcenter-tag.service` (the helper's `boot` mode, the same
+refusals as a mount's arm), and again at mount. Under the default
+(`vcenter_fence_reset_only=1`) a tag ends nothing by itself. VMs that were
+powered on again (a power loss, an HA restart, an operator's power-on) carry
+power-on events after their earlier boots' anchors, so the bootstrap claimant
+certifies every earlier boot, its own included, from those events with
+nothing powered off. A VM still off is ended by being off. Only boots that
+ended with no hard end (warm reboots) cost anything: a peer's VM is
+power-cycled, and the claimant's own VM is reset once, after which the next
+boot certifies from the reset's event; every action leaves an event, so a
+second round needs none. Under the control (0) the first node
+to take the bootstrap waits out two frozen-table windows before phase 3, so by
+then every VM that has booted is tagged by its new boot and its earlier boot is
+ended by that tag. The VM's `runtime.bootTime` is not used by either: it
+changes on a guest reboot as well as on a power-on (measured), and whether
+anything else, such as a migration or a management-agent restart, changes it
+while the same boot runs on was not established.
 
 ## Recovery
 
@@ -223,22 +356,51 @@ fence leg takes the method's verdict, the proven branch certifies the
 recovery descriptor with the kind, and foreign replay accepts the
 certificate only for a kind on the durable allow-list. They carry their own
 retirement basis, `node-stopped`, so no reader takes them for a target
-operation. The certifier and both replay readers accept kinds 28 and 29 only
-on a mount whose `fence=` names the same method
+operation. The certifier and both replay readers accept kinds 28, 29 and 31
+only on a mount whose `fence=` names the same method
 (`mxfs_disklock_cert_method_ok`): a certificate minted under `fence=manual` is
-not evidence on a `fence=vcenter` or `fence=scsipr` mount.
+not evidence on a `fence=vcenter` or `fence=scsipr` mount, and of
+`fence=vcenter`'s two, a mount takes 31 only at `vcenter_fence_reset_only=1`
+and 29 only at 0.
 
 A whole-cluster restart (`docs/whole-cluster-restart.md`) finds earlier
 incarnations' records with no live owner. On SCSI it fences their keys; on
 DRBD its startup fence excludes the peer. On `shared` nothing is fenced up
 front: phase 3 certifies each victim from its own boot having ended, as
 above. A victim not shown ended yet (no confirmation, vCenter unreachable)
-leaves the term RECOVERING, and a later mount attempt resumes it.
+leaves the term RECOVERING, and a later mount attempt resumes it. The
+resumed mount takes the term back under the same identity, so the fencing
+attempt the refused mount left standing is its own. It re-drives that attempt
+(`P-BOOT-FENCE-RESUME-OWN`), and that is where a confirmation given in between
+is found, but only when the attempt is known never to have sent a command. An
+attempt that may have sent one is not re-driven: only the refused mount knew
+whether it did, and that knowledge went with it.
 
 The shared attachment's records carry DRBD's attachment marker: it holds no
 key, its clean release is its retirement, and, like DRBD, its authority lease
 is the death window less one heartbeat interval, because a peer replays its
 slice only once its boot has ended.
+
+A volume that `fence=scsipr` mounts used before (a device that answers PR: a
+physical RDM, an iSCSI LUN) can hold their clean releases, which do not carry
+that marker. A scsipr incarnation's clean release leaves its slot
+RETIRE_PENDING until its key is shown no longer registered, because a
+registration left behind would be write-capable again under any registrant's
+later reservation. The release itself says its I/O is over, so what the shared
+mount must establish is only that the registration is gone. At admission it
+reads the device's registrations for that one settlement, on a PR context that
+registers and reserves nothing and lives only for the read: READ KEYS, READ
+RESERVATION, READ KEYS, one generation, every view complete. A key in neither
+read lets it publish the slot EMPTY from the record's exact image, under the
+host's departure mutex and the single-use proof token the scsipr path uses
+(`mxfs_scsipr_settle_released`, `P-SHARED-RETIRE-PR-READ result=EMPTY`). A key
+still registered, or a device that cannot answer READ KEYS, holds admission as
+any unproven retirement does: the shared mount neither registers nor removes a
+registration, so an operator clears the device's registrations, with no mount
+using them, and mounts again (`result=REGISTERED` says so). On a multi-writer
+VMDK no scsipr mount could ever have run, so no such record arises there and
+the attachment issues no PR command at all. `shared_retire_pr_read=0` never
+reads, and such a record then holds the mount to its admission bound.
 
 ## What this attachment cannot do
 

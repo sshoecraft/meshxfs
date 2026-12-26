@@ -49,7 +49,7 @@ B=${MXFS_NODE_LIST##*,}
 SSH=tools/mxfs_sshpass.sh
 MNT=/mnt/shared
 D=$MNT/unpubforms_$LABEL
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_unpubforms_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_unpubforms_$LABEL
 mkdir -p "$OUT"
 fails=0
 # ck: tests/lib/rig.sh (sourced above) provides it, and its version ABORTs on an EMPTY value instead of printing a FAIL about MXFS

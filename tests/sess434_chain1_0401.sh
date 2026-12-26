@@ -8,10 +8,10 @@
 # mxfs.ko over NFS).
 cd /src/mxfs || exit 1
 LABEL=${1:-s434a}
-LOG=tests/evidence/sess434_chain1_0401_$LABEL.log
+LOG=/mxfs/evidence/sess434_chain1_0401_$LABEL.log
 {
   echo "=== sess434 chain1 start $(date -u +%FT%TZ) sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') ==="
-  for t in $(seq 1 90); do grep -q '^DONE' tests/evidence/sess433_chain4_0401_s433e.log 2>/dev/null && break; sleep 10; done
+  for t in $(seq 1 90); do grep -q '^DONE' /mxfs/evidence/sess433_chain4_0401_s433e.log 2>/dev/null && break; sleep 10; done
   echo "gate passed at $(date -u +%FT%TZ) (iter $t)"
   timeout 497 ./run.sh 32/disk/caw/mpath node_death_replay; echo "STAGE node_death_replay rc=$?"
   timeout 300 ./run.sh 32/disk/caw/mpath prep_cluster; echo "STAGE prep rc=$?"

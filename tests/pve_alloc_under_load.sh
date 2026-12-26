@@ -39,7 +39,7 @@ LOAD_S=${LOAD_S:-150}
 WARM_S=${WARM_S:-15}
 BUDGET=${ALLOC_BUDGET:-10}
 MNT=${MNT:-/mnt/shared}
-EVID="$REPO/tests/evidence/pve_alloc_under_load/$(date -u +%Y%m%dT%H%M%SZ)"
+EVID="/mxfs/evidence/pve_alloc_under_load/$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$EVID" || exit 1
 STAMP=$(date -u +%H%M%S)
 

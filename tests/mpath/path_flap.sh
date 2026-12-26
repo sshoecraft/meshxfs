@@ -18,6 +18,16 @@
 # derived time budget: warm-up 20 s + FLAPS x 2 x FLAP_S (10 x 2 x 4 = 80 s)
 # + settle (bound 60 s) + 30 s of load on the settled paths + stop, verify and
 # audit ~6 s per node.  Typical at 2 nodes ~170 s.
+#
+# PF_FLAP_CUTS="3.0 3.3 3.6 3.9": the cuts take these lengths in turn, and each
+# starts only once the victim is back on 2 usable paths (bound 20 s; a victim
+# that does not come back ends the flapping).  The initiator declares the
+# connection dead 2-4 s after a cut, so such a cut ends within a second of that,
+# on either side, and the session logs in again at once, with the
+# abandoned-write fence's round just done and the path still active in
+# multipath: the window of D-MPATH-LINK-BLIP-COLLAPSE-LEAVES-KEYLESS-PATH-IN-SERVICE.
+# Cuts that do not wait for the path mostly hit a session still logged out
+# (iscsid backs off: lapq_mbl4 noticed every fourth).
 set -u
 ROW=path_flap
 . "$(dirname "$0")/lib.sh"
@@ -31,6 +41,16 @@ pf_load_start
 T0=$(now_ms)
 echo "  INFO F4: $V path a flapping $FLAPS times, ${FLAP_S}s down / ${FLAP_S}s up, from $(date -u +%T)"
 for i in $(seq 1 "$FLAPS"); do
+    if [ -n "${PF_FLAP_CUTS:-}" ]; then
+        read -ra cuts <<<"$PF_FLAP_CUTS"
+        c=${cuts[$(( (i - 1) % ${#cuts[@]} ))]}
+        link "$V" a down; sleep "$c"; link "$V" a up
+        sleep 2     # past the 2 s in which a declared error can still follow
+        b=$(wait_usable "$V" "F4_cut$i" 20)
+        echo "  INFO F4 cut $i: ${c}s, back on 2 usable paths after $((b + 2)) s"
+        [ "$b" -lt 900 ] || { echo "  INFO F4: the victim did not come back; no more cuts"; break; }
+        continue
+    fi
     link "$V" a down; sleep "$FLAP_S"
     link "$V" a up;   sleep "$FLAP_S"
 done

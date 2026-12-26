@@ -25,7 +25,7 @@
 # Usage: tests/pve_create_latency.sh
 # Env:   PVE_PAIR (default "192.168.1.80 192.168.1.81"), MNT (/mnt/shared),
 #        LOCAL (/var/lib/vz), ROUNDS (20), LOAD (1), LOAD_S (90), SLOW_MS (1000)
-# Evidence: tests/evidence/pve_create_latency/<UTC stamp>-<addr>/
+# Evidence: /mxfs/evidence/pve_create_latency/<UTC stamp>-<addr>/
 set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 SSHP="$REPO/tools/mxfs_sshpass.sh"
@@ -38,7 +38,7 @@ LOAD=${LOAD:-1}
 LOAD_S=${LOAD_S:-90}
 SLOW_MS=${SLOW_MS:-1000}
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-EVID="$REPO/tests/evidence/pve_create_latency/$STAMP-${PAIR[0]}"
+EVID="/mxfs/evidence/pve_create_latency/$STAMP-${PAIR[0]}"
 mkdir -p "$EVID" || exit 1
 
 say() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$EVID/log"; }

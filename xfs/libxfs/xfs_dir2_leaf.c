@@ -1297,7 +1297,7 @@ xfs_dir2_leaf_addname(
 		extern int mxfs_dir_addname_epoch_refresh;
 		struct xfs_mount *lmp = dp->i_mount;
 		if (mxfs_dir_addname_epoch_refresh && lbp && lmp->m_mxfs_dlm &&
-		    !mxfs_v5_dlm_is_single_node(lmp->m_mxfs_dlm) &&
+		    !mxfs_v5_dlm_alone_skips(lmp->m_mxfs_dlm, MXFS_SS_LEAF_ADDNAME_REFRESH) &&
 		    !dp->i_dlm_unpublished && (lbp->b_flags & XBF_DONE)) {
 			extern uint32_t mxfs_v5_dlm_inode_dir_epoch(
 				struct mxfs_v5_dlm *, uint64_t);
@@ -2178,6 +2178,7 @@ mxfs_dir2_datascan_lookup(
 	 * fork adopt resets the key to the ~0 sentinel.
 	 */
 	dp->i_mxfs_dscan_clean_key = mxfs_dscan_state_key(dp);
+	mxfs_dir_dscan_note_whole(dp);
 	return -ENOENT;
 }
 
@@ -2372,7 +2373,7 @@ xfs_dir2_leaf_lookup(
 		}
 		if (error == -ENOENT && mxfs_dir_datascan_heal &&
 		    args->dp->i_mount->m_mxfs_dlm &&
-		    !mxfs_v5_dlm_is_single_node(args->dp->i_mount->m_mxfs_dlm)) {
+		    !mxfs_v5_dlm_alone_skips(args->dp->i_mount->m_mxfs_dlm, MXFS_SS_LEAF_LOOKUP_HEAL)) {
 			/*
 			 * datascan gen-gate: the scan
 			 * exists to heal a leaf-hash HOLE left by a peer's
@@ -2384,9 +2385,10 @@ xfs_dir2_leaf_lookup(
 			 * ~112ms per negative lookup on the 640-entry rv/uv
 			 * shared dirs (measured, 87E860C4).
 			 */
-			if (!mxfs_dscan_gen_gate ||
-			    args->dp->i_mxfs_dscan_clean_key !=
-					mxfs_dscan_state_key(args->dp))
+			if ((!mxfs_dscan_gen_gate ||
+			     args->dp->i_mxfs_dscan_clean_key !=
+					mxfs_dscan_state_key(args->dp)) &&
+			    !mxfs_dir_dscan_held_ex_whole(args->dp))
 				return mxfs_dir2_datascan_lookup(args);
 		}
 #endif

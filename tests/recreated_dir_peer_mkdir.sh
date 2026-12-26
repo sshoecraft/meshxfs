@@ -110,7 +110,7 @@ RSYNC="sync -f /mnt/shared/rdm_${LABEL} &&"; [ "${RECREATE_SYNC:-1}" = 0 ] && RS
 # dinode undestaged; keeping grant cached') when X recreates P on the number.
 RMS="sync -f /mnt/shared/rdm_${LABEL} &&"; [ "${RMSYNC:-1}" = 0 ] && RMS=""
 SSH=tools/mxfs_sshpass.sh
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_rdm_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_rdm_$LABEL
 mkdir -p "$OUT"
 LB=$((10 + GAP))
 echo "=== recreated_dir_peer_mkdir cfg=$CFG group=$G X=$X Y=$Y laps=$LAPS knob=$KNOB first=$FIRST par=$PAR newname=${NEWNAME:-0} holdcwd=${HOLDCWD:-0} ycache=${YCACHE:-stat} yop=${YOP:-mkdirp} gap=${GAP}s recreate_sync=${RECREATE_SYNC:-1} rm_sync=${RMSYNC:-1} tree=$(pwd) sv=$(modinfo -F srcversion mxfs.ko) out=$OUT $(date -u +%FT%TZ) ==="

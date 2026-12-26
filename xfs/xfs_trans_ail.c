@@ -495,6 +495,55 @@ xfs_ail_calc_push_target(
 	return target_lsn;
 }
 
+extern unsigned int mxfs_dbg_ail_reg_hold_ms_get(void);
+extern void mxfs_dbg_ail_reg_hold_count(void);
+
+/*
+ * TEST ONLY (dbg_ail_reg_hold_ms, xfs_mxfs_debug.c, default 0): before this push
+ * issues its queued writes, wait that many ms if one of them carries a regular
+ * file's inode that this push copied in (IFLUSHING).  Only the time the write is
+ * issued moves; the bytes are the ones the flush already copied.  Each buffer's
+ * item list is read under its lock (trylock: a buffer someone holds is passed
+ * over), the list being xfsaild's own.
+ */
+static void
+xfsaild_dbg_reg_hold(
+	struct list_head	*buf_list)
+{
+	unsigned int		ms = mxfs_dbg_ail_reg_hold_ms_get();
+	struct xfs_buf		*bp;
+	bool			reg = false;
+
+	if (!ms)
+		return;
+	list_for_each_entry(bp, buf_list, b_list) {
+		struct xfs_log_item	*lip;
+
+		if (!xfs_buf_trylock(bp))
+			continue;
+		list_for_each_entry(lip, &bp->b_li_list, li_bio_list) {
+			struct xfs_inode	*ip;
+
+			if (lip->li_type != XFS_LI_INODE)
+				continue;
+			ip = container_of(lip, struct xfs_inode_log_item,
+					  ili_item)->ili_inode;
+			if (S_ISREG(VFS_I(ip)->i_mode) &&
+			    xfs_iflags_test(ip, XFS_IFLUSHING)) {
+				reg = true;
+				break;
+			}
+		}
+		xfs_buf_unlock(bp);
+		if (reg)
+			break;
+	}
+	if (!reg)
+		return;
+	mxfs_dbg_ail_reg_hold_count();
+	msleep(ms);
+}
+
 static long
 xfsaild_push(
 	struct xfs_ail		*ailp)
@@ -680,6 +729,7 @@ out_done:
 	}
 	spin_unlock(&ailp->ail_lock);
 
+	xfsaild_dbg_reg_hold(&ailp->ail_buf_list);
 	if (xfs_buf_delwri_submit_nowait(&ailp->ail_buf_list))
 		ailp->ail_log_flush++;
 
@@ -1147,9 +1197,10 @@ xfs_log_item_in_ag(
 #include <linux/sched/debug.h>	/* sched_show_task */
 
 /* peek the i_lock rwsem owner — a writer, or the last
- * reader hint (RWSEM_READER_OWNED-tagged, best-effort).  Same technique the
- * kernel's own rwsem_spin_on_owner uses; task_struct deref is RCU-safe.
- * Debug read for the AG-AIL stall probe: names the task that blocks iflush. */
+ * reader hint (RWSEM_READER_OWNED-tagged, best-effort).  Debug read for the
+ * AG-AIL stall probe: names the task that blocks iflush.  The caller may follow
+ * the pointer only inside rcu_read_lock and only when *reader is false (a
+ * writer, as rwsem_spin_on_owner does); a reader's stamp can name a freed task. */
 static struct task_struct *
 mxfs_rwsem_owner_peek(struct rw_semaphore *sem, bool *reader)
 {
@@ -1158,6 +1209,18 @@ mxfs_rwsem_owner_peek(struct rw_semaphore *sem, bool *reader)
 	*reader = (o & 1UL) != 0;
 	return (struct task_struct *)(o & ~7UL);
 }
+
+/*
+ * An unbounded caller (max_iters 0: the directory releases in
+ * xfs_mxfs_bast.c) still finding this AG's items after 500 polls (~5 s) is
+ * counted and named once per call, with whether the waiting task has a
+ * transaction live: a task that holds one of the AG's buffers or ILOCKs while
+ * it waits here waits on itself (D-INLINE-DRAIN-ABBA-UNDER-HELD-LOCKS).
+ */
+static atomic_t mxfs_agpush_long_n;
+module_param_named(agpush_long_n, mxfs_agpush_long_n.counter, int, 0444);
+MODULE_PARM_DESC(agpush_long_n,
+	"read-only: unbounded whole-AG AIL waits still finding the AG's items after ~5 s");
 
 /*
  * @max_iters is a HARD cap on polling iterations (10 ms each), 0 =
@@ -1185,6 +1248,9 @@ xfs_ail_push_ag_sync_bounded(
 			unsigned int n_buf = 0, n_inode = 0, n_other = 0;
 			unsigned int n_pinned_buf = 0;
 			unsigned int total;
+			xfs_daddr_t first_bdaddr = 0;
+			bool first_blocked = false;
+			bool first_bseen = false;
 			xfs_ino_t stuck_ino = 0;
 			unsigned int stuck_iflags = 0;
 			bool stuck_buf_locked = false;
@@ -1246,6 +1312,11 @@ xfs_ail_push_ag_sync_bounded(
 					if (bip->bli_buf &&
 					    atomic_read(&bip->bli_buf->b_pin_count))
 						n_pinned_buf++;
+					if (!first_bseen && bip->bli_buf) {
+						first_bseen = true;
+						first_bdaddr = xfs_buf_daddr(bip->bli_buf);
+						first_blocked = xfs_buf_islocked(bip->bli_buf);
+					}
 					break;
 				}
 				case XFS_LI_INODE: {
@@ -1289,7 +1360,21 @@ xfs_ail_push_ag_sync_bounded(
 								rcu_read_lock();
 								stuck_owner = mxfs_rwsem_owner_peek(
 									&sip->i_lock, &stuck_owner_rd);
-								if (stuck_owner) {
+								/*
+								 * Dereference only a WRITER owner: it
+								 * was the live holder when read inside
+								 * this RCU section, so its task_struct
+								 * outlives the section (the
+								 * rwsem_spin_on_owner pattern).  A
+								 * reader-owned rwsem keeps the LAST
+								 * reader's pointer after that reader
+								 * released and possibly exited before
+								 * the section began; RCU does not
+								 * cover that, so it is never followed
+								 * (D-ILOCK-DIAG-PRINTS-DEREFERENCE-A-
+								 * STALE-RWSEM-OWNER-TASK).
+								 */
+								if (stuck_owner && !stuck_owner_rd) {
 									stuck_owner_pid = stuck_owner->pid;
 									memcpy(stuck_owner_comm,
 									       stuck_owner->comm,
@@ -1369,7 +1454,7 @@ xfs_ail_push_ag_sync_bounded(
 			 * cluster buffers, the AG-meta drains, the device flushes)
 			 * carry Invariant 1 synchronously, so the "force at least
 			 * one cycle" above no longer guards anything for it.
-			 * MEASURED (P12-AGREL-STAGES, tests/evidence/sess535_*):
+			 * MEASURED (P12-AGREL-STAGES, /mxfs/evidence/sess535_*):
 			 * with the AG's AIL set empty at entry every release paid
 			 * 11-13 ms here, all of it the msleep below, and the A/B
 			 * with the push skipped outright took the peer truncate
@@ -1454,6 +1539,18 @@ xfs_ail_push_ag_sync_bounded(
 					stuck_buf_pinned, stuck_ili_fields,
 					stuck_in_ail, stuck_buf_flags,
 					stuck_ilocked ? 1 : 0);
+			if (!max_iters && iter == 500) {
+				atomic_inc(&mxfs_agpush_long_n);
+				pr_warn("mxfs: P-AGPUSH-LONG agno=%u iter=%u total=%u buf=%u(pinned=%u) inode=%u other=%u first_buf_daddr=%lld first_buf_locked=%d stuck_ino=%llu ilocked=%d jinfo=%d pid=%d comm=%s -- an unbounded whole-AG AIL wait still finds this AG's items after ~5 s\n",
+					agno, iter, total, n_buf, n_pinned_buf,
+					n_inode, n_other, (long long)first_bdaddr,
+					first_blocked ? 1 : 0,
+					(unsigned long long)stuck_ino,
+					stuck_ilocked ? 1 : 0,
+					current->journal_info ? 1 : 0,
+					current->pid, current->comm);
+				dump_stack();
+			}
 			xfs_ail_push_all(ailp);
 			if ((iter++ & 3) == 0)
 				xfs_log_force(mp, 0);

@@ -69,7 +69,7 @@ HOLD_MS=${HOLD_MS:-15000}
 # a batch runs the lap again under one label: each lap's directory is its own
 NONCE=$(date +%s%N)
 D=$MNT/recoviwr_${LABEL}_$NONCE
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_recoviwr_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_recoviwr_$LABEL
 mkdir -p "$OUT"
 fails=0
 MK="RECOVIWR-$LABEL-$NONCE"

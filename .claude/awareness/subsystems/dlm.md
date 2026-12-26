@@ -78,7 +78,7 @@ struct mxfs_dlm_ctx.authority_lost_cb(cb_data) -> int
 is assigned in exactly one place — `mxfs_v5_dlm_shutdown_defer_release()`, at
 UNMOUNT.  `mxfs_v5_dlm_shutdown_withdraw()` does not set it, and its own comment
 says "conflicting acquires ride their 60 s budgets through the few-second
-window".  Measured (`tests/evidence/20260920T175325Z_lockreqbh_s88f`): with a
+window".  Measured (`/mxfs/evidence/20260920T175325Z_lockreqbh_s88f`): with a
 task blocked on a request the master would never answer, the lease closed AND
 the filesystem shut down inside one three-second sample and the task stayed
 blocked **72 s** longer, ending at its own retry budget.  That is what
@@ -135,7 +135,9 @@ struct mxfs_dlm_caw_ctx {
 
 ## Internal Architecture
 
-**Slot table.** `MXFS_CAW_MAX_SLOTS=65536` slots on disk in the lock region (after disklock heartbeat area). Each slot is 64 bytes containing magic, generation, holders_ex/pr bitmasks, granted_mode, requested_mode, resource_id (32 bytes). Hash from `mxfs_resource_id` → starting slot index, linear probe.
+**Slot table.** `MXFS_CAW_MAX_SLOTS=65536` slots on disk in the lock region (after disklock heartbeat area). Each slot is a 512-byte record (`struct mxfs_caw_lock_slot`, dlm_caw.h; on 4K-native volumes the first 512 bytes of its own block): magic, generation, resource_id (32 bytes), per-mode holder bitmaps, waiters, epochs, lineage, open_holders, probe_bound. Hash from `mxfs_resource_id` (`resource_hash_raw`, FNV-1a) → home slot, linear probe. States: never-used (magic 0), LIVE, TOMBSTONE (released; keeps identity/epochs/lineage/open_holders; never becomes never-used again).
+
+**Probe bounds** (`MXFS_FORMAT_F_PROBEBOUND`, 0.90.138). Because tombstones are permanent, a volume that has locked >65,536 distinct inodes ends up all tombstones, and an absence proof that walks to a never-used slot walks most of the table (measured: 9,209 SCSI commands per create on a full table). Each record's `probe_bound` is the largest displacement of any entry homed at it. Invariants: (1) every LIVE/TOMB entry lies within its home's bound; (2) a placement past the bound raises it on the home record by CAW *before* the claim CAW (`caw_probe_bound_raise`); (3) every image built from scratch carries the record's bound (`caw_bound_carry`: claim constructors, `caw_tombstone_slot`, `caw_repair_slot` → NONE). `find_slot_skip` stops once `i > bound` and it holds an insertion point; `caw_count_resource_slots` and the force-release walk stop at the bound. `MXFS_CAW_BOUND_NONE` (untrusted: repaired, unrecognised, other-volume records, or the flag off) = walk to a never-used slot. Any new code that writes a resource identity into a record must raise the bound first, or a bounded walk misses the entry and the resource gets a second slot (double grant). `P-CAW-BOUND-MISS` logs an entry found past its bound; `chk_mxfs` checks invariant 1 and `--upgrade-protogate` computes the bounds offline before setting the flag.
 
 **CAW lock acquire** (`mxfs_dlm_caw_lock`): `find_slot` (read+probe) → `caw_slot` CAS submitting our want → `caw_wait_for_grant` poll loop until granted or 120s timeout (`MXFS_CAW_WAIT_TIMEOUT_MS`). Poll with backoff 1ms→25ms.
 **Deadline-bounded acquire** (`mxfs_dlm_caw_lock_deadline`, sess386/0.19.23): same path with an absolute `deadline_ms` (mxfs_pal_time_ms domain, 0=unbounded) threaded through `caw_lock_body`→`caw_wait_for_grant`. Checked AFTER each read/grant lap (grant-wins), exits via the robust `caw_drop_own_waiter` cancel, logs `P-RESV-DEADLINE`, returns -ETIMEDOUT. `mxfs_v5_dlm_inode_lock_retries` now honors `retries` on CAW as a retries×1s deadline (it used to ignore it — the 474 leg-A hole: dialloc reserve blocked minutes under a held AGI buffer). Callers that hold any XFS resource (AGI, ILOCK) across a cluster acquire MUST use the deadline variant.
@@ -162,6 +164,13 @@ struct mxfs_dlm_caw_ctx {
 
 ## Invariants
 
+- **A message of an earlier tenure must not touch a later one (net/mesh).** A master forgets the
+  generation of every remote grant at each membership change (it reads its entries again from the
+  ledger), and a shared grant has no id, so the master's comparison cannot carry this alone. A new
+  sender of releases goes through `dlm_rel_pending_add` and asks `dlm_rel_must_wait` first; a new
+  request path calls `dlm_rel_go_first` before its first send; a new way to complete a wait passes
+  the grant's `req_id`. Design: `docs/dlm-protocol.md`, "Messages of an earlier tenure"; tests:
+  `tests/tauth/late_release_test.sh`.
 1. **CAW slot table size is fixed at `MXFS_CAW_MAX_SLOTS=65536`** — on-disk layout. `max_held` (per-mount cap on locally-tracked held locks) MUST be ≤ this.
 2. **Transport selection (CAW vs TCP) at mount time:**
    - **Joining existing cluster:** adopt whatever transport peers are using. No override.
@@ -1486,7 +1495,7 @@ harness `tests/d0287_remaster_measure.sh`.
   cached image + mutex, `ensure/lookup/scan_active/commit/purge_owner`, poison +
   reconcile, fail-closed refusals (-EEXIST collision, -EBUSY double grant, -ENOSPC,
   -EUCLEAN UNKNOWN, -ESTALE generation).  `dlm.c`: page-aligned mastership
-  (`active_nodes[page % N]`, page = (hash % 65536)/31), states PENDING_DURABLE /
+  (`dlm_pick_master`, rendezvous by default; page = (hash % 65536)/31), states PENDING_DURABLE /
   PENDING_RELEASE, `dlm_txn` commit/finalize/promote/grant (durable-before-deliver),
   `LOCK_RELEASE_ACK`, blocker import (`P-TAUTH-IMPORT-ACTIVE`), membership purge keeps
   own GRANTED/PENDING entries, `ledger_gen` MONOTONIC (view_seq).  `v5_mount.c`: ledger
@@ -1751,7 +1760,7 @@ harness `tests/d0287_remaster_measure.sh`.
 ## sess438 additions (0.43.0, proto_gen 12) — 64-bit per-boot PR key (docs/whole-cluster-restart.md item 2)
 - **HB record layout changed**: evict ring 23→19 entries (union 384→320), `struct mxfs_hb_identity` (64 B) at offset 360 {magic "MXID", ver, key_gen, host_uuid[16], boot_uuid[16], pr_key, host_src, crc32c}; tail 424/456/500 unchanged. `hb_ident_crc` binds {slot, flags, fs_gen, node_id, epoch}. Stamped by `hb_ident_fill` at all 5 write sites (hb, 2 claims, withdraw, guard). Installed by `mxfs_disklock_set_identity()` BEFORE the claim (-EBUSY after).
 - **Victim key is FROZEN, never derived**: monitor `hb_ident_observe` (ACTIVE/WITHDRAWN only, never GUARD) → `ident_obs[slot]` per exact (node, epoch); `hb_ident_freeze_victim` at fire_dead → `pending_key*[slot]`; `mxfs_disklock_victim_key(slot,node,epoch,&gen)` serves ONLY the death snapshot. 0 ⇒ `MXFS_FENCE_KIND_NO_VICTIM_KEY` / `P-PRKEY-FENCE-REFUSED` (retryable; another survivor lays the intent). `P-PRKEY-CONFLICT` = two keys for one incarnation (tuple poisoned).
-- **Registrant ledger** `dlm/prledger.{c,h}`: envelope region `MXFS_FORMAT_F_PRKEY64` (super `prkey_offset/size`, 256×512 B, after tauth). Entry {magic "MXPK", state FREE/PREPARED/REGISTERED/RETIRED/FENCED, key_gen, node_id, pr_key, host/boot/fs uuid, stamp, seq, crc(entry+idx)}; all transitions are CAS from the last image. `mxfs_prledger_select()` = reuse own boot's entry else draw ≥2^32 + READ KEYS once per candidate + CAS PREPARED; `set_registered` after READ KEYS verify; `set_retired` on clean unregister; `mark_fenced` after a certified P&A; `key_of_node` for slotless victims. REGISTERED entries whose key is absent from READ KEYS are reusable (`P-PRKEY-STALE-ENTRY`); PREPARED never swept.
+- **Registrant ledger** `dlm/prledger.{c,h}`: envelope region `MXFS_FORMAT_F_PRKEY64` (super `prkey_offset/size`, 256×512 B, after tauth). Entry {magic "MXPK", state FREE/PREPARED/REGISTERED/RETIRED/FENCED, key_gen, node_id, pr_key, host/boot/fs uuid, stamp, seq, crc(entry+idx)}; all transitions are CAS from the last image. `mxfs_prledger_select()` = reuse own boot's entry else draw ≥2^32 + READ KEYS once per candidate + CAS PREPARED; `set_registered` after READ KEYS verify; `set_retired` on clean unregister; `mark_fenced` after a certified P&A; `key_of_node` for slotless victims. Read-only walks (select, find_by_key, key_of_node, find_predecessor/successor) go through `prl_walk_*`: one 128 KiB read of the region when `prledger_bulk_read=1` (default), else 256 per-entry reads; each logs `P-PRKEY-LEDGER-WALK`. REGISTERED entries whose key is absent from READ KEYS are reusable (`P-PRKEY-STALE-ENTRY`); PREPARED never swept.
 - **scsipr**: `mxfs_scsipr_create(dev, name, uint64_t key)` (was node_id), `mxfs_scsipr_set_key`, `mxfs_scsipr_key_present`, `mxfs_scsipr_fence_node(ctx, victim_node, victim_key, ...)`; REGISTER now verified by READ KEYS (`P-PRKEY-REGISTERED` / `P-PRKEY-REGISTER-UNVERIFIED` → mount refused).
 - **v5_mount**: `v5_prkey_setup()` (identity → ledger PREPARED → key installed) runs before REGISTER on both transports; `P-PRKEY-NO-LEDGER` / `P-PRKEY-NO-IDENTITY` refuse the mount; fence intent/P&A/certify use the frozen key; vergate fences LEGACY/MISMATCH records by node_id (that protocol's key), CORRUPT by ledger lookup. `mxfs_v5_dlm_detach_pr_key` leaves the entry REGISTERED (retired by the next selector's stale sweep).
 - **Pitfall found while building**: `struct mxfs_prledger_entry` was 504 B on first cut — a sub-sector PAL I/O hangs dm (ccmemory trap); the `_Static_assert` is now unconditional.
@@ -1790,8 +1799,12 @@ harness `tests/d0287_remaster_measure.sh`.
   resume's claim from a moved lease image), `mxfs_bootstrap_escrow_advance`,
   `mxfs_bootstrap_release_claim` (CLAIMED→IDLE, before the seal only),
   `mxfs_bootstrap_manifest_write/read` (sectors 1..15, 7 entries/sector,
-  crc'd, hash in the record), `mxfs_bootstrap_survivor_scan`,
-  `mxfs_bootstrap_resume` (exact host/boot/key/gen ⇒ adopts node/epoch),
+  crc'd, hash in the record), `mxfs_bootstrap_survivor_scan` (optional
+  `base_out`: hands a clean frozen verdict's 64-record baseline + its
+  completion instant + window to the caller, who frees `base.rec`),
+  `mxfs_bootstrap_seal_rescan` (the seal's one post-claim read vs that
+  baseline; `boot_seal_rescan_bounded`, term-bound in `v5_bootstrap_run`;
+  -ERANGE ⇒ full scan), `mxfs_bootstrap_resume` (exact host/boot/key/gen ⇒ adopts node/epoch),
   `mxfs_bootstrap_refuse`.  `mxfs_bootstrap_complete` derives K's bit from
   `escrow.state == K_REPLAY_OK`.
 - `dlm/v5_mount.c` owner path: `v5_bootstrap_peek` (pre-REGISTER; refuses a
@@ -2375,7 +2388,7 @@ returns 0 / -ENOENT / -EINPROGRESS / -EPROTO).  Wiring requires lowering
   in-memory dependant set covered recoveries that had VALIDATED; an obligation
   this node had certified but not yet claimed registered nothing, so the set
   emptied while work remained and the restore landed one second before the
-  next claim (measured, `tests/evidence/20260911T180314Z_d0932own_s580k`).
+  next claim (measured, `/mxfs/evidence/20260911T180314Z_d0932own_s580k`).
 - **New disklock API**: `mxfs_disklock_gate_owed_sweep(ctx, &owed,
   &unreadable, &malformed)` — every sector; owed = validated descriptor with
   `fence_kind == EXCLUSIVE_WRITE_GATE`, stage `< GRANTS_RELEASED`, not
@@ -2525,7 +2538,8 @@ Public surface added:
   `dl_rblk_authority_deny` (default 1; 0 = TEST ONLY, the pre-0.90.12 wait,
   for tests/tcp_death_replay.sh `TDR_BLOCK_REALIGN=1 TDR_REALIGN_DENY=0|1`).
   The shape is reached by a view change while the dead member is still in
-  the view: `dlm_page_master_locked` is `active_nodes[page % N]`, so a clean
+  the view: `dlm_page_master_locked` is `dlm_pick_master` over the view
+  (rendezvous by default, `dl_page_master_hrw=1`; `active_nodes[page % N]` is the control), so a clean
   departure moves pages the dead incarnation authored onto live masters.
 - `disklock.h/.c`: `MXFS_RECOV_F_FENCE_BLOCKED` (0x40) on the FENCING
   descriptor; `mxfs_disklock_recovery_fence_mark_blocked(ctx, slot, auth)`
@@ -3893,7 +3907,7 @@ fence crash matrix destroys the PROVER, so every one of them now ends with a
 purged registration and a successor that cannot certify it. The matrix's banked
 12/12 PASS was measured on 0.89.10, before the withdrawal — cut 1, re-run
 unchanged on 0.89.19, fails with `fails=10`
-(`tests/evidence/20260920T135544Z_fcut1_s86c_cut1`). **Do not plan a lap that
+(`/mxfs/evidence/20260920T135544Z_fcut1_s86c_cut1`). **Do not plan a lap that
 needs a power-cut node to be recovered until one of the retirement routes
 exists.**
 
@@ -4134,3 +4148,41 @@ resuming. Design and what must change: `docs/rulings/silent-peer-death-under-the
   P-RMAN-SNAPSHOT, P-COMPLETE-TIMING and MXFS-MEMBERSHIP: all need `dyndbg=+p`
   on the module. The warn/err milestones (P-PR-FENCE, P236-FENCE-CERTIFIED,
   P163-RECOVERY-COMPLETE) print by default.
+
+## The heartbeat is two threads: beat and monitor (`dl_hb_beat_thread`, default 1)
+
+`mxfs_disklock_start_heartbeat` (`dlm/disklock.c`) decides per heartbeat start
+(`ctx->beat_split`) and starts the beat thread first.
+
+- **Beat** (`disklock_beat_fn`): writes this node's own record and renews the
+  authority lease. It takes `hb_own_lock` only, never `ctx->lock`. Every writer
+  of the node's own record or of its compare image `hb_img` takes
+  `hb_own_lock`, nested inside `ctx->lock` where the writer holds that.
+- **Monitor** (`disklock_hb_fn`): reads the peers, declares deaths, settles
+  retiring slots. It checks this node's authority at the top of every pass, per
+  slot, and before every step that fences, changes membership or writes the LUN.
+- **Fail-stop.** The monitor stamps progress per step; the beat withholds
+  renewal while the stamp is older than its bound (`P-HB-MON-STUCK`, then
+  `P-HB-MON-RESUMED`), and renews from the earlier of its issue instant and the
+  monitor's last progress. A wedged monitor therefore costs the node its lease
+  within one lease; a long pass made of short steps does not.
+- **Reads without the lock.** With the split, single record and table reads no
+  longer hold `ctx->lock` (`P-DL-NOLOCK-READ-LONG` where the one-thread build
+  prints `P-DL-CTXLOCK-LONG`). Compare-and-write holds are unchanged.
+- **Refusals.** The split needs the heartbeat I/O workers and a non-zero
+  `hb_io_bound_ms`; without them the mount beats on one thread
+  (`P-HB-BEAT-THREAD-REFUSED` / `-FAILED`). The unmount tail's beat-only
+  heartbeat splits too.
+- **What prints.** `P-HB-BEAT-THREAD` at every heartbeat start, so once at
+  mount and once more in the unmount tail. Beat-thread lines carry
+  `beat_thread=1`; that field is the arm witness inside a test window.
+- **Not covered by it.** The claim paths (`mxfs_disklock_claim_slot`,
+  `claim_victim_slot`, `reclaim_own_slot`) run before the heartbeat exists, so
+  no beat thread can race them; they write under `ctx->lock`. A beat abandoned at the I/O bound can
+  land late and make the next beat's compare-and-write miscompare against the
+  node's own record (`P236-HB-CAS-RESYNC` right after a `P-HB-IO-LATE op=beat`);
+  that happens on one thread as well.
+- `dl_hb_beat_thread=0` is the one-thread control. The user-mode build's
+  default is still 0. `dl_inject_hb_pause_ms` pauses the beat thread under the
+  split; `dl_inject_hb_mon_pause_ms` pauses the monitor;
+  `dl_inject_ctxlock_hold_ms` holds `ctx->lock` from a recovery context.

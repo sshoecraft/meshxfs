@@ -58,7 +58,7 @@ LOCAL=${1:-test1}
 PEER=${2:-test2}
 ARM=${3:-all}
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-OUT="$REPO/tests/evidence/${STAMP}_samenode"
+OUT="/mxfs/evidence/${STAMP}_samenode"
 mkdir -p "$OUT"
 cd "$REPO" || exit 2
 WANT_SV=$(modinfo "$REPO/mxfs.ko" 2>/dev/null | awk '/^srcversion/{print $2}')

@@ -262,8 +262,13 @@ mxfs_dlm_count_orphan_bmbt(
 			    !(bp->b_flags & XBF_DONE))
 				continue;
 			(*seen)++;
-			owner = be64_to_cpu(((struct xfs_btree_block *)
-					     bp->b_addr)->bb_u.l.bb_owner);
+			/* the walk holds no reference: read the owner under
+			 * b_lock; a buffer being freed counts as no owner */
+			owner = 0;
+			if (!MXFS_WALK_PAYLOAD_TEST(bp,
+				(owner = be64_to_cpu(((struct xfs_btree_block *)
+					bp->b_addr)->bb_u.l.bb_owner), true)))
+				owner = 0;
 			if (!owner ||
 			    XFS_INO_TO_AGNO(mp, owner) >= mp->m_sb.sb_agcount)
 				continue;
@@ -390,6 +395,30 @@ mxfs_join_sb_put(
 	queue_work(mxfs_join_sbref_wq, &d->work);
 }
 
+/*
+ * D-JOIN-FREEZE-DURING-AN-OPEN-OBLIGATION-CASE-CAN-DEADLOCK-THE-ENGINE.  The
+ * prepare below freezes a born mount with freeze_super, whose SB_FREEZE_FS
+ * level waits for every running transaction to end and blocks new ones.  A
+ * transaction that frees blocks in an AG of an OPEN obligation case parks on
+ * the case's freeze inside its commit (mxfs_defer_agwait) and ends only at
+ * OBLIGATIONS_DONE, while the obligation engine's own transactions take the
+ * same internal write count and block on the superblock freeze: the parked
+ * transaction waits for the engine, the engine for the freeze, the freeze for
+ * the parked transaction, until the 120 s freeze budget fails the parked
+ * acquire and shuts the node down.
+ * 1 (default): while this node holds any obligation freeze (a case's AG mask,
+ * or the whole filesystem for a slot read INVALID) the prepare declines
+ * -EBUSY; the join worker retries every 200 ms with the peer unadmitted, as
+ * for any prepare that cannot run yet, and the transition goes ahead once the
+ * case is done.  A node is single here, so no live peer can die and install a
+ * new case between this check and the freeze.
+ * 0: no check: the same-build control.
+ */
+static int mxfs_join_oblf_gate = 1;
+module_param_named(join_oblf_gate, mxfs_join_oblf_gate, int, 0644);
+MODULE_PARM_DESC(join_oblf_gate,
+	"the single->multi join waits, the peer unadmitted, while this node holds an OPEN obligation case's freeze, instead of freezing the mount under it (1, default); 0 = no check (test control)");
+
 int
 mxfs_dlm_join_prepare(
 	void	*data)
@@ -406,6 +435,22 @@ mxfs_dlm_join_prepare(
 	sb = mp->m_super;
 	if (!sb || !(sb->s_flags & SB_BORN))
 		return mxfs_dlm_peer_joined_flush(mp);
+
+	if (READ_ONCE(mxfs_join_oblf_gate) &&
+	    (READ_ONCE(mp->m_mxfs_oblf_mask) ||
+	     READ_ONCE(mp->m_mxfs_oblf_fswide))) {
+		static atomic_t	n_busy = ATOMIC_INIT(0);
+		int		n = atomic_inc_return(&n_busy);
+
+		/* the worker retries every 200 ms: the first lines and then
+		 * one in a hundred */
+		if (n <= 20 || (n % 100) == 0)
+			xfs_warn(mp,
+				"mxfs: P-JOIN-OBLF-BUSY mask=0x%llx fswide=%d n=%d -- an OPEN obligation case's freeze is installed on this node; freezing the mount now could leave the case's own engine behind a transaction parked on that freeze, so the peer stays unadmitted and the transition is retried",
+				(unsigned long long)READ_ONCE(mp->m_mxfs_oblf_mask),
+				READ_ONCE(mp->m_mxfs_oblf_fswide) ? 1 : 0, n);
+		return -EBUSY;
+	}
 
 	{
 		unsigned int	hold = READ_ONCE(mxfs_dbg_join_prefreeze_delay_ms);
@@ -432,7 +477,10 @@ mxfs_dlm_join_prepare(
 		"mxfs: P-JOIN-FREEZE -- peer sighted; freezing this mount for the "
 		"single->multi transition (data + log written back, cached views "
 		"dropped, view installed, then thaw)");
+	/* sb_join_unlock_async: the freeze's summary cover runs inside this call */
+	WRITE_ONCE(mp->m_mxfs_join_freezing, true);
 	error = mxfs_freeze_super(sb, FREEZE_HOLDER_KERNEL);
+	WRITE_ONCE(mp->m_mxfs_join_freezing, false);
 	if (error) {
 		mxfs_join_sb_put(sb);
 		xfs_warn(mp,

@@ -550,6 +550,7 @@ xfs_ialloc_inode_init(
 				extern int mxfs_pal_bio_write_fua_bdev(
 					struct block_device *, uint64_t,
 					const void *, uint32_t);
+				extern int mxfs_ichunk_init_bio_fallback;
 				static atomic_t p133_n = ATOMIC_INIT(0);
 				uint32_t p133_len = BBTOB(fbuf->b_length);
 				void *p133_mb = kmalloc(p133_len, GFP_NOFS);
@@ -569,6 +570,54 @@ xfs_ialloc_inode_init(
 							(uint64_t)fbuf->b_maps[0].bm_bn +
 							fbuf->b_target->bt_sector_offset,
 							p133_mb, p133_len);
+					/*
+					 * D-MPATH-INODE-INIT-WRITE-FAILURE-SHUTS-DOWN-
+					 * THE-CREATOR: a passthrough that failed (a path
+					 * lost under it) has already waited out the
+					 * abandoned-write fence for its path; the same
+					 * init goes down the map as a FUA bio, which
+					 * dm-multipath sends down a surviving path.  A
+					 * FUA bio that completes is the same proof the
+					 * invariant asks for, as the bmbt write's
+					 * fallback is; failing the carve here cancelled
+					 * the create's dirty transaction and shut the
+					 * filesystem down.  ichunk_init_bio_fallback=0
+					 * fails the carve, as before (the control).
+					 *
+					 * The failed passthrough may have zeroed
+					 * p133_mb: on a failed connection the SCSI
+					 * layer zeroes the data buffer by the full
+					 * residual unless the PAL bounced it
+					 * (pt_write_bounce).  So the copy is refilled
+					 * from fbuf, which the transaction holds
+					 * locked with the image the passthrough was
+					 * given, before the bio writes it; otherwise
+					 * the fallback writes zeros over the new
+					 * cluster and reports success (lapq_bvf2 lap
+					 * 5, bounce off: crc_after_cmd=0x0, then
+					 * bio_rc=0).
+					 */
+					else if (p133_rc && READ_ONCE(mxfs_ichunk_init_bio_fallback)) {
+						int p133_pt = p133_rc;
+						int p133_refilled =
+							memcmp(p133_mb, fbuf->b_addr,
+							       p133_len) != 0;
+
+						if (p133_refilled)
+							memcpy(p133_mb, fbuf->b_addr,
+							       p133_len);
+
+						p133_rc = mxfs_pal_bio_write_fua_bdev(
+							fbuf->b_target->bt_bdev,
+							(uint64_t)fbuf->b_maps[0].bm_bn +
+							fbuf->b_target->bt_sector_offset,
+							p133_mb, p133_len);
+						mxfs_probe("mxfs: P133-ICLUSTER-SYNCINIT-BIO-FALLBACK agno=%u daddr=%lld len=%u pt_rc=%d bio_rc=%d refilled=%d comm=%s -- the passthrough init failed; written as a FUA bio down the map (refilled=1: the passthrough had changed its copy, which was restored from the locked buffer first)\n",
+							agno,
+							(long long)xfs_buf_daddr(fbuf),
+							fbuf->b_length, p133_pt, p133_rc,
+							p133_refilled, current->comm);
+					}
 					kfree(p133_mb);
 				}
 				if (atomic_inc_return(&p133_n) <= 20 || p133_rc)
@@ -1009,6 +1058,187 @@ error:
 	return error;
 }
 
+#ifdef __KERNEL__
+/*
+ * A number this node carved, has not allocated since, and whose AG it has held
+ * without a break since the carve is free on the platter: the carve FUA-writes
+ * and reads back every home of the chunk before its creation is logged
+ * (P947's comment in mxfs_dialloc_validate_candidate), and nothing but an
+ * allocation can change a home after that -- by this node, which the mask
+ * records, or by a holder of the AG grant, which would have broken this node's
+ * hold and bumped ag_dlm_tenure_id on its next acquire.  The candidate
+ * validator's platter read can then only find magic and mode 0, its answer for
+ * "allocate", so for such a number it is skipped: one synchronous block read a
+ * create on a freshly carved chunk, 20% of a create's wall on 2/net/mesh/direct
+ * (tests/create_concurrent_stacks.sh ra32, 78 of 382 samples).  A number this
+ * node allocated since the carve still reads its home: its own free may be
+ * unpublished there (D-0946).  Every allocation clears its bit in xfs_dialloc,
+ * the one place every allocation returns through, whatever path made it.
+ * 1: skip as above.  0: always read, as before: the same-build control.
+ */
+int mxfs_dialloc_virgin_skip = 1;
+module_param_named(dialloc_virgin_skip, mxfs_dialloc_virgin_skip, int, 0644);
+MODULE_PARM_DESC(dialloc_virgin_skip,
+		 "the inode allocator answers a number free without its platter read when this node carved it, has not allocated it since and has held its AG throughout (1, default); 0 = always read (test control)");
+static atomic_t mxfs_dialloc_virgin_skipped = ATOMIC_INIT(0);
+module_param_named(dialloc_virgin_skipped, mxfs_dialloc_virgin_skipped.counter, int, 0444);
+MODULE_PARM_DESC(dialloc_virgin_skipped,
+		 "count of candidate validations answered without the platter read (dialloc_virgin_skip)");
+
+/*
+ * dbg_ialloc_want_ino -- TEST ONLY (tests/sus_strand_lap.sh, for
+ * D-2TCP-SOAK-UNLINK-OF-A-SHARED-NAME-STALLED-31S-NO-PEER-DEATH).  Armed with an
+ * inode number, the next allocation on this node starts its sweep at that
+ * number's AG when this node owns it, and its record search at that number's
+ * chunk, so a freed number this node may allocate is offered first.  Nothing
+ * else changes: the record's own candidate rules (mxfs_dialloc_pick_in_rec --
+ * the reservation, a peer's still-held or cooling number) decide as always, so
+ * the knob can steer the search but never hand out a number those rules
+ * refuse.  The first allocation after arming disarms it, hit or miss, and
+ * says which (P-DBG-IALLOC-WANT).  0 = off (default): no effect at all.
+ */
+static unsigned long long mxfs_dbg_ialloc_want_ino;
+module_param_named(dbg_ialloc_want_ino, mxfs_dbg_ialloc_want_ino, ullong, 0644);
+MODULE_PARM_DESC(dbg_ialloc_want_ino,
+		 "TEST ONLY: the next inode allocation on this node starts at this number's AG (if owned) and chunk record, then disarms (P-DBG-IALLOC-WANT); 0 = off (default)");
+static atomic_t mxfs_dbg_ialloc_want_hit = ATOMIC_INIT(0);
+module_param_named(dbg_ialloc_want_hit, mxfs_dbg_ialloc_want_hit.counter, int, 0444);
+MODULE_PARM_DESC(dbg_ialloc_want_hit,
+		 "read-only: allocations after dbg_ialloc_want_ino was armed that returned exactly that number");
+static atomic_t mxfs_dbg_ialloc_want_miss = ATOMIC_INIT(0);
+module_param_named(dbg_ialloc_want_miss, mxfs_dbg_ialloc_want_miss.counter, int, 0444);
+MODULE_PARM_DESC(dbg_ialloc_want_miss,
+		 "read-only: allocations after dbg_ialloc_want_ino was armed that returned another number");
+
+/*
+ * dbg_dialloc_fail_held_n -- TEST ONLY, the directed reproducer of
+ * D-INLINE-DRAIN-ABBA-UNDER-HELD-LOCKS at xfs_create's dialloc-failure unpin
+ * (tests/inline_drain_unpin_lap.sh).  Each of the next N allocation visits that
+ * reach the parent's own AG while that AG's AGI log item is in the AIL keep the
+ * AGI locked in the transaction for dbg_dialloc_fail_held_ms (a peer's request
+ * for the parent, which the create has pinned across the allocation, lands
+ * meanwhile), then fail the visit with -EIO with the AGI still locked and
+ * joined -- the state xfs_dialloc_try_ag's own fall-through after a failed pick
+ * leaves.  The transaction is clean, so the create's cancel changes nothing on
+ * disk; the create fails EIO.  It also arms the parent directory's release, if
+ * this task drains it, to take its whole-AG AIL push once
+ * (mxfs_dbg_dirpush_arm), the push a directory with residue left after the
+ * durability pass takes.  0 = off (default).
+ */
+static int mxfs_dbg_dialloc_fail_held_n;
+module_param_named(dbg_dialloc_fail_held_n, mxfs_dbg_dialloc_fail_held_n, int, 0644);
+MODULE_PARM_DESC(dbg_dialloc_fail_held_n,
+		 "TEST ONLY: the next N allocation visits of the parent's own AG with its AGI in the AIL hold the AGI dbg_dialloc_fail_held_ms, then fail EIO with it still locked (0 = off, default)");
+static unsigned int mxfs_dbg_dialloc_fail_held_ms = 1500;
+module_param_named(dbg_dialloc_fail_held_ms, mxfs_dbg_dialloc_fail_held_ms, uint, 0644);
+MODULE_PARM_DESC(dbg_dialloc_fail_held_ms,
+		 "TEST ONLY: how long a dbg_dialloc_fail_held_n visit holds the AGI before failing, in ms (cap 10000)");
+static atomic_t mxfs_dbg_dialloc_fail_held_fired = ATOMIC_INIT(0);
+module_param_named(dbg_dialloc_fail_held_fired, mxfs_dbg_dialloc_fail_held_fired.counter, int, 0444);
+MODULE_PARM_DESC(dbg_dialloc_fail_held_fired,
+		 "read-only: allocation visits dbg_dialloc_fail_held_n failed with the AGI held");
+
+#ifdef __KERNEL__
+static bool
+mxfs_dialloc_fail_held_inject(
+	struct xfs_perag	*pag,
+	struct xfs_buf		*agbp,
+	xfs_ino_t		parent)
+{
+	struct xfs_mount	*mp = pag_mount(pag);
+	struct xfs_buf_log_item	*bip = agbp->b_log_item;
+	bool			in_ail_pre, in_ail_post;
+	int			n;
+
+	if (!parent || XFS_INO_TO_AGNO(mp, parent) != pag_agno(pag))
+		return false;
+	/* not exposable now (the AGI was written back): a later visit tries */
+	in_ail_pre = bip && test_bit(XFS_LI_IN_AIL, &bip->bli_item.li_flags);
+	if (!in_ail_pre)
+		return false;
+	do {
+		n = READ_ONCE(mxfs_dbg_dialloc_fail_held_n);
+		if (n <= 0)
+			return false;
+	} while (cmpxchg(&mxfs_dbg_dialloc_fail_held_n, n, n - 1) != n);
+	msleep(min_t(unsigned int, READ_ONCE(mxfs_dbg_dialloc_fail_held_ms),
+		     10000));
+	in_ail_post = bip && test_bit(XFS_LI_IN_AIL, &bip->bli_item.li_flags);
+	mxfs_dbg_dirpush_arm(parent);
+	atomic_inc(&mxfs_dbg_dialloc_fail_held_fired);
+	pr_warn("mxfs: P-DIALLOC-FAIL-HELD-INJECT agno=%u parent=%llu agi_in_ail=%d/%d held_ms=%u pid=%d comm=%s -- test-only: this allocation fails EIO with the AGI still locked\n",
+		pag_agno(pag), (unsigned long long)parent, in_ail_pre ? 1 : 0,
+		in_ail_post ? 1 : 0, READ_ONCE(mxfs_dbg_dialloc_fail_held_ms),
+		current->pid, current->comm);
+	return true;
+}
+#endif
+/*
+ * TEST ONLY, with dbg_ialloc_want_ino: whether THIS node masters the lock of the
+ * number the steered allocation returned (1), a peer does (0), or there is no
+ * TCP lock manager (-1); -2 until a steer is consumed.  The soak stall's chain
+ * needs the peer's acquire to be answered by a REMOTE master, whose re-affirm
+ * mints a new grant generation so the paused release is refused stale
+ * (P6G-STALE-RELEASE-SKIP, lapq_irs2); with a local master the answer keeps the
+ * generation and the release retires it (lapq_sssc7: A mastered X in every
+ * round, and no wait was bound).  tests/sus_strand_node.py mkreuse reads it to
+ * keep only a number its own node masters.
+ */
+static int mxfs_dbg_ialloc_want_master_self = -2;
+module_param_named(dbg_ialloc_want_master_self, mxfs_dbg_ialloc_want_master_self, int, 0444);
+MODULE_PARM_DESC(dbg_ialloc_want_master_self,
+		 "read-only, TEST ONLY: for the number the last consumed dbg_ialloc_want_ino steer returned, 1 = this node masters its lock, 0 = a peer does, -1 = no TCP lock manager, -2 = no steer consumed yet");
+
+/* a full chunk starting at `startino` was just carved under the AG grant */
+static void
+mxfs_dialloc_virgin_carved(
+	struct xfs_perag	*pag,
+	xfs_agino_t		startino)
+{
+	spin_lock(&pag->pag_resv_lock);
+	pag->pag_virgin_rec = startino;
+	pag->pag_virgin_mask = ~0ULL;
+	pag->pag_virgin_tenure = READ_ONCE(pag->ag_dlm_tenure_id);
+	spin_unlock(&pag->pag_resv_lock);
+}
+
+/* `agino` was allocated: it is no longer one this node has never taken */
+static void
+mxfs_dialloc_virgin_taken(
+	struct xfs_perag	*pag,
+	xfs_agino_t		agino)
+{
+	spin_lock(&pag->pag_resv_lock);
+	if (pag->pag_virgin_rec != NULLAGINO &&
+	    agino >= pag->pag_virgin_rec &&
+	    agino < pag->pag_virgin_rec + XFS_INODES_PER_CHUNK)
+		pag->pag_virgin_mask &=
+			~XFS_INOBT_MASK(agino - pag->pag_virgin_rec);
+	spin_unlock(&pag->pag_resv_lock);
+}
+
+/* is `agino` one this node carved, never allocated since, under one tenure? */
+static bool
+mxfs_dialloc_virgin(
+	struct xfs_perag	*pag,
+	xfs_agino_t		agino)
+{
+	bool			v = false;
+
+	if (!READ_ONCE(mxfs_dialloc_virgin_skip))
+		return false;
+	spin_lock(&pag->pag_resv_lock);
+	if (pag->pag_virgin_rec != NULLAGINO &&
+	    agino >= pag->pag_virgin_rec &&
+	    agino < pag->pag_virgin_rec + XFS_INODES_PER_CHUNK &&
+	    (pag->pag_virgin_mask &
+	     XFS_INOBT_MASK(agino - pag->pag_virgin_rec)) &&
+	    pag->pag_virgin_tenure == READ_ONCE(pag->ag_dlm_tenure_id))
+		v = true;
+	spin_unlock(&pag->pag_resv_lock);
+	return v;
+}
+#endif
 
 /*
  * Allocate new inodes in the allocation group specified by agbp.  Returns 0 if
@@ -1346,6 +1576,11 @@ sparse_alloc:
 			if (error)
 				return error;
 		}
+#ifdef __KERNEL__
+		/* one inobt record: the chunk mxfs_dialloc_virgin tracks */
+		if (newlen == XFS_INODES_PER_CHUNK)
+			mxfs_dialloc_virgin_carved(pag, newino);
+#endif
 	}
 
 	/*
@@ -1560,6 +1795,45 @@ mxfs_p150_inorec(
  * neither, and the failure we chase has no other observer until the AG is
  * full.
  */
+/*
+ * agifc_audit_nullbuf_guard: the audit reads each walk's leaf (for its LSN and
+ * tenure) only when the walk ended without an error and the cursor still holds
+ * a level-0 buffer.  The shutdown test at the top is taken once, before the
+ * walk; a node that self-fences while the walk's lookup is reading a btree
+ * block gets an error back and a cursor with no level-0 buffer, and
+ * xfs_btree_get_block dereferences that NULL buffer (bp->b_addr): 'BUG: kernel
+ * NULL pointer dereference, address: 0000000000000090', RIP
+ * xfs_btree_get_block+0x1e under mxfs_agifc_audit <- xfs_dialloc <- xfs_create,
+ * twice at a self-fence (netconsole, 2026-10-05..08 and 2026-11-09 test4,
+ * D-2CAWMPATH-ALL-LOST-VICTIM-UNREACHABLE-BY-SSH-AND-ITS-LOAD-HUNG).  1 (default):
+ * guarded.  0: the leaf is read unconditionally, as before (the same-build
+ * control).
+ *
+ * dbg_agifc_prewalk_n / dbg_agifc_prewalk_ms (TEST ONLY, default 0): the next
+ * N audits that pass the shutdown test sleep dbg_agifc_prewalk_ms before their
+ * walks (P-AGIFC-PREWALK-HOLD, then P-AGIFC-PREWALK-RESUME with the shutdown
+ * state).  A forced shutdown issued during the hold (XFS_IOC_GOINGDOWN,
+ * tests/mxfs_shutdown.sh, which ends in the same forced shutdown a self-fence
+ * does) makes the walk's lookup fail the real way: xfs_trans_read_buf_map
+ * returns -EIO for every read in a transaction once the mount is shut down,
+ * and the cursor is left with no level-0 buffer.  That is the crash's window,
+ * which a real self-fence hits rarely, made certain.  Set the delay first and
+ * the count last.
+ */
+static int mxfs_agifc_audit_nullbuf_guard = 1;
+module_param_named(agifc_audit_nullbuf_guard, mxfs_agifc_audit_nullbuf_guard, int, 0644);
+MODULE_PARM_DESC(agifc_audit_nullbuf_guard,
+		 "the AGI free-count audit reads a walk's leaf only after a walk with no error and a held level-0 buffer (1, default); 0 = unconditional, as before (test control)");
+static unsigned int mxfs_dbg_agifc_prewalk_ms;
+module_param_named(dbg_agifc_prewalk_ms, mxfs_dbg_agifc_prewalk_ms, uint, 0644);
+MODULE_PARM_DESC(dbg_agifc_prewalk_ms,
+		 "TEST ONLY: how long an armed AGI free-count audit sleeps between its shutdown test and its walks (default 0)");
+static atomic_t mxfs_dbg_agifc_prewalk_n = ATOMIC_INIT(0);
+module_param_named(dbg_agifc_prewalk_n, mxfs_dbg_agifc_prewalk_n.counter, int, 0644);
+MODULE_PARM_DESC(dbg_agifc_prewalk_n,
+		 "TEST ONLY: the next N AGI free-count audits sleep dbg_agifc_prewalk_ms before their walks, so a forced shutdown can land inside the window (default 0)");
+static atomic64_t mxfs_agifc_audit_nullbuf_skips = ATOMIC64_INIT(0);
+
 void
 mxfs_agifc_audit(
 	struct xfs_perag		*pag,
@@ -1585,6 +1859,17 @@ mxfs_agifc_audit(
 	if (be32_to_cpu(agi->agi_level) != 1 ||
 	    (xfs_has_finobt(mp) && be32_to_cpu(agi->agi_free_level) != 1))
 		return;
+	if (atomic_add_unless(&mxfs_dbg_agifc_prewalk_n, -1, 0)) {
+		unsigned int hold_ms = READ_ONCE(mxfs_dbg_agifc_prewalk_ms);
+
+		pr_info("mxfs: P-AGIFC-PREWALK-HOLD agno=%u site=%s ms=%u guard=%d comm=%s pid=%d\n",
+			pag_agno(pag), site, hold_ms,
+			READ_ONCE(mxfs_agifc_audit_nullbuf_guard),
+			current->comm, current->pid);
+		msleep(hold_ms);
+		pr_info("mxfs: P-AGIFC-PREWALK-RESUME agno=%u site=%s shutdown=%d pid=%d\n",
+			pag_agno(pag), site, xfs_is_shutdown(mp), current->pid);
+	}
 	for (pass = 0; pass < (xfs_has_finobt(mp) ? 2 : 1); pass++) {
 		struct xfs_buf		*lbp = NULL;
 		struct xfs_btree_block	*bb;
@@ -1601,7 +1886,19 @@ mxfs_agifc_audit(
 			n++;
 			error = xfs_btree_increment(cur, 0, &i);
 		}
-		bb = xfs_btree_get_block(cur, 0, &lbp);
+		bb = NULL;
+		if (!READ_ONCE(mxfs_agifc_audit_nullbuf_guard) ||
+		    (!error && cur->bc_levels[0].bp)) {
+			bb = xfs_btree_get_block(cur, 0, &lbp);
+		} else {
+			long long nskip = atomic64_inc_return(&mxfs_agifc_audit_nullbuf_skips);
+
+			if (nskip <= 20)
+				pr_info("mxfs: P-AGIFC-NULLBUF-SKIP agno=%u pass=%d site=%s error=%d bp=%s shutdown=%d n=%lld -- the walk ended without a leaf buffer; its leaf is not read\n",
+					pag_agno(pag), pass, site, error,
+					cur->bc_levels[0].bp ? "held" : "none",
+					xfs_is_shutdown(mp), nskip);
+		}
 		if (pass == 0) {
 			ibt_sum = error ? -1 : sum; ibt_n = n;
 			ibt_lsn = bb ? be64_to_cpu(bb->bb_u.s.bb_lsn) : 0;
@@ -1777,11 +2074,54 @@ atomic64_t mxfs_resv_stat_demand = ATOMIC64_INIT(0);
 atomic64_t mxfs_resv_stat_probe_ns = ATOMIC64_INIT(0);
 atomic64_t mxfs_resv_stat_probe_max_ns = ATOMIC64_INIT(0);
 atomic64_t mxfs_resv_stat_grow = ATOMIC64_INIT(0);	/* 0.23.1: chunk grown on a swept owned AG */
+atomic64_t mxfs_resv_stat_rblk = ATOMIC64_INIT(0);
+
+/*
+ * A reserve refused -EHOSTDOWN names a number whose master or holder is a dead
+ * node whose recovery is RECOVERY_BLOCKED (P-RBLK-DENY-DEAD-MASTER and the
+ * other P-RBLK-DENY verdicts, decided on this node before anything is sent).
+ * Nothing releases such a number while the block stands, so it is not
+ * contention (dialloc_rblk_eio): it is not cooled, it does not spend the
+ * visit's probe budget, and a sweep whose only obstacles were such numbers
+ * fails the create -EIO, as every other operation needing the dead node's
+ * grants does, instead of re-sweeping.  Measured on 8/net/mesh/direct
+ * (tests/fenced_ledger_rig_lap.sh rb135s1b, INJECT=preempt GRADE=survivors
+ * SURRENDER=0): every reserve on test9, test13 and test14 was refused
+ * P-RBLK-DENY-DEAD-MASTER rc=-112, each was counted as contention, and their
+ * creates re-swept from the verdict to the end of the lap, over 196 s
+ * (P-DIALLOC-SWEEP-RETRY sweep=800), so their loads never stopped
+ * (D-8NETMESH-RECOVERY-BLOCKED-LEAVES-QUEUED-SURVIVOR-ACQUIRES-PARKED-FOREVER).
+ * 0: counted as contention, as before: the same-build control arm, never a
+ * production value.
+ */
+int mxfs_dialloc_rblk_eio = 1;
+module_param_named(dialloc_rblk_eio, mxfs_dialloc_rblk_eio, int, 0644);
+MODULE_PARM_DESC(dialloc_rblk_eio,
+		 "a reserve refused RECOVERY_BLOCKED is not contention; a sweep left with only such numbers fails the create EIO (1, default); 0 = counted as contention and re-swept (test control)");
+
+/*
+ * The same verdict one step earlier: an AG whose AG lock is held or mastered by
+ * a dead node whose recovery is RECOVERY_BLOCKED (P-RBLK-DENY-REMOTE type=3).
+ * The AG-lock step returned the -EHOSTDOWN, and xfs_dialloc ends its sweep on
+ * any try_ag error but -EAGAIN, so every create whose sweep met that AG first
+ * failed although other AGs could allocate: 8/net/mesh/direct rbzB0b, test9,
+ * 28258 creates in one directory 'P-DIALLOC-TRYAG-ERR agno=1 step=ag-lock
+ * err=-112' (D-DIALLOC-SWEEP-ENDS-ON-A-BLOCKED-AG-SO-SURVIVOR-CREATES-FAIL-EHOSTDOWN).
+ * 1: the AG is passed over like a refused reserve (rs->rblk, not contention)
+ * and the sweep goes on; a sweep left with only such refusals fails -EIO
+ * (dialloc_rblk_eio).  The transaction is clean at this step.  0: the error
+ * ends the sweep, as before: the same-build control.
+ */
+int mxfs_dialloc_rblk_skip_ag = 1;
+module_param_named(dialloc_rblk_skip_ag, mxfs_dialloc_rblk_skip_ag, int, 0644);
+MODULE_PARM_DESC(dialloc_rblk_skip_ag,
+		 "an AG whose AG lock a RECOVERY_BLOCKED dead node holds or masters is passed over by the inode allocator (1, default); 0 = the refusal fails the create (test control)");
 
 /* per-xfs_dialloc-call reserve state (threaded through try_ag/dialloc_ag) */
 struct mxfs_dialloc_resv {
 	int	demand;		/* escalated: leave DEMAND on held slots */
 	int	contended;	/* candidates skipped for contention, this call */
+	int	rblk;		/* candidates refused RECOVERY_BLOCKED, this call */
 	int	cool_skips;	/* candidates skipped on cooldown, this call */
 	int	probes;		/* probes this AG visit */
 	u64	visit_t0;	/* ktime_get_ns() at AG visit start */
@@ -1819,6 +2159,13 @@ struct mxfs_dialloc_resv {
 	 * into SHUTDOWN_CORRUPT_INCORE.
 	 */
 	int	grows;
+	/*
+	 * dialloc_ag_mute: a remote master that left one of this allocation's
+	 * TRYLOCK AG tries unanswered (mxfs_ag_dlm_trylock_alloc); the rest of
+	 * the allocation's TRYLOCK passes answer its AGs would-block without
+	 * asking, as the block allocator's walk already does.
+	 */
+	uint32_t mute_master;
 };
 
 /* the quarantine (pag_disklive_q): exact agino membership, no expiry */
@@ -1958,6 +2305,12 @@ mxfs_dialloc_validate_candidate(
 				(unsigned)okind, ogen,
 				(unsigned long long)oepoch, (unsigned)ochain, n);
 		return -EBUSY;
+	}
+	/* carved by this node, never allocated since, its AG held throughout:
+	 * the read below could only find magic and mode 0 (mxfs_dialloc_virgin) */
+	if (mxfs_dialloc_virgin(pag, agino)) {
+		atomic_inc(&mxfs_dialloc_virgin_skipped);
+		return 0;
 	}
 	/*
 	 * D-0947: A HOME WITH NO INODE MAGIC IS NOT AN UNREADABLE HOME — AND IT
@@ -2136,6 +2489,96 @@ out:
 }
 
 /*
+ * D-CONCURRENT-LOCAL-CREATES-IN-ONE-AG-LOSE-VALIDATED-PICKS-AND-CRAWL: the
+ * two-phase allocator's local claims (pag_dialloc_claim, xfs_ag.h).
+ *
+ * Phase 1 reserves its pick with a no-queue EX lock of the number, and the
+ * DLM answers that probe from this node's own grant for every local task once
+ * the node holds it.  Then mxfs_dialloc_two_phase drops the AGI to read the
+ * pick's platter image, and the next local creator's phase 1 walks the same
+ * record from the same first free bit and picks the same number: measured on
+ * g2 (lapq_dls1), 32 creators on one node lost their validated pick to each
+ * other 70-90 times a lap (print-budgeted), each loss a re-pick and another
+ * platter read, and past 64 in one allocation the allocation backed off
+ * asleep.  A claim keeps the picks apart: recorded while the AGI is still
+ * held, so no other local walk can pick between the pick and the claim, and
+ * removed as soon as the owner holds the AGI again, after which no other
+ * local allocation can pick in the AG until phase 2 has taken the number or
+ * left it free.  `until` only ends an entry nothing removed; a read that
+ * outlives it lets the number be picked again, as without the claim.
+ */
+#define MXFS_DIALLOC_CLAIM_MS	5000
+
+/* another allocation of this node holds a live claim on agino */
+static bool
+mxfs_dialloc_claim_other(
+	struct xfs_perag	*pag,
+	xfs_agino_t		agino,
+	const void		*owner)
+{
+	unsigned int		k;
+	bool			other = false;
+
+	spin_lock(&pag->pag_resv_lock);
+	for (k = 0; k < MXFS_DIALLOC_CLAIM_N; k++) {
+		if (!pag->pag_dialloc_claim[k].owner ||
+		    pag->pag_dialloc_claim[k].agino != agino)
+			continue;
+		if (time_before(jiffies, pag->pag_dialloc_claim[k].until))
+			other = pag->pag_dialloc_claim[k].owner != owner;
+		else
+			pag->pag_dialloc_claim[k].owner = NULL;	/* expired */
+		break;
+	}
+	spin_unlock(&pag->pag_resv_lock);
+	return other;
+}
+
+/* record owner's pick of agino; a full table records nothing */
+static void
+mxfs_dialloc_claim_add(
+	struct xfs_perag	*pag,
+	xfs_agino_t		agino,
+	const void		*owner)
+{
+	unsigned long		until = jiffies +
+				msecs_to_jiffies(MXFS_DIALLOC_CLAIM_MS);
+	unsigned int		k, slot = MXFS_DIALLOC_CLAIM_N;
+
+	spin_lock(&pag->pag_resv_lock);
+	for (k = 0; k < MXFS_DIALLOC_CLAIM_N; k++) {
+		if (pag->pag_dialloc_claim[k].owner &&
+		    time_before(jiffies, pag->pag_dialloc_claim[k].until))
+			continue;
+		slot = k;
+		break;
+	}
+	if (slot < MXFS_DIALLOC_CLAIM_N) {
+		pag->pag_dialloc_claim[slot].agino = agino;
+		pag->pag_dialloc_claim[slot].until = until;
+		pag->pag_dialloc_claim[slot].owner = owner;
+	}
+	spin_unlock(&pag->pag_resv_lock);
+	if (slot == MXFS_DIALLOC_CLAIM_N)
+		atomic_inc(&mxfs_dialloc_local_claim_full);
+}
+
+/* remove every claim owner holds in this AG */
+static void
+mxfs_dialloc_claim_drop(
+	struct xfs_perag	*pag,
+	const void		*owner)
+{
+	unsigned int		k;
+
+	spin_lock(&pag->pag_resv_lock);
+	for (k = 0; k < MXFS_DIALLOC_CLAIM_N; k++)
+		if (pag->pag_dialloc_claim[k].owner == owner)
+			pag->pag_dialloc_claim[k].owner = NULL;
+	spin_unlock(&pag->pag_resv_lock);
+}
+
+/*
  * One nonqueued reserve attempt.  0 = reserved; -EAGAIN = held by a peer
  * (skip the candidate); any other error is counted and reported separately
  * (transport/slot trouble is never silently a "skip") but the candidate is
@@ -2151,13 +2594,34 @@ mxfs_dialloc_try_reserve(
 	u64			t0 = ktime_get_ns();
 	s64			dt;
 	int			rc;
+	int			reasks = max(READ_ONCE(mxfs_dialloc_unanswered_retries), 0);
+	int			asked = 0;
 
 	rs->probes++;
 	atomic64_inc(&mxfs_resv_stat_try);
 	if (rs->demand)
 		atomic64_inc(&mxfs_resv_stat_demand);
-	rc = mxfs_v5_dlm_inode_reserve_try(mp->m_mxfs_dlm, ino, rs->demand,
-					   NULL);
+	/*
+	 * dialloc_unanswered_retries (xfs/xfs_mxfs_dlm.c): a would-block the
+	 * master never decided is re-asked, not counted as a holder; the
+	 * request's record is kept, so a grant the master sends late is claimed
+	 * by the re-ask.  A refusal, a grant or an error ends the loop.
+	 */
+	for (;;) {
+		uint32_t	unanswered = 0;
+
+		rc = mxfs_v5_dlm_inode_reserve_try_ua(mp->m_mxfs_dlm, ino,
+						      rs->demand, NULL,
+						      &unanswered);
+		if (!unanswered || (rc != -EAGAIN && rc != -EWOULDBLOCK))
+			break;
+		atomic_inc(&mxfs_dialloc_unanswered_n);
+		if (asked >= reasks || xfs_is_shutdown(mp))
+			break;
+		asked++;
+	}
+	if (rc == 0 && asked)
+		atomic_inc(&mxfs_dialloc_unanswered_retry_ok_n);
 	dt = (s64)(ktime_get_ns() - t0);
 	atomic64_add(dt, &mxfs_resv_stat_probe_ns);
 	if (dt > atomic64_read(&mxfs_resv_stat_probe_max_ns))
@@ -2170,6 +2634,13 @@ mxfs_dialloc_try_reserve(
 		atomic64_inc(&mxfs_resv_stat_contended);
 		rs->contended++;
 		return -EAGAIN;
+	}
+	if (rc == -EHOSTDOWN && READ_ONCE(mxfs_dialloc_rblk_eio)) {
+		/* a verdict this node decided, not a probe of a holder */
+		atomic64_inc(&mxfs_resv_stat_rblk);
+		rs->rblk++;
+		rs->probes--;
+		return -EHOSTDOWN;
 	}
 	atomic64_inc(&mxfs_resv_stat_err);
 	rs->contended++;
@@ -2203,6 +2674,7 @@ mxfs_dialloc_try_reserve(
  * the unmount releases it, as a probed number whose create failed does.
  */
 extern int		mxfs_resv_ahead;
+extern int		mxfs_resv_ahead_page_ready;
 extern atomic_t		mxfs_resv_ahead_queued;
 extern atomic_t		mxfs_resv_ahead_granted;
 extern atomic_t		mxfs_resv_ahead_denied;
@@ -2227,7 +2699,9 @@ mxfs_resv_ahead_fn(
 
 	if (!READ_ONCE(mp->m_mxfs_resv_ahead_off) && !xfs_is_shutdown(mp) &&
 	    mp->m_mxfs_dlm && !mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm))
-		rc = mxfs_v5_dlm_inode_reserve_try(mp->m_mxfs_dlm, w->ino, 0,
+		rc = READ_ONCE(mxfs_resv_ahead_page_ready) ?
+		     mxfs_v5_dlm_inode_reserve_ahead_try(mp->m_mxfs_dlm, w->ino) :
+		     mxfs_v5_dlm_inode_reserve_try(mp->m_mxfs_dlm, w->ino, 0,
 						   NULL);
 	if (rc == 0)
 		atomic_inc(&mxfs_resv_ahead_granted);
@@ -2454,7 +2928,7 @@ mxfs_dialloc_pick_in_rec(
 	uint64_t		wfree = rec->ir_free;
 	uint64_t		holes = 0;
 	bool			clustered = mp->m_mxfs_dlm &&
-				!mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm);
+				!mxfs_v5_dlm_alone_skips(mp->m_mxfs_dlm, MXFS_SS_DIALLOC_QUARANTINE);
 	extern int		mxfs_dbg_dialloc_pick_holes;
 	extern atomic_t		mxfs_dialloc_holemask_n;
 	extern atomic_t		mxfs_dialloc_holepick_n;
@@ -2553,6 +3027,20 @@ mxfs_dialloc_pick_in_rec(
 			continue;
 		}
 		if (mxfs_disklive_q_has(pag, agino)) {
+			/* which quarantined number the walk stepped over, and
+			 * whether the mount was a sole survivor: the line a lap
+			 * reads to show this step met its residue (rs->quarantined
+			 * is per allocation and printed nowhere); the first 2000
+			 * a load */
+			extern bool	mxfs_v5_dlm_sole_survivor(struct mxfs_v5_dlm *);
+			static atomic_t	quar_step_lines = ATOMIC_INIT(0);
+
+			if (atomic_inc_return(&quar_step_lines) <= 2000)
+				mxfs_probe("mxfs: P-DIALLOC-QUAR-STEP ino=%llu agno=%u agino=%u sole=%d comm=%s -- the candidate walk stepped over a number this mount quarantined as LIVE on the platter\n",
+					(unsigned long long)ino, pag_agno(pag),
+					agino,
+					mxfs_v5_dlm_sole_survivor(mp->m_mxfs_dlm) ? 1 : 0,
+					current->comm);
 			rs->quarantined++;
 			continue;
 		}
@@ -2574,6 +3062,20 @@ mxfs_dialloc_pick_in_rec(
 				atomic64_inc(&mxfs_resv_stat_cool);
 				continue;
 			}
+		}
+		/*
+		 * Another allocation of this node picked this number and is
+		 * reading its platter image with the AGI released; a probe here
+		 * would succeed on this node's own grant and the two would race
+		 * for it in phase 2 (mxfs_dialloc_claim_other).  Counted apart
+		 * from contention: a lap that finds only claimed numbers votes
+		 * swept like any lap that finds nothing usable, and the claims
+		 * end within a platter read.
+		 */
+		if (READ_ONCE(mxfs_dialloc_local_claim) &&
+		    mxfs_dialloc_claim_other(pag, agino, rs)) {
+			atomic_inc(&mxfs_dialloc_local_claim_skips);
+			continue;
 		}
 		/* before the probe: a referenced copy is skipped as held, on the
 		 * peer-held cooldown, and counted as contention like the skip
@@ -2603,6 +3105,9 @@ mxfs_dialloc_pick_in_rec(
 			*offp = off;
 			return 0;
 		}
+		/* nothing will release a RECOVERY_BLOCKED number: no cooldown */
+		if (error == -EHOSTDOWN)
+			continue;
 		/* A demanded refusal has its holder's release in flight: cool
 		 * for the release fence, not for the silent ring (see
 		 * MXFS_DEMAND_COOL_MS). */
@@ -3251,6 +3756,15 @@ xfs_dialloc_ag(
 	if (rs->validated != NULLFSINO)
 		cursor = XFS_INO_TO_AGINO(mp, rs->validated) &
 			 ~((xfs_agino_t)XFS_INODES_PER_CHUNK - 1);
+	else {
+		/* dbg_ialloc_want_ino (TEST ONLY): start at the armed number's
+		 * chunk record in its own AG */
+		xfs_ino_t	want = READ_ONCE(mxfs_dbg_ialloc_want_ino);
+
+		if (want && XFS_INO_TO_AGNO(mp, want) == pag_agno(pag))
+			cursor = XFS_INO_TO_AGINO(mp, want) &
+				 ~((xfs_agino_t)XFS_INODES_PER_CHUNK - 1);
+	}
 #endif
 	if (cursor != NULLAGINO) {
 		error = xfs_inobt_lookup(cur, cursor, XFS_LOOKUP_GE, &i);
@@ -3632,15 +4146,27 @@ mxfs_dialloc_two_phase(
 	for (;;) {
 		xfs_ino_t	cand = NULLFSINO;
 		int		vrc;
+		/* read once: the claim recorded below and its removal agree */
+		bool		claim = READ_ONCE(mxfs_dialloc_local_claim);
 
 		error = xfs_dialloc_ag(pag, *tpp, *agbpp, parent, &cand, rs,
 				       true);
 		if (error)
 			return error;
+		/* still under the AGI: no other local walk can pick cand
+		 * between the pick and the claim */
+		if (claim)
+			mxfs_dialloc_claim_add(pag, XFS_INO_TO_AGINO(mp, cand),
+					       rs);
 		xfs_trans_brelse(*tpp, *agbpp);
 		*agbpp = NULL;
 		vrc = mxfs_dialloc_validate_candidate(pag, cand, rs);
 		error = xfs_ialloc_read_agi(pag, *tpp, 0, agbpp);
+		/* the AGI is ours again (or the read failed and nothing will
+		 * take cand): until we release it no other local allocation
+		 * picks in this AG, so the claim has done its work */
+		if (claim)
+			mxfs_dialloc_claim_drop(pag, rs);
 		if (error) {
 			*agbpp = NULL;
 			return error;
@@ -3676,6 +4202,7 @@ mxfs_dialloc_two_phase(
 				return error;
 			/* phase 2 could not take the validated inode: never
 			 * fall back to an unvalidated pick — restart phase 1 */
+			atomic_inc(&mxfs_dialloc_validated_lost);
 			pr_warn_ratelimited("mxfs: P-DIALLOC-VALIDATED-LOST ino=%llu agno=%u -- validated candidate not takeable in phase 2; re-picking\n",
 				(unsigned long long)cand, pag_agno(pag));
 		} else if (vrc == -EIO) {
@@ -3748,8 +4275,46 @@ mxfs_dialloc_two_phase(
 				rs->swept = 1;
 				return -EAGAIN;
 			}
-			pr_err("mxfs: P-DIALLOC-DISKLIVE-STORM agno=%u restarts=%d pubpend=%d -- more than 64 rejected candidates in one allocation; failing the create cleanly\n",
-				pag_agno(pag), rs->restarts, rs->pubpend);
+			/*
+			 * A STORM WITH NO LIVE IMAGE IS NOT A CORRUPTION VERDICT,
+			 * WHATEVER REJECTED THE CANDIDATES.
+			 *
+			 * The test above names one cause besides a live image;
+			 * there is a third.  Phase 2 can lose the inode phase 1
+			 * validated to this node's own concurrent creates in the
+			 * same AG, because the AGI is released for the platter read
+			 * and the AG grant keeps peers out, not local tasks
+			 * (P-DIALLOC-VALIDATED-LOST).  Each loss is a restart, and
+			 * nothing in it is corrupt: someone else's create took the
+			 * number.  Measured on the physical DRBD pair (0.90.134): 16
+			 * creators on one node in one AG lost one allocation's
+			 * candidate 65 times with no live image, no unpublished free
+			 * and no read error, and that create failed EUCLEAN on a
+			 * freshly formatted filesystem.  rs->restarts is never reset
+			 * by the sweep's re-sweep while rs->pubpend is, so a pubpend
+			 * storm that backed off ended the same way at the next lost
+			 * pick.  Handing the AG back as swept is what P2-EMPTY does
+			 * for the same racers: the sweep moves on, carves once, or
+			 * backs off and re-sweeps.  dialloc_storm_live_only=0 keeps
+			 * the earlier verdict, the A/B control.
+			 */
+			if (!rs->disklive && READ_ONCE(mxfs_dialloc_storm_live_only)) {
+				int	n = atomic_inc_return(&mxfs_dialloc_race_storm_backoffs);
+
+				if (n <= 32 || (n % 500) == 0)
+					pr_warn("mxfs: P-DIALLOC-RACE-STORM agno=%u restarts=%d pubpend=%d n=%d -- more than 64 rejected candidates in one allocation, none of them a live image (phase 2 lost the validated inode to a concurrent create of this node); backing off, no corruption verdict\n",
+						pag_agno(pag), rs->restarts, rs->pubpend,
+						n);
+				rs->swept = 1;
+				return -EAGAIN;
+			}
+			if (rs->disklive)
+				atomic_inc(&mxfs_dialloc_live_storms);
+			else
+				atomic_inc(&mxfs_dialloc_race_storm_eucleans);
+			pr_err("mxfs: P-DIALLOC-DISKLIVE-STORM agno=%u restarts=%d pubpend=%d disklive=%d -- more than 64 rejected candidates in one allocation; failing the create cleanly\n",
+				pag_agno(pag), rs->restarts, rs->pubpend,
+				rs->disklive);
 			return -EUCLEAN;
 		}
 		rs->probes = 0;
@@ -3886,10 +4451,34 @@ xfs_dialloc_try_ag(
 		return -EAGAIN;
 	}
 #endif
-	if (flags & XFS_ALLOC_FLAG_TRYLOCK)
+	if ((flags & XFS_ALLOC_FLAG_TRYLOCK) && READ_ONCE(mxfs_dialloc_ag_mute))
+		error = mxfs_ag_dlm_trylock_alloc(mp, pag, &rs->mute_master);
+	else if (flags & XFS_ALLOC_FLAG_TRYLOCK)
 		error = mxfs_ag_dlm_trylock(mp, pag);
 	else
 		error = mxfs_ag_dlm_lock(mp, pag);
+	/* create_agwait_handoff: the first owned AG the TRYLOCK pass found
+	 * peer-held, for xfs_dialloc to hand back instead of blocking on it */
+	if ((flags & XFS_ALLOC_FLAG_TRYLOCK) &&
+	    (error == -EAGAIN || error == -EWOULDBLOCK) &&
+	    (*tpp)->t_mxfs_dialloc_handoff_ok &&
+	    !(*tpp)->t_mxfs_dialloc_handoff_ag1)
+		(*tpp)->t_mxfs_dialloc_handoff_ag1 = pag_agno(pag) + 1;
+	if (error == -EHOSTDOWN && READ_ONCE(mxfs_dialloc_rblk_skip_ag) &&
+	    READ_ONCE(mxfs_dialloc_rblk_eio)) {
+#ifdef __KERNEL__
+		static atomic_t n_skip = ATOMIC_INIT(0);
+		int n = atomic_inc_return(&n_skip);
+
+		if (n <= 200)
+			pr_warn("mxfs: P-DIALLOC-RBLK-SKIP-AG agno=%u trylock=%d n=%d comm=%s pid=%d -- this AG's lock is held or mastered by a dead node whose recovery is RECOVERY_BLOCKED; passed over, the sweep goes on\n",
+				pag_agno(pag),
+				(flags & XFS_ALLOC_FLAG_TRYLOCK) ? 1 : 0, n,
+				current->comm, current->pid);
+#endif
+		rs->rblk++;
+		return -EAGAIN;
+	}
 	if (error) {
 		mxfs_dialloc_tryag_err(pag, step, flags, error);
 		return error;
@@ -3904,6 +4493,17 @@ xfs_dialloc_try_ag(
 	if (error)
 		goto out_dlm;
 	mxfs_agifc_audit(pag, *tpp, agbp, "try_ag-entry");
+#ifdef __KERNEL__
+	/* TEST ONLY: dbg_dialloc_fail_held_n -- fail with the AGI held */
+	if (unlikely(READ_ONCE(mxfs_dbg_dialloc_fail_held_n) > 0) &&
+	    mxfs_dialloc_fail_held_inject(pag, agbp, parent)) {
+		error = -EIO;
+		step = "dbg-fail-held";
+		mxfs_ag_dlm_unlock_deferred(*tpp, pag);
+		mxfs_dialloc_tryag_err(pag, step, flags, error);
+		return error;
+	}
+#endif
 
 	if (!pag->pagi_freecount) {
 		if (!ok_alloc) {
@@ -4096,7 +4696,7 @@ xfs_dialloc_pick_ag(
 		 * spreading rotor.
 		 */
 		if (mp->m_mxfs_dlm &&
-		    !mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm))
+		    !mxfs_v5_dlm_alone_skips(mp->m_mxfs_dlm, MXFS_SS_DIALLOC_AFFINITY))
 			return mp->m_mxfs_node_slot % mp->m_maxagi;
 		if (mp->m_mxfs_dlm) {
 			return (mp->m_mxfs_node_slot +
@@ -4128,7 +4728,7 @@ xfs_dialloc_pick_ag(
 	 * own AG maximises cross-node separation.  for_each_perag_wrap_at in
 	 * the caller still wraps to other AGs only if this node's AG is full.
 	 */
-	if (mp->m_mxfs_dlm && !mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm)) {
+	if (mp->m_mxfs_dlm && !mxfs_v5_dlm_alone_skips(mp->m_mxfs_dlm, MXFS_SS_DIALLOC_AFFINITY)) {
 		start_agno = mp->m_mxfs_node_slot % mp->m_maxagi;
 		return start_agno;
 	}
@@ -4155,16 +4755,26 @@ xfs_dialloc_pick_ag(
  * (50 AGs / L=4) no single owned AG fills under test load, so spillover never
  * crosses into a peer's AG.
  *
- * No constraint when single-node, no DLM, or L<=1.  A final RELAXED pass (see
+ * No constraint when alone, no DLM, or L<=1.  A final RELAXED pass (see
  * xfs_dialloc) ignores ownership so a node whose entire partition is genuinely
  * full still allocates rather than false-ENOSPC.
+ *
+ * "Alone" here is the membership as it is NOW, not "has never had a peer": the
+ * partition exists to keep two LIVE nodes out of one AG's inode btrees, and a
+ * sole survivor has nobody to keep out.  Held to its own stride it would run
+ * every create through two failed strict sweeps first, and while any candidate
+ * there reads contended (a dead copy it still references, a release in flight)
+ * xfs_dialloc's back-off re-sweeps the stride without ever relaxing, with the
+ * other AGs free.  What it allocates in a departed peer's AGs still goes
+ * through the quarantine and the platter validation, which a sole survivor
+ * keeps (mxfs_dialloc_pick_in_rec, mxfs_dialloc_two_phase).
  */
 static inline bool
 mxfs_ag_inode_owned(struct xfs_mount *mp, xfs_agnumber_t agno)
 {
 	uint32_t L;
 
-	if (!mp->m_mxfs_dlm || mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm))
+	if (!mp->m_mxfs_dlm || mxfs_v5_dlm_alone_now(mp->m_mxfs_dlm))
 		return true;
 	L = mp->m_mxfs_log_node_count;
 	if (L <= 1)
@@ -4185,6 +4795,65 @@ mxfs_ag_inode_owned(struct xfs_mount *mp, xfs_agnumber_t agno)
 		L = mp->m_maxagi;
 	return (agno % L) == (mp->m_mxfs_node_slot % L);
 }
+
+#ifdef __KERNEL__
+/*
+ * Where the first (TRYLOCK) pass of the inode sweep starts.  It used to start
+ * at the node's affine AG whatever held it.  Measured on 2/net/mesh/direct
+ * (tests/probe_ag_lock_nb.sh, test1, 500 creates): every create's sweep asked
+ * the master for AG 0 -- test1's affine AG, cached by its peer -- and was
+ * refused -EAGAIN (503 of 503, ~250 us each), then allocated in AG 4, an owned
+ * AG test1 already held.  The probe is silent, so the holder is never asked to
+ * let go and the refusal repeats on every create: 35% of a create's wall with
+ * resv_ahead=32 (tests/create_concurrent_stacks.sh ra32).
+ *
+ * 1: start at the first owned AG, counting from the affine one, whose grant
+ * this node holds (cached or in use) with no peer request pending on it and no
+ * demote in flight; the sweep visits the same owned AGs in the same wrap order
+ * from there, so nothing becomes allocatable that was not.  The fields are read
+ * as a hint for the start only; every acquire still goes through
+ * __mxfs_ag_dlm_lock.  0: start at the affine AG, as before: the same-build
+ * control.
+ */
+int mxfs_dialloc_prefer_cached = 1;
+module_param_named(dialloc_prefer_cached, mxfs_dialloc_prefer_cached, int, 0644);
+MODULE_PARM_DESC(dialloc_prefer_cached,
+		 "the inode allocator's first pass starts at an owned AG this node already holds (1, default); 0 = at the affine AG whoever holds it (test control)");
+
+static xfs_agnumber_t
+mxfs_dialloc_held_start(
+	struct xfs_mount	*mp,
+	xfs_agnumber_t		start_agno)
+{
+	xfs_agnumber_t		i, agno;
+	struct xfs_perag	*pag;
+	bool			held;
+
+	/* no single-node exemption: the start is a hint over the same owned
+	 * AGs in the same order whatever the membership, so a lone mount or a
+	 * sole survivor takes it as a cluster member does (a member-count
+	 * guard here was an unclassified single-node fast path, guard_census) */
+	if (!READ_ONCE(mxfs_dialloc_prefer_cached) || !mp->m_mxfs_dlm ||
+	    !mp->m_maxagi)
+		return start_agno;
+	for (i = 0; i < mp->m_maxagi; i++) {
+		agno = (start_agno + i) % mp->m_maxagi;
+		if (!mxfs_ag_inode_owned(mp, agno))
+			continue;
+		pag = xfs_perag_get(mp, agno);
+		if (!pag)
+			continue;
+		held = (READ_ONCE(pag->pag_dlm_cached) ||
+			READ_ONCE(pag->pag_dlm_holders) > 0) &&
+		       !READ_ONCE(pag->pag_dlm_bast_pending) &&
+		       !READ_ONCE(pag->pag_dlm_demoting);
+		xfs_perag_put(pag);
+		if (held)
+			return agno;
+	}
+	return start_agno;
+}
+#endif
 
 /*
  * Allocate an on-disk inode.
@@ -4237,6 +4906,18 @@ xfs_dialloc(
 	if (unlikely(READ_ONCE(mp->m_mxfs_quar_fswide)))
 		return -EIO;
 	start_agno = xfs_dialloc_pick_ag(mp, args->pip, mode);
+#ifdef __KERNEL__
+	start_agno = mxfs_dialloc_held_start(mp, start_agno);
+	{
+		/* dbg_ialloc_want_ino (TEST ONLY): start at the armed number's
+		 * AG, only when this node owns it */
+		xfs_ino_t	want = READ_ONCE(mxfs_dbg_ialloc_want_ino);
+
+		if (want && xfs_verify_ino(mp, want) &&
+		    mxfs_ag_inode_owned(mp, XFS_INO_TO_AGNO(mp, want)))
+			start_agno = XFS_INO_TO_AGNO(mp, want);
+	}
+#endif
 
 	/*
 	 * If we have already hit the ceiling of inode blocks then clear
@@ -4322,6 +5003,16 @@ retry:
 		return error;
 	if (ino == NULLFSINO) {
 		if (flags) {
+			/*
+			 * create_agwait_handoff: rather than wait on a peer-held
+			 * owned AG with the caller's directory grant pinned, hand
+			 * the AG back to a clean caller that asked for it
+			 * (xfs_create), which waits for it holding nothing.
+			 */
+			if ((*tpp)->t_mxfs_dialloc_handoff_ok &&
+			    (*tpp)->t_mxfs_dialloc_handoff_ag1 &&
+			    !((*tpp)->t_flags & XFS_TRANS_DIRTY))
+				return -EINPROGRESS;
 			flags = 0;
 			if (low_space)
 				ok_alloc = true;
@@ -4344,6 +5035,21 @@ retry:
 		 * A sweep with ZERO contention observed is a genuinely full
 		 * partition: relax ownership, then ENOSPC as before.
 		 */
+		/*
+		 * Every candidate left was refused RECOVERY_BLOCKED and nothing
+		 * held by a live node or owed by this one was seen: no release
+		 * can end a re-sweep (dialloc_rblk_eio, above).  The visit
+		 * budget and a swept AG are not evidence here: the blocked
+		 * numbers alone produce both.
+		 */
+		if (rs.rblk && READ_ONCE(mxfs_dialloc_rblk_eio) &&
+		    !rs.contended && !rs.cool_skips && !rs.pubpend) {
+			pr_warn_ratelimited(
+			    "mxfs: P-DIALLOC-RBLK-EIO start_agno=%u rblk=%d exhausted=%d swept=%d sweeps=%d -- every candidate left was refused RECOVERY_BLOCKED (its master or holder a dead node whose recovery is blocked); the create fails EIO instead of re-sweeping\n",
+			    start_agno, rs.rblk, rs.budget_exhausted, rs.swept,
+			    resv_sweeps);
+			return -EIO;
+		}
 		if (mp->m_mxfs_dlm && !mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm)
 		    && (rs.contended || rs.cool_skips || rs.budget_exhausted ||
 			rs.swept || rs.pubpend)) {
@@ -4365,6 +5071,7 @@ retry:
 					partition_relaxed ? 1 : 0, ms);
 			msleep(ms);
 			rs.contended = 0;
+			rs.rblk = 0;
 			rs.cool_skips = 0;
 			rs.budget_exhausted = 0;
 			rs.swept = 0;
@@ -4390,6 +5097,16 @@ retry:
 			/* 0.89.10: the allocation-coverage witness records that
 			 * the partition was dropped (xfs_mount.h) */
 			atomic64_inc(&mp->m_mxfs_wit_relaxed);
+#ifdef __KERNEL__
+			/* begin at this node's overflow AG, not at the next
+			 * node's own (ag_spill_home) */
+			if (mxfs_ag_spill_on(mp)) {
+				xfs_agnumber_t	spill = mxfs_ag_spill_start(mp);
+
+				if (spill < mp->m_maxagi)
+					start_agno = spill;
+			}
+#endif
 			flags = XFS_ALLOC_FLAG_TRYLOCK;
 			goto retry;
 		}
@@ -4447,6 +5164,40 @@ retry:
 	}
 
 	*new_ino = ino;
+#ifdef __KERNEL__
+	if (partition_relaxed && mxfs_ag_spill_on(mp))
+		mxfs_ag_spill_note(mp, XFS_INO_TO_AGNO(mp, ino), false);
+	{
+		/* dbg_ialloc_want_ino (TEST ONLY): the first allocation after
+		 * arming disarms it, hit or miss */
+		xfs_ino_t	want = READ_ONCE(mxfs_dbg_ialloc_want_ino);
+
+		if (want && cmpxchg(&mxfs_dbg_ialloc_want_ino,
+				    (unsigned long long)want, 0ULL) == want) {
+			int	master_self = mp->m_mxfs_dlm ?
+				mxfs_v5_dlm_inode_master_self(mp->m_mxfs_dlm,
+							      ino) : -1;
+
+			WRITE_ONCE(mxfs_dbg_ialloc_want_master_self,
+				   master_self);
+			atomic_inc(ino == want ? &mxfs_dbg_ialloc_want_hit :
+						 &mxfs_dbg_ialloc_want_miss);
+			pr_warn("mxfs: P-DBG-IALLOC-WANT want=%llu got=%llu hit=%d master_self=%d comm=%s -- TEST ONLY: the armed allocation steer was consumed\n",
+				(unsigned long long)want, (unsigned long long)ino,
+				ino == want ? 1 : 0, master_self, current->comm);
+		}
+	}
+	{
+		struct xfs_perag *vpag = xfs_perag_get(mp,
+						       XFS_INO_TO_AGNO(mp, ino));
+
+		if (vpag) {
+			mxfs_dialloc_virgin_taken(vpag,
+						  XFS_INO_TO_AGINO(mp, ino));
+			xfs_perag_put(vpag);
+		}
+	}
+#endif
 	/* gate this per-allocation diagnostic (fires on every
 	 * create) behind mxfs.instr — default off for perf. */
 	{
@@ -4762,7 +5513,7 @@ xfs_difree_inobt(
 		 * adopted-peer-free skip.
 		 */
 		if (mp->m_mxfs_dlm &&
-		    !mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm)) {
+		    !mxfs_v5_dlm_alone_skips(mp->m_mxfs_dlm, MXFS_SS_DIFREE_ALREADY_FREE)) {
 			error = -ESTALE;
 			goto error0;
 		}

@@ -89,6 +89,9 @@ struct mxfs_lock {
 	 * re-driven by the master's mxfs_dlm_release_retry_tick; 0 = not
 	 * stuck (the transition that set PENDING_RELEASE is in flight). */
 	uint64_t             rel_failed_ms;
+	/* instrument: when a peer's release last set PENDING_RELEASE, so a
+	 * re-send answered by nobody can say how long the transition has run */
+	uint64_t             rel_pending_ms;
 	uint32_t             rel_id;
 	bool                 rel_remote;
 	/*
@@ -100,6 +103,16 @@ struct mxfs_lock {
 	 * exclusive grant that carries a valid snapshot.
 	 */
 	int8_t               open_op;
+	/* The mark change of a release of an earlier tenure of this node that was
+	 * taken off the list unapplied (mxfs_dl_rel_superseded bit 8): the next
+	 * release that states none carries it.  Own entries only. */
+	int8_t               open_owed;
+	/* The master whose grant this entry of ours mirrors; 0 = made here. */
+	mxfs_node_id_t       grant_from;
+	uint32_t             kept_left;     /* on ctx->kept: page_left_n of its page then */
+	/* acq_seq is that of a request which met an entry read from the ledger: the
+	 * lock may be a later acquisition's, so the name alone ends nothing */
+	bool                 name_unsure;
 	bool                 open_snap;
 	uint64_t             open_holders;
 	/* a LOCAL grant just made GRANTED by finalize and not yet
@@ -125,6 +138,16 @@ struct mxfs_lock {
 	 */
 	bool                 cap_parked;
 	uint64_t             cap_parked_ms;
+	/*
+	 * A shared read grant this node made for itself on a resource whose master
+	 * is a dead node in blocked recovery (dlm.c, rblk_shadow_read): never in
+	 * the ledger, never sent, released locally.  rblk_master is that dead
+	 * master.  rblk_revoked: the file layer has been asked to give it back,
+	 * and it serves nothing more meanwhile.
+	 */
+	bool                 rblk_shadow;
+	bool                 rblk_revoked;
+	mxfs_node_id_t       rblk_master;
 	struct mxfs_lock     *next;      /* hash chain link */
 	struct mxfs_lock     *work_next; /* deferred BAST/grant work list */
 	void                 *pend_waiter; /* the mxfs_dlm_pending a
@@ -158,6 +181,10 @@ struct mxfs_dlm_pending {
 	int                     status;         /* 0 or negative errno */
 	mxfs_epoch_t            request_epoch;  /* epoch when request was sent */
 	uint32_t                req_id;         /* idempotent retry id */
+	uint32_t                first_req;      /* the first request of the acquisition this
+						 * attempt belongs to; a grant that answers an
+						 * older one is another acquisition's
+						 * (mxfs_dl_grant_names_wait).  0 = unknown */
 	uint32_t                flags;          /* the request's MXFS_LKF_*: a would-block
 						 * deny answers only a request that asked
 						 * not to queue */
@@ -173,16 +200,31 @@ struct mxfs_dlm_pending {
 struct mxfs_dlm_pending_release {
 	struct mxfs_dlm_pending_release *next;
 	struct mxfs_resource_id resource;
-	uint32_t                rel_id;
+	uint32_t                rel_id;     /* what its acknowledgement names */
+	uint32_t                order;      /* its first rel_id: taken as the entry left the
+	                                     * table, so it orders the tenures */
 	uint32_t                grant_gen;
 	uint64_t                auth_epoch;
 	uint64_t                grant_seq;
 	uint64_t                lineage;
+	uint64_t                name;       /* the ended tenure's acquisition; 0 = no tenure */
+	uint64_t                upto;       /* every acquisition up to this one is over */
+	uint64_t                view;       /* what the master asked to have echoed */
 	uint8_t                 mode;
 	int8_t                  open_op;    /* 0.89.0: the mark change every re-send carries */
 	bool                    warned;     /* named once as long unacknowledged */
+	bool                    held;       /* a thread that sends it has it in hand: whoever takes
+	                                     * it off the list leaves it to that thread to free */
+	bool                    gone;       /* taken off the list while held */
+	bool                    sending;    /* a send of it is under way */
+	bool                    kept;         /* for its open mark: its master was dead when it was made */
+	int                     refused_sends; /* of `sends`, those before the last refusal, in the
+						* departure's wait (dl_relall_refused_by_page) */
+	uint32_t                page;       /* the resource's ledger page */
+	uint32_t                seq;        /* its place on the list, ascending from the head */
+	mxfs_node_id_t          sent_to;    /* the master the last send went to */
 	int                     sends;
-	uint64_t                sent_ms;
+	uint64_t                sent_ms;    /* the last send; 0 = refused, or never sent */
 	uint64_t                first_ms;   /* the first send */
 };
 
@@ -247,6 +289,9 @@ struct mxfs_dlm_acq_grant {
 	uint64_t            adopted_ms;
 };
 
+struct dlm_rblk_wset;   /* dlm.c: rblk_shadow_read's writer set */
+struct dlm_rblk_pin;    /* dlm.c: rblk_route_pin's pinned pages */
+
 struct mxfs_dlm_ctx {
 	/* Lock hash table */
 	struct mxfs_lock    **buckets;
@@ -265,6 +310,14 @@ struct mxfs_dlm_ctx {
 	 * and the two must not be conflated: productive acquisitions closing is
 	 * not the same event as the DLM engine going away. */
 	volatile bool        shutting_down;
+
+	/* The filesystem's unmount has begun (put_super's entry,
+	 * mxfs_dlm_unmount_begun), many store commits before shutting_down
+	 * goes up; requests are still served in full.  Read only by the bulk
+	 * authority passes (dl_umount_takeover_stop); unmount_begun_ms is the
+	 * time it went up, for their log line. */
+	volatile bool        unmount_begun;
+	uint64_t             unmount_begun_ms;
 
 	/* "Has this incarnation's authority over the shared LUN closed?", asked
 	 * of the layer above rather than called directly, because this file also
@@ -306,12 +359,31 @@ struct mxfs_dlm_ctx {
 	 * written by the lease RX path and read by the settle gate. */
 	uint32_t            my_view_count;
 	uint64_t            my_view_hash;
+	/* a view of two or more members has been installed in this context.
+	 * Written under active_nodes.lock with the view, never cleared: the
+	 * membership callback runs after that lock is dropped, and a count it
+	 * reads then can already be a later view's. */
+	bool                view_was_multi;
 	struct {
 		mxfs_node_id_t  node_id;    /* 0 = slot empty */
 		uint32_t        count;
 		uint64_t        hash;
 		uint64_t        rx_ms;      /* mxfs_pal_time_ms() at receipt */
+		bool            withdrawn;  /* the beacon renewed WITHDRAWN */
 	} peer_views[MXFS_MAX_NODES];
+	/*
+	 * dl_settle_skip_excluded: members of the active view whose exclusion a
+	 * durable certificate proves (member_fenced_cb answered yes).  Such a
+	 * member is dead, kept in the view only for mastership until its slice is
+	 * replayed, and never beacons again, so the settle gate does not wait for
+	 * its confirmation.  Written under active_nodes.lock; an entry is dropped
+	 * when its node leaves the view.  settle_excluded_scan_ms is when the
+	 * gate last asked member_fenced_cb (a platter read), so concurrent
+	 * waiters ask at most once per MXFS_DLM_SETTLE_EXCL_SCAN_MS.
+	 */
+	mxfs_node_id_t      settle_excluded[MXFS_MAX_NODES];
+	int                 settle_excluded_n;
+	uint64_t            settle_excluded_scan_ms;
 
 	/* Pending remote requests (waiting for remote master grant) */
 	struct mxfs_dlm_pending *pending_buckets[MXFS_DLM_PENDING_SIZE];
@@ -336,6 +408,14 @@ struct mxfs_dlm_ctx {
 	int                     (*recovery_blocked_cb)(void *data,
 						       mxfs_node_id_t node);
 	/*
+	 * Is `node` a dead member whose pending recovery already carries a
+	 * durable certificate proving its incarnation excluded (stage
+	 * SNAPSHOTTING or later, read from the platter)?  Its writes are refused
+	 * at the target, so it can commit no ledger change; the owner-seal
+	 * barrier need not wait for it (dl_seal_skip_certified).  NULL or 0 = no.
+	 */
+	int                     (*member_fenced_cb)(void *data, mxfs_node_id_t node);
+	/*
 	 * 0.75.28: is `node` a LIVE member — lease valid, identity not retired,
 	 * recovery neither blocked nor refused?  Answers the acquire path's
 	 * question once its budget is exhausted: a request queued behind a live
@@ -344,6 +424,28 @@ struct mxfs_dlm_ctx {
 	 * shutting its own mount down.  NULL = no oracle (nothing is live).
 	 */
 	int                     (*node_live_cb)(void *data, mxfs_node_id_t node);
+	/*
+	 * D-PARTITION-SURVIVOR-LOOKUP-FAILS-EIO-AT-20S-WHILE-THE-CUT-OFF-MASTER-
+	 * IS-LIVE: is the lock-network link to `node` down — no connection, or
+	 * this node's data to it unacknowledged and its oldest segment being
+	 * retransmitted — and, unless `any_size`, is `node` the only other live
+	 * member?  1 with *silent_ms (how long nothing has been acknowledged or
+	 * received) and *why ("disconnected", "unacked", or with
+	 * acq_unconfirmed_reach_probes "probes"); 0 when the link was
+	 * acknowledging, or the cluster has another member and any_size is 0.
+	 * Membership (node_live_cb) cannot tell a master on the far side of a
+	 * cut, still a member until its death is declared, from a live master
+	 * that dropped one request; the transport can.  sample (may be NULL) is
+	 * filled with what the answer was read from, whatever it is, for the
+	 * P958 line that reports the decision.  NULL = no oracle.
+	 */
+	int                     (*node_link_down_cb)(void *data,
+						     mxfs_node_id_t node,
+						     int any_size,
+						     uint64_t *silent_ms,
+						     const char **why,
+						     char *sample,
+						     size_t sample_len);
 	/*
 	 * 0.84.2: is the CALLING task's acquire of `resource` at a fallible
 	 * boundary — a caller audited to fail its operation cleanly instead of
@@ -355,6 +457,17 @@ struct mxfs_dlm_ctx {
 	 * interrupted, because it cannot unwind.  NULL = nobody is fallible.
 	 */
 	int                     (*acq_fallible_cb)(void *data,
+						   const struct mxfs_resource_id *resource);
+	/*
+	 * H-JMB2: how many ms THIS task's acquire of `resource` may still wait,
+	 * when it sits at a fallible boundary with a deadline (the mount's root
+	 * lookup, mount_root_deadline_ms from the mount's start); -1 for no
+	 * deadline.  At 0 the waits end and the acquire is refused: the settle
+	 * gate waits no longer, a transition wait ends -EREMCHG, and the retry
+	 * loop returns -EAGAIN as when its budget is spent.  A first attempt is
+	 * always made.  NULL = no deadlines.
+	 */
+	int                     (*acq_deadline_cb)(void *data,
 						   const struct mxfs_resource_id *resource);
 	/*
 	 * 0.75.115: is THIS node's own session poisoned — its log shut down, its
@@ -417,6 +530,15 @@ struct mxfs_dlm_ctx {
 	uint32_t                page_count;
 	uint64_t                hash_seed;
 	uint16_t                hash_version;   /* routing version; 0 = version 1 */
+	/* dl_takeover_hot_first: resources whose home pages a takeover pass
+	 * moves before the rest (mxfs_dlm_set_takeover_hot); set once at mount,
+	 * before any pass can run, and freed with the context */
+	struct mxfs_resource_id *takeover_hot;
+	uint32_t                takeover_hot_n;
+	/* dl_page_master_hrw, read once at mxfs_dlm_create and fixed for the
+	 * context's life: which member masters a page (dlm_pick_master).  A
+	 * write to the parameter while mounted must not re-route a live view. */
+	bool                    page_master_hrw;
 	bool                    ledger_required;
 	volatile bool           ledger_failed;
 	volatile bool           ledger_fenced;
@@ -428,11 +550,24 @@ struct mxfs_dlm_ctx {
 											 * flap A->B->A must not reuse
 											 * a generation: harness-proven
 											 * stale cached pages) */
-	uint32_t                req_id_next;
-	uint32_t                rel_id_next;
+	mxfs_atomic32_t         req_id_next;    /* dlm_next_id */
+	mxfs_atomic32_t         rel_id_next;
+	/* The peers' grants a membership change took off the table, on pages that
+	 * stayed this node's, until the page is read again (dl_import_keeps_gen):
+	 * one chain per bucket, under table_rwlock; and how often each page has
+	 * stopped being this node's. */
+	struct mxfs_lock        **kept;
+	uint32_t                *page_left_n;
+	/* a page has left this node since the last drop of the entries that stood for
+	 * other nodes' locks on such pages (dl_entry_needs_page bit 2) */
+	bool                    peer_sweep_owed;
 	/* recovery-purged owners: a record whose owner is here is retired on
 	 * page load instead of imported (dead ids never return). */
-	struct { mxfs_node_id_t node; int slot; } purged_owners[MXFS_MAX_NODES];
+	/* walked: an owner purge walk (mxfs_dlm_ledger_purge_owner) has begun
+	 * for it on this mount -- done, under way, or queued for re-drive; a
+	 * mark from a page takeover alone (dlm_page_departed_authority) walks
+	 * nothing (see mxfs_dl_import_purge_skip_purged) */
+	struct { mxfs_node_id_t node; int slot; bool walked; } purged_owners[MXFS_MAX_NODES];
 	int                     purged_owner_count;
 	/*
 	 * 0.84.5 (D-...-0960): incarnations a bulk takeover was asked to take
@@ -479,6 +614,27 @@ struct mxfs_dlm_ctx {
 	struct { mxfs_node_id_t node; uint64_t inc; } departing_nodes[MXFS_MAX_NODES];
 	int                     departing_count;
 	bool                    departing;
+	/*
+	 * dl_depart_route_around (D-SURVIVOR-LOCK-REQS-TO-A-DEPARTING-MASTER-
+	 * WAIT-OUT-ITS-TEARDOWN): a departure announces itself when its teardown
+	 * begins (MXFS_HANDOFF_DEPARTING), so peers master its pages for their
+	 * new requests and ask it for each page they need, instead of waiting
+	 * for its GOODBYE.  depart_route is the departing node's own state: from
+	 * the announcement it serves such an ask, releasing its own grants on the
+	 * page first.  The counters are the departure's (depart_ask_*) and the
+	 * peer's (route_*), printed by P-DEPART-ROUTE-* lines.
+	 */
+	bool                    depart_route;
+	uint64_t                depart_route_t0;        /* announcement, ms */
+	uint64_t                depart_pass_t0;         /* hand-off pass begun, ms; 0 = not yet */
+	uint64_t                depart_asks_served;
+	uint64_t                depart_asks_declined;   /* dl_depart_ask_fit */
+	uint64_t                depart_ask_released;
+	uint64_t                depart_ask_release_fail;
+	uint64_t                depart_ask_max_ms;
+	uint64_t                route_rx;               /* announcements received */
+	uint64_t                route_woken;            /* requests woken by them */
+	uint64_t                route_unsent;           /* sends to a departing master skipped */
 	/* The SEAL CUT of the fence-time manifest (TCP replay authority): an
 	 * owner listed here has been fenced and its ledger records are being
 	 * (or have been) collected as the replay gate's authority.  Its late
@@ -488,6 +644,33 @@ struct mxfs_dlm_ctx {
 	struct { mxfs_node_id_t node; uint64_t inc; } sealed_owners[MXFS_MAX_NODES];
 	int                     sealed_owner_count;
 	uint64_t                sealed_releases_refused;
+	/* unanchored releases (orphan NAKs) this master dropped because the
+	 * sender's entry was acquired after the NAK was sent
+	 * (dlm_rrel_floor_admits) */
+	uint64_t                rrel_floor_skips;
+	/* D-TEARDOWN-REQUEST-BACKLOG-DRAINS-AT-8MS-AN-ITEM-AFTER-THE-TRANSPORT-STOPS:
+	 * where a peer's release costs its request worker once this node's
+	 * teardown has begun (shutting_down at entry).  Milliseconds summed over
+	 * every such release: in the page prepare, waiting for table_rwlock, in
+	 * the promote (the ledger commit, the finalize and the ACK's send), and in
+	 * the ledger commits alone; ACK sends whose first try failed, the time
+	 * their resend's sleep and resend took, and resends that failed too.
+	 * Several workers add to them at once, hence atomics.  Printed once, as
+	 * P-RREL-TEARDOWN-COST, by mxfs_dlm_log_teardown_costs. */
+	mxfs_atomic32_t         td_rrel_n, td_rrel_ms, td_rrel_max_ms;
+	mxfs_atomic32_t         td_rrel_prep_ms, td_rrel_lock_ms, td_rrel_promote_ms;
+	mxfs_atomic32_t         td_commit_n, td_commit_ms, td_commit_max_ms;
+	mxfs_atomic32_t         td_ack_fail_n, td_ack_resend_ms, td_ack_fail2_n;
+	/* the page prepares made once the teardown had begun (any caller): how
+	 * many, ms in dlm_page_ensure_mine and in dlm_ledger_import_page, and how
+	 * many took 5 ms or more in each; the longest of either */
+	mxfs_atomic32_t         td_prep_n, td_prep_ensure_ms, td_prep_import_ms;
+	mxfs_atomic32_t         td_prep_ensure_slow_n, td_prep_import_slow_n, td_prep_max_ms;
+	uint64_t                td_gen_first;   /* ledger_gen at the first such prepare */
+	/* the releases a clean departure's acknowledgement waits ended with still
+	 * unacknowledged (mxfs_dlm_release_all's pre and post waits), for
+	 * mxfs_dlm_relall_unclean */
+	int                     relall_left;
 	/* The seal barrier this node is running as prover, if any
 	 * (mxfs_dlm_seal_barrier): the members asked to seal seal_bar_victim
 	 * under seal_bar_id, and which of them have answered with what.  Under
@@ -521,6 +704,65 @@ struct mxfs_dlm_ctx {
 	struct mxfs_dlm_pending_release *rel_pending;
 	mxfs_mutex_t            *rel_lock;
 	/*
+	 * Where dl_rel_pending_fifo appends: the last record's next field, or
+	 * &rel_pending while the list is empty.  Kept under rel_lock by every
+	 * insertion and removal, whatever the switch says.
+	 */
+	struct mxfs_dlm_pending_release **rel_pending_tailp;
+	/*
+	 * Instrument (D-CLEAN-UNMOUNT-RELEASES-EVERY-GRANT-ONE-AT-A-TIME-61S-FOR-96K),
+	 * under rel_lock: the records on the list and the most there were since
+	 * the last release-all began; the RELEASE_ACK searches of the list since
+	 * then, the records they passed and the longest search.
+	 */
+	uint32_t                rel_pending_len, rel_pending_len_max;
+	uint32_t                rel_seq;        /* under rel_lock: the last listed release's `seq` */
+	/* under rel_lock: a master's answers "not here yet" (MXFS_ERR_REMASTER) to
+	 * a listed release, read by the clean departure's barrier
+	 * (dl_relall_refused_waits) */
+	uint64_t                rel_refusals;
+	/*
+	 * Under rel_lock, for dl_relall_refused_by_page.  rel_page_due exists while that
+	 * barrier waits and has rel_page_n entries, one a ledger page: from when on one
+	 * refused release of the page may ask for it again, or MXFS_DLM_REL_PAGE_HERE once an
+	 * answer has shown the page to be at its master.  rel_probe_from: the `seq` of the
+	 * last release that asked, for the pages take turns; rel_probes: how many have.
+	 * rel_refused_some: a refused release may be on the list.
+	 */
+	uint64_t                *rel_page_due;
+	uint32_t                rel_page_n;
+	uint32_t                rel_probe_from;
+	uint64_t                rel_probes;
+	bool                    rel_refused_some;
+	/* How many listed releases there are per hash of their resource, kept under
+	 * rel_lock: an acquire reads it without the lock and walks the list only
+	 * when its resource may be on it. */
+#define MXFS_DLM_REL_CNT_SLOTS  8192
+	uint32_t                rel_pending_cnt[MXFS_DLM_REL_CNT_SLOTS];
+	uint64_t                rel_ack_searches, rel_ack_steps, rel_ack_steps_max;
+	/*
+	 * D-2TCP-SURVIVOR-RX-THREAD-HELD-IN-GOODBYE-DRAIN-UNMOUNT-OVER-30S, fix
+	 * part B (dl_relall_stall_measured), under rel_lock: the longest time from
+	 * a release's first send to its acknowledgement, in two consecutive 60 s
+	 * windows (the current one began at rel_ack_rtt_win_ms), so the clean
+	 * departure's barrier knows how long this master is taking to apply a
+	 * release right now, not at some time in the mount's past.
+	 */
+	uint64_t                rel_ack_rtt_win_ms, rel_ack_rtt_cur, rel_ack_rtt_prev;
+	/*
+	 * dl_relall_est_grant_rtt, under acq_lock (a leaf spinlock: the acquire
+	 * path that samples it may hold inode locks): the longest wall of a
+	 * queued acquire granted by a remote master, from its start to the grant,
+	 * in two consecutive 60 s windows.  It includes that master's ledger
+	 * commit, so a departer that masters nothing and has had no release
+	 * acknowledged lately still knows what a release will cost there.
+	 */
+	uint64_t                grant_rtt_win_ms, grant_rtt_cur, grant_rtt_prev;
+	/* the release-all's remote phase, written by its own thread: how long
+	 * its releases' records waited for rel_lock, and the time in their
+	 * sends (us) */
+	uint64_t                relall_lockwait_us, relall_send_us;
+	/*
 	 * REQUESTER SIDE: cancellations sent and not yet acknowledged, retried
 	 * on the release retry tick and given up after the same number of sends
 	 * as a release.  Under rel_lock.  Owned by the engine, never by the task
@@ -533,6 +775,7 @@ struct mxfs_dlm_ctx {
 		uint64_t                acq_seq;
 		uint64_t                sent_ms;
 		uint32_t                cancel_id;
+		uint64_t                upto;       /* every acquisition up to this one is over */
 		uint8_t                 mode;
 		int                     sends;
 	} *cancel_pending;
@@ -642,6 +885,18 @@ struct mxfs_dlm_ctx {
 	int                     page_want_any;
 	uint64_t                prepare_wanted_pages;   /* prepared by that pass */
 	uint64_t                prepare_wanted_failed;  /* its attempts that did not */
+	/* dl_warm_hot_pages: the ledger generation the warm walk of takeover_hot
+	 * runs for, its position in that list, and the pages it has marked */
+	uint64_t                warm_hot_gen;
+	uint32_t                warm_hot_next;
+	uint64_t                warm_hot_marked;
+	/* the walk's census for the generation it runs (P-WARM-HOT-WALK): pages
+	 * another member masters, pages already ready, pages marked; and passes
+	 * that returned before walking because the ledger was not active */
+	uint32_t                warm_hot_remote;
+	uint32_t                warm_hot_ready;
+	uint32_t                warm_hot_gen_marked;
+	uint64_t                warm_hot_inactive;
 	bool                    (*bootstrap_cb)(void *data);
 	/* (D-0345): WHO the bootstrap node is (id, incarnation; 0 =
 	 * unknown), so a non-bootstrap master of an UNOWNED page can ask it to
@@ -770,8 +1025,14 @@ struct mxfs_dlm_ctx {
 							handoff_stale_targets,   /* 0.75.18: hand-offs refused
 													  * because the view moved
 													  * during the freeze drain */
-							handoff_depart_rx;       /* 0.75.20: departure hand-offs
+							handoff_depart_rx,       /* 0.75.20: departure hand-offs
 													  * received and served */
+							handoff_skip_dead;       /* hand-offs not made because
+													  * the owner the view named is
+													  * a member that is not live
+													  * (a dead one held in the
+													  * view); the page stayed with
+													  * its live authority */
 	/*
 	 * Queue receipts from remote masters (MXFS_MSG_LOCK_QUEUED).  A master
 	 * that cannot grant a remote request now queues it and says so; this
@@ -802,6 +1063,24 @@ struct mxfs_dlm_ctx {
 	} qack[MXFS_DLM_QACK_SLOTS];
 	uint32_t                qack_next;
 	uint64_t                qack_rx;     /* receipts recorded */
+	/*
+	 * TEST ONLY (dl_qack_fault_*, dlm.c): receipts for the faulted inode held
+	 * back on this node before they count.  Only mxfs_dlm_process_queued_ack
+	 * touches these, under table_rwlock; they start zeroed with the ctx.
+	 * Sized for two waiting tasks on the inode (a held read and a kworker
+	 * were both measured waiting in lapq_unr1), each re-sent once a second
+	 * and held 14 s: ~30 at once, and an overflow voids the arm.
+	 */
+#define MXFS_DLM_QACK_HELD_SLOTS 64
+	struct {
+		struct mxfs_resource_id resource;
+		uint64_t                due_ms;  /* when it counts; 0 = slot free */
+		mxfs_node_id_t          master;
+		uint32_t                req_id;
+		uint8_t                 mode;
+	} qack_held[MXFS_DLM_QACK_HELD_SLOTS];
+	uint32_t                qack_fault_gen;   /* knob generation they were held under */
+	uint8_t                 qack_fault_first; /* mode 2: this generation's first went through */
 
 	/*
 	 * REQUESTER SIDE: the logical acquisitions this node currently has in
@@ -825,7 +1104,12 @@ struct mxfs_dlm_ctx {
 	 * and mints a new sequence, so one name can never come to mean two
 	 * different requests.
 	 */
-#define MXFS_DLM_ACQ_SLOTS   64
+#define MXFS_DLM_ACQ_SLOTS   512
+/* names of tenures that ended above what their release could state (dlm_acq_name_ended) */
+#define MXFS_DLM_ACQ_ENDED   64
+/* orphan NAKs whose request floor is remembered (dlm_acq_nak_floor): the
+ * most recent this many, oldest overwritten */
+#define MXFS_DLM_NAK_FLOORS  32
 #define MXFS_DLM_ACQ_IDLE_MS 15000
 /*
  * THE STATUS-DELIVERY CONTRACT a remote wait is judged against.  Every
@@ -901,6 +1185,15 @@ struct mxfs_dlm_ctx {
 											   * delayed reply cannot buy an
 											   * arbitrary new interval */
 		uint64_t                degraded_ms;  /* 0 = not degraded */
+		/* When this wait first met the early-leave predicate of a
+		 * fallible waiter (acq_unconfirmed_leave), 0 = not since its
+		 * last receipt or grant.  Makes the count once per wait, and
+		 * lets a later receipt or grant count the would-leave as false. */
+		uint64_t                unconf_ms;
+		/* When the early leave was first held back for this wait because
+		 * its master's lock-network link was down (acq_unconfirmed_reach),
+		 * 0 = not since its last receipt or grant: the line once per wait. */
+		uint64_t                unreach_ms;
 		uint32_t                retx;         /* re-sends of this wait */
 		uint32_t                rejected;     /* receipts naming no outstanding
 											   * attempt of this wait, or from
@@ -913,6 +1206,9 @@ struct mxfs_dlm_ctx {
 			uint64_t            sent_ms;
 		} attempt[MXFS_DLM_ACQ_ATTEMPTS];
 		uint8_t                 attempt_next;
+		uint32_t                first_req;    /* the first of them all: a grant that
+											   * answers an older request is not
+											   * this wait's */
 		/* Its caller asked not to queue and gave up with no answer: the
 		 * record stays only to adopt a late grant for the next try, and no
 		 * wait goes on under it.  The idle scan retires it as abandoned,
@@ -937,6 +1233,9 @@ struct mxfs_dlm_ctx {
 		 */
 		struct mxfs_dlm_acq_grant grant;
 	} acq[MXFS_DLM_ACQ_SLOTS];
+	int                     acq_high;     /* slots in use end below this one */
+	uint64_t                acq_ended[MXFS_DLM_ACQ_ENDED];
+	uint32_t                acq_ended_next;
 	/*
 	 * Its own lock, and always the innermost one.  table_rwlock is a sleeping
 	 * lock and the LOCAL-master queue path holds it while it needs an
@@ -945,6 +1244,20 @@ struct mxfs_dlm_ctx {
 	 */
 	mxfs_spinlock_t         *acq_lock;
 	uint64_t                acq_seq_next;
+	/*
+	 * The request floor of each recent orphan NAK, under acq_lock
+	 * (dlm_acq_nak_floor, dlm_nak_refuses_grant): a grant of `res` that
+	 * answers an attempt sent before the NAK (its req_id below `req_floor`)
+	 * belongs to an acquisition the NAK ended and that the master may retire
+	 * on the NAK's arrival, so no wait of this node takes it.
+	 */
+	struct {
+		struct mxfs_resource_id res;
+		uint32_t        req_floor;
+		bool            used;
+	} nak_floor[MXFS_DLM_NAK_FLOORS];
+	uint32_t                nak_floor_next;
+	uint64_t                nak_grants_refused;
 	uint64_t                acq_minted;    /* logical acquisitions started */
 	uint64_t                acq_retired;   /* ... ended */
 	uint64_t                acq_retx_kept; /* re-sends the master absorbed */
@@ -990,6 +1303,24 @@ struct mxfs_dlm_ctx {
 	 * this mount's volume only */
 	mxfs_volume_id_t        dg_volume;
 	bool                    dg_volume_set;
+	/*
+	 * rblk_shadow_read (dlm.c): the resources a grant may still be writing
+	 * under, read from the ledger for the blocked dead masters the set covers,
+	 * and the count of shadow grants made under it.  rblk_drop_gen moves at
+	 * every drop, so an install built from coverage read before a drop is
+	 * refused.  All three under table_rwlock.
+	 */
+	struct dlm_rblk_wset    *rblk_wset;
+	uint32_t                rblk_drop_gen;
+	uint32_t                rblk_shadow_n;
+	/*
+	 * rblk_route_pin (dlm.c): the routing pin of the members whose recovery
+	 * is blocked, and the pins it replaced, kept until teardown because a
+	 * router that read one may still be using it.  A pin is never changed in
+	 * place; the pointer is swapped under active_nodes.lock and read under it.
+	 */
+	struct dlm_rblk_pin     *rblk_pin;
+	struct dlm_rblk_pin     *rblk_pin_retired;
 };
 
 /* page_state */
@@ -1020,6 +1351,13 @@ int mxfs_dlm_lock_retries(struct mxfs_dlm_ctx *ctx,
 		  uint8_t mode, uint32_t flags,
 		  uint8_t *granted_mode, int max_retries);
 
+/* a queued acquire that ends at an absolute mxfs_pal_time_ms deadline and
+ * takes its request back from the master when it ends without a grant */
+int mxfs_dlm_lock_until(struct mxfs_dlm_ctx *ctx,
+			const struct mxfs_resource_id *resource,
+			uint8_t mode, uint32_t flags,
+			uint8_t *granted_mode, uint64_t deadline_ms);
+
 /* a no-queue acquire that names the master, if any, that left it unanswered
  * (see dlm.c) */
 int mxfs_dlm_lock_noqueue(struct mxfs_dlm_ctx *ctx,
@@ -1041,6 +1379,17 @@ int mxfs_dlm_resource_held_by_blocked(struct mxfs_dlm_ctx *ctx,
  * no holder at all, a dead/blocked/refused holder or master, or no oracle. */
 int mxfs_dlm_resource_wait_is_live(struct mxfs_dlm_ctx *ctx,
 				   const struct mxfs_resource_id *resource);
+
+/* After an acquire timed out and wait_is_live said no — is the party it waits
+ * on a node declared dead whose recovery has not run (its grants frozen until
+ * its slice is replayed)?  1 when a remote master that is not live is one
+ * (`frozen` says so), or when a locally mastered resource's holders that are
+ * not live are all such nodes and there is at least one.  `frozen` may sleep;
+ * it is called with no engine lock held. */
+int mxfs_dlm_resource_wait_on_frozen(struct mxfs_dlm_ctx *ctx,
+				     const struct mxfs_resource_id *resource,
+				     int (*frozen)(void *data, mxfs_node_id_t node),
+				     void *data);
 
 /* Record a master's MXFS_MSG_LOCK_QUEUED receipt for its resource. */
 void mxfs_dlm_process_queued_ack(struct mxfs_dlm_ctx *ctx,
@@ -1069,6 +1418,12 @@ int mxfs_dlm_acq_degraded_iter(struct mxfs_dlm_ctx *ctx, int prev,
 /* How long a remote wait's re-sends may go unanswered before it is degraded;
  * 0 disables the state.  Module parameter acq_degrade_ms. */
 extern unsigned int mxfs_dlm_acq_degrade_ms;
+/* How old a master's queue receipt may be and still count as evidence that it
+ * has an acquire's request (ms): the window of
+ * mxfs_dlm_resource_wait_is_receipted as the XFS classifier and the engine's
+ * early leave of a fallible wait both ask it.  Module parameter
+ * acq_receipt_stale_ms. */
+extern unsigned int mxfs_acq_receipt_stale_ms;
 
 int mxfs_dlm_unlock(struct mxfs_dlm_ctx *ctx,
 		    const struct mxfs_resource_id *resource);
@@ -1131,6 +1486,26 @@ int mxfs_dlm_unlock_open(struct mxfs_dlm_ctx *ctx,
 			 const struct mxfs_resource_id *resource,
 			 uint32_t expected_gen, int open_op);
 /*
+ * dl_reclaim_page_batch: a reclaim walk's releases, staged and committed one
+ * ledger page at a time (dlm.c has the rules).  begin returns NULL when the
+ * switch is off, on a mount with no ledger, or when the batch cannot be
+ * allocated; every call takes NULL as "the single way".  unlock_batched
+ * releases this node's granted tenure of the resource (open_op as
+ * mxfs_dlm_unlock_open's): 0 when staged, else the single release's answer.
+ * flush commits what is staged (why: the cause the instrument counts); end
+ * flushes and frees.  Callers hold no DLM lock.
+ */
+struct mxfs_dlm_relbatch;
+#define MXFS_DLM_RCB_FLUSH_GANG		0	/* a gang (or the walk) ended */
+#define MXFS_DLM_RCB_FLUSH_SLEEP	1	/* before a step that can sleep */
+#define MXFS_DLM_RCB_FLUSH_SINGLE	2	/* before a release made the single way */
+#define MXFS_DLM_RCB_FLUSH_FULL		3	/* the batch is full */
+struct mxfs_dlm_relbatch *mxfs_dlm_relbatch_begin(struct mxfs_dlm_ctx *ctx);
+int mxfs_dlm_unlock_batched(struct mxfs_dlm_ctx *ctx, struct mxfs_dlm_relbatch *rb,
+			    const struct mxfs_resource_id *resource, int open_op);
+void mxfs_dlm_relbatch_flush(struct mxfs_dlm_ctx *ctx, struct mxfs_dlm_relbatch *rb, int why);
+void mxfs_dlm_relbatch_end(struct mxfs_dlm_ctx *ctx, struct mxfs_dlm_relbatch *rb);
+/*
  * 0.89.0 (D-0977): the open-holder mask snapshot the master stamped on the
  * EXCLUSIVE grant this node holds for `resource`.  0 + *oh_out when such a
  * grant is held and carries a snapshot; -EIO when no exclusive grant is held
@@ -1158,6 +1533,54 @@ int mxfs_dlm_lock_convert(struct mxfs_dlm_ctx *ctx,
 
 void mxfs_dlm_release_all(struct mxfs_dlm_ctx *ctx);
 void mxfs_dlm_withdraw_release_all(struct mxfs_dlm_ctx *ctx);
+/* dl_depart_route_around: a clean departure's announcement to its peers, made
+ * just before its release of its grants; the number of peers told (0: switch
+ * off, the last node, or a departure that is not clean).  since_shutdown_ms:
+ * how long its requests have been dropped unannounced, for the log line. */
+int mxfs_dlm_depart_announce(struct mxfs_dlm_ctx *ctx, uint64_t since_shutdown_ms);
+/* One P-RREL-TEARDOWN-COST line: what peers' releases cost this node's request
+ * workers once its teardown had begun (nothing when none arrived then). */
+void mxfs_dlm_log_teardown_costs(struct mxfs_dlm_ctx *ctx);
+/* After mxfs_dlm_release_all: true when the acknowledgement barrier
+ * (dl_relall_ack_barrier) ended with releases unacknowledged and
+ * dl_relall_barrier_expiry_unclean says such a departure is not clean. */
+bool mxfs_dlm_relall_unclean(struct mxfs_dlm_ctx *ctx);
+/* The ledger page a resource's record lives on (its master's unit). */
+/* Is the resource's ledger page at this node, or still on its way?  (No ledger: here.) */
+bool mxfs_dlm_resource_page_here(struct mxfs_dlm_ctx *ctx,
+				 const struct mxfs_resource_id *resource);
+
+uint32_t mxfs_dlm_resource_page(struct mxfs_dlm_ctx *ctx,
+				const struct mxfs_resource_id *resource);
+/* dl_rrel_batch: `n` releases from `sender`, all of one ledger page, in their
+ * arrival order.  The eligible ones (see the definition) are applied as one
+ * ledger transition and acknowledged after it; every other one is served by
+ * mxfs_dlm_process_remote_release afterwards, in order.  Returns how many the
+ * batch applied. */
+int mxfs_dlm_process_remote_release_batch(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t sender,
+					  const struct mxfs_dlm_lock_release *rels, int n);
+/* dl_rrel_batch_pages: a run may span ledger pages (see the definition) */
+extern int mxfs_dl_rrel_batch_pages;
+/* dl_depart_route_around: the members whose clean-departure announcement this
+ * node received and which are still in the view, at most `max` of them copied
+ * to `out`; returns how many (0 whenever the switch is off).  For the mount
+ * layer's bootstrap election (dl_depart_bootstrap_skip, dlm/v5_mount.c). */
+int mxfs_dlm_departing_nodes(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t *out, int max);
+bool mxfs_dlm_node_is_departing(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t node);
+/* whether a departing hand-off from `node` could still record a departure that
+ * changes a page's owner here: `node` is in the view and not yet recorded */
+bool mxfs_dlm_departure_mark_open(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t node);
+/* whether some peer in the view has not announced its clean departure (a survivor) */
+bool mxfs_dlm_peer_staying(struct mxfs_dlm_ctx *ctx);
+/* dl_relall_expiry_survivor_only (defined in dlm/dlm.c): a release barrier that
+ * ended with releases unapplied makes the departure unclean only while a peer
+ * stays; read by the departure verdict in dlm/v5_mount.c and by the barrier */
+extern int mxfs_dl_relall_expiry_survivor_only;
+/* put_super's entry: this mount is leaving, though its teardown is still many
+ * store commits away.  From here a bulk pass over a departed authority's pages
+ * starts no further page while no peer is staying (dl_umount_takeover_stop,
+ * dlm/dlm.c); a page a request needs is still taken over on demand. */
+void mxfs_dlm_unmount_begun(struct mxfs_dlm_ctx *ctx);
 
 /* ─── Node failure ─── */
 
@@ -1189,11 +1612,13 @@ bool mxfs_dlm_is_resource_master(struct mxfs_dlm_ctx *ctx,
 uint64_t mxfs_dlm_get_view_sig(struct mxfs_dlm_ctx *ctx, uint32_t *count);
 void mxfs_dlm_report_peer_view(struct mxfs_dlm_ctx *ctx,
 			       mxfs_node_id_t node,
-			       uint32_t count, uint64_t hash);
+			       uint32_t count, uint64_t hash, bool withdrawn);
 
 int mxfs_dlm_update_active_nodes(struct mxfs_dlm_ctx *ctx,
 				 const mxfs_node_id_t *nodes, int count);
 bool mxfs_dlm_is_single_node(struct mxfs_dlm_ctx *ctx);
+/* has any view installed in this context named two or more members? */
+bool mxfs_dlm_view_was_multi(struct mxfs_dlm_ctx *ctx);
 bool mxfs_dlm_node_in_view(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t node);
 /* Has a recovery purged this node id (one incarnation)?  Nothing it sent
  * before its death may be decided after that purge. */
@@ -1238,6 +1663,9 @@ bool mxfs_dlm_grant_id(struct mxfs_dlm_ctx *ctx,
 		       const struct mxfs_resource_id *resource,
 		       uint64_t *auth_epoch, uint64_t *grant_seq,
 		       uint64_t *lineage);
+bool mxfs_dlm_ex_grant_id(struct mxfs_dlm_ctx *ctx,
+			  const struct mxfs_resource_id *resource,
+			  uint64_t *auth_epoch, uint64_t *grant_seq);
 
 /* did THIS node's currently-held EX grant for `resource` arrive as a
  * cross-node handoff (a DIFFERENT node held EX since we last did)?  Returns the
@@ -1256,6 +1684,46 @@ bool mxfs_dlm_grant_was_handoff(struct mxfs_dlm_ctx *ctx,
  * returned epoch exceeds it. */
 uint32_t mxfs_dlm_grant_dir_epoch(struct mxfs_dlm_ctx *ctx,
 				  const struct mxfs_resource_id *resource);
+
+/*
+ * Read-only grants on a blocked dead master's resources (dlm.c,
+ * rblk_shadow_read).  install: the INODE resources a grant may still be
+ * writing under (writers[n]), read from the ledger after every dead master in
+ * covered[] was blocked with its exclusion verified; it replaces any earlier
+ * set, and -EAGAIN means a drop ran since drop_gen was read
+ * (mxfs_dlm_rblk_drop_gen), so the coverage the caller computed may be stale.
+ * drop: stop covering `node` (0 = every node) and ask the file layer to give
+ * back each shadow grant made for it.  covered: copy the covered masters into
+ * out[max] and return how many.  is_rblk_shadow: is THIS node's grant on
+ * `resource` such a grant (a cached image under it is of unknown age).
+ */
+extern int mxfs_rblk_shadow_read;      /* the switch; 0 = refused as before */
+int      mxfs_dlm_rblk_wset_install(struct mxfs_dlm_ctx *ctx, uint32_t drop_gen,
+				    const mxfs_node_id_t *covered, int ncovered,
+				    const struct mxfs_resource_id *writers,
+				    uint32_t n);
+void     mxfs_dlm_rblk_wset_drop(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t node,
+				 const char *why);
+uint32_t mxfs_dlm_rblk_drop_gen(struct mxfs_dlm_ctx *ctx);
+int      mxfs_dlm_rblk_covered(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t *out,
+			       int max);
+bool     mxfs_dlm_grant_is_rblk_shadow(struct mxfs_dlm_ctx *ctx,
+				       const struct mxfs_resource_id *resource);
+
+/*
+ * The routing pin of a member whose recovery is blocked (dlm.c,
+ * rblk_route_pin).  scan: read the ledger for the pages whose header names
+ * `node` (its authority, or the target of a PREPARED image) and pin them to it
+ * in the routing; 0 = pinned, <0 = the ledger could not be read whole (no pin;
+ * the caller reads again later).  drop: unpin `node` (0 = every node).
+ * pinned: copy the pinned members into out[max] and return how many.
+ */
+extern int mxfs_rblk_route_pin;        /* the switch; 0 = the view alone routes */
+int      mxfs_dlm_rblk_pin_scan(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t node);
+void     mxfs_dlm_rblk_pin_drop(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t node,
+				const char *why);
+int      mxfs_dlm_rblk_pinned(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t *out,
+			      int max);
 
 /* ─── Epoch ─── */
 
@@ -1352,9 +1820,17 @@ int mxfs_dlm_purge_node_selective(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t node)
  * the platter image the collector reads is the image the replay gate will
  * re-check.  Idempotent.  0, or -EBUSY when an in-flight release of the
  * owner did not settle within the bound (the caller retries the snapshot).
+ * With rblk_seal_giveback (default), this node's read-only grants made for the
+ * owner are given back first, and -EBUSY also when one is still in the table
+ * at the bound.
  */
 int mxfs_dlm_seal_owner(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t node,
 			uint64_t inc);
+
+/* TEST ONLY (v5_mount.c dbg_rblk_seal_probe_ms): undo a probe's local seal of
+ * a dead, blocked owner, so the lap that probed it can go on */
+void mxfs_dlm_dbg_unseal_owner(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t node);
+extern int mxfs_rblk_seal_giveback;	/* dlm.c: see mxfs_dlm_seal_owner */
 
 /*
  * The seal cut on every authority, not just this one: seal {node, inc}
@@ -1374,6 +1850,11 @@ void mxfs_dlm_process_owner_seal(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t sender
 				 const struct mxfs_dlm_owner_seal *msg);
 void mxfs_dlm_process_owner_seal_ack(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t sender,
 				     const struct mxfs_dlm_owner_seal *msg);
+/* Outbound MXFS_MSG_RECOV_HINT to every live member but this node and the
+ * victim, after a recovery milestone is durable; scheduling only.  Returns
+ * the number of members it was sent to. */
+int mxfs_dlm_send_recov_hint(struct mxfs_dlm_ctx *ctx, uint32_t slot,
+			     mxfs_node_id_t victim, uint64_t inc, uint32_t phase);
 
 /* ─── ordered page handoff (tcp-authority-ledger step 4) ─── */
 
@@ -1402,6 +1883,12 @@ void mxfs_dlm_prepare_wanted(struct mxfs_dlm_ctx *ctx);
  * departed node.  Returns pages prepared, or -errno. */
 int  mxfs_dlm_handoff_takeover(struct mxfs_dlm_ctx *ctx, mxfs_node_id_t node,
 			       uint64_t inc);
+
+/* dl_takeover_hot_first: the resources whose home pages a takeover pass
+ * (mxfs_dlm_handoff_takeover) moves first, in this order.
+ * Copied; call once, before the context is in use.  0 or -ENOMEM. */
+int  mxfs_dlm_set_takeover_hot(struct mxfs_dlm_ctx *ctx,
+			       const struct mxfs_resource_id *res, uint32_t n);
 
 /* Clean departure: freeze + PREPARE every page this node serves to its
  * owner under the view WITHOUT this node, then tell the targets.  Call

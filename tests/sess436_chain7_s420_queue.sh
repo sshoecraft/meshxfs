@@ -6,8 +6,8 @@
 #   no_survivor 840 (destroys ALL nodes; restart fleet after); prep 300 each.
 cd /src/mxfs || exit 1
 LABEL=${1:-s436g}
-LOG=tests/evidence/sess436_chain7_s420_queue_$LABEL.log
-GATE=tests/evidence/sess436_chain6_ubsweep_burst_s436f.log
+LOG=/mxfs/evidence/sess436_chain7_s420_queue_$LABEL.log
+GATE=/mxfs/evidence/sess436_chain6_ubsweep_burst_s436f.log
 VIRSH="sudo virsh -c qemu:///system"
 {
   echo "=== sess436 chain7 start $(date -u +%FT%TZ) sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') ==="

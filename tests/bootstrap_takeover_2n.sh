@@ -152,7 +152,7 @@ HOLD_BOUND=${HOLD_BOUND:-300}
 KACCEPT=0
 CHK=/src/mxfs/tools/chk_mxfs
 DUMP=/src/mxfs/tools/disklock_hb_dump.py
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_btk_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_btk_$LABEL
 mkdir -p "$OUT"
 fails=0
 . "$(dirname "$0")/lib/rig.sh"

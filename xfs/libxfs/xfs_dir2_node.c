@@ -2037,7 +2037,7 @@ restart:
 
 		if (mxfs_dir_addname_epoch_refresh && !epoch_refreshed && dbp &&
 		    mp2->m_mxfs_dlm &&
-		    !mxfs_v5_dlm_is_single_node(mp2->m_mxfs_dlm) &&
+		    !mxfs_v5_dlm_alone_skips(mp2->m_mxfs_dlm, MXFS_SS_NODE_ADDNAME_REFRESH) &&
 		    S_ISDIR(VFS_I(dp)->i_mode) && !dp->i_dlm_unpublished) {
 			uint32_t mep = mxfs_v5_dlm_inode_dir_epoch(mp2->m_mxfs_dlm,
 								   dp->i_ino);
@@ -2524,18 +2524,20 @@ xfs_dir2_node_lookup(
 
 	if (rval == -ENOENT && mxfs_dir_datascan_heal &&
 	    args->dp->i_mount->m_mxfs_dlm &&
-	    !mxfs_v5_dlm_is_single_node(args->dp->i_mount->m_mxfs_dlm)) {
+	    !mxfs_v5_dlm_alone_skips(args->dp->i_mount->m_mxfs_dlm, MXFS_SS_NODE_LOOKUP_HEAL)) {
 		/* datascan gen-gate — see the leaf
 		 * lookup call site: skip the O(dir) heal scan while the leaf
 		 * is already verified ENOENT-consistent at this coherency
 		 * state. */
 		extern int mxfs_dscan_gen_gate;
+		extern bool mxfs_dir_dscan_held_ex_whole(struct xfs_inode *dp);
 
-		if (!mxfs_dscan_gen_gate ||
-		    args->dp->i_mxfs_dscan_clean_key !=
+		if ((!mxfs_dscan_gen_gate ||
+		     args->dp->i_mxfs_dscan_clean_key !=
 				(((uint64_t)args->dp->i_dlm_dir_gen << 40) ^
 				 ((uint64_t)args->dp->i_dlm_dir_valid_epoch << 20) ^
-				 (uint64_t)args->dp->i_dlm_dir_loaded_gen))
+				 (uint64_t)args->dp->i_dlm_dir_loaded_gen)) &&
+		    !mxfs_dir_dscan_held_ex_whole(args->dp))
 			return mxfs_dir2_datascan_lookup(args);
 	}
 	}
@@ -2585,8 +2587,8 @@ xfs_dir2_node_removename(
 
 		if (rval == -ENOENT && mxfs_dir_datascan_heal &&
 		    args->dp->i_mount->m_mxfs_dlm &&
-		    !mxfs_v5_dlm_is_single_node(
-					args->dp->i_mount->m_mxfs_dlm)) {
+		    !mxfs_v5_dlm_alone_skips(
+					args->dp->i_mount->m_mxfs_dlm, MXFS_SS_NODE_REMOVE_EXPUNGE)) {
 			int i;
 
 			for (i = 0; i < state->path.active; i++) {

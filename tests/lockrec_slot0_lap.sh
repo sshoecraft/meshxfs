@@ -47,8 +47,7 @@
 # that format is the disklock init graded.  Bound of the arm's added steps: two unmounts 2x40 s,
 # the bytes 15 s, the format 120 s (a 128 GiB pool LUN), A's mount 45 s, the slot read 10 s.
 LABEL=${1:?label}; CONFIG=${2:-2/disk/caw/direct}; GROUP=${3:-g2}
-# the tree root holds run.sh and tools/mxfs_lab.sh both, found from the unresolved path: a draft
-# of this lap under tests/evidence, a symbolic link out of the tree, still finds its tree
+# the tree root is the directory above this lap that holds run.sh and tools/mxfs_lab.sh
 HERE="$(cd "$(dirname "$0")" && while { [ ! -f run.sh ] || [ ! -f tools/mxfs_lab.sh ]; } && [ "$(pwd)" != / ]; do cd ..; done; pwd)"
 [ -f "$HERE/tools/mxfs_lab.sh" ] || { echo "LAP lockrec_slot0 ABORT: no tree root above $0"; exit 2; }
 SELF="$(cd "$(dirname "$0")" && pwd)"
@@ -57,7 +56,7 @@ SSH="$HERE/tools/mxfs_sshpass.sh"
 NREPO=/src/$(basename "$HERE")
 MNT=/mnt/shared
 BURST=${LOCKREC_BURST:-2000}; MAXBURST=${LOCKREC_MAXBURST:-20}
-OUT=$HERE/tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_lockrec_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_lockrec_$LABEL
 mkdir -p "$OUT"
 exec > >(tee -a "$OUT/lap.log") 2>&1
 cd "$HERE" || exit 2

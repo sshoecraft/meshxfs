@@ -11,7 +11,7 @@
 # item without a write.  Split by new_tenure and by wseq=0 (never written in
 # this tenure) because those are the two arms the retire's argument rests on.
 #
-# Usage: tests/sess493_d0492_superset_harvest.sh tests/evidence/sess491_evict_undest_s493a
+# Usage: tests/sess493_d0492_superset_harvest.sh /mxfs/evidence/sess491_evict_undest_s493a
 set -u
 O=${1:?usage: $0 <evidence dir with ctx_*.gz>}
 [ -d "$O" ] || { echo "no such dir: $O"; exit 1; }

@@ -64,7 +64,7 @@ FENCE_BOUND=${FENCE_BOUND:-200}
 BOOT_BOUND=${BOOT_BOUND:-240}
 MOUNT_BOUND=${MOUNT_BOUND:-150}
 PARM=/sys/module/mxfs/parameters
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_frjb_${LABEL}
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_frjb_${LABEL}
 mkdir -p "$OUT"
 fails=0
 . "$(dirname "$0")/lib/rig.sh"

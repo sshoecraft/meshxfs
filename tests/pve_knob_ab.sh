@@ -14,14 +14,14 @@
 #   PVE_PAIR   "<addr> <addr>" (default the physical pair)
 #   ARM_BUDGET seconds each arm's command may take (default 600)
 # Output: one line per arm (value, rc, wall) and the arm's own output in
-# tests/evidence/pve_knob_ab/<stamp>/<label>.out.
+# /mxfs/evidence/pve_knob_ab/<stamp>/<label>.out.
 set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 SSHP="$REPO/tools/mxfs_sshpass.sh"
 [ $# -ge 3 ] || { sed -n '2,20p' "$0" >&2; exit 2; }
 PARAM=$1; VALUES=$2; shift 2
 read -r -a H <<<"${PVE_PAIR:-192.168.1.80 192.168.1.81}"
-EVID="$REPO/tests/evidence/pve_knob_ab/$(date -u +%Y%m%dT%H%M%SZ)"
+EVID="/mxfs/evidence/pve_knob_ab/$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$EVID" || exit 1
 P=/sys/module/mxfs/parameters/$PARAM
 

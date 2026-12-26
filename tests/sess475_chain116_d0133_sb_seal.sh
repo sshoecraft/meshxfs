@@ -57,7 +57,7 @@ LABEL=${1:-s475a}
 CONFIG=$(python3 "$(dirname "$0")/../tools/configuration.py" parse "${CONFIG:-32/disk/caw/mpath}") || exit 2
 N=${CONFIG%%/*}; COND=${CONFIG#*/}
 GATE=${GATE:-}
-LOG=tests/evidence/sess475_chain116_d0133_$LABEL.log
+LOG=/mxfs/evidence/sess475_chain116_d0133_$LABEL.log
 PROD_KO=${PROD_KO:-}
 PROD_SV=${PROD_SV:-$(modinfo mxfs.ko 2>/dev/null | awk '/srcversion/{print $2}')}
 LAPS=${LAPS:-3}
@@ -94,7 +94,7 @@ IMG=$(tools/mxfs_host_image.sh) || { echo "$IMG"; exit 2; }
 # envelope grew (793497600 is the slice-lifecycle region on today's mkfs)
 XFS_DATA_OFFSET=${XFS_DATA_OFFSET:-$(tools/chk_mxfs --geometry "$IMG" 2>/dev/null | sed -n 's/.*xfs_data_offset=\([0-9]*\).*/\1/p')}
 [ -n "$XFS_DATA_OFFSET" ] || { echo "cannot read xfs_data_offset from $IMG (tools/chk_mxfs --geometry)"; exit 2; }
-DM=tests/evidence/sess475_chain116_dmesg_$LABEL
+DM=/mxfs/evidence/sess475_chain116_dmesg_$LABEL
 mkdir -p "$DM"
 OUT=$DM
 [ -z "$GATE" ] || while ! grep -q "^DONE" "$GATE" 2>/dev/null; do sleep 30; done

@@ -24,7 +24,7 @@ HERE="$(cd "$(dirname "$0")/.." && pwd)"
 P=${1:?usage: $0 <platform> [laps]}
 LAPS=${2:-1}
 SSH="$HERE/tools/mxfs_sshpass.sh"
-EV="$HERE/tests/evidence/freeze_death_back_to_back/$(date +%Y%m%dT%H%M%S)_$P"
+EV="/mxfs/evidence/freeze_death_back_to_back/$(date +%Y%m%dT%H%M%S)_$P"
 mkdir -p "$EV"
 exec > >(tee -a "$EV/run.log") 2>&1
 SET=$(lab_nodes "$P") || exit 2

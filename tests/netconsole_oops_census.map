@@ -1,0 +1,78 @@
+# tests/netconsole_oops_census.map -- what accounts for each oops signature tests/netconsole_oops_census.sh finds in
+# /mxfs/evidence/netconsole.log and the recovered listener texts.  One line each: <signature> <kind> <ref> [note]
+#   record <D-ID>                      an OPEN record names it (the census checks the id is in the queue)
+#   changelog <version> verified:<iso> [attest:<file>:<line>,...] [phrase:<text>]
+#                                      a CHANGELOG entry disposed it FIXED AND VERIFIED, verified at <iso> (the
+#                                      earliest point the evidence supports: the end of the lap that verified it).
+#                                      Any event after that point, or on a window wholly after it, is
+#                                      RECURRED-AFTER-FIX and fails the census.  attest: names events the entry
+#                                      itself cites as the defect's discovery (before its fix by construction).
+#                                      phrase: the entry's own words, where it does not name the symbols.
+#   control <lapq-label> [phrase:<t>]  a verification control that expected the oops: events inside the queue's
+#                                      window (its log's QUEUE START..DONE, +-60 s) are the control's; the census
+#                                      checks REPRODUCED in its log or <t> in its queue file's READ.
+# Each line was set from the event's trace and time, read against the entry and lap it cites (worker-4, 2026-11-09).
+#
+# 35 events on 2026-09-29: mxfs-worker kthreads faulting on an instruction fetch at an unmapped module address after
+# mxfs.ko was unloaded.  Fix 0.90.30 (the exit stops every listed thread) proven against queue j30a's control
+# (19:18:58-20:36:03Z, 'the control arms of two crash defects'); fix 2 0.90.32; removed in the 0.90.34 entry.
+raw:module-text-fault|nomxfs changelog 0.90.34 verified:2026-09-29T20:36:03Z phrase:a thread left alive in the unloaded module's text (fixed and verified)
+raw:module-text-fault|nomxfs control j30a phrase:the control arms of two crash defects
+# 3 events: 2026-10-05 21:18Z and 2026-11-09 02:06Z (the two field crashes), and 2026-11-09 22:32:30Z, lapq_agn1's
+# control (22:28:42-22:33:32Z, REPRODUCED); fixed and verified by lapq_agn1.
+xfs_btree_get_block|xfs_dialloc changelog 0.90.138 verified:2026-11-09T22:33:32Z
+xfs_btree_get_block|xfs_dialloc control agn1
+# 2026-10-08, the DRBD rig: the survivor's unmount freed the DLM context under xfs_log_worker's cover acquire.  The
+# entry cites exactly this crash as its finding ('after the fence test, the survivor's unmount oopsed in
+# mxfs_tauth_page_write under xfs_log_worker'), and both events are that crash's two oops texts; verified on 10-08
+# ('three laps of three were clean').
+mxfs_tauth_page_write|lpage_commit_locked.isra.0 changelog 0.90.106 verified:2026-10-08T23:59:59Z attest:netconsole.log:95332
+mxfs_v5_dlm_inode_lock|mxfs_sb_summary_lock_fallible changelog 0.90.106 verified:2026-10-08T23:59:59Z attest:netconsole.log:95398
+# DRBD 8.4's NULL dereference in __drbd_change_sync at a DRBD node's power-down (no MeshXFS frame; the control oopsed
+# with mxfs.ko never loaded); the rig now takes DRBD down first.  VERIFIED by the shutdown-order A/B's FIX arms,
+# lapq_dsl1 laps 2 and 4 (dslf1 04:00:22Z, dslf2 04:04:01Z, QUEUE DONE 04:05:01Z on 2026-11-05: 'RESULT: PASS arm=fix
+# nodes_oopsed=0').  CORRECTED 2026-11-09 (worker-4, item oops-counter-markers): this line first named lapq_epw4
+# (07:42-07:52Z), which is a cmpbench integrity run, not this A/B.  The fix arms were re-read for every oops marker
+# (BUG:/Oops:/RIP:/'PID: N Comm:'/Call Trace/Kernel panic): none in console_test2.txt (136 and 133 lines); each
+# console_test1.txt holds one line, '[ 46.98] reboot: Power down' / '[ 40.24] reboot: Power down' (the capture began
+# late, but the node reached a clean power-off; power_down.txt 'test1: DRBD taken down before its shutdown', 'off
+# after 3 s').  lapq_dnx2's laps (06:54-07:00Z) ran after this point with the OLD order on purpose (arm=control-no-mxfs),
+# so their oopses are controls, not recurrences.
+# The eight undated events in netconsole_recovered_20261023_20261106.log are the A/B's own control-arm oopses, each
+# placed by its exact boot stamp (and PID) in that lap's kept console (worker-1, 2026-11-10, read file by file):
+#   :91803 [1593.013562] PID 8708  = 20261105T035735Z_drbdshut_dslc1/console_test1.txt:1   (lapq_dsl1 lap 1, control)
+#   :91888 [1593.185847] PID 7192  = 20261105T035735Z_drbdshut_dslc1/console_test2.txt:136 (same lap; its BUG line
+#                                    did not reach that console file, its 'PID: 7192 Comm: lvm' and RIP did)
+#   :91975 [40.397758]             = 20261105T040123Z_drbdshut_dslc2/console_test1.txt       (lapq_dsl1 lap 3, control)
+#   :92053 [40.632928]             = 20261105T040123Z_drbdshut_dslc2/console_test2.txt
+#   :92256 [30.114028]             = 20261105T065413Z_drbdshut_dnxc3/console_test1.txt       (lapq_dnx2 lap 1, control
+#   :92337 [30.352952]             = 20261105T065413Z_drbdshut_dnxc3/console_test2.txt        with mxfs.ko never loaded)
+#   :92430 [29.425485]             = 20261105T065710Z_drbdshut_dnxc4/console_test1.txt       (lapq_dnx2 lap 2, control)
+#   :92517 [29.607740]             = 20261105T065710Z_drbdshut_dnxc4/console_test2.txt
+# Those laps ran 03:57-04:05Z and 06:54-07:00Z on 2026-11-05, before the 07:52:43Z verification, and their RESULT lines
+# are REPRODUCED / REPRODUCED-WITHOUT-MXFS (lapq_dsl1.log, lapq_dnx2.log): expected oopses, not recurrences.
+__drbd_change_sync|nomxfs changelog 0.90.138 verified:2026-11-05T04:05:01Z attest:netconsole_recovered_20261023_20261106.log:91803,netconsole_recovered_20261023_20261106.log:91888,netconsole_recovered_20261023_20261106.log:91975,netconsole_recovered_20261023_20261106.log:92053,netconsole_recovered_20261023_20261106.log:92256,netconsole_recovered_20261023_20261106.log:92337,netconsole_recovered_20261023_20261106.log:92430,netconsole_recovered_20261023_20261106.log:92517
+# The stack guard page hit on the mxfs_reap_worker workqueue, nine nested mxfs_unlprev_rele_inline frees deep: the
+# 2026-11-06 event is 06:26:15Z (NCREACH-anchored), lapq_uch2's control (06:14:08-06:31:58Z); unlprev_rele_iter=1
+# verified by lapq_bd2 (the 2/net/mesh/direct board, 07:26-07:46Z).
+available_idle_cpu|mxfs_scsi_exec_in changelog 0.90.138 verified:2026-11-06T07:46:49Z phrase:a stack guard hit in `mxfs_reap_worker`, nine
+available_idle_cpu|mxfs_scsi_exec_in control uch2 phrase:every unlprev lap sets it on both nodes, 0 the control, 1 the fix
+# The refused mount's unwind walked uninitialized reap lists: the 2026-11-06 event is 06:30:57Z (MURLAP-MARK-anchored),
+# lapq_uch2's mount-unwind control; mount_reap_init_early=1 verified by lapq_bd2.
+mxfs_defer_reap_destroy|xfs_fs_fill_super changelog 0.90.138 verified:2026-11-06T07:46:49Z
+mxfs_defer_reap_destroy|xfs_fs_fill_super control uch2 phrase:each mount-unwind lap sets it on A, 0 the control, 1 the fix
+# 7 events, only in the texts recovered from the deleted listener files (2026-10-17..11-06): a NULL dereference in
+# the iSCSI initiator's receive worker, no MeshXFS frame -- a first-class record all the same, and still open.
+iscsi_sw_tcp_recv_data_work|nomxfs record D-ISCSI-TCP-RECV-DATA-WORK-NULL-DEREF-PANICKED-RIG-NODES-7-TIMES
+# netconsole.log:357019 (after 2026-11-07T18:02:58Z, a 6.8.0-101 pool guest): the lease unregister's array shift from
+# the heartbeat monitor's clean-departure callback ran ~27 GB through the direct map; PID 515557 then oopsed 80 more
+# times in ~8 s (print_modules, stack guard, raw text fetches), grouped by the census as cascades of this one.
+# It ran RELEASE 0.89.77, loaded on purpose by lapq_v77a (2026-11-14T20:07Z-11-15T06:00Z): the trace's symbol spans
+# (disklock_hb_fn /0x3030, v5_clean_depart_cb /0xb0, mxfs_lease_unregister_node /0x330) are 0.89.77's module's
+# (nm -S /mxfs/evidence/releases/0.89.77/mxfs.ko: 0x302d, 0xa8, 0x32f), not today's (0x5544, 0x1c2, 0x39f).  0.89.77
+# freed the lease before stopping the heartbeat; 0.89.85 fixed that, and lapq_cul2 exercised the heartbeat path on
+# today's build (D-LEASE-UNREGISTER-MEMMOVE-27GB-FROM-CLEAN-DEPART-CB-OOPSED-A-NODE, removed FIXED AND VERIFIED).
+memmove|v5_clean_depart_cb changelog 0.89.85 verified:2026-09-24T23:59:59Z oldbuild:netconsole.log:357019 phrase:`mxfs_lease_unregister_node` on the freed context
+# netconsole.log:164315 (2026-11-10T10:30:03Z): a lab guest's LIO restore (targetctl) hit kernel BUG at
+# mm/mempool.c:139 16.9 s into boot, not tainted, no MeshXFS frame -- a rig record, first-class all the same.
+mempool_init_node|nomxfs record D-LAB-GUEST-LIO-RESTORE-KERNEL-BUG-MEMPOOL-C139-AT-BOOT

@@ -226,6 +226,69 @@ mxfs_agmeta_buf_unlanded(
 }
 
 /*
+ * A SIBLING'S COMMIT INSIDE THE FRESH GRANT'S PRE-WALK WINDOW.
+ *
+ * mxfs_ag_dlm_lock_once makes a fresh grant's holders visible before the walks
+ * that drop the previous tenure's cached AG metadata, so another local task can
+ * nest on the grant, change the AG and commit before they reach its buffers.
+ * Those buffers are this tenure's work: b_tenure_id, stamped as a transaction
+ * logs an AG-metadata buffer (mxfs_ag_meta_track), equals ag_dlm_tenure_id,
+ * which moves only at a fresh grant and cannot move while the walking task holds
+ * this one.  Taken for the previous tenure's, a pinned one shut the filesystem
+ * down (P131-INVAL-REFUSED, 16 nodes rsyncing over the network lock manager),
+ * and a bnobt/cntbt one already in the AIL was discarded by the cold-read
+ * discard: a committed free-space change lost.
+ *
+ * ag_walk_keep_tenure=1 (default): the preflight and both walks keep them.
+ * 0 = as before (the same-build control).  ag_walk_kept_tenure_n counts the
+ * buffers with un-landed content that were kept.
+ */
+static int mxfs_ag_walk_keep_tenure = 1;
+module_param_named(ag_walk_keep_tenure, mxfs_ag_walk_keep_tenure, int, 0644);
+MODULE_PARM_DESC(ag_walk_keep_tenure,
+	"a fresh AG grant's cache invalidation keeps AG metadata another local task logged under the same grant (1, default); 0 = it does not (same-build control)");
+static atomic_t mxfs_ag_walk_kept_tenure_n = ATOMIC_INIT(0);
+module_param_named(ag_walk_kept_tenure_n, mxfs_ag_walk_kept_tenure_n.counter, int, 0644);
+MODULE_PARM_DESC(ag_walk_kept_tenure_n,
+	"AG-metadata buffers with committed, unwritten content of the current grant that a fresh grant's invalidation met and kept");
+
+/* the caller holds the AG's grant and has seen the content it asks about (the
+ * stamp precedes the commit that pins the buffer) */
+bool
+mxfs_ag_buf_this_tenure(struct xfs_perag *pag, struct xfs_buf *bp)
+{
+	if (!READ_ONCE(mxfs_ag_walk_keep_tenure))
+		return false;
+	smp_rmb();
+	return pag->ag_dlm_tenure_id &&
+	       READ_ONCE(bp->b_tenure_id) == pag->ag_dlm_tenure_id;
+}
+
+void
+mxfs_ag_walk_kept_note(void)
+{
+	atomic_inc(&mxfs_ag_walk_kept_tenure_n);
+}
+
+/*
+ * Dirty in a transaction that is still running and nothing else: a buffer is
+ * marked dirty before it is stamped, so a sibling's can show the flag with an
+ * older stamp.  Every transaction of an earlier tenure ended before that tenure
+ * was released, so its owner can only be a task nested on this grant.
+ */
+static bool
+mxfs_agmeta_buf_in_running_trans(struct xfs_buf *bp)
+{
+	struct xfs_buf_log_item	*bip = READ_ONCE(bp->b_log_item);
+
+	return READ_ONCE(mxfs_ag_walk_keep_tenure) && bip &&
+	       test_bit(XFS_LI_DIRTY, &bip->bli_item.li_flags) &&
+	       !test_bit(XFS_LI_IN_AIL, &bip->bli_item.li_flags) &&
+	       !xfs_buf_ispinned(bp) && !(bp->b_flags & _XBF_DELWRI_Q) &&
+	       xfs_buf_islocked(bp);
+}
+
+/*
  * (D-0353, design-consult ruling Q2): the fresh-acquire PREFLIGHT.  A dry
  * walk over the AG's cached buffers that stales nothing and reports the first
  * AG-metadata buffer still carrying un-landed local content.  Run BEFORE the
@@ -259,6 +322,9 @@ mxfs_dlm_agmeta_preflight(
 			spin_lock(&bp->b_lock);
 			hit = bp->b_hold > 0 && !(bp->b_flags & XBF_STALE) &&
 			      mxfs_agmeta_buf_unlanded(bp);
+			if (hit && (mxfs_ag_buf_this_tenure(pag, bp) ||
+				    mxfs_agmeta_buf_in_running_trans(bp)))
+				hit = false;
 			spin_unlock(&bp->b_lock);
 			if (!hit)
 				continue;
@@ -280,6 +346,234 @@ mxfs_dlm_agmeta_preflight(
 	} while (bp == ERR_PTR(-EAGAIN));
 	rhashtable_walk_exit(&iter);
 	return unlanded;
+}
+
+/*
+ * An AG-metadata buffer the invalidation walk below finds locked by another
+ * task.  The holder can be a local transaction: the fresh acquire walks after
+ * siblings may already nest on the new grant (xfs/xfs_mxfs_ag_lock.c: holders
+ * set, both locks dropped, then the walk), and a survivor's foreign-replay
+ * census walks a live mount.  Such a sibling does not rely on this walk for
+ * what it reads first: the AGF, AGI, AGFL and AG btree reads each run the
+ * read-time tenure check (mxfs_ag_meta_invalidate_stale; the AGFL's through
+ * mxfs_agfl_read_gen, agfl_read_gen_hook) before reading, so an earlier
+ * tenure's copy is re-read by the sibling itself; neither arm of the switch
+ * below makes a holder re-read what it already holds.  The walk's lock-free keep test reads the log
+ * item's DIRTY/IN_AIL bits and then the pin count, while checkpoint
+ * completion inserts the item into the AIL and then unpins it, without the
+ * buffer lock.  A buffer whose change has just been checkpointed and not yet
+ * written can read as neither, and XBF_DONE is cleared under the holder.  A
+ * holder that then logs the buffer puts XBF_DONE back itself
+ * (xfs_trans_dirty_buf), but one that only reads it (a lookup through the
+ * AGI or a btree) releases it as it is, and the next lookup reads the platter
+ * over the committed change.  (lapq_pfh2: 1970 clears under transactions that
+ * had joined the buffer and went on to log it lost nothing, for that reason.)
+ *
+ * p47_defer_held=1 (default): the walk does not touch a held buffer's flags.
+ * It leaves MXFS_P47_MARK_DEFER, and the next task that locks it through a
+ * cache lookup (xfs_buf_find_lock) applies the keep test under the lock,
+ * reading the pin count before AIL membership (mxfs_buf_read_pin_then_ail),
+ * before reading the image: XBF_DONE|_XBF_FUA_FRESH cleared unless the buffer
+ * is DIRTY, in the AIL, pinned or delwri-queued.  0 = clear under the holder
+ * as before (the same-build control); the walk then leaves
+ * MXFS_P47_MARK_CLEARED so the next locker can count what the clear did.
+ *
+ * Counters (0644, a write sets them; writing p47_defer_held zeroes all):
+ * p47_held_n, walks that found a buffer held and would have cleared it;
+ * p47_held_bli_n, of those, buffers with a log item neither dirty nor in the
+ * AIL; p47_defer_applied_n, marks applied (the image dropped);
+ * p47_defer_kept_n, marks whose next locker found committed content and kept
+ * it; p47_cleared_lost_n (control), buffers cleared under a holder that their
+ * next locker found still !DONE and carrying committed content
+ * (P-P47-CLEARED-LOST).  That counts the clear, not a loss: the read that
+ * follows is completed in place by the plain-bio guard while the content is
+ * undestaged (xfs_buf_submit_ex, P110), and returns the same bytes once it is
+ * destaged (switch_review_p47_defer_held, question 4).
+ *
+ * TEST ONLY, all default 0.  p47_dbg_selfwalk=N: every Nth xfs_read_agf,
+ * before its transaction reads, trylocks this AG's cached AGF with no
+ * transaction (a holder that will not log it) and, if it is pinned and not
+ * yet in the AIL, runs the census walk of the AG (ag_preserved set, as the
+ * foreign-replay barrier runs it) while holding it, then releases it
+ * unlogged; p47_dbg_selfwalk_n counts those walks.  A sibling meeting the
+ * fresh acquire's walk needs it to nest and read the AGF within the few ms
+ * between the acquire lock's drop and the walk, which lapq_pfh1's workloads
+ * never produced.  p47_dbg_window_us: in the trylock-failed branch, on a
+ * pinned buffer whose item is not in the AIL, kick the log worker and spin up
+ * to that many microseconds for the unpin between the AIL read and the pin
+ * read (p47_dbg_window_n, p47_dbg_window_hit_n).
+ */
+static int mxfs_p47_defer_held = 1;
+static atomic_t mxfs_p47_held_n = ATOMIC_INIT(0);
+static atomic_t mxfs_p47_held_bli_n = ATOMIC_INIT(0);
+static atomic_t mxfs_p47_defer_applied_n = ATOMIC_INIT(0);
+static atomic_t mxfs_p47_defer_kept_n = ATOMIC_INIT(0);
+static atomic_t mxfs_p47_cleared_lost_n = ATOMIC_INIT(0);
+unsigned int mxfs_p47_dbg_selfwalk;
+static unsigned int mxfs_p47_dbg_selfwalk_clean;
+static atomic_t mxfs_p47_dbg_selfwalk_n = ATOMIC_INIT(0);
+static atomic_t mxfs_p47_dbg_selfwalk_seq = ATOMIC_INIT(0);
+static unsigned int mxfs_p47_dbg_window_us;
+static atomic_t mxfs_p47_dbg_window_n = ATOMIC_INIT(0);
+static atomic_t mxfs_p47_dbg_window_hit_n = ATOMIC_INIT(0);
+
+/* TEST ONLY: kick the log worker and spin, bounded, until @bp is unpinned
+ * (called under b_lock; the unpin decrements before it takes b_lock) */
+static void
+mxfs_p47_dbg_window(struct xfs_mount *mp, struct xfs_buf *bp)
+{
+	ktime_t	until = ktime_add_us(ktime_get(),
+			min_t(unsigned int, READ_ONCE(mxfs_p47_dbg_window_us),
+			      100000));
+
+	atomic_inc(&mxfs_p47_dbg_window_n);
+	mxfs_xfs_log_work_kick(mp);
+	while (xfs_buf_ispinned(bp) && ktime_before(ktime_get(), until))
+		udelay(10);
+	if (!xfs_buf_ispinned(bp))
+		atomic_inc(&mxfs_p47_dbg_window_hit_n);
+}
+
+static int p47_defer_held_set(const char *val, const struct kernel_param *kp)
+{
+	int rc = param_set_int(val, kp);
+
+	if (!rc) {
+		atomic_set(&mxfs_p47_held_n, 0);
+		atomic_set(&mxfs_p47_held_bli_n, 0);
+		atomic_set(&mxfs_p47_defer_applied_n, 0);
+		atomic_set(&mxfs_p47_defer_kept_n, 0);
+		atomic_set(&mxfs_p47_cleared_lost_n, 0);
+	}
+	return rc;
+}
+
+static const struct kernel_param_ops p47_defer_held_ops = {
+	.set = p47_defer_held_set,
+	.get = param_get_int,
+};
+module_param_cb(p47_defer_held, &p47_defer_held_ops, &mxfs_p47_defer_held,
+		0644);
+MODULE_PARM_DESC(p47_defer_held,
+	"1 = an AG-metadata invalidation that finds a buffer locked by another task leaves it to the buffer's next locker (default); 0 = clear XBF_DONE under the holder (control); writing it zeroes the p47_* counters");
+module_param_named(p47_held_n, mxfs_p47_held_n.counter, int, 0644);
+MODULE_PARM_DESC(p47_held_n,
+	"AG-metadata invalidations that found a buffer locked by another task and would have cleared it");
+module_param_named(p47_held_bli_n, mxfs_p47_held_bli_n.counter, int, 0644);
+MODULE_PARM_DESC(p47_held_bli_n,
+	"of p47_held_n, buffers carrying a log item neither dirty nor in the AIL (joined to a transaction, not logged)");
+module_param_named(p47_defer_applied_n, mxfs_p47_defer_applied_n.counter,
+		   int, 0644);
+MODULE_PARM_DESC(p47_defer_applied_n,
+	"deferred AG-metadata invalidations applied by the buffer's next locker");
+module_param_named(p47_defer_kept_n, mxfs_p47_defer_kept_n.counter, int, 0644);
+MODULE_PARM_DESC(p47_defer_kept_n,
+	"deferred AG-metadata invalidations whose next locker found committed content and kept it");
+module_param_named(p47_cleared_lost_n, mxfs_p47_cleared_lost_n.counter, int,
+		   0644);
+MODULE_PARM_DESC(p47_cleared_lost_n,
+	"p47_defer_held=0: buffers cleared under a holder that their next locker found carrying committed content (a clear that forces a re-read, not a measured loss: the following read is refused in place while undestaged and returns the same bytes once destaged)");
+module_param_named(p47_dbg_selfwalk, mxfs_p47_dbg_selfwalk, uint, 0644);
+MODULE_PARM_DESC(p47_dbg_selfwalk,
+	"TEST ONLY (default 0): every Nth transaction holding a joined, unlogged AGF runs the census invalidation walk of its AG");
+module_param_named(p47_dbg_selfwalk_clean, mxfs_p47_dbg_selfwalk_clean, uint,
+		   0644);
+MODULE_PARM_DESC(p47_dbg_selfwalk_clean,
+	"TEST ONLY (default 0): 1 = p47_dbg_selfwalk holds the cached AGF when it is clean (not pinned, not in the AIL, not dirty, not delwri) instead of when it is pinned and not yet in the AIL, so the walk's mark is one its next locker applies (p47_defer_applied_n)");
+module_param_named(p47_dbg_selfwalk_n, mxfs_p47_dbg_selfwalk_n.counter, int,
+		   0644);
+MODULE_PARM_DESC(p47_dbg_selfwalk_n,
+	"TEST ONLY: census walks run by p47_dbg_selfwalk");
+module_param_named(p47_dbg_window_us, mxfs_p47_dbg_window_us, uint, 0644);
+MODULE_PARM_DESC(p47_dbg_window_us,
+	"TEST ONLY (default 0): microseconds the trylock-failed branch spins between its AIL read and its pin read for a pinned buffer not yet in the AIL; capped at 100000");
+module_param_named(p47_dbg_window_n, mxfs_p47_dbg_window_n.counter, int, 0644);
+MODULE_PARM_DESC(p47_dbg_window_n, "TEST ONLY: p47_dbg_window_us spins");
+module_param_named(p47_dbg_window_hit_n, mxfs_p47_dbg_window_hit_n.counter,
+		   int, 0644);
+MODULE_PARM_DESC(p47_dbg_window_hit_n,
+	"TEST ONLY: p47_dbg_window_us spins that saw the unpin");
+
+void
+mxfs_p47_dbg_selfwalk_run(struct xfs_perag *pag)
+{
+	struct xfs_mount	*mp = pag_mount(pag);
+	unsigned int		every = READ_ONCE(mxfs_p47_dbg_selfwalk);
+	unsigned int		pres = 0;
+	struct xfs_buf		*bp = NULL;
+	bool			in_ail;
+
+	if (!every || !mp->m_mxfs_dlm ||
+	    mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm) ||
+	    (unsigned int)atomic_inc_return(&mxfs_p47_dbg_selfwalk_seq) % every)
+		return;
+	/* the cached AGF, locked with no transaction (a reader), only if free */
+	if (xfs_buf_incore(mp->m_ddev_targp,
+			   XFS_AG_DADDR(mp, pag_agno(pag), XFS_AGF_DADDR(mp)),
+			   XFS_FSS_TO_BB(mp, 1), XBF_TRYLOCK, &bp) || !bp)
+		return;
+	if (READ_ONCE(mxfs_p47_dbg_selfwalk_clean)) {
+		/* a clean cached image (no committed content of ours: not
+		 * pinned, not in the AIL, not dirty, not delwri): the walk marks
+		 * it and its next locker must drop it -- the deferred clear */
+		struct xfs_buf_log_item	*bip = bp->b_log_item;
+		bool pinned = mxfs_buf_read_pin_then_ail(bp, &in_ail);
+
+		if ((bp->b_flags & XBF_DONE) && !pinned && !in_ail &&
+		    !(bip && test_bit(XFS_LI_DIRTY, &bip->bli_item.li_flags)) &&
+		    !(bp->b_flags & _XBF_DELWRI_Q)) {
+			atomic_inc(&mxfs_p47_dbg_selfwalk_n);
+			mxfs_dlm_invalidate_ag_meta(pag, &pres);
+		}
+	} else if (bp->b_log_item && mxfs_buf_read_pin_then_ail(bp, &in_ail) &&
+		   !in_ail) {
+		/* committed and not yet in the AIL: the window the walk's
+		 * test races */
+		atomic_inc(&mxfs_p47_dbg_selfwalk_n);
+		mxfs_dlm_invalidate_ag_meta(pag, &pres);
+	}
+	xfs_buf_relse(bp);
+}
+
+void
+mxfs_p47_mark_apply(struct xfs_buf *bp)
+{
+	struct xfs_buf_log_item	*bip = bp->b_log_item;
+	uint8_t			mark = READ_ONCE(bp->b_mxfs_p47_mark);
+	bool			keep, pinned, in_ail;
+
+	if (!mark)
+		return;
+	/* pin count first, then AIL membership: checkpoint completion inserts
+	 * into the AIL and then unpins without this lock */
+	pinned = mxfs_buf_read_pin_then_ail(bp, &in_ail);
+	keep = pinned || in_ail ||
+	       (bip && test_bit(XFS_LI_DIRTY, &bip->bli_item.li_flags)) ||
+	       (bp->b_flags & _XBF_DELWRI_Q);
+	if (mark == MXFS_P47_MARK_CLEARED) {
+		if (keep && !(bp->b_flags & XBF_DONE)) {
+			atomic_inc(&mxfs_p47_cleared_lost_n);
+			pr_warn_ratelimited("mxfs: P-P47-CLEARED-LOST daddr=%lld ops=%s dirty=%d in_ail=%d pin=%d delwri=%d comm=%s -- XBF_DONE was cleared under another task's lock on a buffer that carries committed content; the read that follows re-reads it (completed in place while the content is undestaged, P110; a destaged one reads back the same bytes), so this counts the clear, not a loss\n",
+				(long long)xfs_buf_daddr(bp),
+				bp->b_ops && bp->b_ops->name ? bp->b_ops->name : "?",
+				bip ? test_bit(XFS_LI_DIRTY, &bip->bli_item.li_flags) : 0,
+				bip ? test_bit(XFS_LI_IN_AIL, &bip->bli_item.li_flags) : 0,
+				xfs_buf_ispinned(bp) ? 1 : 0,
+				!!(bp->b_flags & _XBF_DELWRI_Q), current->comm);
+		}
+	} else if (bp->b_flags & XBF_DONE) {
+		if (keep) {
+			atomic_inc(&mxfs_p47_defer_kept_n);
+			mxfs_probe_ratelimited("mxfs: P-P47-DEFER-KEPT daddr=%lld ops=%s comm=%s -- the AG-metadata invalidation left on a held buffer finds committed content; kept\n",
+				(long long)xfs_buf_daddr(bp),
+				bp->b_ops && bp->b_ops->name ? bp->b_ops->name : "?",
+				current->comm);
+		} else {
+			bp->b_flags &= ~(XBF_DONE | _XBF_FUA_FRESH);
+			atomic_inc(&mxfs_p47_defer_applied_n);
+		}
+	}
+	WRITE_ONCE(bp->b_mxfs_p47_mark, 0);
 }
 
 unsigned int
@@ -497,11 +791,14 @@ mxfs_dlm_invalidate_ag_meta(
 					 * its writeback complete.
 					 */
 					{
-						struct xfs_buf_log_item *p47bip =
-							bp->b_log_item;
-						bool p47_keep = (p47bip &&
-						    (test_bit(XFS_LI_DIRTY, &p47bip->bli_item.li_flags) ||
-						     test_bit(XFS_LI_IN_AIL, &p47bip->bli_item.li_flags))) ||
+						/* the log item through the lock-free peek: b_hold==0, no
+						 * buffer lock, so a plain load of b_log_item could be
+						 * re-read after its NULL test and races the item's
+						 * release (switch_review_1115bli F1) */
+						unsigned long p47fl;
+						bool p47_keep = (mxfs_buf_bli_peek(bp, &p47fl, NULL) &&
+						    ((p47fl & (1UL << XFS_LI_DIRTY)) ||
+						     (p47fl & (1UL << XFS_LI_IN_AIL)))) ||
 						    xfs_buf_ispinned(bp) ||
 						    (bp->b_flags & _XBF_DELWRI_Q);
 						if (p47_keep) {
@@ -537,11 +834,11 @@ mxfs_dlm_invalidate_ag_meta(
 			}
 
 			/*
-			 * Try-lock only — a buffer currently held by
-			 * another in-flight transaction on this node
-			 * cannot be one a peer modified (we hold EX), so
-			 * skipping is safe.  In practice on fresh acquire
-			 * no other thread on this AG should be active.
+			 * Try-lock only.  A held buffer's holder can be a
+			 * local sibling that nested on the fresh grant before
+			 * this walk, or async writeback / I/O completion; see
+			 * the block above p47_defer_held for what each arm
+			 * does with it.
 			 */
 			if (!xfs_buf_trylock(bp)) {
 				/*
@@ -553,11 +850,12 @@ mxfs_dlm_invalidate_ag_meta(
 				 * verdict=SKIP-trylock-fail immediately preceded
 				 * P71 agi_disk_differs=1 → xfs_iunlink_remove_inode
 				 * read a stale (peer-behind) AGI → corruption +
-				 * shutdown.  The lock holder here cannot be a live
-				 * transaction modifying this AG (we only just
-				 * acquired the AG-DLM; modifications require it) —
-				 * it is async writeback / I/O completion of a PRIOR
-				 * epoch's content.  So force-clear XBF_DONE (+
+				 * shutdown.  The lock holder here is async
+				 * writeback / I/O completion of a PRIOR epoch's
+				 * content, or a local sibling nested on the fresh
+				 * grant before this walk (it re-read what it holds
+				 * through the read-time tenure checks, see above
+				 * p47_defer_held).  So force-clear XBF_DONE (+
 				 * _XBF_FUA_FRESH) under b_lock (the spinlock, not the
 				 * held buffer semaphore): the next access re-reads
 				 * the peer's committed block via FUA.  Clearing a
@@ -575,17 +873,45 @@ mxfs_dlm_invalidate_ag_meta(
 					 * → next FUA re-read reverts it to the pre-commit
 					 * disk version = bnobt lost-update → corruption.
 					 */
-					struct xfs_buf_log_item *p47bip;
+					unsigned long p47fl;
 					bool p47_keep;
 					spin_lock(&bp->b_lock);
-					p47bip = bp->b_log_item;
-					p47_keep = (p47bip &&
-					    (test_bit(XFS_LI_DIRTY, &p47bip->bli_item.li_flags) ||
-					     test_bit(XFS_LI_IN_AIL, &p47bip->bli_item.li_flags))) ||
+					/* trylock failed: the lock holder can release the log
+					 * item, so read it through the peek (switch_review_1115bli F1) */
+					{
+					bool p47_bli = mxfs_buf_bli_peek(bp, &p47fl, NULL);
+					bool p47_ail = p47_bli &&
+					    ((p47fl & (1UL << XFS_LI_DIRTY)) ||
+					     (p47fl & (1UL << XFS_LI_IN_AIL)));
+
+					/* TEST ONLY: widen the window between the
+					 * AIL read above and the pin read below */
+					if (unlikely(READ_ONCE(mxfs_p47_dbg_window_us)) &&
+					    p47_bli && !p47_ail && xfs_buf_ispinned(bp))
+						mxfs_p47_dbg_window(pag_mount(pag), bp);
+					p47_keep = p47_ail ||
 					    xfs_buf_ispinned(bp) ||
 					    (bp->b_flags & _XBF_DELWRI_Q);
-					if (!p47_keep)
-						bp->b_flags &= ~(XBF_DONE | _XBF_FUA_FRESH);
+					}
+					/* the holder may be a local transaction that
+					 * joined this buffer and has not logged it yet:
+					 * leave the clear to the next locker (see
+					 * p47_defer_held above) */
+					if (!p47_keep) {
+						atomic_inc(&mxfs_p47_held_n);
+						/* a log item present but neither dirty nor
+						 * in the AIL: a transaction joined it */
+						if (mxfs_buf_bli_peek(bp, &p47fl, NULL))
+							atomic_inc(&mxfs_p47_held_bli_n);
+						if (READ_ONCE(mxfs_p47_defer_held)) {
+							WRITE_ONCE(bp->b_mxfs_p47_mark,
+								   MXFS_P47_MARK_DEFER);
+						} else {
+							bp->b_flags &= ~(XBF_DONE | _XBF_FUA_FRESH);
+							WRITE_ONCE(bp->b_mxfs_p47_mark,
+								   MXFS_P47_MARK_CLEARED);
+						}
+					}
 					spin_unlock(&bp->b_lock);
 					if (p47_keep)
 						ag_pres++;
@@ -751,6 +1077,15 @@ mxfs_dlm_invalidate_ag_meta(
 			 * preflight, so this is a race with a local commit — shuts
 			 * down and stops staling.
 			 */
+			if (p14_is_agmeta && fresh_caller &&
+			    mxfs_agmeta_buf_unlanded(bp) &&
+			    mxfs_ag_buf_this_tenure(pag, bp)) {
+				mxfs_ag_walk_kept_note();
+				ag_pres++;
+				xfs_buf_unlock(bp);
+				xfs_buf_rele(bp);
+				continue;
+			}
 			if (p14_is_agmeta && mxfs_agmeta_buf_unlanded(bp)) {
 				if (!fresh_caller ||
 				    !READ_ONCE(mxfs_agmeta_inval_enforce)) {
@@ -967,7 +1302,7 @@ mxfs_buf_xfsaild_skip_agmeta_write(struct xfs_buf *bp)
 		return false;
 	mp = bp->b_mount;
 	if (!mp || !mp->m_mxfs_dlm ||
-	    mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm))
+	    mxfs_v5_dlm_alone_skips(mp->m_mxfs_dlm, MXFS_SS_XFSAILD_AGMETA_WRITE))
 		return false;
 	ops = bp->b_ops;
 	if (ops != &xfs_bnobt_buf_ops  &&

@@ -52,7 +52,7 @@ case "${1:-status}" in
 esac
 # pve_pair.sh exec runs on PVE_PAIR
 export PVE_PAIR="$PAIR"
-CLYDE_IP="${PVE_NETCONSOLE_TO:-192.168.1.166}"
+CLYDE_IP="${PVE_NETCONSOLE_TO:-192.168.0.26}"
 CLYDE_IF="${PVE_NETCONSOLE_IF:-enp6s0}"
 PAIRSH="$REPO/tools/pve_pair.sh"
 

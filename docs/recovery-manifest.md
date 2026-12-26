@@ -120,7 +120,7 @@ the next transaction boundary.  Terminal arms assert `frc = 0`.
 
 ## Build order
 1. DONE 0.25.0 (sess404): envelope + mkfs + chk + kernel discovery + PROTO_GEN 7;
-   rig sanity `tests/evidence/sess404_v0250/` (fresh mkfs, 3 rows PASS, fleet 32/32).
+   rig sanity `/mxfs/evidence/sess404_v0250/` (fresh mkfs, 3 rows PASS, fleet 32/32).
 2. DONE 0.26.0 (sess405): `MXFS_RECOV_DESC_VERSION` 3, stage ladder FENCING=1,
    SNAPSHOTTING=2, FENCED=3, …, GRANTS_RELEASED=6; `struct mxfs_recov_manifest_ptr`
    (56 B at body offset 216, own magic "RMVP"/crc bound to the victim identity);
@@ -180,7 +180,7 @@ the next transaction boundary.  Terminal arms assert `frc = 0`.
    Terminal arms assert terminal ≥ 1, P240-QUAR-IMPORT ≥ 1, frc = 0 and report
    (not count) survivor churn / chk.  Still owed: max-size manifest timing on
    the HB thread; board; then the enforcement default-on matrix.
-   sess407 (first full matrix, 0.26.2, `tests/evidence/sess406_v0262/matrix.txt`):
+   sess407 (first full matrix, 0.26.2, `/mxfs/evidence/sess406_v0262/matrix.txt`):
    base_shared PASS, inject3 PASS; every arm run WITHOUT the enforcement knobs
    (base_single, busy, mutate1, inject1/2, takeover) refused replay —
    `POLICY-REFUSED rc=-117`, quarantine=60, ATOMIC-SKIP — which is the designed
@@ -216,6 +216,22 @@ the next transaction boundary.  Terminal arms assert `frc = 0`.
   (FSWIDE), checked after xlog_recover returns (covers a last-txn detection);
   pre-purge `mxfs_v5_dlm_rman_verify_live` (item 17) publishes the same and
   purges nothing.  `P-RMAN-LIVECHECK-ERR` stays retryable.
+  The pre-purge check means something only BEFORE the first clear: once the
+  purge has started, a cleared entry is the purge and cannot be told from a
+  mutation.  So the release of the authority is itself durable state.  An OPEN
+  obligation case is authorized by its record (checked at `obl-publish`).  A
+  census-zero case writes `MXFS_RECOV_F_PURGE_AUTHORIZED` into the descriptor
+  by compare-and-write, flushed, after the check passes and before step 1, and
+  a later pass over that descriptor (a retry after a failed flush or
+  GRANTS_RELEASED CAS, a successor after the replayer's death, a whole-cluster
+  restart) skips only the check, flushing first because the bit may have been
+  read from a cache whose flush failed (`P-RMAN-PURGE-RESUME`).  The bit is
+  never inferred from missing bits: a flagless descriptor whose bits are
+  already partly gone still reads as mutated.  It starts at zero with every
+  descriptor and survives takeover and claim, which copy the whole sector.  A
+  node built before the bit ignores it and checks on every pass, so the
+  protection holds where every node that can run the ladder carries it.
+  `rman_purge_auth=0` is the same-build control.
 - 10: a retried attempt re-runs XFS recovery from the slice head (LSN-gated
   buffer/inode replay, intent/done pairs) — the same restartability a crash
   mid-recovery relies on; the mutation case no longer retries.

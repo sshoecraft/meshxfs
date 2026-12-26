@@ -27,7 +27,7 @@
 # (MXFS_FORCE_PREP=1).
 #
 # Usage: tests/iunl_mismatch_negative.sh <label> [node=test5] [nfds=200]
-# Env:   IMN_OUT (evidence dir — put it under tests/evidence/, NOT the scratchpad)
+# Env:   IMN_OUT (evidence dir — put it under /mxfs/evidence/, NOT the scratchpad)
 
 LABEL=${1:?label}; NODE=${2:-test5}; NFDS=${3:-200}
 cd "$(dirname "$0")/.." || exit 2

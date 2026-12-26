@@ -24,11 +24,11 @@
 # 3 preps + 8 laps + sweeps ~ 3x180 + 8x150 + 60 = ~1800 s wedge bound.
 #
 # Usage: MXFS_DEV=<by-id path> tests/d0524_freeob_race_2n.sh LABEL
-#   Evidence: tests/evidence/d0524_2n/<stamp>_<LABEL>/.  Exit 0 PASS, 1 FAIL,
+#   Evidence: /mxfs/evidence/d0524_2n/<stamp>_<LABEL>/.  Exit 0 PASS, 1 FAIL,
 #   2 INFRA, 3 INCONCLUSIVE.
 cd "$(dirname "$0")/.." || exit 2
 LABEL=${1:?label}
-EV=tests/evidence/d0524_2n/$(date -u +%Y%m%dT%H%M%SZ)_$LABEL
+EV=/mxfs/evidence/d0524_2n/$(date -u +%Y%m%dT%H%M%SZ)_$LABEL
 mkdir -p "$EV"
 LOG=$EV/run.log
 say() { echo "[$(date -u +%T)] $*" | tee -a "$LOG"; }

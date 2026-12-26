@@ -21,6 +21,26 @@ MODULE_PARM_DESC(evict_obligation_shutdown,
 		 "attempt a last-chance publish, then shut down rather than "
 		 "silently losing acknowledged data (1=on, 0=log only)");
 
+/*
+ * evict_open_clear_alone (default 1): eviction clears this node's published
+ * open mark whatever the membership is.
+ *
+ * A mark is published only while the mount has a peer, and it stays in this
+ * node's slot after the peer leaves.  Eviction is the last moment the shell
+ * that remembers the mark exists: the release it sends must carry the clear
+ * (or the standalone clear must run) even when no other node is a member,
+ * because the peer that comes back and unlinks the file reads that mark and
+ * defers its reap on it until this node's fence purge.  The BAST release path
+ * sends its clear the same way (xfs_mxfs_bast.c, "The CLEAR half is not
+ * membership-gated").  0 is the same-build control: alone, the release carries
+ * no open op and the standalone clear is skipped, as before; that is what a
+ * mount with sole_survivor_multi=0 did at every lone eviction.
+ */
+static int mxfs_evict_open_clear_alone = 1;
+module_param_named(evict_open_clear_alone, mxfs_evict_open_clear_alone, int, 0644);
+MODULE_PARM_DESC(evict_open_clear_alone,
+		 "eviction clears this node's published open mark whatever the membership (1, default); 0 = not while the mount answers single-node, as before (the control)");
+
 /* ─── Eviction ─── */
 
 /*
@@ -89,6 +109,8 @@ mxfs_evict_relmark_capture_locked(
 		}
 		if (READ_ONCE(ip->i_mxfs_relmark_epoch) ==
 				ip->i_mxfs_rearm_epoch &&
+		    READ_ONCE(ip->i_mxfs_relmark_lineage) ==
+				ip->i_mxfs_rearm_lineage &&
 		    READ_ONCE(ip->i_mxfs_relmark_res) == ip->i_mxfs_rearm_res)
 			return;
 		*res = ip->i_mxfs_rearm_res;
@@ -190,15 +212,96 @@ mxfs_evict_relmark(
 }
 
 /*
+ * H-IC1 instrument, every setting: reclaim reached an inode whose cached grant
+ * a no-inode release unlocked (MXFS_IF_NOINO_RELEASED).  What the DLM records
+ * for this node now (wire_mode) says what the control's unanchored release
+ * would clear: nothing, or a grant taken since by someone else on this node.
+ * gen against incarn+1 says whether a reuse reload adopted another
+ * incarnation (the evict check's class 2 at the control).  One slot read on
+ * CAW, the mirror on TCP; reclaim holds the inode's ILOCK, nothing here takes
+ * it.
+ */
+static void
+mxfs_evict_noino_note(
+	struct xfs_inode	*ip,
+	bool			honor)
+{
+	extern atomic_t		mxfs_evict_noino_released;
+	extern atomic_t		mxfs_evict_noino_wire_held;
+	static atomic_t		p_n = ATOMIC_INIT(0);
+	struct xfs_mount	*mp = ip->i_mount;
+	uint8_t			wire;
+
+	wire = mxfs_v5_dlm_inode_granted_mode(mp->m_mxfs_dlm, ip->i_ino);
+	atomic_inc(&mxfs_evict_noino_released);
+	if (wire != MXFS_LOCK_NL)
+		atomic_inc(&mxfs_evict_noino_wire_held);
+	if (atomic_inc_return(&p_n) <= 2000)
+		pr_warn("mxfs: P-EVICT-NOINO-RELEASED ino=%llu gen=%u imode=0%o nlink=%u cached_mode=%u wire_mode=%u routed=%d auth_state=%u inact=%u auth_epoch=%llu incarn=%u free_committed=%d stale=%d stale_src=%u pend=%llu dur=%llu honor=%d comm=%s -- reclaim reached an inode whose grant a no-inode release unlocked; %s\n",
+			(unsigned long long)ip->i_ino, VFS_I(ip)->i_generation,
+			VFS_I(ip)->i_mode, VFS_I(ip)->i_nlink,
+			(unsigned)ip->i_dlm_mode, (unsigned)wire,
+			ip->i_dlm_routed_iclus ? 1 : 0,
+			(unsigned)READ_ONCE(ip->i_mxfs_auth_state),
+			(unsigned)READ_ONCE(ip->i_mxfs_auth_inact),
+			(unsigned long long)READ_ONCE(ip->i_mxfs_auth_epoch),
+			READ_ONCE(ip->i_mxfs_auth_incarn),
+			xfs_iflags_test(ip, MXFS_IF_FREE_COMMITTED) ? 1 : 0,
+			ip->i_dlm_stale ? 1 : 0, (unsigned)ip->i_dlm_stale_src,
+			(unsigned long long)READ_ONCE(ip->i_mxfs_pub_pending_seq),
+			(unsigned long long)READ_ONCE(ip->i_mxfs_pub_durable_seq),
+			honor ? 1 : 0, current->comm,
+			honor ? "its tenure ends in core, nothing is released on the wire" :
+			ip->i_dlm_routed_iclus ? "a cluster-routed grant, released as before" :
+				"acted on as if held (evict_noino_honor 0)");
+}
+
+/*
+ * dl_reclaim_page_batch: whether this eviction reaches its release without a
+ * step that can sleep, so the releases the gang staged before it may stay
+ * staged while it runs.  A regular file in extent or local format, with no
+ * open publication obligation, no BAST work queued or running, no free
+ * committed, not routed to an inode cluster and no next pointer owed home:
+ * everything mxfs_dlm_evict then does before its release takes only spin
+ * locks and table locks, except the clean-release marker, which flushes for
+ * itself.  Anything else -- a directory's drain, the last-chance publish,
+ * waiting out a running BAST work, the extent-tree block retire of a btree
+ * file, a next-pointer landing, the free's or the cluster's synchronous
+ * release -- runs with nothing staged.  No new BAST work can be queued on an
+ * inode in reclaim (its arms take an igrab, which fails on it), so the two
+ * work_busy reads cannot be overtaken.
+ */
+static bool
+mxfs_evict_rcb_plain(
+	struct xfs_mount	*mp,
+	struct xfs_inode	*ip)
+{
+	return S_ISREG(VFS_I(ip)->i_mode) &&
+	       ip->i_df.if_format != XFS_DINODE_FMT_BTREE &&
+	       READ_ONCE(ip->i_mxfs_pub_pending_seq) ==
+			READ_ONCE(ip->i_mxfs_pub_durable_seq) &&
+	       !xfs_iflags_test(ip, MXFS_IF_FREE_COMMITTED) &&
+	       !ip->i_dlm_routed_iclus &&
+	       !work_busy(&ip->i_dlm_bast_work) &&
+	       !work_busy(&ip->i_dlm_bast_dwork.work) &&
+	       !mxfs_iunl_store_owed_at_release(mp, ip);
+}
+
+/*
  * Release cached DLM lock when inode is being reclaimed.
- * Called from xfs_reclaim_inode before i_ino is zeroed.
+ * Called from xfs_reclaim_inode before i_ino is zeroed.  @rb is the reclaim
+ * walk's release batch (dl_reclaim_page_batch), NULL for none: a plain
+ * release this node masters is staged in it and committed with the rest of
+ * its ledger page when the gang ends.
  */
 void
 mxfs_dlm_evict(
-	struct xfs_inode	*ip)
+	struct xfs_inode	*ip,
+	struct mxfs_dlm_relbatch *rb)
 {
 	struct xfs_mount	*mp = ip->i_mount;
 	bool			unpub;
+	bool			noino = false, honor = false;
 
 	/*
 	 *  (instrumented instrument — hunting a PROVEN but
@@ -243,8 +346,48 @@ mxfs_dlm_evict(
 			mxfs_dlmtr_dump();
 	}
 
+	/*
+	 * D-CAW-SOAK-INACT-CERT-EVICT-CLS2-SHUTS-DOWN-BOTH-NODES-AFTER-NOINO-
+	 * RELEASE-REUSE, H-IC1: a no-inode release unlocked the grant this inode
+	 * caches (MXFS_IF_NOINO_RELEASED, set once that unlock went through) and
+	 * reclaim reached the inode before any recycle could end the tenure
+	 * (mxfs_dlm_recycle_grant_check, H-NR1).  The DLM no longer records that
+	 * grant for this node; a peer may hold the number since, under an
+	 * incarnation a reuse reload can have adopted into this inode in place.
+	 * With evict_noino_honor the eviction acts on nothing the dead grant
+	 * authorised: no last-chance publish (an open obligation here fails
+	 * closed, as for any fork with no grant behind it), no drain written home,
+	 * no unlinked-list landing, no wire release (the release below is
+	 * unanchored: a grant this node took on the number since, for another
+	 * inode, would lose its bit).  It ends the tenure in core: the deferred
+	 * inactivation certificate counted as given up first, release-begin, the
+	 * clean-release marker the no-inode release never published, this node's
+	 * cached extent-tree images dropped, the mode lowered at the end.  0 is
+	 * the same-build control, which acts on the cached grant as before.
+	 * A cluster-routed inode is never honored: its cached mode is the inode
+	 * cluster's grant (i_dlm_routed_iclus), which a no-inode release of the
+	 * per-inode slot did not hold and did not release, so its cluster
+	 * release below stays.
+	 */
+	if (mp->m_mxfs_dlm &&
+	    !mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm) &&
+	    ip->i_dlm_mode != MXFS_LOCK_NL &&
+	    xfs_iflags_test(ip, MXFS_IF_NOINO_RELEASED)) {
+		extern int mxfs_evict_noino_honor;
+
+		noino = true;
+		honor = READ_ONCE(mxfs_evict_noino_honor) != 0 &&
+			!ip->i_dlm_routed_iclus;
+		mxfs_evict_noino_note(ip, honor);
+	}
+
 	if (!mp->m_mxfs_dlm)
 		return;
+
+	/* dl_reclaim_page_batch: nothing staged waits behind a step that can
+	 * sleep (mxfs_evict_rcb_plain) */
+	if (rb && !mxfs_evict_rcb_plain(mp, ip))
+		mxfs_v5_dlm_relbatch_flush(mp->m_mxfs_dlm, rb);
 
 	/*
 	 * FIX-3 tripwire (see the knob decl for the design).  An open
@@ -274,7 +417,7 @@ mxfs_dlm_evict(
 		 * publish must never write it over a peer's or a newer local
 		 * incarnation.  Its ledger is settled by equivalence at the
 		 * home-free site or the tripwire stays fail-closed. */
-		if (ip->i_dlm_mode == MXFS_LOCK_EX &&
+		if (ip->i_dlm_mode == MXFS_LOCK_EX && !honor &&
 		    !xfs_iflags_test(ip, XFS_ISTALE_CAW)) {
 			(void)mxfs_inode_cluster_durable(ip);
 			p237_landed =
@@ -359,6 +502,9 @@ mxfs_dlm_evict(
 			{ u8 dtr_om = ip->i_dlm_mode, dtr_os = ip->i_dlm_state;
 			ip->i_dlm_mode = MXFS_LOCK_NL;
 			mxfs_dlmtr_rec(ip, dtr_om, dtr_os, MXFS_SITE); }
+			spin_lock(&ip->i_dlm_lock);
+			mxfs_inode_authority_end_release_locked(ip, MXFS_SITE);
+			spin_unlock(&ip->i_dlm_lock);
 			ip->i_dlm_epoch++; ip->i_dlm_epoch_src = MXFS_SITE; mxfs_relbar_epoch_check(ip);
 			{ u8 dtr_om = ip->i_dlm_mode, dtr_os = ip->i_dlm_state;
 			ip->i_dlm_state = MXFS_DLM_ISTATE_NONE;
@@ -484,7 +630,7 @@ mxfs_dlm_evict(
 	 */
 	bool	evict_precensus_flagged = false;
 
-	if (ip->i_dlm_mode != MXFS_LOCK_NL &&
+	if (ip->i_dlm_mode != MXFS_LOCK_NL && !honor &&
 	    !mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm) &&
 	    S_ISDIR(VFS_I(ip)->i_mode)) {
 		struct mxfs_dir_undest_census	ec;
@@ -536,8 +682,8 @@ mxfs_dlm_evict(
 	 * silent release here is a durable cluster-wide loss.  Reclaim holds
 	 * i_lock; nothing below takes it.
 	 */
-	if (ip->i_dlm_mode != MXFS_LOCK_NL &&
-	    !mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm) &&
+	if (ip->i_dlm_mode != MXFS_LOCK_NL && !honor &&
+	    !mxfs_v5_dlm_alone_skips(mp->m_mxfs_dlm, MXFS_SS_EVICT_DRAIN) &&
 	    S_ISDIR(VFS_I(ip)->i_mode) &&
 	    (ip->i_df.if_format == XFS_DINODE_FMT_EXTENTS ||
 	     ip->i_df.if_format == XFS_DINODE_FMT_BTREE)) {
@@ -597,8 +743,8 @@ mxfs_dlm_evict(
 	 * platter-durable before the release.  P-EVICT-SFDIR is always-on so
 	 * the path is provable at instr=0.
 	 */
-	if (ip->i_dlm_mode != MXFS_LOCK_NL &&
-	    !mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm) &&
+	if (ip->i_dlm_mode != MXFS_LOCK_NL && !honor &&
+	    !mxfs_v5_dlm_alone_skips(mp->m_mxfs_dlm, MXFS_SS_EVICT_DRAIN) &&
 	    S_ISDIR(VFS_I(ip)->i_mode) &&
 	    ip->i_df.if_format == XFS_DINODE_FMT_LOCAL) {
 		bool durable = mxfs_inode_cluster_durable(ip);
@@ -636,8 +782,8 @@ mxfs_dlm_evict(
 	 * Reclaim holds i_lock; the landing takes the cluster buffer after it,
 	 * the order every transaction uses.
 	 */
-	if (ip->i_dlm_mode != MXFS_LOCK_NL &&
-	    !mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm) &&
+	if (ip->i_dlm_mode != MXFS_LOCK_NL && !honor &&
+	    !mxfs_v5_dlm_alone_skips(mp->m_mxfs_dlm, MXFS_SS_EVICT_DRAIN) &&
 	    !xfs_is_shutdown(mp))
 		mxfs_iunl_store_land(mp, ip, READ_ONCE(mxfs_unlprev_tenure) != 0,
 				     "evict");
@@ -677,13 +823,20 @@ mxfs_dlm_evict(
 		 * so begin_release is a no-op there by construction.
 		 */
 		spin_lock(&ip->i_dlm_lock);
-		mxfs_inact_cert_evict_check_locked(ip, MXFS_SITE);
+		mxfs_inact_cert_evict_check_locked(ip, noino, honor, MXFS_SITE);
 		mxfs_inode_authority_begin_release_locked(ip, MXFS_SITE);
 		mxfs_evict_relmark_capture_locked(ip, &rel_res, &rel_epoch,
 						  &rel_lineage, &rel_rearm);
 		spin_unlock(&ip->i_dlm_lock);
 
 		/*
+		 * H-IC1: the no-inode release already unlocked this grant and
+		 * published no clean-release marker (it has no inode to name
+		 * the tenure from); this one does, and nothing goes on the wire.
+		 * The marker needs no grant: it is this node's journal record of
+		 * its own tenure, which that release's drain fence left owing
+		 * the platter nothing.
+		 *
 		 *  /for a GENUINELY FREED inode use
 		 * the free-aware unlock so CAW piggybacks a dir_epoch/
 		 * last_ex_slot clear onto its own tombstone CAS, so the NEXT
@@ -701,7 +854,15 @@ mxfs_dlm_evict(
 		 * the live peer's slot (gen reset + epoch clear) after a
 		 * guard-skipped inactivation.
 		 */
-		if (ip->i_dlm_routed_iclus && !ip->i_dlm_unpublished) {
+		if (honor) {
+			extern atomic_t mxfs_evict_noino_honored;
+
+			mxfs_evict_relmark(ip, rel_res, rel_epoch, rel_lineage,
+					   &rel_marked,
+					   xfs_iflags_test(ip, MXFS_IF_FREE_COMMITTED),
+					   rel_rearm);
+			atomic_inc(&mxfs_evict_noino_honored);
+		} else if (ip->i_dlm_routed_iclus && !ip->i_dlm_unpublished) {
 			/* ICLUSTER release_check: is_free piggybacks the
 			 * tombstone CAS only if THIS call performs the
 			 * cluster release (sweep-clean under a pending BAST
@@ -801,16 +962,39 @@ mxfs_dlm_evict(
 					(unsigned long long)ip->i_ino);
 		} else {
 			mxfs_inode_authority_check_published(ip, MXFS_SITE);
+			/* dl_reclaim_page_batch: the marker is forced durable,
+			 * which sleeps; what the gang staged is committed first */
+			if (rb && rel_epoch && !rel_marked)
+				mxfs_v5_dlm_relbatch_flush(mp->m_mxfs_dlm, rb);
 			mxfs_evict_relmark(ip, rel_res, rel_epoch, rel_lineage,
 					   &rel_marked, false, rel_rearm);
 			/* 0.89.0 (D-0977): the evict clear rides this release
 			 * (see the block below) — the only durable form on TCP,
-			 * one CAS instead of two on CAW. */
-			mxfs_v5_dlm_inode_unlock_open(mp->m_mxfs_dlm, ip->i_ino, 0,
-				(ip->i_mxfs_open_pub &&
-				 !mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm) &&
-				 !xfs_iflags_test(ip, MXFS_IF_FREE_COMMITTED)) ?
-					-1 : 0);
+			 * one CAS instead of two on CAW.  A release that clears
+			 * the mark, or that the batch cannot take, is made the
+			 * single way inside the batched call. */
+			{
+				/* the clear is skipped for being alone only on
+				 * the control (evict_open_clear_alone=0) */
+				bool	clear_skipped =
+					!READ_ONCE(mxfs_evict_open_clear_alone) &&
+					mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm);
+				int	open_op = (ip->i_mxfs_open_pub &&
+					 !clear_skipped &&
+					 !xfs_iflags_test(ip, MXFS_IF_FREE_COMMITTED)) ?
+						-1 : 0;
+
+				if (ip->i_mxfs_open_pub)
+					mxfs_probe_ratelimited(
+					    "mxfs: P977-EVICT-CLEAR ino=%llu op=%d alone=%d skipped_alone=%d free=%d dlm_mode=%u -- evict release of an inode with a published open mark\n",
+						(unsigned long long)ip->i_ino, open_op,
+						mxfs_v5_dlm_alone_now(mp->m_mxfs_dlm) ? 1 : 0,
+						clear_skipped ? 1 : 0,
+						xfs_iflags_test(ip, MXFS_IF_FREE_COMMITTED) ? 1 : 0,
+						ip->i_dlm_mode);
+				mxfs_v5_dlm_inode_unlock_batched(mp->m_mxfs_dlm, rb,
+								 ip->i_ino, open_op);
+			}
 			if (ip->i_mxfs_open_pub)
 				ip->i_mxfs_open_pub = false;
 		}
@@ -835,7 +1019,8 @@ mxfs_dlm_evict(
 	 * of the inode publishes its absolute state, or its fence purge.
 	 */
 	if (ip->i_mxfs_open_pub && mp->m_mxfs_dlm &&
-	    !mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm) &&
+	    !(!READ_ONCE(mxfs_evict_open_clear_alone) &&
+	      mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm)) &&
 	    !xfs_iflags_test(ip, MXFS_IF_FREE_COMMITTED)) {
 		if (mxfs_v5_dlm_open_clear_rides_release(mp->m_mxfs_dlm))
 			mxfs_probe_ratelimited(
@@ -849,6 +1034,9 @@ mxfs_dlm_evict(
 	{ u8 dtr_om = ip->i_dlm_mode, dtr_os = ip->i_dlm_state;
 	ip->i_dlm_mode = MXFS_LOCK_NL;
 	mxfs_dlmtr_rec(ip, dtr_om, dtr_os, MXFS_SITE); }
+	spin_lock(&ip->i_dlm_lock);
+	mxfs_inode_authority_end_release_locked(ip, MXFS_SITE);
+	spin_unlock(&ip->i_dlm_lock);
 	ip->i_dlm_epoch++; ip->i_dlm_epoch_src = MXFS_SITE; mxfs_relbar_epoch_check(ip);
 	{ u8 dtr_om = ip->i_dlm_mode, dtr_os = ip->i_dlm_state;
 	ip->i_dlm_state = MXFS_DLM_ISTATE_NONE;
@@ -1169,6 +1357,34 @@ void mxfs_defer_reap_done(struct xfs_mount *mp, uint64_t ino)
 		}
 	}
 	spin_unlock(&mp->m_mxfs_reap_lock);
+}
+
+/*
+ * Does this mount hold a reap entry for @ino whose authority the reaper
+ * restores -- one it unlinked (OWN) or adopted, not an opener's RETIRE?  Copies
+ * the entry's generation, whether it is adopted, and its bucket; the entry
+ * stays where it is.  For iunl_reload_inact_inject (xfs/xfs_inode.c), which
+ * runs the reaper's retry for such an entry at a reload of it.  An entry the
+ * reaper has taken into its batch is not on the list and answers false.
+ */
+bool mxfs_defer_reap_peek(struct xfs_mount *mp, uint64_t ino, uint32_t *gen,
+			  bool *adopted, int16_t *bucket)
+{
+	struct mxfs_reap_entry *e;
+	bool found = false;
+
+	spin_lock(&mp->m_mxfs_reap_lock);
+	list_for_each_entry(e, &mp->m_mxfs_reap_list, l) {
+		if (e->ino == ino && e->kind != MXFS_REAP_RETIRE) {
+			*gen = e->gen;
+			*adopted = e->kind == MXFS_REAP_ADOPTED;
+			*bucket = e->bucket;
+			found = true;
+			break;
+		}
+	}
+	spin_unlock(&mp->m_mxfs_reap_lock);
+	return found;
 }
 
 void mxfs_reap_worker(struct work_struct *work)

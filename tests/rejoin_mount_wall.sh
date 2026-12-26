@@ -24,7 +24,7 @@ SSH=tools/mxfs_sshpass.sh
 set -- $(tools/mxfs_lab.sh group "$GROUP")
 [ $# -ge 2 ] || { echo "group $GROUP has fewer than 2 nodes"; exit 2; }
 P=$1; eval "R=\${$#}"              # P stays mounted, R rejoins
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_rejoin_mount_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_rejoin_mount_$LABEL
 mkdir -p "$OUT"
 rsx() { local t=$1 n=$2; shift 2; timeout "$t" $SSH "$n" "$*" < /dev/null 2>/dev/null | grep -av '^Warning\|^Unauthorized\|^If you'; }
 . tests/lib/runlock.sh

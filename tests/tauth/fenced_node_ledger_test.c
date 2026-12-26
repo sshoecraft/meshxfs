@@ -37,6 +37,8 @@
  *      writes nothing.
  * Each of 1-3 also asserts its exposure: the message reached C after its authority closed.
  * A FAIL on the write count of 1, 2 or 3 reproduces the rig defect.
+ * FNL_PARK=0 is the control (dl_auth_closed_park=0): 1-3 only print C's writes, and the run
+ * must find C writing after its authority closed, else the phases judge nothing.
  */
 #define NNODES 4
 #include "dlm_mesh.h"
@@ -135,16 +137,23 @@ static uint64_t c_writes(void)
     return nodes[2].ledger.store.writes;
 }
 
+extern int mxfs_dl_auth_closed_park;
+
 int main(void)
 {
     struct mxfs_resource_id R1, R0, R2, R4;
     struct vnode *A, *B, *C, *D;
     mxfs_node_id_t vAB[2], vABC[3], vABCD[4];
-    uint64_t w0, w;
+    uint64_t w0, w, w1, w2, w3;
     int rc, rx0;
+    /* FNL_PARK=0 runs the control: dl_auth_closed_park=0, under which phases
+     * 1-3 must find C writing (the defect), else they judge nothing */
+    const char *arm = getenv("FNL_PARK");
+    int park = !(arm && arm[0] == '0');
 
+    mxfs_dl_auth_closed_park = park;
     tl_mktemp("fenced_node_ledger_test");
-    printf("=== fenced_node_ledger_test file=%s ===\n", tl_path);
+    printf("=== fenced_node_ledger_test file=%s dl_auth_closed_park=%d ===\n", tl_path, park);
     format_region(base, uuid);
     dev = mxfs_pal_bdev_open(tl_path);
     if (!dev) { perror("bdev_open"); return 2; }
@@ -200,9 +209,15 @@ int main(void)
     rc = ex_once(B, &R2, 3, "1 B on R2, mastered by C");
     CHECK(C->lockreq_rx > rx0, "1 exposure: B's request reached C after its authority closed "
           "(%d LOCK_REQ)", C->lockreq_rx - rx0);
-    CHECK(rc != 0, "1 B's EX on R2 not granted by a master whose authority closed (rc=%d)", rc);
-    CHECK(c_writes() == w0, "1 C wrote nothing serving it (writes %llu -> %llu)",
-          (unsigned long long)w0, (unsigned long long)c_writes());
+    w1 = c_writes();
+    if (park) {
+        CHECK(rc != 0, "1 B's EX on R2 not granted by a master whose authority closed (rc=%d)", rc);
+        CHECK(w1 == w0, "1 C wrote nothing serving it (writes %llu -> %llu)",
+              (unsigned long long)w0, (unsigned long long)w1);
+    } else {
+        printf("  INFO 1 control: rc=%d, C writes %llu -> %llu\n", rc,
+               (unsigned long long)w0, (unsigned long long)w1);
+    }
 
     /* ── 2. D joins and owns R0's page, whose authority is C ── */
     D = node_up(3, vABCD[3], 5003, 4, 1);
@@ -213,8 +228,13 @@ int main(void)
     CHECK(C->handoff_rx[MXFS_HANDOFF_FREEZE_REQ] > rx0,
           "2 exposure: D asked C for R0's page after C's authority closed (%d FREEZE_REQ)",
           C->handoff_rx[MXFS_HANDOFF_FREEZE_REQ] - rx0);
-    CHECK(c_writes() == w0, "2 C prepared nothing away (writes %llu -> %llu)",
-          (unsigned long long)w0, (unsigned long long)c_writes());
+    w2 = c_writes();
+    if (park)
+        CHECK(w2 == w1, "2 C prepared nothing away (writes %llu -> %llu)",
+              (unsigned long long)w1, (unsigned long long)w2);
+    else
+        printf("  INFO 2 control: C writes %llu -> %llu\n", (unsigned long long)w1,
+               (unsigned long long)w2);
 
     /* ── 3. D takes R4's page, then leaves: its hand-off goes to C ── */
     rc = ex_once(A, &R4, 10, "3 A on R4, mastered by D");
@@ -231,8 +251,17 @@ int main(void)
     CHECK(C->handoff_rx[MXFS_HANDOFF_FROZEN] > rx0,
           "3 exposure: D handed C R4's page after C's authority closed (%d FROZEN)",
           C->handoff_rx[MXFS_HANDOFF_FROZEN] - rx0);
-    CHECK(c_writes() == w0, "3 C activated nothing (writes %llu -> %llu)",
-          (unsigned long long)w0, (unsigned long long)c_writes());
+    w3 = c_writes();
+    if (park) {
+        CHECK(w3 == w2, "3 C activated nothing (writes %llu -> %llu)",
+              (unsigned long long)w2, (unsigned long long)w3);
+    } else {
+        printf("  INFO 3 control: C writes %llu -> %llu\n", (unsigned long long)w2,
+               (unsigned long long)w3);
+        CHECK(w3 > w0, "control: with dl_auth_closed_park=0, C wrote ledger pages after its "
+              "authority closed (writes %llu -> %llu; else the phases judge nothing)",
+              (unsigned long long)w0, (unsigned long long)w3);
+    }
 
     mxfs_dlm_release_all(A->dlm);
     mxfs_dlm_release_all(B->dlm);

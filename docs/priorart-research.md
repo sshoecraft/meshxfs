@@ -705,4 +705,4 @@ but adapted for v5's kernel-XFS-fork architecture.
 - `~/src/mxfs.1/TASKS.md`, `TEAM.md`, `INFO.md`, `FIX.md`, `refactor.md`
 - `~/src/mxfs.1/p`, `~/src/mxfs.3/r/`, `~/src/mxfs.3/scripts/`
 - `~/src/mxfs.{1,2,3}/tools/`, `tests/`
-- `~/src/mxfs.wtf/`, `~/src/mxfs.x/` (status unknown — likely failed branches)
+- `~/src/mxfs.what/`, `~/src/mxfs.x/` (status unknown — likely failed branches)

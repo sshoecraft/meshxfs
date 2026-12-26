@@ -10,8 +10,8 @@
 # POLICY-REFUSED, zero quarantine imports, zero recovery-attributable EIO
 # (the board's node_death_replay row exercises armed foreign replay).
 cd /src/mxfs || exit 1
-LOG=tests/evidence/sess415_armed_board_0282.log
-EV=tests/evidence/sess415_armed_0282
+LOG=/mxfs/evidence/sess415_armed_board_0282.log
+EV=/mxfs/evidence/sess415_armed_0282
 mkdir -p "$EV"
 {
   echo "=== sess415 armed board start $(date -u +%FT%TZ) build=$(cat VERSION) sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') ==="

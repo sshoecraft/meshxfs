@@ -52,7 +52,7 @@ MNT=${MXFS_MNT:-/mnt/shared}
 mxfs_dev_resolve "$RM"; DEV=$MXFS_DEV_RESOLVED
 IMG=$(tools/mxfs_host_image.sh) || { echo "$IMG"; exit 2; }
 MOUNT_BOUND=300
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_bootseal
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_bootseal
 mkdir -p "$OUT"
 TREE_SV=$(modinfo mxfs.ko 2>/dev/null | awk '/srcversion/{print $2}')
 KO_MD5=$(md5sum mxfs.ko | awk '{print $1}')

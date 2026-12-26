@@ -30,7 +30,7 @@ REPO=$(cd "$(dirname "$0")/.." && pwd)
 CONFIG=${1:?configuration}
 GROUP=${2:?group}
 LAPS=${3:?laps}
-OUT="$REPO/tests/evidence/repro_agstrand_$(date -u +%Y%m%dT%H%M%SZ)-$GROUP"
+OUT="/mxfs/evidence/repro_agstrand_$(date -u +%Y%m%dT%H%M%SZ)-$GROUP"
 mkdir -p "$OUT"
 NODES=$("$REPO/tools/mxfs_lab.sh" group "$GROUP") || exit 2
 echo "repro: $CONFIG on $GROUP, $LAPS laps, evidence $OUT"

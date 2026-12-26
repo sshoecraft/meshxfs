@@ -58,7 +58,7 @@ EXPECT=${EXPECT:-fix}
 SSH=tools/mxfs_sshpass.sh
 MNT=${MXFS_MNT:-/mnt/shared}
 PARAMS=/sys/module/mxfs/parameters
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0965race_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0965race_$LABEL
 mkdir -p "$OUT"
 # rs/rsx/measure/window_count_into/mxfs_dev_resolve (tests/lib/rig.sh):
 # every count a verdict is taken from is acquired into its own file and

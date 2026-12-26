@@ -5,13 +5,13 @@
 #
 #   setsid nohup tests/rig_after.sh <wait-log> <label> <max-wait-s> -- <cmd...>
 #
-# Appends to tests/evidence/rig_after_<label>.log; the command's stdout /
+# Appends to /mxfs/evidence/rig_after_<label>.log; the command's stdout /
 # stderr go there too.  budget: <max-wait-s> is the CALLER's derived bound
 # on the upstream chain; the command itself must carry its own timeout.
 WAIT=${1:?wait log}; LABEL=${2:?label}; MAXW=${3:?max wait s}
 shift 3; [ "${1:-}" = "--" ] && shift
 cd "$(dirname "$0")/.." || exit 2
-LOG=tests/evidence/rig_after_${LABEL}.log
+LOG=/mxfs/evidence/rig_after_${LABEL}.log
 {
   echo "=== rig_after $LABEL start $(date -u +%FT%TZ) waiting on $WAIT (max ${MAXW}s): $* ==="
   w=0

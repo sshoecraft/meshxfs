@@ -15,17 +15,16 @@
 # 120 s (a CAW mount's slot claim and the TCP membership wait are each under
 # 60 s on the rig), a 64 MiB write and read 60 s each, umount 60 s.
 #
-# TREE names another built tree under ~/src (a published version's source, say
-# ~/src/mxfs-v130) whose module and tools the nodes load instead; the nodes see
-# it as /src/<its name>.  MKFS_ARGS is passed to mkfs, which lays the volume
-# out for the device's logical block size (512 or 4096) on its own.
+# The nodes load the tree's own module and tools, which they see as
+# /src/mxfs.  MKFS_ARGS is passed to mkfs, which lays the volume out for the
+# device's logical block size (512 or 4096) on its own.
 #
 # ONE=1 mounts the first node only: it writes a 64 MiB file, unmounts, mounts
 # again and reads it back (the remount 120 s, the read 60 s).  Two nodes
 # writing inodes of the same 4096-byte blocks, which the merged inode-cluster
 # write exists for (docs/4kn-support.md), is tests/fourkn_merge_2node.sh.
 #
-# Usage: [MODARGS="..."] [MKFS_ARGS="..."] [ONE=1] [TREE=<path>] tests/fourkn_mount_probe.sh <dev> <node1> <node2>
+# Usage: [MODARGS="..."] [MKFS_ARGS="..."] [ONE=1] tests/fourkn_mount_probe.sh <dev> <node1> <node2>
 set -u
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 . "$HERE/tools/mxfs_lab.sh"
@@ -34,10 +33,9 @@ DEV=${1:?device}; N1=${2:?node1}; N2=${3:?node2}
 MODARGS=${MODARGS:-}
 MKFS_ARGS=${MKFS_ARGS:-}
 ONE=${ONE:-0}
-TREE=${TREE:-$HERE}
-NREPO=/src/$(basename "$TREE")
+NREPO=/src/$(basename "$HERE")
 MNT=/mnt/fourkn
-SV=$(modinfo -F srcversion "$TREE/mxfs.ko")
+SV=$(modinfo -F srcversion "$HERE/mxfs.ko")
 MARK="FOURKN-PROBE-$(date -u +%Y%m%dT%H%M%SZ)"
 on() { timeout "$3" "$SSH" "$(lab_addr "$1")" "$2" </dev/null 2>&1 | grep -avE '^Warning:|^Unauthorized|^If you|^$'; }
 step() { echo "$(date -u +%FT%TZ) $*"; }

@@ -37,8 +37,8 @@ LABEL=${1:?label}; ARM=${2:?arm control|fix}; A=${3:-test17}; B=${4:-test18}
 GROUP=${5:-g2e}; CONF=${6:-2/net/mesh/mpath}
 case "$ARM" in control) VERIFY=0 ;; fix) VERIFY=1 ;; *) echo "ABORT: arm must be control or fix"; exit 2 ;; esac
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd); cd "$REPO"
-MXFS_FORCE_PREP=1 ./run.sh "$CONF" --group "$GROUP" prep_cluster > "tests/evidence/prep_oadi_${LABEL}.log" 2>&1 ||
-    { echo "ABORT: prep of $CONF on $GROUP failed (tests/evidence/prep_oadi_${LABEL}.log)"; echo "RESULT: ABORT label=$LABEL stage=prep"; exit 2; }
+MXFS_FORCE_PREP=1 ./run.sh "$CONF" --group "$GROUP" prep_cluster > "/mxfs/evidence/prep_oadi_${LABEL}.log" 2>&1 ||
+    { echo "ABORT: prep of $CONF on $GROUP failed (/mxfs/evidence/prep_oadi_${LABEL}.log)"; echo "RESULT: ABORT label=$LABEL stage=prep"; exit 2; }
 SSH=tools/mxfs_sshpass.sh
 . "$(dirname "$0")/lib/rig.sh"
 export MXFS_NODE_LIST=${MXFS_NODE_LIST:-"$A $B"}
@@ -47,7 +47,7 @@ MNT=${MXFS_MNT:-/mnt/shared}
 # the oracle's image, resolved while the pair is mounted: unmounted, a pool
 # LUN has no device basis left to match it by
 HOST_IMG=$(tools/mxfs_host_image.sh "$A") || { echo "$HOST_IMG"; echo "RESULT: ABORT label=$LABEL stage=device"; exit 2; }
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_orphanadopt_${LABEL}
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_orphanadopt_${LABEL}
 mkdir -p "$OUT"
 fails=0
 P=/sys/module/mxfs/parameters

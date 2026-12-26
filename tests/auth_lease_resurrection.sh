@@ -81,7 +81,7 @@ PARM=/sys/module/mxfs/parameters
 DUMP=/src/mxfs/tools/disklock_hb_dump.py
 CHK=/src/mxfs/tools/chk_mxfs
 PARK_MS=${PARK_MS:-45000}
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_authres_${ARM}_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_authres_${ARM}_$LABEL
 mkdir -p "$OUT"
 fails=0
 . "$(dirname "$0")/lib/rig.sh"

@@ -32,12 +32,12 @@ set -u
 LABEL=${1:?label}; shift
 ARMS=${*:-aptpl storage network}
 cd "$(dirname "$0")/.." || exit 2
-LOG=tests/evidence/fpart_sweep_$LABEL.log
+LOG=/mxfs/evidence/fpart_sweep_$LABEL.log
 s0=$(date +%s); n=0; pass=0
 echo "SWEEP START label=$LABEL arms=[$ARMS] $(date -u +%FT%TZ)" >> "$LOG"
 for a in $ARMS; do
     n=$((n+1)); s=$(date +%s)
-    con=tests/evidence/fpart_${LABEL}_$a.console
+    con=/mxfs/evidence/fpart_${LABEL}_$a.console
     case $a in
         aptpl)   timeout 90  tests/pr_aptpl_probe.sh "$LABEL-$a" > "$con" 2>&1 ;;
         storage) ARM=storage timeout 700 tests/fence_partition_reconnect.sh "$LABEL-$a" > "$con" 2>&1 ;;

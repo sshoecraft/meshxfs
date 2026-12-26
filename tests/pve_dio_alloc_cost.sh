@@ -20,7 +20,7 @@
 # Usage: tests/pve_dio_alloc_cost.sh <host> [dir]   (dir default /mnt/shared/pvedio)
 # Env:   LOAD_S (default 30), FILL_MB (default 1024), ARMS (default
 #        "hole unwritten overwrite"), EVID (default
-#        tests/evidence/pve_dio_alloc_cost/<UTC stamp>)
+#        /mxfs/evidence/pve_dio_alloc_cost/<UTC stamp>)
 set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 SSHP="$REPO/tools/mxfs_sshpass.sh"
@@ -29,7 +29,7 @@ DIR=${2:-/mnt/shared/pvedio}
 LOAD_S=${LOAD_S:-30}
 FILL_MB=${FILL_MB:-1024}
 read -r -a ARMS <<<"${ARMS:-hole unwritten overwrite}"
-EVID=${EVID:-$REPO/tests/evidence/pve_dio_alloc_cost/$(date -u +%Y%m%dT%H%M%SZ)}
+EVID=${EVID:-/mxfs/evidence/pve_dio_alloc_cost/$(date -u +%Y%m%dT%H%M%SZ)}
 mkdir -p "$EVID" || exit 1
 say() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$EVID/summary.txt"; }
 on() {  # <cmd> [timeout]

@@ -48,7 +48,7 @@ IMG=$(tools/mxfs_host_image.sh) || { echo "$IMG"; exit 2; }
 MNT=${MXFS_MNT:-/mnt/shared}
 P=/sys/module/mxfs/parameters
 MARK="RADV-$LABEL-$ARM-$(date -u +%H%M%S)"
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_radv_$ARM
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_radv_$ARM
 mkdir -p "$OUT"
 TREE_SV=$(modinfo mxfs.ko 2>/dev/null | awk '/srcversion/{print $2}')
 #   takeover   (sess91 ruling item 4) inject=1 on R so the ladder is retrying;

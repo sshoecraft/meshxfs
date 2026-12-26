@@ -37,7 +37,7 @@
 # Env:
 #   PVE_HOSTS   "<addr> ..." (required, three or more: HA needs a majority
 #               without the dead host)
-#   SRC_VMID (9000, scripts/pve_cloud_guest.sh)  VMID (9200)  SHARED (mxfssan)
+#   SRC_VMID (9000, scripts/pve_guest_src.sh)  VMID (9200)  SHARED (mxfssan)
 #   MNT         the volume every host mounts (default /mnt/mxfssan)
 #   SAN_DEV     its device path on the hosts (default the pve9 multipath map,
 #               as tests/pve_storage_ops.sh; a single path's by-path link is
@@ -59,7 +59,7 @@
 #   BY_BUDGET_MS the longest a bystander write may take (default 30000: a
 #               guest's own I/O timeout, the bound tests/pve_pair_failover.sh
 #               holds a takeover's I/O to)
-# Evidence: tests/evidence/pve_ha_failover/<UTC stamp>/
+# Evidence: /mxfs/evidence/pve_ha_failover/<UTC stamp>/
 set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 SSHP="$REPO/tools/mxfs_sshpass.sh"
@@ -75,10 +75,10 @@ HA_BUDGET=${HA_BUDGET:-300}; WRITE_BUDGET=${WRITE_BUDGET:-32}; BOOT_BUDGET=${BOO
 CLONE_BUDGET=${CLONE_BUDGET:-400}; MIG_BUDGET=${MIG_BUDGET:-30}
 CPU=${CPU:-x86-64-v2}
 TAG="mxfs HA failover test clone (tests/pve_ha_failover.sh)"
-EVID=${EVID:-$REPO/tests/evidence/pve_ha_failover/$(date -u +%Y%m%dT%H%M%SZ)}
+EVID=${EVID:-/mxfs/evidence/pve_ha_failover/$(date -u +%Y%m%dT%H%M%SZ)}
 mkdir -p "$EVID" || exit 1
 LOG=$EVID/log
-BAD='I/O error|blocked for more than|WARNING:|BUG:|Oops|Shutting down filesystem|P-WITHDRAW|RECOVERY_BLOCKED|self-fenc|corrupt|Call Trace'
+. "$REPO/tests/lib/pve_kmsg_bad.sh"   # kmsg_bad, kmsg_stall
 bad=0
 
 on() { timeout "${3:-60}" "$SSHP" "$1" "$2" </dev/null 2>&1 | grep -avE '^Warning:|^Unauthorized|^If you|^$'; return "${PIPESTATUS[0]}"; }
@@ -143,7 +143,7 @@ if [ -n "$cur" ]; then
     on "${ADDR[$cur]}" "ha-manager remove vm:$VMID >/dev/null 2>&1; qm stop $VMID --skiplock 1 >/dev/null 2>&1; qm destroy $VMID --purge 1" 300 | tail -1 | tee -a "$LOG"
 fi
 src=$(node_of "$SRC_VMID")
-[ -n "$src" ] || { say "FAIL: no source VM $SRC_VMID (scripts/pve_cloud_guest.sh)"; exit 1; }
+[ -n "$src" ] || { say "FAIL: no source VM $SRC_VMID (scripts/pve_guest_src.sh)"; exit 1; }
 t=$(date +%s)
 on "${ADDR[$src]}" "qm clone $SRC_VMID $VMID --full 1 --storage $SHARED --format raw --name mxfs-ha && qm set $VMID --description '$TAG' --onboot 0 --cpu $CPU >/dev/null && echo CLONED" "$CLONE_BUDGET" > "$EVID/clone.txt" 2>&1
 grep -q CLONED "$EVID/clone.txt" || { say "FAIL: clone: $(tail -3 "$EVID/clone.txt" | tr '\n' ' ')"; exit 1; }
@@ -187,7 +187,7 @@ say "bystander $BYVMID up on $NB at $BIP, writing"
 h=${ADDR[$N0]}
 on "$h" "qm start $VMID" 120 | tee -a "$LOG"
 t=$(date +%s)
-wait_guest "$h" 300 "$t" || { fail "the guest did not come up on $N0 within 300s (first boot: cloud-init installs its agent)"; exit 1; }
+wait_guest "$h" 300 "$t" || { fail "the guest did not come up on $N0 within 300s (twice the ~150 s guest boot HA_BUDGET counts)"; exit 1; }
 say "guest up on $N0 after $(( $(date +%s) - t ))s at $GIP"
 WRITER='mkdir -p /root/mig && cd /root/mig && rm -f stop stopped pause paused f*.tmp && n=$(cat count 2>/dev/null | cut -d" " -f1); n=${n:-0}
 while [ ! -e stop ]; do
@@ -316,8 +316,8 @@ for n in "${!ADDR[@]}"; do
     a=${ADDR[$n]}
     if [ "$n" = "$N0" ]; then since=$(cat "$EVID/t1-$a" 2>/dev/null); else since=$(cat "$EVID/t0-$a"); fi
     on "$a" "journalctl -k --since @${since:-0} --no-pager -o short-iso" 60 > "$EVID/kmsg-$n.txt"
-    hbad=$(grep -aE "$BAD" "$EVID/kmsg-$n.txt")
-    say "$n kernel log: $(wc -l < "$EVID/kmsg-$n.txt") lines, bad=$(grep -c . <<<"$hbad")"
+    hbad=$(kmsg_bad "$EVID/kmsg-$n.txt")
+    say "$n kernel log: $(wc -l < "$EVID/kmsg-$n.txt") lines, bad=$(grep -c . <<<"$hbad") $(kmsg_stall "$EVID/kmsg-$n.txt")"
     [ -z "$hbad" ] || fail "$n logged: $(head -3 <<<"$hbad" | cut -c1-200 | tr '\n' ' ')"
     mounted "$a" || fail "$n does not hold $MNT at the end"
 done

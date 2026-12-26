@@ -1,0 +1,9 @@
+# guard_census_2_tcp_direct.queue — the guard_census row alone at 2/net/mesh/direct, on two pool VMs: a pass on the
+# build being released after the row's reviewed inventory (tests/criteria/sole_survivor_sites.json) was brought up to
+# date.  The row reads MXFS's own source; the prep before it is what a filtered run.sh asks for.
+#
+# Bounds: the prep's own budget 300 s, the pool's take and power-up 120 s; the row's 20 s and run.sh's preflight,
+# marks and evidence copy 100 s.  Waits for another run's configuration lock are deducted by the queue.
+#@pool 2
+420 MXFS_CONFIG_LOCK_WAIT_S=1800 MXFS_FORCE_PREP=1 MXFS_KEEP_ARTIFACTS=1 tests/lib/preflight_wait.sh 300 ./run.sh 2/net/mesh/direct --pool prep_cluster < /dev/null
+120 MXFS_CONFIG_LOCK_WAIT_S=120 MXFS_KEEP_ARTIFACTS=1 ./run.sh 2/net/mesh/direct --pool guard_census < /dev/null

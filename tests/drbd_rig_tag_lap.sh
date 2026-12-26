@@ -48,7 +48,7 @@ HERE="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 SSH="$HERE/tools/mxfs_sshpass.sh"
 NREPO=/src/$(basename "$HERE")
 SW=${MXFS_RIG_TAG_DRBD:-1}
-OUTREL=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_drbdrigtag_$LABEL
+OUTREL=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_drbdrigtag_$LABEL
 OUT=$HERE/$OUTREL
 mkdir -p "$OUT"
 exec > >(tee -a "$OUT/lap.log") 2>&1

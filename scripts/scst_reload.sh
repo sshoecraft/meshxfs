@@ -48,7 +48,7 @@ KDIR=/lib/modules/$(uname -r)/extra
 SCSTADMIN=/usr/local/sbin/scstadmin
 DAEMON=/usr/local/sbin/iscsi-scstd
 PIDF=/run/iscsi-scstd.pid
-OUT=$HERE/tests/evidence/scst_reload_$(date -u +%Y%m%dT%H%M%SZ)
+OUT=/mxfs/evidence/scst_reload_$(date -u +%Y%m%dT%H%M%SZ)
 mkdir -p "$OUT"
 exec > >(tee -a "$OUT/reload.log") 2>&1
 step() { echo "$(date -u +%FT%T.%3NZ) $*"; }

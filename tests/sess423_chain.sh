@@ -9,7 +9,7 @@
 set -u
 cd /src/mxfs || exit 2
 LABEL=${1:-s423}
-E=tests/evidence
+E=/mxfs/evidence
 prep_caw() { timeout 300 ./run.sh 32/disk/caw/mpath prep_cluster > "$E/sess423_${LABEL}_prep_$1.log" 2>&1; echo "STAGE prep caw $1 rc=$?"; }
 {
   echo "=== sess423 chain $LABEL start $(date -u +%FT%TZ) build=$(cat VERSION) sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') ==="

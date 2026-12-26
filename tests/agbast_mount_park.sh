@@ -33,7 +33,7 @@ MOUNT_BOUND_S=${MOUNT_BOUND_S:-12}
 cd "$(dirname "$0")/.." || exit 2
 SSH=tools/mxfs_sshpass.sh
 NODES=$(tools/mxfs_lab.sh group "$GROUP") || exit 2
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_agbast_park_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_agbast_park_$LABEL
 mkdir -p "$OUT"
 rsx() { local t=$1 n=$2; shift 2; timeout "$t" $SSH "$n" "$*" < /dev/null 2>/dev/null | grep -av '^Warning\|^Unauthorized\|^If you'; }
 . tests/lib/runlock.sh

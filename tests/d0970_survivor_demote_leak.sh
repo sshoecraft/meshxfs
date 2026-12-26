@@ -32,7 +32,7 @@ cd /src/mxfs || exit 1
 S=${1:?survivor}; P=${2:?peer}; N=${3:-200}; LABEL=${4:-svdl}
 SSH=tools/mxfs_sshpass.sh
 MNT=${MXFS_MNT:-/mnt/shared}
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_svdl_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_svdl_$LABEL
 mkdir -p "$OUT"
 filt() { grep -av '^Unauthorized\|^Warning:\|^If you'; }
 rs() { timeout "$1" $SSH "$2" "$3" 2>/dev/null | filt; }

@@ -24,7 +24,7 @@
 #   MXFS_GROUP       rig group (default g2)
 #   QREPAIR_TOOLS    the tools directory as the NODES see it (default: this
 #                    tree's tools/, under the /src NFS mount)
-#   QREPAIR_EVID     evidence directory (default <tree>/tests/evidence/quarantine_repair/<stamp>)
+#   QREPAIR_EVID     evidence directory (default /mxfs/evidence/quarantine_repair/<stamp>)
 #   RIG              the drbd_rig.sh to drive (default: this tree's)
 #   QREPAIR_KO       the mxfs.ko the nodes load as /src/mxfs/mxfs.ko (default:
 #                    this tree's), for prep_node.sh's md5 check
@@ -44,7 +44,7 @@ DEV=/dev/drbd0
 MNT=/mnt/shared
 MODE=${1:-}
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-EVID=${QREPAIR_EVID:-$REPO/tests/evidence/quarantine_repair/$STAMP-$MODE}
+EVID=${QREPAIR_EVID:-/mxfs/evidence/quarantine_repair/$STAMP-$MODE}
 case "$REPO" in
     /home/steve/src/*) NODE_TREE=/src/${REPO#/home/steve/src/} ;;
     *)                 NODE_TREE=$REPO ;;

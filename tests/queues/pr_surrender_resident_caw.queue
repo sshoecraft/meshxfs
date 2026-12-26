@@ -1,0 +1,13 @@
+# D-PR-SURRENDER-RE-REGISTERS-A-FENCED-KEY-AFTER-ITS-FENCE-CLEARED, integrity half: the resident-slot
+# check (pr_surrender_resident=1).  PF_THAW_AFTER_RECOVERY thaws the victim only after the survivor's
+# P163, the order the defect needs.  Expect: fix rows 2 registrations after the thaw and
+# P-PR-SURRENDER-NOT-NEEDED desc_rc=-2 on the victim; control rows (resident=0) 3 registrations.
+export MXFS_TEST_ENV=PF_THAW_AFTER_RECOVERY=60
+export MXFS_FORCE_PREP=1
+./run.sh 2/disk/caw/mpath --group g2b path_fenced_return
+./run.sh 2/disk/caw/mpath --group g2b path_fenced_return
+./run.sh 2/disk/caw/mpath --group g2b path_fenced_return
+./run.sh 2/disk/caw/mpath --group g2b path_fenced_return
+export MXFS_EXTRA_MODARGS=pr_surrender_resident=0
+./run.sh 2/disk/caw/mpath --group g2b path_fenced_return
+./run.sh 2/disk/caw/mpath --group g2b path_fenced_return

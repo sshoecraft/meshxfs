@@ -33,6 +33,7 @@
 extern int mxfs_dl_capacity_wait_local;
 extern int mxfs_dl_capacity_park;
 extern atomic_t mxfs_dl_capacity_park_n;
+extern atomic_t mxfs_dl_grant_gone_n;
 
 #define FILL MXFS_TAUTH_ENTRIES_PER_PAGE
 #define NCAND (FILL + 16)
@@ -92,7 +93,7 @@ static int race(const char *lap, const struct mxfs_resource_id *T, struct vnode 
                 int b_budget, uint64_t *late_ms)
 {
     struct lock_job *jb, *jl;
-    int first = -1;
+    int first = -1, gone = atomic_read(&mxfs_dl_grant_gone_n);
 
     jb = lock_async(B, T, MXFS_LOCK_EX, b_budget);
     mxfs_pal_sleep_ms(300);
@@ -109,9 +110,10 @@ static int race(const char *lap, const struct mxfs_resource_id *T, struct vnode 
     if (!jb->done)
         lock_wait(jb, 30000);
     printf("  INFO %s B done=%d rc=%d granted=%u t1=%llu | late done=%d rc=%d granted=%u "
-           "t1=%llu wait_ms=%llu\n", lap, jb->done, jb->rc, jb->granted,
+           "t1=%llu wait_ms=%llu gone=%d\n", lap, jb->done, jb->rc, jb->granted,
            (unsigned long long)jb->t1, jl->done, jl->rc, jl->granted,
-           (unsigned long long)jl->t1, (unsigned long long)(jl->t1 - jl->t0));
+           (unsigned long long)jl->t1, (unsigned long long)(jl->t1 - jl->t0),
+           atomic_read(&mxfs_dl_grant_gone_n) - gone);
     *late_ms = jl->done ? jl->t1 - jl->t0 : 0;
     if (jb->done && jb->rc == 0 && jl->done && jl->rc == 0)
         first = jb->t1 <= jl->t1 ? 1 : 0;

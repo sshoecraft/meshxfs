@@ -55,7 +55,7 @@ KO=${KO:-/src/mxfs/mxfs.ko}
 DURATION=${DURATION:-8}
 ARM_AFTER=${ARM_AFTER:-3}
 WORKERS=${WORKERS:-6}
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0945_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0945_$LABEL
 mkdir -p "$OUT"
 filt() { grep -av '^Unauthorized\|^Warning:\|^If you\|^$'; }
 # rs: tests/lib/rig.sh (sourced above) provides the same helper; a local copy would shadow it

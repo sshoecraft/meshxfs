@@ -29,6 +29,21 @@ typedef char mxfs_rman_obl_bitmap_check[
     (MXFS_RMAN_OBL_DONE_BITMAP_BYTES * 8u >= MXFS_RECOV_OBL_MAX_EXTENTS) ? 1 : -1];
 typedef char mxfs_rman_obl_zone_align_check[
     ((MXFS_RMAN_OBL_DONE_OFF % 4096u) == 0) ? 1 : -1];
+/* the progress record: two copies after the proof, ending at the zone end */
+typedef char mxfs_rman_obl_prog_size_check[
+    (sizeof(struct mxfs_rman_obl_prog) == MXFS_RMAN_OBL_PROG_COPY_BYTES) ? 1 : -1];
+typedef char mxfs_rman_obl_prog_crc_last_check[
+    (offsetof(struct mxfs_rman_obl_prog, crc32c) ==
+     MXFS_RMAN_OBL_PROG_COPY_BYTES - 4) ? 1 : -1];
+typedef char mxfs_rman_obl_prog_after_proof_check[
+    (MXFS_RMAN_OBL_DONE_OFF + MXFS_RMAN_OBL_DONE_BYTES <= MXFS_RMAN_OBL_PROG_OFF)
+    ? 1 : -1];
+typedef char mxfs_rman_obl_prog_fit_check[
+    (MXFS_RMAN_OBL_PROG_OFF + MXFS_RMAN_OBL_PROG_BYTES <= MXFS_RMAN_OBL_ZONE_END &&
+     MXFS_RMAN_OBL_PROG_COPIES * MXFS_RMAN_OBL_PROG_COPY_BYTES ==
+     MXFS_RMAN_OBL_PROG_BYTES) ? 1 : -1];
+typedef char mxfs_rman_obl_prog_align_check[
+    ((MXFS_RMAN_OBL_PROG_OFF % 4096u) == 0) ? 1 : -1];
 
 static bool done_all_zero(const void *p, size_t len)
 {
@@ -180,6 +195,126 @@ int mxfs_rman_obl_done_check(const struct mxfs_rman_obl_done *p,
 		w = "proof not committed (phase 1 only)";
 		rc = -EINPROGRESS;
 		goto out;
+	}
+	rc = 0;
+out:
+	if (why)
+		*why = w;
+	return rc;
+}
+
+uint32_t mxfs_rman_obl_prog_crc(uint32_t fs_gen, uint32_t node_id,
+				uint64_t epoch,
+				const struct mxfs_rman_obl_prog *p)
+{
+	struct obl_done_ident id;
+	uint32_t crc;
+
+	id.fs_gen  = fs_gen;
+	id.node_id = node_id;
+	id.epoch   = epoch;
+	crc = mxfs_pal_crc32c(~0U, p, offsetof(struct mxfs_rman_obl_prog, crc32c));
+	return mxfs_pal_crc32c(crc, &id, sizeof(id));
+}
+
+int mxfs_rman_obl_prog_check(const struct mxfs_rman_obl_prog *p,
+			     const struct mxfs_recov_obl *rec,
+			     const struct mxfs_rman_obl_hdr *hdr,
+			     uint32_t fs_gen, uint32_t node_id,
+			     uint64_t epoch, uint32_t rman_slot,
+			     uint64_t recovery_gen, uint16_t copy,
+			     const char **why)
+{
+	const char *w = "ok";
+	int rc = -EPROTO;
+	uint32_t i;
+
+	if (!p || !rec || !hdr) {
+		w = "no progress/record/header image";
+		goto out;
+	}
+	if (done_all_zero(p, sizeof(*p))) {
+		w = "no progress (all zero)";
+		rc = -ENOENT;
+		goto out;
+	}
+	if (p->magic != MXFS_RMAN_OBL_PROG_MAGIC) {
+		w = "progress magic";
+		goto out;
+	}
+	if (p->version != MXFS_RMAN_OBL_PROG_VERSION) {
+		w = "progress version";
+		goto out;
+	}
+	if (p->length != MXFS_RMAN_OBL_PROG_COPY_BYTES) {
+		w = "progress length";
+		goto out;
+	}
+	if (p->copy != copy) {
+		w = "progress copy index differs from the half it was read from";
+		goto out;
+	}
+	if (p->crc32c != mxfs_rman_obl_prog_crc(fs_gen, node_id, epoch, p)) {
+		w = "progress crc / victim identity";
+		goto out;
+	}
+	if (!done_all_zero(p->pad, sizeof(p->pad))) {
+		w = "progress reserved bytes";
+		goto out;
+	}
+	if (p->flags & ~MXFS_RMAN_OBL_PROG_F_ALL) {
+		w = "progress unknown flag";
+		goto out;
+	}
+	if (p->seq == 0) {
+		w = "progress seq";
+		goto out;
+	}
+	/* a well-formed record of the slot's identity: from here on a mismatch
+	 * is another case's record, not damage */
+	rc = -ESTALE;
+	if (p->rman_slot != rman_slot || p->victim_node != node_id ||
+	    p->victim_epoch != epoch || p->victim_fs_gen != fs_gen ||
+	    p->recovery_gen != recovery_gen) {
+		w = "progress names another recovery case";
+		goto out;
+	}
+	if (p->pub_seq == 0 || p->pub_seq != rec->pub_seq ||
+	    p->pub_seq != (uint32_t)hdr->seq) {
+		w = "progress names another list publication";
+		goto out;
+	}
+	if (p->count == 0 || p->count != rec->count || p->count != hdr->count ||
+	    p->list_crc32c != rec->list_crc32c ||
+	    p->list_crc32c != hdr->entries_crc32c ||
+	    p->hdr_crc32c != hdr->hdr_crc32c ||
+	    p->obl_ag_mask != rec->obl_ag_mask) {
+		w = "progress names another list (count/crc/mask)";
+		goto out;
+	}
+	/* the case is ours: anything inconsistent now is damage */
+	rc = -EPROTO;
+	if (p->count > MXFS_RECOV_OBL_MAX_EXTENTS || p->done > p->count) {
+		w = "progress done beyond the list count";
+		goto out;
+	}
+	if (p->done == 0 && !(p->flags & MXFS_RMAN_OBL_PROG_F_CLAIMED)) {
+		w = "progress record with nothing done that is not a claim";
+		goto out;
+	}
+	if ((uint64_t)p->n_empty + (uint64_t)p->n_full != (uint64_t)p->done) {
+		w = "progress outcome counters do not sum to done";
+		goto out;
+	}
+	if (done_popcount(p->outcome, sizeof(p->outcome)) != p->n_empty) {
+		w = "progress outcome bitmap population differs from n_empty";
+		goto out;
+	}
+	for (i = p->done; i < MXFS_RMAN_OBL_DONE_BITMAP_BYTES * 8u; i++) {
+		if (mxfs_rman_obl_prog_bit(p, i)) {
+			w = "progress outcome bit at or beyond done";
+			goto out;
+		}
 	}
 	rc = 0;
 out:

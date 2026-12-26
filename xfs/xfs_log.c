@@ -37,6 +37,7 @@ void mxfs_dlm_shutdown_withdraw(struct xfs_mount *mp);
 extern int mxfs_instr_enabled;
 extern int mxfs_adopted_slice_full_replay;	/* xfs_mxfs_dlm.c */
 extern int mxfs_obl_complete_enable;		/* 0.85.0: xfs_mxfs_dlm.c */
+extern int mxfs_obl_caw_complete;		/* xfs_mxfs_dlm.c */
 
 /* mxfs grant-balance diagnostic counters (reserve_head only) */
 static atomic64_t mxfs_dbg_grant_added = ATOMIC64_INIT(0);
@@ -1535,8 +1536,18 @@ mxfs_xlog_recover_foreign_slice(
 			 * unmappable/FSWIDE domain, a malformed item, a lost
 			 * list, a filesystem whose rmapbt/reflink feature bits
 			 * would give an EFI a meaning this completion does not
-			 * implement, or the CAW transport (which has no custody
-			 * model for an OPEN case in this build).
+			 * implement.  CAW was held refused until the completion
+			 * was safe to re-run: a re-run of the list after a
+			 * retryable failure or a custodian's death could free a
+			 * second time an extent that was reused after its first
+			 * free (docs/rulings/caw-open-efi-completion-sole-
+			 * writer-and-reuse.md).  The sole-writer gate and the
+			 * per-extent durable progress it waited for are in place
+			 * (D-OBLIGATION-COMPLETION-RERUN-CAN-FREE-A-REUSED-EXTENT-
+			 * A-SECOND-TIME), as is the ladder's CAW branch
+			 * (v5_caw_obl_retire, the manifest check at publication),
+			 * so CAW flips too unless obl_caw_complete=0, the
+			 * same-build control that keeps it refused.
 			 */
 			/* obl_count is the EXTENT total the export produced
 			 * (nrec counts intent items; an EFI names up to 16) */
@@ -1546,7 +1557,8 @@ mxfs_xlog_recover_foreign_slice(
 				      verdict->obl_list &&
 				      !xfs_has_rmapbt(mp) && !xfs_has_reflink(mp) &&
 				      mp->m_mxfs_dlm &&
-				      !mxfs_v5_dlm_is_caw(mp->m_mxfs_dlm) &&
+				      (!mxfs_v5_dlm_is_caw(mp->m_mxfs_dlm) ||
+				       READ_ONCE(mxfs_obl_caw_complete)) &&
 				      READ_ONCE(mxfs_obl_complete_enable);
 			if (recoverable) {
 				int	drc = mxfs_freplay_slice_digest(mp, daddr,
@@ -1652,7 +1664,7 @@ mxfs_freplay_verdict_free(
  * not doing recovery, then we have a RO filesystem and we don't need to start
  * it.
  */
-static void xlog_unmount_write(struct xlog *log);	/* P308 */
+static int xlog_unmount_write(struct xlog *log);	/* P308 */
 
 /*
  * 0.41.2 (D-0354 lap 3): the P308 boundary record is written
@@ -1980,15 +1992,19 @@ xlog_write_unmount_record(
 /*
  * Mark the filesystem clean by writing an unmount record to the head of the
  * log.
+ *
+ * MXFS: returns 0 only when the record was written and its iclog reached the
+ * log; mxfs_log_final_nocover needs to know, where an unmount pays no
+ * attention.
  */
-static void
+static int
 xlog_unmount_write(
 	struct xlog		*log)
 {
 	struct xfs_mount	*mp = log->l_mp;
 	struct xlog_in_core	*iclog;
 	struct xlog_ticket	*tic = NULL;
-	int			error;
+	int			error, ferr;
 
 	error = xfs_log_reserve(mp, 600, 1, &tic, 0);
 	if (error)
@@ -2005,13 +2021,16 @@ out_err:
 
 	spin_lock(&log->l_icloglock);
 	iclog = log->l_iclog;
-	error = xlog_force_iclog(iclog);
+	ferr = xlog_force_iclog(iclog);
 	xlog_wait_on_iclog(iclog);
 
 	if (tic) {
 		trace_xfs_log_umount_write(log, tic);
 		xfs_log_ticket_ungrant(log, tic);
 	}
+	if (!error && (ferr || xlog_is_shutdown(log)))
+		error = -EIO;
+	return error;
 }
 
 static void
@@ -2065,6 +2084,68 @@ xfs_log_unmount_write(
 }
 
 /*
+ * D-BLOCKED-SB-SUMMARY-MASTER-MAKES-UNMOUNTS-DIRTY (sb_final_nocover_blocked,
+ * pal/linux/xfs_super.c): put_super's final sync could not take the SB summary
+ * key because a dead node whose recovery is blocked stands in its way (the
+ * DLM's -EHOSTDOWN, with a blocked recovery on the cluster), and the key stays
+ * out of reach for as long as the block stands.  The departure used to go DIRTY
+ * then: no unmount record, the slot kept ACTIVE and the PR key registered, so
+ * the remaining survivors declared this node dead and fenced it, and on a
+ * target that cannot prove the retirement class that fence blocks this node's
+ * slice too.  Measured lapq_tni2 lap 3: a clean umount (rc=0) fenced 14 s later.
+ *
+ * Nothing in the departure needs the summary key.  The summary counters are
+ * derived state: every cluster mount recounts them from the AGF/AGI and never
+ * trusts the platter's (xfs_check_summary_counts), and the last node out
+ * recounts them under the key; so this node writes nothing to the SB at all,
+ * as the refused-mount and join-freeze quiesces already do (P960-REFUSED-MOUNT-
+ * NOCOVER, P-SB-JOIN-NOCOVER).  What the cover gives a departure besides the
+ * counters is a log whose replay window holds no image of this node's tenures
+ * once its AIL is empty, and the P308 incarnation boundary gives that without
+ * the SB: the unmount record written here, every grant still held and the AIL
+ * empty, then the AIL head moved past it, so a crash anywhere later leaves a
+ * clean log and every later record's tail points at the boundary.  The guarded
+ * quiesce after the seal then requires that nothing was logged since this
+ * record (mxfs_sb_summary_sealed_quiesce), and the unmount writes its own
+ * record after it as it always does.
+ *
+ * Returns 0 once the record is on the log and the cut is in force; any other
+ * answer leaves the departure DIRTY, as a failed final sync always did.
+ */
+int
+mxfs_log_final_nocover(
+	struct xfs_mount	*mp)
+{
+	struct xlog		*log = mp->m_log;
+	xfs_lsn_t		before = 0, after = 0;
+	int			error;
+
+	WRITE_ONCE(mp->m_mxfs_sb_nocover_blocked, true);
+	error = xfs_log_quiesce(mp);	/* log force and AIL push, no cover */
+	if (!error && (!xfs_log_writable(mp) || xlog_is_shutdown(log)))
+		error = -EIO;
+	if (!error && xfs_fs_has_sickness(mp, XFS_SICK_FS_COUNTERS))
+		error = -EUCLEAN;	/* the record is withheld for sick counters */
+	if (!error && (xfs_ail_min_lsn(log->l_ailp) || !xlog_cil_empty(log)))
+		error = -EBUSY;
+	if (!error) {
+		before = log->l_ailp->ail_head_lsn;
+		error = xlog_unmount_write(log);
+	}
+	if (!error) {
+		mxfs_log_head_past_boundary(log);
+		after = log->l_ailp->ail_head_lsn;
+		if (XFS_LSN_CMP(after, before) <= 0)
+			error = -EIO;	/* the cut is not in force */
+	}
+	mxfs_probe("mxfs: P-SB-NOCOVER-BOUNDARY slot=%u rc=%d ail_head 0x%llx -> 0x%llx tail_lsn=0x%llx -- the final sync's unmount record without a summary cover (sb_final_nocover_blocked)\n",
+		mp->m_mxfs_node_slot, error, (unsigned long long)before,
+		(unsigned long long)after,
+		(unsigned long long)atomic64_read(&log->l_tail_lsn));
+	return error;
+}
+
+/*
  * /475 (D-0133, design-consult design A+ and the placement ruling,
  * d0133-lock-inert-put-super-
  * teardown-shape9-hardened): the clustered SB summary counters are written
@@ -2076,6 +2157,174 @@ xfs_log_unmount_write(
  * the DLM alive too and take the lock here.  Every stage prints its probe
  * with the grant epoch so a fleet unmount's writers can be ordered.
  */
+/*
+ * D-2TCP-REMOUNT-ROOT-INODE-EIO-AT-25S-DEADLINE.  The single->multi join freezes
+ * the mount (xfs/xfs_mxfs_join.c mxfs_dlm_join_prepare), and the freeze's log
+ * quiesce runs the summary cover below: acquire the summary key, recount,
+ * cover, release.  Each of the acquire and the release is a ledger commit, and
+ * the peer's admission waits for the freeze to end.  lapq_gbd17 a1 (5 s store
+ * stand-in), test25: the acquire 10.2 s (an on-demand takeover of the key's
+ * page plus the grant) and the release 5.1 s made 15.3 of the join install's
+ * 15.35 s (P-JOIN-INSTALLED ms=15348), and the joiner's root lookup waited
+ * behind it to its 25 s deadline.
+ *
+ * 1 = inside a join's freeze the release is queued (on put_super's work item,
+ * m_mxfs_sb_unlock_work) and the freeze goes on while it commits.  The
+ * live-holder mark (m_mxfs_sb_lock_held) stays up until the work lowers it
+ * right before the release, as sb_final_unlock_async does at put_super, so a
+ * peer's BAST on the key is refused until the release is under way.  Every
+ * later taker of the summary section joins the queued release first, under the
+ * section's mutex (mxfs_sb_unlock_queued_join): this cover, the runtime cover,
+ * put_super's final sync and its carry drop; put_super's teardown joins it too
+ * (mxfs_sb_final_unlock_join).  The SB counters were written durably by the
+ * cover and read back before the release, so nothing the release orders is
+ * left behind it.  0 = released in place, as before (the control).  Default 1.
+ */
+static int mxfs_sb_join_unlock_async = 1;
+module_param_named(sb_join_unlock_async, mxfs_sb_join_unlock_async, int, 0644);
+MODULE_PARM_DESC(sb_join_unlock_async,
+	"inside the single->multi join's freeze, release the superblock summary key on a worker so the freeze does not wait for its ledger commit (1, default); 0 = released in place, as before (the control)");
+
+/*
+ * D-2TCP-REMOUNT-ROOT-INODE-EIO-AT-25S-DEADLINE.  With the release queued
+ * (sb_join_unlock_async) the join install still pays the summary key's ACQUIRE,
+ * one grant commit, and the joiner's settle gate waits for the install:
+ * lapq_rmt2 s1 P-D7-SETTLEGATE waited=5000 at the 5 s store stand-in, one of the
+ * four serial commits (install, prepare, activate, grant) that took a joiner's
+ * root lookup to 22.5-26.4 s when it masters the root inode's page (lapq_rmt3).
+ *
+ * The cover publishes derived state.  Every AG header this node dirtied is on
+ * the platter once the AIL push in xfs_log_quiesce returns, and the summary
+ * counters are recounted from those headers under the key by the runtime cover,
+ * by the last node out's final sync, and by the next clustered mount: the same
+ * argument P960-REFUSED-MOUNT-NOCOVER makes for a refused mount's quiesce.  The
+ * join itself needs the data and log written back and the cached views dropped
+ * (mxfs_dlm_join_prepare), not a covered log.  So inside a join's freeze the
+ * quiesce writes nothing to the SB and takes no cluster lock: never an unlocked
+ * SB write, and no ledger commit on the install's path.
+ *
+ * 1 = so (default: lapq_rmt4, five checks an arm at the 5 s commit stand-in,
+ * install 5.1-9.6 s -> 18 ms, worst joiner remount 25.7 s -> 19.1 s, every
+ * check chk-clean).  0 = the freeze runs the summary cover, as before (the
+ * control).
+ */
+static int mxfs_sb_join_nocover = 1;
+module_param_named(sb_join_nocover, mxfs_sb_join_nocover, int, 0644);
+MODULE_PARM_DESC(sb_join_nocover,
+	"inside the single->multi join's freeze, write no SB summary and take no summary key, the counters staying derived state the next locked cover recounts (1, default); 0 = the freeze covers under the key, as before (the control)");
+
+static void
+mxfs_sb_join_unlock_work_fn(
+	struct work_struct	*work)
+{
+	extern void mxfs_sb_summary_unlock(struct xfs_mount *);
+	struct xfs_mount	*mp = container_of(work, struct xfs_mount,
+						   m_mxfs_sb_unlock_work);
+
+	WRITE_ONCE(mp->m_mxfs_sb_lock_held, false);
+	mxfs_sb_summary_unlock(mp);
+	mxfs_probe("mxfs: P-SB-SUMMARY-UNLOCK slot=%u epoch=%llu held=1 at=quiesce-async ms=%llu\n",
+		mp->m_mxfs_node_slot,
+		(unsigned long long)mp->m_mxfs_sb_grant_epoch,
+		(unsigned long long)((ktime_get_ns() - mp->m_mxfs_sb_unlock_t0) / NSEC_PER_MSEC));
+}
+
+/*
+ * sb_join_unlock_async: a taker of the summary section waits for a release the
+ * join's freeze queued, before it takes the key or reuses the work item.
+ * Called with m_mxfs_sb_summary_mutex held (the queue is made under it too).
+ */
+void
+mxfs_sb_unlock_queued_join(
+	struct xfs_mount	*mp,
+	const char		*who)
+{
+	u64	t0;
+
+	if (!mp->m_mxfs_sb_unlock_queued)
+		return;
+	t0 = ktime_get_ns();
+	flush_work(&mp->m_mxfs_sb_unlock_work);
+	mp->m_mxfs_sb_unlock_queued = false;
+	mxfs_probe("mxfs: P-SB-UNLOCK-JOIN slot=%u who=%s waited_ms=%llu since_queue_ms=%llu -- a summary-section taker joined the queued release first\n",
+		mp->m_mxfs_node_slot, who,
+		(unsigned long long)((ktime_get_ns() - t0) / NSEC_PER_MSEC),
+		(unsigned long long)((ktime_get_ns() - mp->m_mxfs_sb_unlock_t0) / NSEC_PER_MSEC));
+}
+
+/*
+ * D-8NETMESH-WHOLE-CLUSTER-UNMOUNT-UNACKED-DEPARTURES-DIRTY-79S.  put_super's
+ * final sync covers the log with xfs_log_cover, whose loop ends as soon as
+ * xfs_log_need_covered answers false, and that answers false not only for a
+ * covered log but for any log whose CIL, AIL or iclogs are not empty at that
+ * instant.  Upstream calls it on a quiesced filesystem; here the BAST workers
+ * still serve peers during put_super and commit what a peer's request makes
+ * them write back, so in a whole-cluster unmount a commit can land while the
+ * loop checks.  The cover then returns 0 with the log still COVER_NEED, the
+ * seal goes up, and the sealed quiesce finds the log empty but uncovered and
+ * refuses the clean departure (P-SB-LATE-DIRTY-COVER cover_state=1 with every
+ * seal and preseal counter 0): rra8 lap 2 test8, which held the summary key
+ * (epoch 39) and departed DIRTY, its slot retained and its remount refused.
+ *
+ * P-SB-FINAL-COVER-STATE prints the covered state after the cover, in both
+ * arms.  1 = while the cover returned no error and the log is not covered,
+ * force the log, push the AIL and cover again, at most 4 passes, all under the
+ * summary lock this sync holds (no write outside it); the passes taken are on
+ * the line.  A log still uncovered after them is left to the sealed quiesce,
+ * which refuses the departure as before.  0 = one cover, as before (the
+ * control).  Default 1.
+ */
+static int mxfs_sb_final_recover = 1;
+module_param_named(sb_final_recover, mxfs_sb_final_recover, int, 0644);
+MODULE_PARM_DESC(sb_final_recover,
+	"put_super's final sync covers the log again (at most 4 passes, under the summary lock) when a concurrent commit left it uncovered (1, default); 0 = one cover, as before (the control)");
+
+static bool
+mxfs_log_is_covered(
+	struct xlog		*log,
+	int			*st)
+{
+	bool			iclogs_empty;
+
+	spin_lock(&log->l_icloglock);
+	*st = log->l_covered_state;
+	iclogs_empty = xlog_iclogs_empty(log);
+	spin_unlock(&log->l_icloglock);
+	return iclogs_empty && xlog_cil_empty(log) &&
+	       xfs_ail_min_lsn(log->l_ailp) == 0 &&
+	       (*st == XLOG_STATE_COVER_DONE || *st == XLOG_STATE_COVER_DONE2 ||
+		*st == XLOG_STATE_COVER_IDLE);
+}
+
+static int
+mxfs_sb_final_cover_settle(
+	struct xfs_mount	*mp,
+	int			error)
+{
+	struct xlog		*log = mp->m_log;
+	int			st0, st = 0, passes = 0;
+	bool			covered0, covered;
+
+	if (error || !xfs_log_writable(mp))
+		return error;
+	covered0 = covered = mxfs_log_is_covered(log, &st0);
+	st = st0;
+	while (!covered && !error && READ_ONCE(mxfs_sb_final_recover) && passes < 4) {
+		passes++;
+		xfs_log_force(mp, XFS_LOG_SYNC);
+		xfs_ail_push_all_sync(mp->m_ail);
+		error = xfs_log_cover(mp);
+		covered = mxfs_log_is_covered(log, &st);
+	}
+	if (!covered0 || passes)
+		mxfs_probe("mxfs: P-SB-FINAL-COVER-STATE slot=%u epoch=%llu covered_after_cover=%d state_after_cover=%d passes=%d covered=%d state=%d rc=%d switch=%d -- put_super's final cover left the log uncovered; sb_final_recover covers it again under the summary lock\n",
+			mp->m_mxfs_node_slot,
+			(unsigned long long)mp->m_mxfs_sb_grant_epoch,
+			covered0 ? 1 : 0, st0, passes, covered ? 1 : 0, st, error,
+			READ_ONCE(mxfs_sb_final_recover));
+	return error;
+}
+
 static int
 mxfs_sb_summary_cover(
 	struct xfs_mount	*mp)
@@ -2097,6 +2346,7 @@ mxfs_sb_summary_cover(
 	if (!caller_held) {
 		/* 0.75.34 (D-0536): node-local order against the runtime cover */
 		mutex_lock(&mp->m_mxfs_sb_summary_mutex);
+		mxfs_sb_unlock_queued_join(mp, "quiesce");
 		lk = mxfs_sb_summary_lock(mp, &mp->m_mxfs_sb_grant_epoch);
 		mxfs_probe("mxfs: P-SB-SUMMARY-LOCK slot=%u rc=%d epoch=%llu master_self=%d at=quiesce\n",
 			mp->m_mxfs_node_slot, lk,
@@ -2156,6 +2406,7 @@ mxfs_sb_summary_cover(
 		(unsigned long long)mp->m_sb.sb_ifree,
 		(unsigned long long)mp->m_sb.sb_fdblocks);
 	error = xfs_log_cover(mp);
+	error = mxfs_sb_final_cover_settle(mp, error);
 	mxfs_sb_summary_pause(mp, 3);
 	/* the SB home write is retired by the cover's AIL push; push the
 	 * device cache before the lock is released */
@@ -2188,11 +2439,25 @@ mxfs_sb_summary_cover(
 	mxfs_sb_summary_pause(mp, 4);
 out_unlock:
 	if (!caller_held) {
-		WRITE_ONCE(mp->m_mxfs_sb_lock_held, false);
-		mxfs_sb_summary_unlock(mp);
-		mxfs_probe("mxfs: P-SB-SUMMARY-UNLOCK slot=%u epoch=%llu held=1 at=quiesce\n",
-			mp->m_mxfs_node_slot,
-			(unsigned long long)mp->m_mxfs_sb_grant_epoch);
+		if (READ_ONCE(mxfs_sb_join_unlock_async) &&
+		    READ_ONCE(mp->m_mxfs_join_freezing)) {
+			/* released by the work while the join's freeze goes on;
+			 * the holder mark stays up until the work lowers it */
+			INIT_WORK(&mp->m_mxfs_sb_unlock_work,
+				  mxfs_sb_join_unlock_work_fn);
+			mp->m_mxfs_sb_unlock_t0 = ktime_get_ns();
+			mp->m_mxfs_sb_unlock_queued = true;
+			queue_work(system_unbound_wq, &mp->m_mxfs_sb_unlock_work);
+			mxfs_probe("mxfs: P-SB-SUMMARY-UNLOCK-QUEUED slot=%u epoch=%llu cover_rc=%d at=join-freeze -- the summary key's release runs beside the join install (sb_join_unlock_async)\n",
+				mp->m_mxfs_node_slot,
+				(unsigned long long)mp->m_mxfs_sb_grant_epoch, error);
+		} else {
+			WRITE_ONCE(mp->m_mxfs_sb_lock_held, false);
+			mxfs_sb_summary_unlock(mp);
+			mxfs_probe("mxfs: P-SB-SUMMARY-UNLOCK slot=%u epoch=%llu held=1 at=quiesce\n",
+				mp->m_mxfs_node_slot,
+				(unsigned long long)mp->m_mxfs_sb_grant_epoch);
+		}
 		mutex_unlock(&mp->m_mxfs_sb_summary_mutex);
 	}
 	return error;
@@ -2240,6 +2505,37 @@ module_param_named(sb_cover_hold, mxfs_sb_cover_hold, int, 0644);
 MODULE_PARM_DESC(sb_cover_hold,
 	"clustered log cover: 1 holds the superblock buffer locked across its synchronous commit, as before (a log shutdown during that commit deadlocks the cover against the aborted checkpoint's unpin); 0 (default) commits it unheld and re-locks it for the home write");
 
+/*
+ * D-2TCP-SURVIVOR-RX-THREAD-HELD-IN-GOODBYE-DRAIN-UNMOUNT-OVER-30S, fix part C.
+ * The log goes idle when a workload ends, the log worker covers it within one
+ * period, and an unmount usually follows the end of a workload; so a runtime
+ * cover very often holds the summary lock while the unmount is starting, and
+ * put_super's final sync then acquires the same lock again straight after the
+ * cover released it.  Each of those is a ledger commit at the key's master:
+ * lapq_gbd3w4 (dbg_tauth_store_delay_ms=5000) measured the second unmounter's
+ * cover overlapping its unmount in c1, c2, f1 and f2, and c2's departer waited
+ * 14.8 s in put_super for the summary lock behind its own cover's release
+ * (P-LKTIMEOUT-REMOTE x15, master the peer).
+ *
+ * 1 = a cover that ends while put_super's final sync is already waiting for the
+ * section mutex (m_mxfs_sb_final_waiting: raised past the final sync's early
+ * returns, just before the mutex) hands its EX grant over instead of releasing
+ * it (m_mxfs_sb_carried, P-SB-COVER-CARRY).  The grant is carried only across
+ * that mutex hand-off, never across put_super's earlier work (the AIL drain,
+ * inactivation), which D-0487 took out from under this lock.  The tenure is
+ * continuous from the cover to the final sync's unlock, which is strictly more
+ * exclusion than release-then-acquire; while carried, a peer's BAST on the key is
+ * refused as for a live section; and the final sync takes the carried grant only
+ * after confirming this node still holds the key at EX, otherwise it releases it
+ * and acquires afresh, as before.  c2's departer in lapq_gbd3w4 is this case: its
+ * put_super's first timed-out attempt began the moment the cover finished.
+ * 0 = the cover always releases (the same-build control).  Default 1.
+ */
+static int mxfs_sb_cover_carry_unmount = 1;
+module_param_named(sb_cover_carry_unmount, mxfs_sb_cover_carry_unmount, int, 0644);
+MODULE_PARM_DESC(sb_cover_carry_unmount,
+	"a runtime log cover that ends after the unmount began keeps its SB summary grant for put_super's final sync instead of releasing and re-acquiring it (1, default); 0 = it always releases, as before (the control)");
+
 static void
 mxfs_sb_runtime_cover(
 	struct xfs_mount	*mp)
@@ -2251,7 +2547,7 @@ mxfs_sb_runtime_cover(
 	struct xfs_trans	*tp;
 	struct xfs_buf		*bp;
 	uint64_t		d_ic = 0, d_if = 0, d_fd = 0, epoch = 0;
-	int			lk, derr, error;
+	int			lk, derr, error = 0;
 	bool			hold = READ_ONCE(mxfs_sb_cover_hold) != 0;
 
 	if (!mutex_trylock(&mp->m_mxfs_sb_summary_mutex)) {
@@ -2259,7 +2555,9 @@ mxfs_sb_runtime_cover(
 				    mp->m_mxfs_node_slot);
 		return;
 	}
+	mxfs_sb_unlock_queued_join(mp, "runtime-cover");
 	if (READ_ONCE(mp->m_mxfs_sb_sealed) || mp->m_mxfs_sb_summary_done ||
+	    mp->m_mxfs_sb_carried ||
 	    xfs_is_shutdown(mp) || !xfs_log_writable(mp)) {
 		mxfs_probe_ratelimited("mxfs: P-SB-RUNTIME-COVER-SKIP slot=%u sealed=%d done=%d -- no runtime cover after the final sync\n",
 				    mp->m_mxfs_node_slot,
@@ -2322,6 +2620,20 @@ mxfs_sb_runtime_cover(
 		(unsigned long long)d_ic, (unsigned long long)d_if,
 		(unsigned long long)d_fd);
 out_unlock:
+	if (!derr && !error && READ_ONCE(mxfs_sb_cover_carry_unmount) &&
+	    READ_ONCE(mp->m_mxfs_sb_final_waiting) && !xfs_is_shutdown(mp)) {
+		/*
+		 * sb_cover_carry_unmount: the final sync takes this grant.  The
+		 * carried mark goes up before the live-holder mark comes down,
+		 * so a peer's BAST on the key is refused throughout.
+		 */
+		WRITE_ONCE(mp->m_mxfs_sb_carried, true);
+		smp_wmb();
+		WRITE_ONCE(mp->m_mxfs_sb_lock_held, false);
+		mxfs_probe("mxfs: P-SB-COVER-CARRY slot=%u epoch=%llu -- put_super's final sync was waiting for this runtime cover; its summary grant is handed over, not released and re-acquired (sb_cover_carry_unmount)\n",
+			mp->m_mxfs_node_slot, (unsigned long long)epoch);
+		goto out_mutex;
+	}
 	WRITE_ONCE(mp->m_mxfs_sb_lock_held, false);
 	mxfs_sb_summary_unlock(mp);
 out_mutex:
@@ -2359,20 +2671,58 @@ mxfs_sb_summary_sealed_quiesce(
 	covered = cil_empty && iclogs_empty && ail_empty &&
 		  (st == XLOG_STATE_COVER_DONE || st == XLOG_STATE_COVER_DONE2 ||
 		   st == XLOG_STATE_COVER_IDLE);
+	if (READ_ONCE(mp->m_mxfs_sb_nocover_blocked)) {
+		/*
+		 * sb_final_nocover_blocked: the final sync wrote the unmount
+		 * record without a cover (mxfs_log_final_nocover), and the
+		 * record keeps the log clean only while nothing follows it.  In
+		 * place of "covered": the log empty and no iclog write and no
+		 * transaction since that record, which was written before the
+		 * quiesced mark went up, so each later write is counted below.
+		 */
+		int	n_plw = atomic_read(&mp->m_mxfs_preseal_logwrite);
+		int	n_ptr = atomic_read(&mp->m_mxfs_preseal_trans);
+		int	n_slw = atomic_read(&mp->m_mxfs_seal_logwrite);
+		int	n_cmt = atomic_read(&mp->m_mxfs_seal_commit);
+
+		if (cil_empty && iclogs_empty && ail_empty &&
+		    !mp->m_mxfs_sb_late_dirty && n_trans == 0 &&
+		    n_syncsb == 0 && n_sbwrite == 0 && n_cmt == 0 &&
+		    n_slw == 0 && n_plw == 0 && n_ptr == 0) {
+			mxfs_probe("mxfs: P-SB-SEAL-OK-NOCOVER slot=%u cover_state=%d trans=0 syncsb=0 sbwrite=0 commits=0 logwrites=0 preseal_trans=0 preseal_logwrites=0 -- nothing logged since the final sync's unmount record; the sealed quiesce writes nothing\n",
+				mp->m_mxfs_node_slot, st);
+			return 0;
+		}
+		mp->m_mxfs_sb_late_dirty = true;
+		xfs_fs_mark_sick(mp, XFS_SICK_FS_COUNTERS);
+		pr_err("mxfs: P-SB-LATE-DIRTY-NOCOVER slot=%u cover_state=%d cil_empty=%d iclogs_empty=%d ail_empty=%d trans=%d syncsb=%d sbwrite=%d commits=%d logwrites=%d preseal_trans=%d preseal_logwrites=%d -- logged after the final sync's unmount record; REFUSING the clean departure (no unmount record, slot retained, no unlocked SB write)\n",
+			mp->m_mxfs_node_slot, st, cil_empty ? 1 : 0,
+			iclogs_empty ? 1 : 0, ail_empty ? 1 : 0, n_trans,
+			n_syncsb, n_sbwrite, n_cmt, n_slw, n_ptr, n_plw);
+		return -EBUSY;
+	}
 	if (covered && !mp->m_mxfs_sb_late_dirty &&
 	    n_trans == 0 && n_syncsb == 0 && n_sbwrite == 0) {
-		mxfs_probe("mxfs: P-SB-SEAL-OK slot=%u epoch=%llu cover_state=%d trans=0 syncsb=0 sbwrite=0 -- sealed quiesce writes nothing\n",
+		mxfs_probe("mxfs: P-SB-SEAL-OK slot=%u epoch=%llu cover_state=%d trans=0 syncsb=0 sbwrite=0 commits=%d logwrites=%d preseal_trans=%d preseal_logwrites=%d -- sealed quiesce writes nothing\n",
 			mp->m_mxfs_node_slot,
-			(unsigned long long)mp->m_mxfs_sb_grant_epoch, st);
+			(unsigned long long)mp->m_mxfs_sb_grant_epoch, st,
+			atomic_read(&mp->m_mxfs_seal_commit),
+			atomic_read(&mp->m_mxfs_seal_logwrite),
+			atomic_read(&mp->m_mxfs_preseal_trans),
+			atomic_read(&mp->m_mxfs_preseal_logwrite));
 		return 0;
 	}
 	mp->m_mxfs_sb_late_dirty = true;
 	xfs_fs_mark_sick(mp, XFS_SICK_FS_COUNTERS);
-	pr_err("mxfs: P-SB-LATE-DIRTY-COVER slot=%u epoch=%llu cover_state=%d cil_empty=%d iclogs_empty=%d ail_empty=%d trans=%d syncsb=%d sbwrite=%d -- log dirtied after the SB summary seal; REFUSING the clean departure (no unmount record, slot retained, no unlocked SB write)\n",
+	pr_err("mxfs: P-SB-LATE-DIRTY-COVER slot=%u epoch=%llu cover_state=%d cil_empty=%d iclogs_empty=%d ail_empty=%d trans=%d syncsb=%d sbwrite=%d commits=%d logwrites=%d preseal_trans=%d preseal_logwrites=%d -- log dirtied after the SB summary seal; REFUSING the clean departure (no unmount record, slot retained, no unlocked SB write)\n",
 		mp->m_mxfs_node_slot,
 		(unsigned long long)mp->m_mxfs_sb_grant_epoch, st,
 		cil_empty ? 1 : 0, iclogs_empty ? 1 : 0, ail_empty ? 1 : 0,
-		n_trans, n_syncsb, n_sbwrite);
+		n_trans, n_syncsb, n_sbwrite,
+		atomic_read(&mp->m_mxfs_seal_commit),
+		atomic_read(&mp->m_mxfs_seal_logwrite),
+		atomic_read(&mp->m_mxfs_preseal_trans),
+		atomic_read(&mp->m_mxfs_preseal_logwrite));
 	return -EBUSY;
 }
 
@@ -2456,6 +2806,25 @@ xfs_log_quiesce(
 		}
 		if (mp->m_mxfs_sb_summary_done)
 			return mxfs_sb_summary_sealed_quiesce(mp);
+		if (READ_ONCE(mp->m_mxfs_sb_nocover_blocked) &&
+		    !mp->m_mxfs_sb_lock_held) {
+			/* sb_final_nocover_blocked: the final sync's own quiesce;
+			 * the AIL is empty and the summary key out of reach, so no
+			 * SB summary and no summary key (mxfs_log_final_nocover) */
+			mxfs_probe("mxfs: P-SB-FINAL-NOCOVER slot=%u -- put_super's final sync quiesces without the SB summary cover: the summary key's way is blocked by a dead node whose recovery is blocked\n",
+				mp->m_mxfs_node_slot);
+			return 0;
+		}
+		if (READ_ONCE(mxfs_sb_join_nocover) &&
+		    READ_ONCE(mp->m_mxfs_join_freezing) &&
+		    !mp->m_mxfs_sb_lock_held) {
+			/* sb_join_nocover: the join's freeze needs the data and
+			 * log written back and the AIL empty (done above), not a
+			 * published summary; see the switch's comment */
+			mxfs_probe("mxfs: P-SB-JOIN-NOCOVER slot=%u -- the single->multi join's freeze writes no SB summary and takes no summary key; the AIL is empty and the counters stay derived state\n",
+				mp->m_mxfs_node_slot);
+			return 0;
+		}
 		return mxfs_sb_summary_cover(mp);
 	}
 
@@ -2777,6 +3146,19 @@ xfs_log_work_queue(
 }
 
 /*
+ * Run the log worker now (its log force pushes the CIL and flushes the
+ * iclogs).  Only queues: callable under rcu_read_lock and with buffer locks
+ * held.  Used by the AG cold-read discard's test-only window
+ * (coldread_pta_window_us) to make a checkpoint complete while it waits.
+ */
+void
+mxfs_xfs_log_work_kick(
+	struct xfs_mount	*mp)
+{
+	mod_delayed_work(mp->m_sync_workqueue, &mp->m_log->l_work, 0);
+}
+
+/*
  * Clear the log incompat flags if we have the opportunity.
  *
  * This only happens if we're about to log the second dummy transaction as part
@@ -3080,6 +3462,11 @@ xlog_bio_end_io(
 {
 	struct xlog_in_core	*iclog = bio->bi_private;
 
+	/* a log write that may still have a copy in flight on a failed
+	 * multipath path is not complete until that copy can no longer execute
+	 * (mp_abandoned_fence, pal/linux/kern.c) */
+	if (mxfs_pal_mp_gate_bio(bio, xlog_bio_end_io))
+		return;
 	queue_work(iclog->ic_log->l_ioend_workqueue,
 		   &iclog->ic_end_io_work);
 }
@@ -3314,6 +3701,35 @@ xlog_sync(
 
 	XFS_STATS_INC(log->l_mp, xs_log_writes);
 	XFS_STATS_ADD(log->l_mp, xs_log_blocks, BTOBB(count));
+
+	/*
+	 * D-2TCP-SURVIVOR-RX-THREAD-HELD-IN-GOODBYE-DRAIN-UNMOUNT-OVER-30S,
+	 * H-LDC2: a log write after the SB summary seal moves the covered
+	 * state to NEED with no transaction, log_sb or SB write counted, and
+	 * the guarded quiesce then refuses the clean departure
+	 * (P-SB-LATE-DIRTY-COVER).  Each such write is counted and named, the
+	 * first with its stack, so the writer is measured, not inferred.
+	 */
+	if (unlikely(READ_ONCE(log->l_mp->m_mxfs_sb_sealed))) {
+		struct xfs_mount	*lmp = log->l_mp;
+		int			n = atomic_inc_return(&lmp->m_mxfs_seal_logwrite);
+
+		pr_info("mxfs: P-SB-SEAL-LOGWRITE slot=%u n=%d ticket=%d offset=%u cover_state=%d comm=%s caller=%pS -- a log write after the SB summary seal\n",
+			lmp->m_mxfs_node_slot, n, ticket ? 1 : 0, iclog->ic_offset,
+			log->l_covered_state, current->comm, (void *)_RET_IP_);
+		if (n == 1)
+			dump_stack();
+	} else if (unlikely(READ_ONCE(log->l_mp->m_mxfs_sb_quiesced))) {
+		/* H-LDC3: between the final sync's quiesce and the seal */
+		struct xfs_mount	*lmp = log->l_mp;
+		int			n = atomic_inc_return(&lmp->m_mxfs_preseal_logwrite);
+
+		pr_info("mxfs: P-SB-PRESEAL-LOGWRITE slot=%u n=%d ticket=%d offset=%u cover_state=%d comm=%s caller=%pS -- a log write between the final sync's quiesce and the seal\n",
+			lmp->m_mxfs_node_slot, n, ticket ? 1 : 0, iclog->ic_offset,
+			log->l_covered_state, current->comm, (void *)_RET_IP_);
+		if (n == 1)
+			dump_stack();
+	}
 
 	bno = BLOCK_LSN(be64_to_cpu(iclog->ic_header->h_lsn));
 
@@ -3887,6 +4303,8 @@ xlog_state_clean_iclog(
 	struct xlog_in_core	*dirty_iclog)
 {
 	int			iclogs_changed = 0;
+	uint32_t		nops = be32_to_cpu(dirty_iclog->ic_header->h_num_logops);
+	unsigned int		off = dirty_iclog->ic_offset;
 
 	trace_xlog_iclog_clean(dirty_iclog, _RET_IP_);
 
@@ -3896,8 +4314,38 @@ xlog_state_clean_iclog(
 	wake_up_all(&dirty_iclog->ic_force_wait);
 
 	if (iclogs_changed) {
+		int	prev = log->l_covered_state;
+
 		log->l_covered_state = xlog_covered_state(log->l_covered_state,
 				iclogs_changed);
+		/*
+		 * D-8NETMESH-WHOLE-CLUSTER-UNMOUNT-UNACKED-DEPARTURES-DIRTY-79S
+		 * instrument (rfd8b lap 4 test22): the final cover settled the log
+		 * covered, the seal went up, and 2 s later the sealed quiesce found
+		 * it COVER_NEED with no transaction and no iclog write counted
+		 * after the quiesce or the seal.  This is the only place the
+		 * covered state goes back to NEED; name every such loss on a
+		 * quiesced or sealed mount with the iclog that caused it, the
+		 * first with its stack.
+		 */
+		if (unlikely(READ_ONCE(log->l_mp->m_mxfs_sb_quiesced) ||
+			     READ_ONCE(log->l_mp->m_mxfs_sb_sealed)) &&
+		    (prev == XLOG_STATE_COVER_IDLE || prev == XLOG_STATE_COVER_DONE ||
+		     prev == XLOG_STATE_COVER_DONE2) &&
+		    (log->l_covered_state == XLOG_STATE_COVER_NEED ||
+		     log->l_covered_state == XLOG_STATE_COVER_NEED2)) {
+			static atomic_t	n_lost = ATOMIC_INIT(0);
+			int		n = atomic_inc_return(&n_lost);
+
+			pr_info("mxfs: P-SB-COVER-LOST slot=%u prev=%d now=%d iclogs_changed=%d iclog_nops=%u iclog_offset=%u sealed=%d quiesced=%d comm=%s caller=%pS n=%d -- a quiesced mount's covered log went back to needing a cover in an iclog clean\n",
+				log->l_mp->m_mxfs_node_slot, prev,
+				log->l_covered_state, iclogs_changed, nops, off,
+				READ_ONCE(log->l_mp->m_mxfs_sb_sealed) ? 1 : 0,
+				READ_ONCE(log->l_mp->m_mxfs_sb_quiesced) ? 1 : 0,
+				current->comm, (void *)_RET_IP_, n);
+			if (n <= 2)
+				dump_stack();
+		}
 	}
 }
 

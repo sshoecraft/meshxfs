@@ -28,7 +28,7 @@
 #
 # Usage: tests/aw_fill_reserve_ab.sh <cfg> <group> <node> <n> <tag> <board>
 #   e.g. tests/aw_fill_reserve_ab.sh 2/net/mesh/mpath g2d test32 16384 awr1 \
-#            tests/evidence/aw_fill_reserve/criteria_awr1.json
+#            /mxfs/evidence/aw_fill_reserve/criteria_awr1.json
 # <board> '-' stops after the staging and reports its elapsed time and the
 # node's capacity counters (P-TAUTH-PAGE-FULL, P-CAP-PARK, 'capacity=60', the
 # dl_capacity_* counters): the staging alone is the create load that meets a
@@ -45,7 +45,7 @@ set -u
 cd "$(dirname "$0")/.." || exit 2
 CFG=${1:?configuration}; GROUP=${2:?rig group}; NODE=${3:?rank-2 node}
 N=${4:?files to stage}; TAG=${5:?lap tag}; BOARD=${6:?board file}
-EV="tests/evidence/aw_fill_reserve/$TAG"
+EV="/mxfs/evidence/aw_fill_reserve/$TAG"
 mkdir -p "$EV" || exit 2
 SSH=tools/mxfs_sshpass.sh
 log(){ echo "[$(date -u +%T)] $*" | tee -a "$EV/lap.log"; }
@@ -84,11 +84,11 @@ MXFS_CRIT="$BOARD" ./run.sh "$CFG" --group "$GROUP" alloc_witness chk_clean > "$
 rrc=$?
 grep -aE '^\s+(PASS|FAIL|ABORTED|BLOCKED|SKIP)\s+(alloc_witness|chk_clean)' "$EV/run.log" | cut -c1-260 | tee -a "$EV/lap.log"
 run=$(grep -aoE '20[0-9]{6}T[0-9]{6}Z-'"$GROUP" "$EV/run.log" | head -1)
-for r in tests/evidence/alloc_witness/"$run"/rank*.txt; do
+for r in /mxfs/evidence/alloc_witness/"$run"/rank*.txt; do
     [ -f "$r" ] || continue
     log "$(basename "$r"): $(grep -aE '^(FILL|ABORT)' "$r" | cut -c1-220 | tr '\n' ' ')"
 done
-if grep -aq 'never carved a chunk' tests/evidence/alloc_witness/"$run"/rank2.txt 2>/dev/null; then
+if grep -aq 'never carved a chunk' /mxfs/evidence/alloc_witness/"$run"/rank2.txt 2>/dev/null; then
     log "RESULT: REPRODUCED run=$run rc=$rrc"
 elif grep -aE '^\s+PASS\s+alloc_witness' "$EV/run.log" | grep -q 'coverage=PASS'; then
     log "RESULT: PASSED run=$run rc=$rrc"

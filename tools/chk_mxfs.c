@@ -420,12 +420,412 @@ static int read_at(int fd, void *buf, size_t len, off_t offset)
  */
 static bool dry_run_writes;
 
+/*
+ * The offline run claim (tools/mxfs_offline.h; D-CHK-MXFS-REPAIR-AND-MXFS-
+ * ADMIN-WRITE-WITHOUT-THE-OFFLINE-RUN-EXCLUSION).  Every mode that can write
+ * snaps the volume -- envelope, primary superblock sector, heartbeat table --
+ * right after its open and before anything it reads to decide a write; the
+ * first write then marks the primary superblock (COMPARE AND WRITE on SCSI) and
+ * looks again, so a resize_mxfs, an mxfs_admin, another chk_mxfs or a mount on
+ * another node that slipped in since refuses this run instead of being
+ * overwritten.  A run that finds nothing to write takes no mark.  Every write
+ * that covers the primary superblock keeps the mark; the end of the run clears
+ * it.  CHK_CLAIM_OFF (-1) is the control: writes as before, unclaimed.
+ */
+static struct mxfs_off_claim chk_claim;
+/* 0 not snapped (or ended), 1 snapped, -1 the snapshot refused, -2 a foreign
+ * mark, -3 a device no offline write can be claimed on */
+static int chk_claim_state;
+/* the first write's claim refused (-1) or lost to another writer (-2) */
+static int chk_claim_refused;
+/* the mark found is a dead chk_mxfs / mxfs_admin run's, to finish: chk_takeover
+ * lets the snapshot accept it (-r, or a mode resuming its own journalled run);
+ * chk_takeover_explicit is -r alone, the operator saying no run is live -- only
+ * that clears a dead mark when the run has nothing left to write */
+static bool chk_takeover, chk_takeover_explicit;
+/* with the claim switched off (CHK_MXFS_RUN_EXCLUSION=0): the format check's
+ * verdict on the volume, 0 or mxfs_off_format_check's refusal */
+static int chk_format_refused;
+
+/* fsync of the run's writes: a failure is writes that did not land, and the
+ * release must keep the volume marked (code re-review of the claim, N2: an fsync
+ * error is reported once per open file, so a site that consumed it left the
+ * release's own flush clean and the mark was cleared over a partial write) */
+static int chk_fsync(int fd)
+{
+    if (fsync(fd) == 0)
+        return 0;
+    chk_claim.write_failed = true;
+    return -1;
+}
+
+/* a write that flushed clean but does not read back as written did not land (a
+ * target or a path that acknowledged it and lost it): the release must keep the
+ * volume marked, as it does after a failed flush (third code review of the claim,
+ * M3: the mark was cleared over such a write and a part-repaired volume became
+ * mountable).  CHK_MXFS_READBACK_KEEPS_MARK=0 is the control: the mismatch is
+ * reported and the mark cleared, as before. */
+static void chk_readback_failed(void)
+{
+    const char *s = getenv("CHK_MXFS_READBACK_KEEPS_MARK");
+
+    if (!(s && !strcmp(s, "0")))
+        chk_claim.write_failed = true;
+}
+
+/* TEST ONLY: CHK_MXFS_TEST_READBACK_DIFF=<site> flips the first byte of what the
+ * named read-back read, once, so it differs from what was written as a lost write
+ * would: put_sector (chk_put_sector's first), zero_slice, upgrade (-U's bootstrap
+ * record), clear_bootstrap.  Unset: nothing. */
+static void chk_test_readback_diff(const char *site, uint8_t *back)
+{
+    static bool done;
+    const char *s = getenv("CHK_MXFS_TEST_READBACK_DIFF");
+
+    if (done || !s || strcmp(s, site) != 0)
+        return;
+    done = true;
+    back[0] ^= 0xff;
+    fprintf(stderr, "chk_mxfs: TEST: the %s read-back is made to differ "
+            "(CHK_MXFS_TEST_READBACK_DIFF)\n", site);
+}
+
+/* one 512-byte sector as the platter holds it, for a read-back: through a direct
+ * descriptor of the device fd is open on.  A regular file whose filesystem has no
+ * direct I/O is read through fd (there one page cache serves every descriptor) */
+static int chk_read_sector_platter(int fd, uint64_t off, uint8_t *out512)
+{
+    char fdp[64];
+    int dfd, rc;
+
+    snprintf(fdp, sizeof(fdp), "/proc/self/fd/%d", fd);
+    dfd = open(fdp, O_RDONLY | O_DIRECT);
+    if (dfd < 0)
+        return pread(fd, out512, 512, (off_t)off) == 512 ? 0 : -1;
+    rc = mxfs_off_read_sector_direct(dfd, off, out512);
+    close(dfd);
+    return rc;
+}
+#define CHK_CLAIM_OFF (getenv("CHK_MXFS_RUN_EXCLUSION") && \
+                       !strcmp(getenv("CHK_MXFS_RUN_EXCLUSION"), "0"))
+
+/* the descriptor the mode writes through (write_at's), and the claim's own dup
+ * of it: the claim releases through the dup, so a mode that closes its
+ * descriptor on any of its return paths cannot strand the mark */
+static int chk_claim_callerfd = -1;
+/* this invocation's own identity, drawn once: every claim it takes carries it
+ * in the mark's owner record, and every repair journal phase it writes records
+ * it -- a re-run takes over only the mark of the invocation the journal last
+ * names, never a live concurrent run of the same repair */
+static uint64_t chk_invocation_token;
+
+/* snap the volume for a mode that may write (fd is the descriptor it writes) */
+static void chk_claim_snap(int fd, const char *device)
+{
+    struct stat st;
+    int cfd;
+
+    if (CHK_CLAIM_OFF) {
+        /* the claim's control: writes unclaimed, but never onto a format newer
+         * than this tool */
+        uint8_t env[MXFS_SUPER_SIZE];
+
+        if (pread(fd, env, sizeof(env), 0) == (ssize_t)sizeof(env) &&
+            ((struct mxfs_ondisk_super *)env)->magic == MXFS_FORMAT_MAGIC) {
+            memcpy(chk_claim.env0, env, sizeof(env));
+            chk_claim.device = device;
+            chk_format_refused = mxfs_off_format_check(
+                (const struct mxfs_ondisk_super *)env, "chk_mxfs", device);
+        } else {
+            /* an envelope it cannot read proves nothing: closed */
+            chk_format_refused = -1;
+        }
+        return;
+    }
+    /* what this mode reads goes through fd's page cache: drop what any earlier
+     * opener on this node cached, so the reads it decides from are the platter's
+     * (the ordinary check did; -U, --clear-bootstrap and the quarantine repair
+     * did not) */
+    if (fstat(fd, &st) == 0 && S_ISBLK(st.st_mode) && ioctl(fd, BLKFLSBUF, 0) < 0) {
+        fprintf(stderr, "chk_mxfs: cannot drop %s's cached pages (BLKFLSBUF: %s); "
+                "no offline write can be claimed\n", device, strerror(errno));
+        chk_claim_state = -1;
+        return;
+    }
+    cfd = dup(fd);
+    if (cfd < 0) {
+        chk_claim_state = -1;
+        return;
+    }
+    chk_claim_callerfd = fd;
+    chk_claim_state = mxfs_off_claim_snapshot(&chk_claim, cfd, "chk_mxfs",
+                                              MXFS_OFF_TOOL_CHK, device,
+                                              chk_takeover);
+    chk_claim.token = chk_invocation_token;
+    if (chk_claim_state == 0)
+        chk_claim_state = 1;
+}
+
+/*
+ * A mode with its own durable record of a run in progress -- the quarantine
+ * repair's journal (LOCKED..CHECK_COMPLETE), the operator repair lock
+ * --clear-bootstrap clears -- resumes that run without -r, but only over the
+ * mark that run itself left: the mark's owner token must equal the claim token
+ * the journal last recorded (the invocation that wrote its last phase).  Any
+ * other chk_mxfs mark -- a live -y on another node, a live concurrent re-run of
+ * the same repair -- refuses as a foreign mark; a run killed between its mark
+ * and its first journal write leaves a token the journal does not name, and
+ * needs an explicit -r.  Re-snaps with takeover; the end of the run still
+ * clears nothing it did not write (chk_takeover_explicit).
+ */
+static void chk_claim_resume_dead(int fd, const char *device, uint64_t tok)
+{
+    struct mxfs_off_owner o;
+
+    if (CHK_CLAIM_OFF || chk_claim_state != -2 || chk_takeover ||
+        !chk_claim.sb0[MXFS_OFF_SB_INPROGRESS] ||
+        mxfs_off_mark_owner(chk_claim.sb0, &o) != MXFS_OFF_TOOL_CHK ||
+        o.token != tok || tok == 0)
+        return;
+    /* named is not dead: a live run writes journal phases all along.  The owner
+     * must be provably gone -- this host, this boot, its pid no more; a run that
+     * stopped on another host needs an explicit -r */
+    /* TEST ONLY: CHK_MXFS_TEST_OWNER_PROOF=0 is the control of that proof (the
+     * token match alone takes the mark over, as before it) */
+    if (!(getenv("CHK_MXFS_TEST_OWNER_PROOF") &&
+          !strcmp(getenv("CHK_MXFS_TEST_OWNER_PROOF"), "0")) &&
+        !mxfs_off_owner_dead_here(&o)) {
+        fprintf(stderr, "chk_mxfs: the volume carries the mark of this repair's run "
+                "(pid %u on %.40s), which cannot be shown stopped from here; when it "
+                "runs on no node, re-run with -r\n", o.pid, o.host);
+        return;
+    }
+    printf("  the volume carries the mark of this unfinished run (a chk_mxfs that "
+           "stopped): taking it over\n");
+    {
+        /* the takeover's own snapshot must find the very mark this one vouched for
+         * (code review of the claim, F7: a different mark in between was taken
+         * over unchecked) */
+        uint8_t first[4096];
+        uint32_t ss = chk_claim.ss;
+
+        memcpy(first, chk_claim.sb0, ss <= sizeof(first) ? ss : sizeof(first));
+        if (chk_claim.fd >= 0)
+            close(chk_claim.fd);
+        if (chk_claim.dfd >= 0 && chk_claim.dfd != chk_claim.fd)
+            close(chk_claim.dfd);
+        chk_takeover = true;
+        chk_claim_snap(fd, device);
+        if (chk_claim_state == 1 &&
+            (chk_claim.ss != ss || memcmp(first, chk_claim.sb0,
+                                          ss <= sizeof(first) ? ss : sizeof(first)) != 0)) {
+            fprintf(stderr, "chk_mxfs: the mark changed while this run looked at it; "
+                    "nothing taken over, nothing written\n");
+            chk_claim_state = -2;
+            chk_takeover = false;
+        }
+    }
+}
+
+/* the end of a run that may have written: the mark cleared */
+static int chk_claim_end(void)
+{
+    int rc = 0;
+
+    if (chk_claim_state != 1)
+        return 0;               /* never snapped, refused, or already ended */
+    /* -r over a dead run's mark with nothing left to write: the mark is still
+     * that run's, so take it over and clear it.  Only an explicit -r: a mode
+     * resuming its own journalled run that then refuses leaves the mark as it
+     * found it */
+    if (!chk_claim.held && chk_takeover_explicit && !chk_claim_refused &&
+        chk_claim.sb0[MXFS_OFF_SB_INPROGRESS] &&
+        mxfs_off_claim_take(&chk_claim) != 0)
+        rc = -1;
+    if (chk_claim.held && mxfs_off_claim_release(&chk_claim) < 0)
+        rc = -1;
+    chk_claim_state = 0;        /* ended: the atexit call does nothing more */
+    return rc;
+}
+
+static void chk_claim_atexit(void)
+{
+    (void)chk_claim_end();
+}
+
+/*
+ * A boot-time check (-a, fsck.mxfs on every node at once) that left the repair to another
+ * node's run waits for that run's mark to clear before it exits, so the mount the boot does
+ * next does not land in the mark and fail (D-MOUNT-ON-OFFLINE-MARK-EFSCORRUPTED-NAMES-RESIZE):
+ * the primary superblock is read from the platter every half second until sb_inprogress is
+ * clear or the bound passes.  The bound is twice a whole offline run on a volume that needs no
+ * repair -- the claim's 10 s heartbeat window plus the check, under 11 s measured (lapq_rx6) --
+ * so 22 s: a run that is repairing for longer is still running when this exits, and the mount
+ * then fails busy and names it.  Every outcome is printed.  A refusal with no mark on the
+ * platter (a node has mounted) returns at once.  CHK_MXFS_AUTO_WAIT_S sets the bound in
+ * seconds; 0 is the control: no wait, as before.
+ */
+static void chk_auto_wait_mark(const char *device)
+{
+    const char *e = getenv("CHK_MXFS_AUTO_WAIT_S");
+    long bound_ms = (e && *e) ? strtol(e, NULL, 10) * 1000 : 22000;
+    uint8_t cur[4096] __attribute__((aligned(4096)));
+    struct timespec t0, t;
+    long waited = 0;
+    int dfd, seen = 0;
+
+    if (bound_ms <= 0 || chk_claim.ss == 0 || chk_claim.ss > 4096)
+        return;
+    dfd = open(device, O_RDONLY | O_DIRECT);
+    if (dfd < 0)
+        return;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (;;) {
+        if (mxfs_off_plat_read(dfd, chk_claim.sb_off, cur, chk_claim.ss, chk_claim.ss) < 0) {
+            printf("chk_mxfs: the primary superblock could not be read while waiting for "
+                   "another run's mark to clear; not waiting\n");
+            break;
+        }
+        if (!cur[MXFS_OFF_SB_INPROGRESS]) {
+            if (seen)
+                printf("chk_mxfs: the other run's mark cleared after %ld ms: the volume can "
+                       "be mounted\n", waited);
+            break;
+        }
+        if (!seen) {
+            struct mxfs_off_owner o;
+            uint32_t tool;
+
+            memset(&o, 0, sizeof(o));       /* filled only when the mark has a record */
+            tool = mxfs_off_mark_owner(cur, &o);
+            seen = 1;
+            printf("chk_mxfs: %s holds the volume (host %.40s): waiting up to %ld s for its "
+                   "run to end, so this node's mount does not meet its mark\n",
+                   mxfs_off_tool_name(tool), o.magic[0] ? o.host : "?", bound_ms / 1000);
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t);
+        waited = (t.tv_sec - t0.tv_sec) * 1000 + (t.tv_nsec - t0.tv_nsec) / 1000000;
+        if (waited >= bound_ms) {
+            printf("chk_mxfs: the other run's mark still stands after %ld ms: a mount now "
+                   "is refused busy until that run ends\n", waited);
+            break;
+        }
+        usleep(500000);
+    }
+    close(dfd);
+}
+
+/* TEST ONLY: CHK_MXFS_TEST_HOLD=<stage>:<seconds> pauses the run once at that
+ * stage: prewrite (just before its first write, in both arms --
+ * CHK_MXFS_RUN_EXCLUSION=0 too -- holding the window between what it read and
+ * what it writes open for another node to act in), claimed (its claim just
+ * taken, nothing written yet: a kill there leaves the mark) */
+static void chk_test_hold(const char *stage)
+{
+    static bool done;
+    const char *s = getenv("CHK_MXFS_TEST_HOLD");
+    size_t l = strlen(stage);
+
+    if (done || !s || strncmp(s, stage, l) != 0 || s[l] != ':')
+        return;
+    done = true;
+    fprintf(stderr, "chk_mxfs: TEST HOLD at %s for %d s (CHK_MXFS_TEST_HOLD)\n",
+            stage, atoi(s + l + 1));
+    sleep((unsigned)atoi(s + l + 1));
+    fprintf(stderr, "chk_mxfs: TEST HOLD at %s over\n", stage);
+}
+
+/*
+ * THE EARLY TAKE (D-OFFLINE-RUN-PRE-RESERVATION-WINDOWS-UNSEEN-OUTSIDE-SB-AND-ENVELOPE, its
+ * second window).  A run that takes its claim at its first write decided that write from reads
+ * no reservation covered: a writer that registers no key and checks no mark (a released binary
+ * on another node) could write anywhere between the snapshot and the take, and the repair then
+ * wrote its older image over that write -- the take's second look re-reads only the primary
+ * superblock and the envelope.  An explicit repair (-y, -U, --clear-bootstrap) takes the claim
+ * right after its snapshot instead, so every read it decides from follows its reservation.  Never
+ * -a: at boot, on every node at once, it would refuse mounts for what is almost always a
+ * read-only check.  A run that then writes nothing clears its mark at its end (chk_claim_end).
+ * A take refused here is the refusal the first write would have met: the run goes on reading,
+ * writes nothing, and its first write says so; its exit is what that write's refusal gave.
+ * MXFS_OFF_EARLY_TAKE=0 is the control: the take at the first write, as before.
+ */
+static int chk_early_take_rc;
+
+static void chk_claim_take_early(int fd)
+{
+    const char *e = getenv("MXFS_OFF_EARLY_TAKE");
+    int rc;
+
+    if ((e && !strcmp(e, "0")) || CHK_CLAIM_OFF || dry_run_writes ||
+        chk_claim_state != 1 || chk_claim.held || chk_claim_callerfd != fd)
+        return;
+    rc = mxfs_off_claim_take(&chk_claim);
+    if (rc != 0) {
+        chk_early_take_rc = (rc == -2 || rc == -3) ? rc : -1;
+        return;
+    }
+    printf("  claimed %s for the repair before reading it: the primary superblock is "
+           "marked in progress until this run ends\n", chk_claim.device);
+    fflush(stdout);
+    chk_test_hold("claimed");
+}
+
 static int write_at(int fd, const void *buf, size_t len, off_t offset)
 {
     ssize_t ret;
 
     if (dry_run_writes)
         return 0;
+    chk_test_hold("prewrite");
+    if (!CHK_CLAIM_OFF) {
+        if (chk_claim_refused)
+            return -1;
+        if (!chk_claim.held) {
+            int rc;
+
+            if (chk_early_take_rc) {
+                fprintf(stderr, "chk_mxfs: no write: the claim this run asked for before "
+                        "reading the volume was refused (see above); nothing has been "
+                        "written\n");
+                chk_claim_refused = chk_early_take_rc;
+                return -1;
+            }
+            if (chk_claim_state != 1 || chk_claim_callerfd != fd) {
+                fprintf(stderr, "chk_mxfs: no write: this volume could not be "
+                        "claimed for an offline write (see above); nothing has "
+                        "been written\n");
+                chk_claim_refused = (chk_claim_state == -2 || chk_claim_state == -3) ?
+                                    chk_claim_state : -1;
+                return -1;
+            }
+            rc = mxfs_off_claim_take(&chk_claim);
+            if (rc != 0) {
+                chk_claim_refused = (rc == -2 || rc == -3) ? rc : -1;
+                return -1;
+            }
+            printf("  claimed %s for the repair: the primary superblock is marked "
+                   "in progress until this run ends\n", chk_claim.device);
+            fflush(stdout);
+            chk_test_hold("claimed");
+        }
+        {
+            int wrc = mxfs_off_claim_write(&chk_claim, buf, len, (uint64_t)offset);
+
+            if (wrc < 0) {
+                fprintf(stderr, "chk_mxfs: write at offset %llu %s\n",
+                        (unsigned long long)offset,
+                        wrc == -2 ? "not made: the claim went to another offline writer"
+                                  : "failed");
+                chk_claim_refused = wrc == -2 ? -2 : -1;
+                return -1;
+            }
+        }
+        return 0;
+    }
+    if (chk_format_refused) {
+        chk_claim_refused = chk_format_refused;
+        return -1;
+    }
     ret = pwrite(fd, buf, len, offset);
     if (ret < 0) {
         fprintf(stderr, "chk_mxfs: pwrite at offset %llu: %s\n",
@@ -509,6 +909,18 @@ static int read_ag_block(int fd, const struct xfs_geo *geo,
 
 /* ─── Check: MXFS On-Disk Superblock ─── */
 
+/* what envelope_fields_proven found: the envelope fields a second source on the
+ * volume refutes or cannot prove, one line each (the definitions follow
+ * check_bootstrap, whose record layout they read) */
+struct env_proof {
+    int     unproven;
+    size_t  len;
+    char    text[6144];
+};
+static int envelope_fields_proven(int fd, const struct mxfs_ondisk_super *s,
+                                  struct env_proof *p);
+static void envelope_absent_note(int fd, const uint8_t *env);
+
 static int check_mxfs_super(int fd, struct mxfs_ondisk_super *super)
 {
     uint8_t buf[MXFS_SUPER_SIZE];
@@ -523,15 +935,23 @@ static int check_mxfs_super(int fd, struct mxfs_ondisk_super *super)
 
     /* Magic */
     if (s->magic != MXFS_FORMAT_MAGIC) {
-        err("MXFS super magic: expected 0x%08X, got 0x%08X",
-            MXFS_FORMAT_MAGIC, s->magic);
+        err("MXFS super magic: expected 0x%08X, got 0x%08X", MXFS_FORMAT_MAGIC, s->magic);
+        /* no envelope: is this a format that stopped, or a volume that lost its
+         * first 4 KiB? */
+        envelope_absent_note(fd, buf);
         return -1;
     }
 
     /* Version */
-    if (s->version != MXFS_FORMAT_VERSION) {
-        err("MXFS super version: expected %u, got %u",
-            MXFS_FORMAT_VERSION, s->version);
+    /* a format this tool does not know: nothing it repairs can be trusted on it
+     * (and a repair writes through the claim, which refuses such a volume's write
+     * only if this is counted) */
+    if (s->flags & ~MXFS_FORMAT_F_KNOWN)
+        err("MXFS envelope flags 0x%x unknown to this chk_mxfs: it is older than "
+            "the format", s->flags & ~MXFS_FORMAT_F_KNOWN);
+    if (s->version < MXFS_FORMAT_VERSION_MIN || s->version > MXFS_FORMAT_VERSION) {
+        err("MXFS super version: expected %u..%u, got %u",
+            MXFS_FORMAT_VERSION_MIN, MXFS_FORMAT_VERSION, s->version);
     }
 
     /* CRC32C verification: zero the crc field, compute over 4KB */
@@ -541,8 +961,44 @@ static int check_mxfs_super(int fd, struct mxfs_ondisk_super *super)
     s->crc = stored_crc;
 
     if (computed != stored_crc) {
+        /* The CRC is the only thing that vouches for the envelope, so it is
+         * recomputed only over fields the regions' own headers prove
+         * (envelope_fields_proven): recomputed over whatever the envelope held, a
+         * damaged offset, size, uuid or count left this repair with a good CRC and
+         * the mount, which refuses a CRC mismatch, then followed it.  An envelope
+         * with a field nothing proves is not written, and nothing below reads or
+         * writes through its offsets.  CHK_MXFS_ENVELOPE_PROOF=0 is the control:
+         * the CRC recomputed over the envelope as found, as before. */
+        const char *pc = getenv("CHK_MXFS_ENVELOPE_PROOF");
+        bool proof_off = pc && !strcmp(pc, "0");
+        struct env_proof proof;
+        int unproven;
+
         err("MXFS super CRC: stored=0x%08X, computed=0x%08X",
             stored_crc, computed);
+        unproven = envelope_fields_proven(fd, s, &proof);
+        if (unproven)
+            printf("  the envelope is DAMAGED: its CRC does not cover what it holds, and "
+                   "%d of its field(s) are not what the volume's own regions prove:\n%s",
+                   unproven, proof.text);
+        else
+            printf("  every envelope field that has a second source on the volume agrees "
+                   "with it: the stored CRC is what is wrong\n");
+        if (proof_off)
+            fprintf(stderr, "chk_mxfs: TEST CONTROL in effect: CHK_MXFS_ENVELOPE_PROOF=0: the "
+                    "envelope CRC is recomputed over whatever the envelope holds\n");
+        if (unproven && !proof_off) {
+            printf("  NOT REPAIRED: the envelope's CRC is not recomputed over fields nothing "
+                   "proves, and nothing is read or written through them.  The volume stays "
+                   "unmountable (the module refuses the CRC) until its envelope is rebuilt: "
+                   "each line above names the value the volume's own regions prove for a "
+                   "field, where they prove one.  No tool rewrites those fields: keep every "
+                   "node unmounted and restore the device's first 4096 bytes from a copy, "
+                   "or re-make the volume with mkfs_mxfs and restore its data.\n");
+            printf("MXFS super .............. DAMAGED  (CRC mismatch, %d field(s) "
+                   "unproven; nothing written)\n", unproven);
+            return -1;
+        }
 
         if (can_repair()) {
             /* MXFS-native CRC: zero field, compute, store directly */
@@ -550,6 +1006,13 @@ static int check_mxfs_super(int fd, struct mxfs_ondisk_super *super)
             s->crc = crc32c(~0U, buf, MXFS_SUPER_SIZE);
             if (write_at(fd, buf, MXFS_SUPER_SIZE, 0) == 0) {
                 printf("  REPAIRED: MXFS super CRC recomputed\n");
+                if (!unproven)
+                    printf("  (kept as found, the volume holding no second copy of them: "
+                           "cluster name %s%.*s, heartbeat certificate flag %s)\n",
+                           (s->flags & MXFS_FORMAT_F_CLUSTER_NAME) ? "" : "(none)",
+                           (s->flags & MXFS_FORMAT_F_CLUSTER_NAME) ?
+                               MXFS_CLUSTER_NAME_LEN - 1 : 0, s->cluster_name,
+                           (s->flags & MXFS_FORMAT_F_HBCERT) ? "set" : "clear");
                 repaired++;
             }
         }
@@ -1067,6 +1530,9 @@ static const char *bs_escrow_name(uint8_t st)
     }
 }
 #define MXFS_BOOTSTRAP_MAGIC_C  0x5342584Du
+/* the record's version (dlm/bootstrap.h MXFS_BOOTSTRAP_REC_VERSION) */
+#define CHK_BOOTREC_VER         5
+#define CHK_BOOTREC_VER_OK(v)   ((v) == CHK_BOOTREC_VER)
 /* refused_reason 6 (dlm/bootstrap.h MXFS_BOOT_REFUSE_OPERATOR_REPAIR): the
  * record is the admission lock of an offline quarantine repair. */
 #define CHK_BOOT_REFUSE_OPERATOR_REPAIR 6u
@@ -1136,7 +1602,11 @@ struct chk_repair_journal {
     uint32_t pass_repaired[3];  /* 188 */
     char     archive[256];      /* 200 */
     char     tool[16];          /* 456 */
-    uint8_t  reserved[36];      /* 472 */
+    uint64_t claim_token;       /* 472: the offline run claim's token of the
+                                 * invocation that wrote this phase -- the one
+                                 * whose mark a re-run may take over as dead
+                                 * (0 in a journal written before the claim) */
+    uint8_t  reserved[28];      /* 480 */
     uint32_t crc32c;            /* 508 */
 };
 _Static_assert(sizeof(struct chk_repair_journal) == 512, "repair journal");
@@ -1180,8 +1650,8 @@ static void check_bootstrap(int fd, const struct mxfs_ondisk_super *s)
         err("bootstrap record: UNFORMATTED (magic 0) — mkfs never wrote it; the kernel fails closed on this");
         return;
     }
-    if (r.magic != MXFS_BOOTSTRAP_MAGIC_C || r.ver != 5) {
-        err("bootstrap record: magic 0x%08x ver %u (this build reads v5)", r.magic, r.ver);
+    if (r.magic != MXFS_BOOTSTRAP_MAGIC_C || !CHK_BOOTREC_VER_OK(r.ver)) {
+        err("bootstrap record: magic 0x%08x ver %u (this build reads v5 and v6)", r.magic, r.ver);
         return;
     }
     t = r;
@@ -1337,6 +1807,520 @@ static void check_bootstrap(int fd, const struct mxfs_ondisk_super *s)
 }
 
 /*
+ * ─── The envelope's fields, proven from the regions ───
+ *
+ * The envelope super's CRC is the only thing that vouches for it, and the
+ * mount, the offline claim and every pass of this check find the regions
+ * through its offsets.  So its CRC repair must know the fields are right from
+ * somewhere else.  The format keeps no second copy of the envelope, but its
+ * layout is a chain each link of which a region's own CRC-sealed header fixes
+ * (tools/mkfs_mxfs.c, "Calculate offsets"):
+ *
+ *   the journal at byte 4096; its header carries the slot count and the slot
+ *     size, hence the journal's span;
+ *   the disklock region after it: 64 heartbeat records and the 65,536-slot
+ *     lock table, which is on-disk layout and never a tunable;
+ *   the recovery manifests, a fixed size;
+ *   the authority ledger; its header carries its page count, hence its size;
+ *   the PR registrant ledger, the bootstrap region and the slice lifecycle
+ *     region, fixed sizes; the bootstrap record and the lifecycle records are
+ *     found where the chain puts them, and the count of lifecycle records mkfs
+ *     wrote is the log slice count;
+ *   the XFS data after them, its primary superblock at the chain's end, which
+ *     carries the data size, the sector size, the log size and the sharding bit.
+ *
+ * Each of those five headers also carries the filesystem uuid.  A region read
+ * at an offset this chain derives proves the offset as well: the header would
+ * not validate anywhere else.  env_regions_read walks the chain from the
+ * device alone, never from the envelope.
+ */
+#define CHK_ENV_LINKS           5
+/* the heartbeat records and the lock table (invariant: 65,536 slots on disk) */
+#define CHK_ENV_DISKLOCK_BYTES  (MXFS_DISKLOCK_HB_SIZE + \
+                                 (uint64_t)65536 * MXFS_DISKLOCK_RECORD_SIZE)
+#define CHK_ENV_ALIGN_4K(x)     (((x) + 4095) & ~(uint64_t)4095)
+
+struct env_journal_super {      /* tools/mkfs_mxfs.c struct journal_super */
+    uint32_t magic, version, slot_count, slot_size_sectors, sector_size, crc;
+    uint8_t  fs_uuid[16];
+    uint8_t  reserved[472];
+};
+_Static_assert(sizeof(struct env_journal_super) == 512, "journal super");
+
+struct env_regions {
+    uint32_t lbs;
+    int      links;             /* headers validated, in chain order */
+    char     broke[240];        /* why the chain stopped short of CHK_ENV_LINKS */
+    /* link 1: the journal header */
+    uint32_t max_nodes, slot_sectors;
+    uint64_t journal_size, disklock_offset, disklock_size, rman_offset, tauth_offset;
+    /* link 2: the authority ledger header */
+    uint32_t tauth_npages;
+    uint64_t tauth_size, prkey_offset, prkey_size, bootstrap_offset, bootstrap_size;
+    uint64_t slife_offset, slife_size, xfs_data_offset;
+    /* link 3: the bootstrap record */
+    uint16_t bootrec_ver;
+    /* link 4: the slice lifecycle records */
+    uint32_t slices;
+    /* link 5: the primary XFS superblock */
+    uint32_t blocksize, logblocks, incompat;
+    uint64_t dblocks;
+    uint8_t  sb_inprogress;
+    uint32_t sb_mark_tool;
+    struct mxfs_off_owner sb_owner;
+    uint8_t  uuid[CHK_ENV_LINKS][16];   /* each header's copy of the filesystem uuid */
+};
+
+static const char *const env_link_name[CHK_ENV_LINKS] = {
+    "the journal header", "the authority ledger header", "the bootstrap record",
+    "the slice lifecycle records", "the primary XFS superblock",
+};
+
+static bool env_pread(int fd, void *buf, size_t len, uint64_t off)
+{
+    return pread(fd, buf, len, (off_t)off) == (ssize_t)len;
+}
+
+/* walk the chain on a device of lbs-byte logical blocks; returns g->links */
+static int env_regions_read(int fd, uint32_t lbs, struct env_regions *g)
+{
+    memset(g, 0, sizeof(*g));
+    g->lbs = lbs;
+
+    /* link 1: the journal header, one 512-byte record at byte 4096 */
+    {
+        struct env_journal_super j, t;
+
+        if (!env_pread(fd, &j, sizeof(j), MXFS_SUPER_SIZE)) {
+            snprintf(g->broke, sizeof(g->broke), "the journal header at byte %u "
+                     "cannot be read", MXFS_SUPER_SIZE);
+            return g->links;
+        }
+        t = j;
+        t.crc = 0;
+        if (j.magic != MXFS_JOURNAL_MAGIC || j.version != MXFS_JOURNAL_VERSION ||
+            j.sector_size != MXFS_JOURNAL_SECTOR_SIZE || j.slot_count == 0 ||
+            j.slot_count > 1024 || j.slot_size_sectors == 0 ||
+            j.slot_size_sectors > (1u << 20) ||
+            crc32c(~0U, &t, sizeof(t)) != j.crc) {
+            snprintf(g->broke, sizeof(g->broke), "no valid journal header at byte %u "
+                     "(magic 0x%08x, %u slots)", MXFS_SUPER_SIZE, j.magic, j.slot_count);
+            return g->links;
+        }
+        g->max_nodes = j.slot_count;
+        g->slot_sectors = j.slot_size_sectors;
+        g->journal_size = mxfs_rec_span(MXFS_JOURNAL_SECTOR_SIZE +
+                                        (uint64_t)j.slot_count * j.slot_size_sectors *
+                                        MXFS_JOURNAL_SECTOR_SIZE, lbs);
+        g->disklock_offset = CHK_ENV_ALIGN_4K(MXFS_SUPER_SIZE + g->journal_size) +
+                             (lbs > MXFS_REC_UNIT ? lbs : 0);
+        g->disklock_size = mxfs_rec_span(CHK_ENV_DISKLOCK_BYTES, lbs);
+        g->rman_offset = CHK_ENV_ALIGN_4K(g->disklock_offset + g->disklock_size);
+        g->tauth_offset = CHK_ENV_ALIGN_4K(g->rman_offset + MXFS_RMAN_REGION_BYTES);
+        memcpy(g->uuid[0], j.fs_uuid, 16);
+        g->links = 1;
+    }
+
+    /* link 2: the authority ledger header (two copies; either one that
+     * validates, and they must agree) */
+    {
+        struct mxfs_tauth_region_hdr rh;
+        unsigned c, ok = 0;
+
+        for (c = 0; c < MXFS_TAUTH_HDR_COPIES; c++) {
+            if (!env_pread(fd, &rh, sizeof(rh), g->tauth_offset + mxfs_tauth_hdr_off(c)) ||
+                !mxfs_tauth_region_valid(&rh, mxfs_tauth_fs_gen(rh.fs_uuid), crc32c))
+                continue;
+            if (ok && (rh.npages != g->tauth_npages ||
+                       memcmp(rh.fs_uuid, g->uuid[1], 16) != 0)) {
+                snprintf(g->broke, sizeof(g->broke), "the two authority ledger headers at "
+                         "byte %llu disagree", (unsigned long long)g->tauth_offset);
+                return g->links;
+            }
+            g->tauth_npages = rh.npages;
+            memcpy(g->uuid[1], rh.fs_uuid, 16);
+            ok++;
+        }
+        if (!ok) {
+            snprintf(g->broke, sizeof(g->broke), "no valid authority ledger header at "
+                     "byte %llu, where the journal header's geometry puts it",
+                     (unsigned long long)g->tauth_offset);
+            return g->links;
+        }
+        g->tauth_size = MXFS_TAUTH_REGION_BYTES_FOR(g->tauth_npages);
+        g->prkey_offset = CHK_ENV_ALIGN_4K(g->tauth_offset + g->tauth_size);
+        g->prkey_size = mxfs_rec_span(MXFS_PRLEDGER_BYTES, lbs);
+        g->bootstrap_offset = CHK_ENV_ALIGN_4K(g->prkey_offset + g->prkey_size);
+        g->bootstrap_size = mxfs_rec_span(MXFS_BOOTSTRAP_BYTES, lbs);
+        g->slife_offset = CHK_ENV_ALIGN_4K(g->bootstrap_offset + g->bootstrap_size);
+        g->slife_size = mxfs_rec_span(MXFS_SLIFE_BYTES, lbs);
+        g->xfs_data_offset = CHK_ENV_ALIGN_4K(g->slife_offset + g->slife_size);
+        g->links = 2;
+    }
+
+    /* link 3: the bootstrap record */
+    {
+        struct chk_bootstrap_rec r, t;
+
+        if (!env_pread(fd, &r, sizeof(r), g->bootstrap_offset)) {
+            snprintf(g->broke, sizeof(g->broke), "the bootstrap record at byte %llu "
+                     "cannot be read", (unsigned long long)g->bootstrap_offset);
+            return g->links;
+        }
+        t = r;
+        t.crc32c = 0;
+        if (r.magic != MXFS_BOOTSTRAP_MAGIC_C || !CHK_BOOTREC_VER_OK(r.ver) ||
+            crc32c(~0U, &t, sizeof(t)) != r.crc32c) {
+            snprintf(g->broke, sizeof(g->broke), "no valid bootstrap record at byte %llu, "
+                     "where the ledger header's page count puts it (magic 0x%08x)",
+                     (unsigned long long)g->bootstrap_offset, r.magic);
+            return g->links;
+        }
+        g->bootrec_ver = r.ver;
+        memcpy(g->uuid[2], r.fs_uuid, 16);
+        g->links = 3;
+    }
+
+    /* link 4: the slice lifecycle records: the leading run of valid ones, all
+     * of one uuid, and no valid record after the run ends */
+    {
+        const uint32_t cap = MXFS_SLIFE_BYTES / MXFS_SLIFE_RECORD_SIZE;
+        bool ended = false;
+        uint32_t i;
+
+        for (i = 0; i < cap; i++) {
+            struct mxfs_slife_record r, t;
+            bool valid;
+
+            if (!env_pread(fd, &r, sizeof(r),
+                           mxfs_rec_phys(g->slife_offset,
+                                         g->slife_offset + (uint64_t)i * sizeof(r), lbs))) {
+                snprintf(g->broke, sizeof(g->broke), "slice lifecycle record %u cannot "
+                         "be read", i);
+                return g->links;
+            }
+            t = r;
+            t.crc = 0;
+            valid = r.magic == MXFS_SLIFE_MAGIC && r.version == MXFS_SLIFE_VERSION &&
+                    r.slice == i && r.state >= MXFS_SLIFE_INIT_REQUIRED &&
+                    r.state <= MXFS_SLIFE_READY && crc32c(~0U, &t, sizeof(t)) == r.crc;
+            if (valid && (ended || (i > 0 && memcmp(r.fs_uuid, g->uuid[3], 16) != 0))) {
+                snprintf(g->broke, sizeof(g->broke), "slice lifecycle record %u is valid "
+                         "but %s, so the records do not give one slice count", i,
+                         ended ? "follows a record that is not" : "carries another uuid");
+                return g->links;
+            }
+            if (!valid) {
+                ended = true;
+                continue;
+            }
+            if (i == 0)
+                memcpy(g->uuid[3], r.fs_uuid, 16);
+            g->slices = i + 1;
+        }
+        if (g->slices == 0) {
+            snprintf(g->broke, sizeof(g->broke), "no valid slice lifecycle record at "
+                     "byte %llu, where the ledger header's page count puts the region",
+                     (unsigned long long)g->slife_offset);
+            return g->links;
+        }
+        g->links = 4;
+    }
+
+    /* link 5: the primary XFS superblock, one sector */
+    {
+        uint8_t sb[MXFS_LBS_MAX];
+
+        if (!env_pread(fd, sb, lbs, g->xfs_data_offset)) {
+            snprintf(g->broke, sizeof(g->broke), "the primary XFS superblock at byte %llu "
+                     "cannot be read", (unsigned long long)g->xfs_data_offset);
+            return g->links;
+        }
+        g->blocksize = get_be32(sb + 4);
+        if (get_be32(sb + 0) != MXFS_SB_MAGIC || !xfs_verify_crc(sb, lbs, 0xE0) ||
+            get_be16(sb + 0x66) != lbs || g->blocksize < 512 ||
+            (g->blocksize & (g->blocksize - 1)) != 0) {
+            snprintf(g->broke, sizeof(g->broke), "no valid primary XFS superblock of "
+                     "%u-byte sectors at byte %llu, where the ledger header's page count "
+                     "puts it (magic 0x%08x)", lbs,
+                     (unsigned long long)g->xfs_data_offset, get_be32(sb + 0));
+            return g->links;
+        }
+        g->dblocks = get_be64(sb + 8);
+        g->logblocks = get_be32(sb + 0x60);
+        g->incompat = get_be32(sb + 0xD8);
+        g->sb_inprogress = sb[MXFS_OFF_SB_INPROGRESS];
+        if (g->sb_inprogress)
+            g->sb_mark_tool = mxfs_off_mark_owner(sb, &g->sb_owner);
+        memcpy(g->uuid[4], sb + 0x20, 16);
+        g->links = 5;
+    }
+    return g->links;
+}
+
+static void env_refute(struct env_proof *p, const char *fmt, ...)
+    __attribute__((format(printf, 2, 3)));
+static void env_refute(struct env_proof *p, const char *fmt, ...)
+{
+    va_list ap;
+    int n;
+
+    p->unproven++;
+    if (p->len + 8 >= sizeof(p->text))
+        return;
+    n = snprintf(p->text + p->len, sizeof(p->text) - p->len, "      - ");
+    p->len += (size_t)n;
+    va_start(ap, fmt);
+    n = vsnprintf(p->text + p->len, sizeof(p->text) - p->len, fmt, ap);
+    va_end(ap);
+    if (n < 0)
+        n = 0;
+    p->len += (size_t)n;
+    if (p->len >= sizeof(p->text) - 1)
+        p->len = sizeof(p->text) - 2;
+    p->text[p->len++] = '\n';
+    p->text[p->len] = '\0';
+}
+
+static void env_field(struct env_proof *p, const char *name, uint64_t have, uint64_t want,
+                      const char *from)
+{
+    if (have != want)
+        env_refute(p, "%s: the envelope holds %llu, %s proves %llu", name,
+                   (unsigned long long)have, from, (unsigned long long)want);
+}
+
+/*
+ * Every field of the envelope `s` against its second source.  Returns the
+ * number of fields refuted or left unproven (0: the CRC may be recomputed
+ * over it), each named in p->text with the value the volume proves.
+ *
+ * Three things have NO second copy on the volume and are held only to their
+ * own rules: the cluster name with its flag (a valid name with the flag, zero
+ * without), the heartbeat certificate flag, and the protocol generation, which
+ * must be the one generation this tool speaks.
+ */
+static int envelope_fields_proven(int fd, const struct mxfs_ondisk_super *s,
+                                  struct env_proof *p)
+{
+    const uint32_t need = MXFS_FORMAT_F_PROTOGATE | MXFS_FORMAT_F_RMAN |
+                          MXFS_FORMAT_F_TAUTH | MXFS_FORMAT_F_PRKEY64 |
+                          MXFS_FORMAT_F_BOOTSTRAP | MXFS_FORMAT_F_SLIFE;
+    const uint32_t gen_lo = MXFS_PROTO_GEN, gen_hi = MXFS_PROTO_GEN;
+    const uint8_t *raw = (const uint8_t *)s;
+    uint32_t lbs = mxfs_super_lbs(s);
+    struct env_regions g;
+    struct stat st;
+    uint64_t actual = 0;
+    bool have_actual = false;
+    unsigned nz = 0;
+    char u[37], name[MXFS_CLUSTER_NAME_LEN + 1];
+    size_t i;
+    int k;
+
+    p->unproven = 0;
+    p->len = 0;
+    p->text[0] = '\0';
+
+    /* bytes no field owns: mkfs zero-fills them and no writer changes them */
+    for (i = offsetof(struct mxfs_ondisk_super, reserved); i < MXFS_SUPER_SIZE; i++)
+        nz |= raw[i];
+    if (nz || s->pad0 || s->pad1)
+        env_refute(p, "reserved bytes (pad0, pad1, bytes %zu..%u): not all zero, and "
+                   "nothing but mkfs's zero fill ever writes them",
+                   offsetof(struct mxfs_ondisk_super, reserved), MXFS_SUPER_SIZE - 1);
+
+    /* the format's identity */
+    if (!(s->flags & MXFS_FORMAT_F_LBS) && s->logical_block_size)
+        env_refute(p, "logical_block_size: the envelope holds %u with MXFS_FORMAT_F_LBS "
+                   "clear, where the field is zero", s->logical_block_size);
+    if (s->flags & ~MXFS_FORMAT_F_KNOWN)
+        env_refute(p, "flags 0x%x: bits 0x%x are no flag of the format", s->flags,
+                   s->flags & ~MXFS_FORMAT_F_KNOWN);
+    if ((s->flags & need) != need || s->version != MXFS_FORMAT_VERSION)
+        env_refute(p, "flags 0x%x, version %u: a volume this tool writes on carries "
+                   "flags 0x%x and version %u (mkfs_mxfs)",
+                   s->flags, s->version, need, MXFS_FORMAT_VERSION);
+    if (s->cluster_proto_gen < gen_lo || s->cluster_proto_gen > gen_hi)
+        env_refute(p, "cluster_proto_gen %u: this tool's volumes carry %u..%u",
+                   s->cluster_proto_gen, gen_lo, gen_hi);
+    else if (gen_lo != gen_hi)
+        env_refute(p, "cluster_proto_gen %u: nothing on the volume records the "
+                   "generation a second time, and it may be any of %u..%u",
+                   s->cluster_proto_gen, gen_lo, gen_hi);
+    memcpy(name, s->cluster_name, MXFS_CLUSTER_NAME_LEN);
+    name[MXFS_CLUSTER_NAME_LEN] = '\0';
+    if (s->flags & MXFS_FORMAT_F_CLUSTER_NAME) {
+        if (!mxfs_cluster_name_valid(name))
+            env_refute(p, "cluster name: MXFS_FORMAT_F_CLUSTER_NAME is set and the field "
+                       "is not a valid name (the volume holds no second copy of it)");
+    } else {
+        for (nz = 0, i = 0; i < MXFS_CLUSTER_NAME_LEN; i++)
+            nz |= (uint8_t)s->cluster_name[i];
+        if (nz)
+            env_refute(p, "cluster name: the field is not zero and "
+                       "MXFS_FORMAT_F_CLUSTER_NAME is clear (the volume holds no second "
+                       "copy of it)");
+    }
+
+    /* the device: its logical block size and its size */
+    if (lbs != 512 && lbs != 4096) {
+        env_refute(p, "logical block size %u: a volume is formatted for 512- or "
+                   "4096-byte logical blocks; no region can be placed without it", lbs);
+        return p->unproven;
+    }
+    if (fstat(fd, &st) != 0)
+        memset(&st, 0, sizeof(st));
+    if (S_ISBLK(st.st_mode)) {
+        int dev_lbs = 0;
+
+        if (ioctl(fd, BLKSSZGET, &dev_lbs) != 0 || (uint32_t)dev_lbs != lbs)
+            env_refute(p, "logical block size: the envelope gives %u, the device has "
+                       "%d-byte logical blocks", lbs, dev_lbs);
+        have_actual = ioctl(fd, BLKGETSIZE64, &actual) == 0;
+    } else if (S_ISREG(st.st_mode)) {
+        actual = (uint64_t)st.st_size;
+        have_actual = true;
+    }
+    if (!have_actual)
+        env_refute(p, "device_size %llu: the device's size cannot be read",
+                   (unsigned long long)s->device_size);
+    else if (s->device_size != actual)
+        env_refute(p, "device_size: the envelope holds %llu, the device is %llu bytes "
+                   "(a device grown since the format and not yet resized cannot be told "
+                   "from damage)", (unsigned long long)s->device_size,
+                   (unsigned long long)actual);
+
+    /* the layout chain and the uuid, from the regions' own headers */
+    env_regions_read(fd, lbs, &g);
+    if (g.links < CHK_ENV_LINKS)
+        env_refute(p, "the layout cannot be proven past %d of its %d region headers: %s",
+                   g.links, CHK_ENV_LINKS, g.broke);
+    for (k = 0; k < g.links; k++) {
+        if (memcmp(g.uuid[k], s->fs_uuid, 16) != 0) {
+            hex_uuid(g.uuid[k], u);
+            env_refute(p, "fs_uuid: %s carries %s", env_link_name[k], u);
+        }
+    }
+    if (g.links >= 1) {
+        env_field(p, "journal_offset", s->journal_offset, MXFS_SUPER_SIZE,
+                  "the format (the journal header validates there)");
+        env_field(p, "max_nodes", s->max_nodes, g.max_nodes, "the journal header");
+        env_field(p, "journal_slot_sectors", s->journal_slot_sectors, g.slot_sectors,
+                  "the journal header");
+        env_field(p, "journal_size", s->journal_size, g.journal_size,
+                  "the journal header's slot count and slot size");
+        env_field(p, "disklock_offset", s->disklock_offset, g.disklock_offset,
+                  "the journal's end");
+        env_field(p, "disklock_size", s->disklock_size, g.disklock_size,
+                  "the format (64 heartbeat records and 65536 lock slots)");
+        env_field(p, "rman_offset", s->rman_offset, g.rman_offset, "the disklock region's end");
+        env_field(p, "rman_size", s->rman_size, MXFS_RMAN_REGION_BYTES, "the format");
+        env_field(p, "tauth_offset", s->tauth_offset, g.tauth_offset,
+                  "the manifest region's end (a ledger header validates there)");
+    }
+    if (g.links >= 2) {
+        env_field(p, "tauth_size", s->tauth_size, g.tauth_size,
+                  "the authority ledger header's page count");
+        env_field(p, "prkey_offset", s->prkey_offset, g.prkey_offset, "the ledger's end");
+        env_field(p, "prkey_size", s->prkey_size, g.prkey_size, "the format");
+        env_field(p, "bootstrap_offset", s->bootstrap_offset, g.bootstrap_offset,
+                  "the registrant ledger's end");
+        env_field(p, "bootstrap_size", s->bootstrap_size, g.bootstrap_size, "the format");
+        env_field(p, "slife_offset", s->slife_offset, g.slife_offset,
+                  "the bootstrap region's end");
+        env_field(p, "slife_size", s->slife_size, g.slife_size, "the format");
+        env_field(p, "xfs_data_offset", s->xfs_data_offset, g.xfs_data_offset,
+                  "the lifecycle region's end");
+    }
+    if (g.links >= 3 && g.bootrec_ver != CHK_BOOTREC_VER)
+        env_refute(p, "version %u: the bootstrap record is version %u, and this tool's "
+                   "volumes are written with version %u",
+                   s->version, g.bootrec_ver, CHK_BOOTREC_VER);
+    if (g.links >= 4)
+        env_field(p, "xfs_log_node_count", s->xfs_log_node_count, g.slices,
+                  "the count of slice lifecycle records");
+    if (g.links >= CHK_ENV_LINKS) {
+        uint64_t sb_bytes = g.dblocks * g.blocksize;
+        bool whole = have_actual && s->device_size == actual &&
+                     s->device_size >= g.xfs_data_offset &&
+                     s->xfs_data_size == s->device_size - g.xfs_data_offset;
+
+        /* mkfs: dblocks = xfs_data_size / blocksize, the data area running to the
+         * device's end unless capped; resize_mxfs: xfs_data_size = dblocks * blocksize */
+        if (s->xfs_data_size / g.blocksize != g.dblocks ||
+            (s->xfs_data_size != sb_bytes && !whole))
+            env_refute(p, "xfs_data_size: the envelope holds %llu, the primary XFS "
+                       "superblock proves %llu blocks of %u bytes (%llu)",
+                       (unsigned long long)s->xfs_data_size,
+                       (unsigned long long)g.dblocks, g.blocksize,
+                       (unsigned long long)sb_bytes);
+        if (g.xfs_data_offset + s->xfs_data_size > s->device_size)
+            env_refute(p, "xfs_data_size %llu from byte %llu runs past device_size %llu",
+                       (unsigned long long)s->xfs_data_size,
+                       (unsigned long long)g.xfs_data_offset,
+                       (unsigned long long)s->device_size);
+        env_field(p, "xfs_log_slice_bblks", s->xfs_log_slice_bblks,
+                  (uint64_t)(g.logblocks / g.slices) * (g.blocksize / 512),
+                  "the primary XFS superblock's log size over the slice count");
+        if (!!(s->flags & MXFS_FORMAT_F_DIRSHARD) !=
+            !!(g.incompat & MXFS_DIRSHARD_SB_INCOMPAT))
+            env_refute(p, "MXFS_FORMAT_F_DIRSHARD is %s, the primary XFS superblock's "
+                       "incompat bit 29 is %s",
+                       (s->flags & MXFS_FORMAT_F_DIRSHARD) ? "set" : "clear",
+                       (g.incompat & MXFS_DIRSHARD_SB_INCOMPAT) ? "set" : "clear");
+    }
+    return p->unproven;
+}
+
+/*
+ * No envelope in the device's first 4 KiB.  mkfs_mxfs invalidates the old
+ * envelope before it touches a region and writes the new one last, so a format
+ * that stopped leaves exactly this with region headers behind it
+ * (D-MKFS-INTERRUPTED-REFORMAT-LEAVES-THE-OLD-ENVELOPE-SUPER-IN-CHARGE); so
+ * does a volume whose first 4 KiB were overwritten.  Says which headers of an
+ * MXFS layout the device still carries, and whether a mkfs_mxfs run's mark is
+ * on the primary superblock they lead to.  Reads only.
+ */
+static void envelope_absent_note(int fd, const uint8_t *env)
+{
+    struct env_regions g;
+    struct stat st;
+    int dev_lbs = 512;
+    unsigned nz = 0;
+    char u[37];
+    size_t i;
+
+    for (i = 0; i < MXFS_SUPER_SIZE; i++)
+        nz |= env[i];
+    if (fstat(fd, &st) == 0 && S_ISBLK(st.st_mode) &&
+        ioctl(fd, BLKSSZGET, &dev_lbs) != 0)
+        return;
+    if (dev_lbs != 512 && dev_lbs != 4096)
+        return;
+    if (env_regions_read(fd, (uint32_t)dev_lbs, &g) == 0)
+        return;
+    hex_uuid(g.uuid[0], u);
+    printf("  UNFINISHED FORMAT OR LOST ENVELOPE: the device's first 4096 bytes hold no "
+           "MXFS envelope (%s), but an MXFS journal header is at byte %u (filesystem "
+           "uuid %s, %u slots), and %d of the %d region headers of one MXFS layout "
+           "validate behind it%s%s.\n",
+           nz ? "not zero" : "all zero", MXFS_SUPER_SIZE, u, g.max_nodes, g.links,
+           CHK_ENV_LINKS, g.links < CHK_ENV_LINKS ? ": " : "",
+           g.links < CHK_ENV_LINKS ? g.broke : "");
+    if (g.links == CHK_ENV_LINKS && g.sb_inprogress)
+        printf("  the primary superblock at byte %llu is marked in progress by %s "
+               "(pid %u on host %.40s).\n", (unsigned long long)g.xfs_data_offset,
+               mxfs_off_tool_name(g.sb_mark_tool), g.sb_owner.pid, g.sb_owner.host);
+    printf("  mkfs_mxfs invalidates the envelope before it touches a region and writes "
+           "it last: a format that was started here did not finish, or a volume's "
+           "envelope was overwritten.  No node can mount the device as it is.  If a "
+           "mkfs_mxfs run stopped here, run mkfs_mxfs -f again with that run's options "
+           "on the unchanged device to finish it; what the device held before that "
+           "format is not recoverable through it.\n");
+}
+
+/*
  * 0.88.0: the SLICE LIFECYCLE records (mxfs_super.h, struct
  * mxfs_slife_record; D-SLICE-CLAIM-TIME-INIT-UNTRUSTED-ZERO-531).  One per
  * log slice.  INIT_REQUIRED means mkfs wrote it and no node has claimed the
@@ -1426,10 +2410,91 @@ static void check_slife(int fd, const struct mxfs_ondisk_super *s)
  * can never be written again.  Reads take a unit's first 512 bytes and writes
  * rewrite its tail, so the journal's data sectors, which mkfs leaves as the
  * device held them, are not scanned.
- *
+ */
+
+/* one block as the device holds it now, not as this run's page cache read it
+ * earlier: through a direct descriptor of the device fd is open on.  A regular
+ * file whose filesystem has no direct I/O is read through fd (there one page
+ * cache serves every descriptor) */
+static int read_block_platter(int fd, uint64_t off, uint8_t *out, uint32_t lbs)
+{
+    char fdp[64];
+    int dfd, rc;
+
+    snprintf(fdp, sizeof(fdp), "/proc/self/fd/%d", fd);
+    dfd = open(fdp, O_RDONLY | O_DIRECT);
+    if (dfd < 0)
+        return pread(fd, out, lbs, (off_t)off) == (ssize_t)lbs ? 0 : -1;
+    rc = mxfs_off_read_direct(dfd, off, out, lbs);
+    close(dfd);
+    return rc;
+}
+
+/*
+ * The repair of one chunk scan_record_tails read, n bytes at byte `base`, in
+ * which it found a nonzero tail.  The chunk was read before this run's claim
+ * whenever no earlier pass wrote (write_at takes the claim at the run's first
+ * write), so none of it is written back: a record another node wrote into the
+ * megabyte after that read -- a mounting node's heartbeat slot claim, which the
+ * claim's second look does not see once it has looked -- would be put back as
+ * it was read.  Instead the claim is taken first (a write of no bytes is the
+ * run's first write, and on every later call finds the mark and the reservation
+ * still this run's), then each block with a nonzero tail is read again as the
+ * device holds it and that block alone is written: its record as just read, its
+ * tail zero.  The blocks go out before the next chunk is read.
+ * CHK_MXFS_TAIL_REREAD=0 is the control: the whole chunk as first read, its
+ * tails zeroed, is written back, as before.
+ * Returns the number of block tails zeroed.
+ */
+static uint64_t zero_record_tails(int fd, const char *name, uint8_t *buf,
+                                  uint64_t base, uint64_t n, uint32_t lbs)
+{
+    static const uint8_t zero[MXFS_LBS_MAX];
+    const char *ctl = getenv("CHK_MXFS_TAIL_REREAD");
+    uint8_t blk[MXFS_LBS_MAX];
+    uint64_t fixed = 0;
+
+    if (ctl && !strcmp(ctl, "0")) {
+        for (uint64_t b = 0; b < n; b += lbs) {
+            uint8_t *t = buf + b + MXFS_REC_UNIT;
+
+            if (memcmp(t, zero, lbs - MXFS_REC_UNIT) == 0)
+                continue;
+            memset(t, 0, lbs - MXFS_REC_UNIT);
+            fixed++;
+        }
+        return write_at(fd, buf, n, (off_t)base) == 0 ? fixed : 0;
+    }
+    if (write_at(fd, buf, 0, (off_t)base) != 0)
+        return 0;               /* not claimed (printed): nothing is written */
+    for (uint64_t b = 0; b < n; b += lbs) {
+        if (memcmp(buf + b + MXFS_REC_UNIT, zero, lbs - MXFS_REC_UNIT) == 0)
+            continue;
+        if (read_block_platter(fd, base + b, blk, lbs) < 0) {
+            err("%s: the block at byte %llu could not be read again under the "
+                "claim; its tail is not zeroed", name,
+                (unsigned long long)(base + b));
+            continue;
+        }
+        if (memcmp(blk + MXFS_REC_UNIT, zero, lbs - MXFS_REC_UNIT) == 0) {
+            err("%s: the block at byte %llu was rewritten while this run looked "
+                "at it (its tail reads zero now); not written", name,
+                (unsigned long long)(base + b));
+            continue;
+        }
+        memset(blk + MXFS_REC_UNIT, 0, lbs - MXFS_REC_UNIT);
+        if (write_at(fd, blk, lbs, (off_t)(base + b)) == 0)
+            fixed++;
+    }
+    if (fixed && !dry_run_writes && chk_fsync(fd) != 0)
+        err("%s: flushing the zeroed block tails failed: %s", name, strerror(errno));
+    return fixed;
+}
+
+/*
  * Reads [off, off + size) in whole blocks and checks each block's tail; repair
- * zeroes a nonzero tail, which holds nothing by design.  Returns the number of
- * blocks found with one; *blocks counts the blocks read.
+ * zeroes a nonzero tail, which holds nothing by design (zero_record_tails).
+ * Returns the number of blocks found with one; *blocks counts the blocks read.
  */
 static uint64_t scan_record_tails(int fd, const char *name, uint64_t off,
                                   uint64_t size, uint32_t lbs, uint64_t *blocks)
@@ -1463,10 +2528,9 @@ static uint64_t scan_record_tails(int fd, const char *name, uint64_t off,
             if (bad++ == 0)
                 first = off + done + b;
             nbad++;
-            memset(t, 0, lbs - MXFS_REC_UNIT);
         }
-        if (nbad && can_repair() && write_at(fd, buf, n, (off_t)(off + done)) == 0)
-            fixed += nbad;
+        if (nbad && can_repair())
+            fixed += zero_record_tails(fd, name, buf, off + done, n, lbs);
         done += n;
     }
     free(buf);
@@ -1611,9 +2675,9 @@ static int do_bootstrap_show(const char *device)
                "kernel fails closed on this\n");
         goto out;
     }
-    if (r.magic != MXFS_BOOTSTRAP_MAGIC_C || r.ver != 5) {
+    if (r.magic != MXFS_BOOTSTRAP_MAGIC_C || !CHK_BOOTREC_VER_OK(r.ver)) {
         printf("BOOTSTRAP unreadable magic=0x%08x ver=%u (this build reads "
-               "v5)\n", r.magic, r.ver);
+               "v5 and v6)\n", r.magic, r.ver);
         goto out;
     }
     t = r;
@@ -1625,7 +2689,7 @@ static int do_bootstrap_show(const char *device)
            "key=0x%016llx key_gen=%u host=%s boot=%s victims=0x%016llx "
            "complete=0x%016llx registrants=%u/%u escrow=%u K=%u prev=%u/%llu "
            "prev_kind=%u lineage=%u episode=%llu refused_slot=%u "
-           "refused_reason=%u crc=%s\n",
+           "refused_reason=%u crc=%s ver=%u\n",
            bs_state(r.state), r.state, (unsigned long long)r.term,
            (unsigned long long)r.seq, r.owner_node,
            (unsigned long long)r.owner_epoch,
@@ -1637,7 +2701,7 @@ static int do_bootstrap_show(const char *device)
            r.prev_owner_node, (unsigned long long)r.prev_owner_epoch,
            r.prev_fence_kind, r.lineage_count,
            (unsigned long long)r.episode_term, r.refused_slot,
-           r.refused_reason, c == r.crc32c ? "OK" : "BAD");
+           r.refused_reason, c == r.crc32c ? "OK" : "BAD", r.ver);
     if (r.escrow.state != 0) {
         char vh[37], vb[37];
 
@@ -1683,6 +2747,8 @@ static int do_clear_bootstrap(const char *device)
                 "mounted?)\n", device, strerror(errno));
         return 4;
     }
+    chk_claim_snap(fd, device);     /* before anything this mode reads */
+    chk_claim_take_early(fd);
     if (read_at(fd, buf, MXFS_SUPER_SIZE, 0) < 0) {
         close(fd);
         return 4;
@@ -1731,7 +2797,7 @@ static int do_clear_bootstrap(const char *device)
         close(fd);
         return 4;
     }
-    if (r.magic != MXFS_BOOTSTRAP_MAGIC_C || r.ver != 5) {
+    if (r.magic != MXFS_BOOTSTRAP_MAGIC_C || !CHK_BOOTREC_VER_OK(r.ver)) {
         fprintf(stderr, "clear-bootstrap: record magic 0x%08x ver %u — not a "
                 "valid record; nothing written\n", r.magic, r.ver);
         close(fd);
@@ -1778,6 +2844,9 @@ static int do_clear_bootstrap(const char *device)
             close(fd);
             return 4;
         }
+        /* the operator repair that holds the lock stopped: a chk_mxfs mark on
+         * the volume is that run's, and clearing its lock finishes with it */
+        chk_claim_resume_dead(fd, device, j.claim_token);
         if (j.phase >= CHK_RPH_LOSS_ACCEPTED) {
             fprintf(stderr, "clear-bootstrap: the operator repair of slot %u "
                     "reached %s — the loss is accepted and the repair must be "
@@ -1803,7 +2872,7 @@ static int do_clear_bootstrap(const char *device)
         if (write_at(fd, &pre, sizeof(pre), (off_t)sup.bootstrap_offset) < 0 ||
             write_at(fd, &j, sizeof(j), (off_t)rec_unit(&sup, sup.bootstrap_offset,
                      CHK_BOOT_SEC_REPAIR)) < 0 ||
-            fsync(fd) != 0) {
+            chk_fsync(fd) != 0) {
             fprintf(stderr, "clear-bootstrap: write failed: %s\n",
                     strerror(errno));
             close(fd);
@@ -1929,17 +2998,27 @@ static int do_clear_bootstrap(const char *device)
     if (rc == 0)
         rc = write_at(fd, &t, sizeof(t), (off_t)sup.bootstrap_offset);
     if (rc == 0)
-        rc = fsync(fd);
+        rc = chk_fsync(fd);
     if (rc) {
         fprintf(stderr, "clear-bootstrap: write failed: %s\n", strerror(errno));
         close(fd);
         return 4;
     }
-    if (read_at(fd, &r, sizeof(r), (off_t)sup.bootstrap_offset) < 0 ||
-        memcmp(&r, &t, sizeof(r)) != 0) {
-        fprintf(stderr, "clear-bootstrap: read-back mismatch\n");
-        close(fd);
-        return 4;
+    /* read back from the platter, not through fd: fd's page cache holds what was
+     * just written whether or not the target kept it, so a read through it compares
+     * the write with itself (third code review of the claim, M3) */
+    {
+        uint8_t back[512];
+        int rb = chk_read_sector_platter(fd, sup.bootstrap_offset, back);
+
+        if (rb == 0)
+            chk_test_readback_diff("clear_bootstrap", back);
+        if (rb < 0 || memcmp(back, &t, sizeof(t)) != 0) {
+            fprintf(stderr, "clear-bootstrap: read-back mismatch\n");
+            chk_readback_failed();
+            close(fd);
+            return 4;
+        }
     }
     close(fd);
     printf("clear-bootstrap: record is IDLE; the next mount after a total "
@@ -3296,8 +4375,282 @@ static void counter_err(const char *fmt, ...)
         errors++;
 }
 
+/*
+ * The clean-table certificate a heartbeat record carries (include/mxfs/
+ * mxfs_super.h), or 0: KIND_MKFS in a record whose every other byte is zero,
+ * crc, slot, volume and zero identity checked as the module checks them.
+ */
+static uint32_t chk_hb_cert_kind(const uint8_t *rec, uint32_t slot, uint32_t fs_gen)
+{
+    struct mxfs_hb_clean_cert c;
+
+    memcpy(&c, rec + MXFS_HB_CLEAN_CERT_OFF, sizeof(c));
+    if (c.magic != MXFS_HB_CLEAN_CERT_MAGIC || c.slot != slot || c.fs_gen != fs_gen ||
+        c.kind != MXFS_HB_CLEAN_CERT_KIND_MKFS ||
+        c.crc32c != crc32c(~0U, &c, MXFS_HB_CLEAN_CERT_CRC_LEN))
+        return 0;
+    for (int b = 0; b < 512; b++)
+        if (rec[b] && (b < MXFS_HB_CLEAN_CERT_OFF ||
+                       b >= MXFS_HB_CLEAN_CERT_OFF + (int)sizeof(c)))
+            return 0;
+    return c.node_id == 0 && c.epoch == 0 && c.slot_seq == 0 ?
+           MXFS_HB_CLEAN_CERT_KIND_MKFS : 0;
+}
+
+/* CAW lock record fields (dlm/dlm_caw.h struct mxfs_caw_lock_slot), by offset */
+#define CHK_CAW_MAGIC           0x4D584357u     /* "MXCW" live record */
+#define CHK_CAW_TOMB_MAGIC      0x4D58444Cu     /* "MXDL" tombstone: keeps open_holders */
+#define CHK_CAW_OFF_HOLDERS     40              /* ex pw pr cw cr waiters: 6 x u64 */
+#define CHK_CAW_OFF_YIELD_TO    104
+#define CHK_CAW_OFF_WAITERS_EX  120
+#define CHK_CAW_OFF_OPEN        152
+#define CHK_CAW_OFF_RESOURCE    8               /* struct mxfs_resource_id, 32 bytes */
+#define CHK_CAW_OFF_BOUND       176             /* probe_bound, u32 */
+#define CHK_CAW_BOUND_NONE      0xFFFFFFFFu
+#define CHK_CAW_SLOTS           65536u
+
+/*
+ * Probe bounds (MXFS_FORMAT_F_PROBEBOUND, dlm/dlm_caw.h probe_bound): each
+ * record carries the largest displacement of any entry whose resource hashes
+ * to it, and a walk for a resource stops past its home's bound.  What follows
+ * reads the whole table once and computes, per home, the displacement the
+ * bound must cover.
+ */
+struct chk_bound_scan {
+    uint8_t  *tab;          /* CHK_CAW_SLOTS records of 512 bytes, compacted */
+    uint32_t *need;         /* per home: largest displacement of an entry homed there */
+    uint32_t  foreign;      /* records neither never-used nor this volume's live/tombstone */
+    uint32_t  broken;       /* homes that are never-used with an entry past them */
+    uint32_t  first_broken;
+};
+
+/* the volume id the module stamps in every resource id: FNV-1a 64 over fs_uuid */
+static uint64_t chk_volume_id(const struct mxfs_ondisk_super *s)
+{
+    uint64_t v = 0xcbf29ce484222325ULL;
+
+    for (int i = 0; i < 16; i++) {
+        v ^= s->fs_uuid[i];
+        v *= 0x100000001b3ULL;
+    }
+    return v;
+}
+
+/* resource_hash_raw (dlm/dlm_shared.c) of a record's resource, as its home */
+static uint32_t chk_caw_home(const uint8_t *rec)
+{
+    uint32_t h = 2166136261u;
+
+    for (int i = 0; i < 32; i++) {
+        h ^= rec[CHK_CAW_OFF_RESOURCE + i];
+        h *= 16777619u;
+    }
+    return h % CHK_CAW_SLOTS;
+}
+
+static bool chk_caw_ours(const uint8_t *rec, uint64_t vid)
+{
+    uint32_t m;
+    uint64_t vol;
+
+    memcpy(&m, rec, 4);
+    memcpy(&vol, rec + CHK_CAW_OFF_RESOURCE, 8);
+    return (m == CHK_CAW_MAGIC || m == CHK_CAW_TOMB_MAGIC) && vol == vid;
+}
+
+static void chk_bound_scan_free(struct chk_bound_scan *b)
+{
+    free(b->tab);
+    free(b->need);
+    b->tab = NULL;
+    b->need = NULL;
+}
+
+/* 0, or -1 with the reason printed */
+static int chk_bound_scan(int fd, const struct mxfs_ondisk_super *super,
+                          struct chk_bound_scan *b)
+{
+    uint32_t lbs = mxfs_super_lbs(super);
+    uint64_t vid = chk_volume_id(super);
+    uint32_t per = 256;
+    uint8_t *buf = NULL;
+
+    memset(b, 0, sizeof(*b));
+    b->tab = malloc((size_t)CHK_CAW_SLOTS * 512);
+    b->need = calloc(CHK_CAW_SLOTS, sizeof(*b->need));
+    if (!b->tab || !b->need || posix_memalign((void **)&buf, 4096, (size_t)per * lbs) != 0) {
+        fprintf(stderr, "probe bounds: out of memory for the lock table read\n");
+        chk_bound_scan_free(b);
+        return -1;
+    }
+    for (uint32_t idx = 0; idx < CHK_CAW_SLOTS; idx += per) {
+        uint64_t off = rec_unit(super, super->disklock_offset, MXFS_DISKLOCK_HB_SLOTS + idx);
+
+        if (read_at(fd, buf, (size_t)per * lbs, off) < 0) {
+            fprintf(stderr, "probe bounds: lock records %u..%u unreadable\n", idx, idx + per - 1);
+            free(buf);
+            chk_bound_scan_free(b);
+            return -1;
+        }
+        for (uint32_t j = 0; j < per; j++)
+            memcpy(b->tab + (size_t)(idx + j) * 512, buf + (size_t)j * lbs, 512);
+    }
+    free(buf);
+    for (uint32_t s = 0; s < CHK_CAW_SLOTS; s++) {
+        const uint8_t *r = b->tab + (size_t)s * 512;
+        uint32_t m, home, disp;
+
+        memcpy(&m, r, 4);
+        if (m == 0)
+            continue;
+        if (!chk_caw_ours(r, vid)) {
+            b->foreign++;
+            continue;
+        }
+        home = chk_caw_home(r);
+        disp = (s + CHK_CAW_SLOTS - home) % CHK_CAW_SLOTS;
+        if (disp > b->need[home])
+            b->need[home] = disp;
+    }
+    /* a never-used home ends every walk from it at once: an entry homed
+     * there anywhere but on it is unreachable, which no bound can repair */
+    for (uint32_t h = 0; h < CHK_CAW_SLOTS; h++) {
+        uint32_t m;
+
+        memcpy(&m, b->tab + (size_t)h * 512, 4);
+        if (m == 0 && b->need[h] > 0) {
+            if (!b->broken++)
+                b->first_broken = h;
+        }
+    }
+    return 0;
+}
+
+/*
+ * A certificate says no lock record holds a bit of its slot index.  Read the
+ * whole lock table once and report every live record that does: a lying
+ * certificate would let a mount skip the reclaim scan over a stale bit.
+ */
+static void check_clean_certs(int fd, const struct mxfs_ondisk_super *super,
+                              uint64_t cert_mask)
+{
+    uint32_t lbs = mxfs_super_lbs(super);
+    uint64_t base = super->disklock_offset;
+    uint32_t per = 256, idx, lies = 0;
+    uint8_t *buf = NULL;
+
+    if (!cert_mask)
+        return;
+    if (posix_memalign((void **)&buf, 4096, (size_t)per * lbs) != 0) {
+        err("clean-table certificates: out of memory for the lock table read");
+        return;
+    }
+    for (idx = 0; idx < CHK_CAW_SLOTS; idx += per) {
+        uint64_t off = rec_unit(super, base, MXFS_DISKLOCK_HB_SLOTS + idx);
+
+        if (read_at(fd, buf, (size_t)per * lbs, off) < 0) {
+            err("clean-table certificates: lock records %u..%u unreadable; the "
+                "certificates cannot be checked", idx, idx + per - 1);
+            free(buf);
+            return;
+        }
+        for (uint32_t j = 0; j < per; j++) {
+            const uint8_t *r = buf + (size_t)j * lbs;
+            uint64_t f[9], any = 0;
+            uint32_t m;
+
+            memcpy(&m, r, 4);
+            if (m == CHK_CAW_TOMB_MAGIC) {
+                /* a tombstone keeps open_holders with the resource identity,
+                 * and a same-resource re-claim puts them back into a live
+                 * record (dlm/dlm_caw.c) */
+                memcpy(&any, r + CHK_CAW_OFF_OPEN, 8);
+            } else if (m == CHK_CAW_MAGIC) {
+                memcpy(f, r + CHK_CAW_OFF_HOLDERS, 6 * 8);
+                memcpy(&f[6], r + CHK_CAW_OFF_YIELD_TO, 8);
+                memcpy(&f[7], r + CHK_CAW_OFF_WAITERS_EX, 8);
+                memcpy(&f[8], r + CHK_CAW_OFF_OPEN, 8);
+                for (int k = 0; k < 9; k++)
+                    any |= f[k];
+            } else {
+                continue;
+            }
+            any &= cert_mask;
+            while (any) {
+                int k = __builtin_ctzll(any);
+
+                any &= any - 1;
+                if (++lies <= 20)
+                    err("heartbeat slot %d certifies a clean lock table, but lock "
+                        "record %u holds a bit of slot index %d (a mount on that "
+                        "certificate would not reclaim it)", k, idx + j, k);
+            }
+        }
+    }
+    free(buf);
+    if (lies > 20)
+        err("clean-table certificates: %u lying bits in all (first 20 shown)", lies);
+    if (!lies)
+        info("clean-table certificates: %d heartbeat slot(s) certify a clean lock "
+             "table, and no lock record holds a bit of them",
+             __builtin_popcountll(cert_mask));
+}
+
+/*
+ * On a volume that keeps probe bounds, every entry must lie within its home's
+ * bound: one past it is invisible to a bounded walk, which would claim the
+ * resource in a second slot, and two nodes would hold one lock.
+ */
+static void check_probe_bounds(int fd, const struct mxfs_ondisk_super *super)
+{
+    struct chk_bound_scan b;
+    uint32_t past = 0, max_bound = 0, bounded = 0;
+
+    if (!(super->flags & MXFS_FORMAT_F_PROBEBOUND)) {
+        if (verbose)
+            info("probe bounds: not kept on this volume (lock lookups walk to a "
+                 "never-used slot; chk_mxfs --upgrade-protogate computes them)");
+        return;
+    }
+    if (chk_bound_scan(fd, super, &b) < 0) {
+        err("probe bounds: the lock table could not be read; the bounds are unchecked");
+        return;
+    }
+    for (uint32_t h = 0; h < CHK_CAW_SLOTS; h++) {
+        const uint8_t *r = b.tab + (size_t)h * 512;
+        uint32_t bound, m;
+
+        memcpy(&m, r, 4);
+        if (m != 0 && !chk_caw_ours(r, chk_volume_id(super)))
+            continue;           /* the module walks from such a home unbounded */
+        memcpy(&bound, r + CHK_CAW_OFF_BOUND, 4);
+        if (bound == CHK_CAW_BOUND_NONE)
+            continue;
+        bounded++;
+        if (bound > max_bound)
+            max_bound = bound;
+        if (b.need[h] > bound && ++past <= 20)
+            err("lock record %u: an entry homed here lies %u slots on, past the "
+                "home's probe bound %u (a bounded lookup would not reach it)",
+                h, b.need[h], bound);
+    }
+    if (past > 20)
+        err("probe bounds: %u homes with an entry past their bound (first 20 shown)", past);
+    if (b.broken)
+        err("probe bounds: %u never-used home(s) with an entry homed there elsewhere "
+            "(first: lock record %u); no lookup reaches such an entry", b.broken,
+            b.first_broken);
+    if (!past && !b.broken)
+        info("probe bounds: every entry within its home's bound (%u bounded homes, "
+             "largest bound %u, %u records of no recognised kind)", bounded, max_bound,
+             b.foreign);
+    chk_bound_scan_free(&b);
+}
+
 static void check_disklock(int fd, const struct mxfs_ondisk_super *super)
 {
+    uint64_t cert_mask = 0;
+    uint32_t vol_gen = mxfs_tauth_fs_gen(super->fs_uuid);
     uint8_t buf[512];
     uint64_t dloff = super->disklock_offset;
     int pre_errors = errors;
@@ -3340,6 +4693,17 @@ static void check_disklock(int fd, const struct mxfs_ondisk_super *super)
         if (all_zero) {
             empty++;
             continue;
+        }
+
+        {
+            uint32_t ck = chk_hb_cert_kind(buf, (uint32_t)i, vol_gen);
+
+            if (ck)
+                cert_mask |= 1ULL << i;
+            if (ck == MXFS_HB_CLEAN_CERT_KIND_MKFS) {
+                empty++;        /* a zero record with mkfs's certificate */
+                continue;
+            }
         }
 
         if (hmagic != MXFS_DISKLOCK_MAGIC) {
@@ -3401,6 +4765,9 @@ static void check_disklock(int fd, const struct mxfs_ondisk_super *super)
             break;
         }
     }
+
+    check_clean_certs(fd, super, cert_mask);
+    check_probe_bounds(fd, super);
 
     int dlerrors = errors - pre_errors;
     if (dlerrors == 0) {
@@ -3536,6 +4903,50 @@ static int check_xfs_superblock(int fd, const struct mxfs_ondisk_super *super,
          * sector size as the first "sectsize=" of this report */
         info("versionnum=0x%04X, sectlog=%u, log sector: %u bytes, log2 %u",
              versionnum, sectlog, logsectsize, logsectlog);
+    }
+
+    /* sb_inprogress: resize_mxfs sets it in the primary before its first edit
+     * and clears it with its last write, so it is set only when a run did not
+     * finish -- and the kernel refuses every mount while it is (xfs_fs_fill_super,
+     * 'Offline file system operation in progress!').  A volume it is set on is
+     * not mountable whatever else here says, so it is an error, never clean.
+     * The way back is the tool that set it (its owner record names it,
+     * tools/mxfs_offline.h): resize_mxfs -r for a resize, chk_mxfs -y -r for a
+     * chk_mxfs repair or an mxfs_admin change.  The mark is also the claim of a
+     * run in progress now, which this check cannot tell from one that stopped. */
+    if (buf[0x7E] && chk_claim.held && buf[0x7E] == chk_claim.mark[0x7E] &&
+        memcmp(buf + MXFS_OFF_OWNER_OFF, chk_claim.mark + MXFS_OFF_OWNER_OFF,
+               sizeof(struct mxfs_off_owner)) == 0) {
+        /* this run's own claim, taken at an earlier write */
+        printf("XFS superblock ...... marked in progress by this run's own claim\n");
+    } else if (buf[0x7E] && chk_takeover && can_repair() && chk_claim_state == 1 &&
+               chk_claim.ss > 0 && memcmp(buf, chk_claim.sb0, chk_claim.ss) == 0 &&
+               mxfs_off_mark_owner(buf, NULL) != MXFS_OFF_TOOL_RESIZE) {
+        /* (only a takeover the claim accepted -- its snapshot holds this very mark:
+         * a -r the owner proof refused leaves the mark a finding, never 'clean',
+         * code re-review of the claim N3) */
+        /* -r: the stopped chk_mxfs / mxfs_admin run this one finishes, and whose
+         * mark it clears at its end */
+        printf("XFS superblock ...... marked in progress by a stopped %s run "
+               "(sb_inprogress=%u): this run (-r) finishes it and clears the mark\n",
+               mxfs_off_tool_name(mxfs_off_mark_owner(buf, NULL)), buf[0x7E]);
+    } else if (buf[0x7E] && repair == REPAIR_AUTO && !CHK_CLAIM_OFF) {
+        /* -a (fsck.mxfs at boot, on every node at once): another node's offline
+         * writer holds the volume -- the ordinary case, not a finding.  It is
+         * left to that run; the kernel refuses the mount until the mark clears. */
+        printf("XFS superblock ...... marked in progress by %s on another node "
+               "(sb_inprogress=%u): left to that run\n",
+               mxfs_off_tool_name(mxfs_off_mark_owner(buf, NULL)), buf[0x7E]);
+        if (!chk_claim_refused)
+            chk_claim_refused = -2;
+    } else if (buf[0x7E]) {
+        uint32_t own = mxfs_off_mark_owner(buf, NULL);
+
+        err("XFS superblock sb_inprogress=%u: a %s run is in progress or did not "
+            "finish, and the kernel refuses to mount the volume until it does; when "
+            "no %s runs on any node, run %s on this device to finish it", buf[0x7E],
+            mxfs_off_tool_name(own), mxfs_off_tool_name(own),
+            own == MXFS_OFF_TOOL_RESIZE ? "resize_mxfs -r" : "chk_mxfs -y -r");
     }
 
     int xerrors = errors - pre_errors;
@@ -3688,6 +5099,28 @@ static void check_xfs_ag_headers(int fd, const struct xfs_geo *geo,
         }
     }
 
+    /* The AG's length is fixed by the superblock's geometry: AG n begins at
+     * n * agblocks, so every AG but the last is agblocks long and the last is
+     * the rest of dblocks.  The kernel refuses a mount where it is not
+     * (xfs_validate_ag_length); an AG short of it is what an earlier resize_mxfs
+     * left when it added AGs after a short last AG without extending it
+     * (D-RESIZE-MXFS-LEAVES-OLD-LAST-AG-SHORT-SO-THE-GROWN-VOLUME-WONT-MOUNT),
+     * and resize_mxfs run again extends it in place. */
+    {
+        uint64_t want = agno + 1 < geo->agcount ? geo->agblocks :
+                        geo->dblocks - (uint64_t)(geo->agcount - 1) * geo->agblocks;
+
+        if (agf_magic == MXFS_AGF_MAGIC && get_be32(buf + 0x0C) != want) {
+            err("AG %u: AGF length %u, but the superblock geometry makes it %llu "
+                "(agblocks %u, dblocks %llu, agcount %u)%s", agno,
+                get_be32(buf + 0x0C), (unsigned long long)want, geo->agblocks,
+                (unsigned long long)geo->dblocks, geo->agcount,
+                get_be32(buf + 0x0C) < want && agno + 1 < geo->agcount ?
+                    "; run resize_mxfs on the device to extend it" : "");
+            agf_errors++;
+        }
+    }
+
     /* Extract AGF fields */
     agi_out->agf_length   = get_be32(buf + 0x0C);
     agi_out->bno_root     = get_be32(buf + 0x10);
@@ -3737,6 +5170,18 @@ static void check_xfs_ag_headers(int fd, const struct xfs_geo *geo,
                 repaired++;
                 agi_errors--;
             }
+        }
+    }
+
+    /* the AGI's length, by the same geometry as the AGF's above */
+    {
+        uint64_t want = agno + 1 < geo->agcount ? geo->agblocks :
+                        geo->dblocks - (uint64_t)(geo->agcount - 1) * geo->agblocks;
+
+        if (agi_magic == MXFS_AGI_MAGIC && get_be32(buf + 0x0C) != want) {
+            err("AG %u: AGI length %u, but the superblock geometry makes it %llu",
+                agno, get_be32(buf + 0x0C), (unsigned long long)want);
+            agi_errors++;
         }
     }
 
@@ -3893,6 +5338,63 @@ static void xtree_mark_chunk(const struct xfs_geo *geo, uint32_t agno,
 }
 
 /*
+ * The blocks the free-space and inode btrees are built from: every node and
+ * leaf the walks reached, by tree, so check_btree_block_owners can hold each
+ * against everything else that claims blocks.  A list, not a fourth bitmap:
+ * the trees are small beside their AGs, a block reached twice has to be seen
+ * as such, and a repair that moves an AG's trees (fo_rebuild_freesp,
+ * reset_inobt_root) has to replace that AG's entries for those trees only.
+ */
+enum { XBT_BNO, XBT_CNT, XBT_INO, XBT_FINO };
+static const char *const xbt_name[] = { "BNO", "CNT", "inobt", "finobt" };
+struct xbt_ent {
+    uint32_t agno;
+    uint32_t agbno;
+    uint8_t  kind;
+};
+static struct xbt_ent *xbt;
+static size_t xbt_n, xbt_cap;
+static bool xbt_lost;   /* a block could not be recorded: the list is not whole */
+
+static void xbt_add(uint32_t agno, uint32_t agbno, uint8_t kind)
+{
+    if (xbt_n == xbt_cap) {
+        size_t cap = xbt_cap ? xbt_cap * 2 : 1024;
+        struct xbt_ent *p = realloc(xbt, cap * sizeof(*p));
+
+        if (!p) {
+            xbt_lost = true;
+            return;
+        }
+        xbt = p;
+        xbt_cap = cap;
+    }
+    xbt[xbt_n].agno = agno;
+    xbt[xbt_n].agbno = agbno;
+    xbt[xbt_n].kind = kind;
+    xbt_n++;
+}
+
+/* forget AG agno's blocks of the trees in `kinds` (a mask of 1 << XBT_*) */
+static void xbt_drop(uint32_t agno, unsigned int kinds)
+{
+    size_t w = 0;
+
+    for (size_t r = 0; r < xbt_n; r++)
+        if (xbt[r].agno != agno || !(kinds & (1u << xbt[r].kind)))
+            xbt[w++] = xbt[r];
+    xbt_n = w;
+}
+
+static void xbt_release(void)
+{
+    free(xbt);
+    xbt = NULL;
+    xbt_n = 0;
+    xbt_cap = 0;
+}
+
+/*
  * --free-query AGNO:AGBNO:LEN (repeatable): after the BNO btree walk, report
  * whether every block of the range is free (FREE), none is (ALLOCATED) or some
  * are (PARTIAL).  This is the platter-side answer to "did the custodian's
@@ -3970,6 +5472,7 @@ static void xtree_report(const struct xfs_geo *geo)
     xtree_chunk = NULL;
     xtree_free = NULL;
     xtree_owned = NULL;
+    xbt_release();
 }
 
 static uint64_t validate_freespace_leaf(const uint8_t *blk, uint16_t numrecs,
@@ -4069,6 +5572,8 @@ static uint64_t walk_freespace_btree(int fd, const struct xfs_geo *geo,
             return 0;
         }
     }
+    /* the block is the tree's: it carries the tree's magic */
+    xbt_add(agno, agbno, sort_by_bno ? XBT_BNO : XBT_CNT);
 
     uint16_t level = get_be16(blk + 0x04);
     uint16_t numrecs = get_be16(blk + 0x06);
@@ -4367,6 +5872,8 @@ static void walk_inobt(int fd, const struct xfs_geo *geo,
             return;
         }
     }
+    xbt_add(agno, agbno,
+            expected_magic == MXFS_FIBT_CRC_MAGIC ? XBT_FINO : XBT_INO);
 
     uint16_t level = get_be16(blk + 0x04);
     uint16_t numrecs = get_be16(blk + 0x06);
@@ -4557,6 +6064,9 @@ static void check_inode_btrees(int fd, const struct xfs_geo *geo,
                    agno, inobt_totals.num_records);
             repaired++;
             inobt_repaired = true;
+            /* the tree is its root alone now */
+            xbt_drop(agno, 1u << XBT_INO);
+            xbt_add(agno, agi->ino_root, XBT_INO);
         }
         /* If tree was multi-level, fix AGI level to 1 */
         if (agi->ino_level > 1) {
@@ -4614,6 +6124,8 @@ static void check_inode_btrees(int fd, const struct xfs_geo *geo,
                        agno, finobt_totals.num_records);
                 repaired++;
                 finobt_repaired = true;
+                xbt_drop(agno, 1u << XBT_FINO);
+                xbt_add(agno, agi->fino_root, XBT_FINO);
             }
             if (agi->fino_level > 1) {
                 /* AGI fino_level at offset 0x14C */
@@ -6146,11 +7658,37 @@ struct de_extlist {
     bool oom;
 };
 
+/*
+ * The names of the directory being walked.  Every entry can resolve and every
+ * link count agree while a directory lists one name twice: two inodes each
+ * named once (a symlink inserted beside a peer's file of the same name), or
+ * one inode named twice in one directory with nlink 2.  A lookup then finds
+ * whichever entry the hash index reaches first and the other is unreachable
+ * by name.  Only comparing the names of one directory sees it, so the walk
+ * keeps them (de_name_push) and compares them when the directory is done
+ * (de_names_report).
+ */
+struct de_name {
+    uint64_t hash;      /* FNV-1a 64 of the name's bytes */
+    uint64_t ino;
+    size_t off;         /* the name's bytes in the arena */
+    uint8_t len;
+};
+
+struct de_namelist {
+    struct de_name *v;
+    size_t n, cap;
+    uint8_t *arena;
+    size_t used, acap;
+    bool oom;
+};
+
 struct de_stats {
     uint64_t dirs, entries, blocks, dangling, mode0, ftype_bad;
     uint64_t dot_bad, dotdot_bad, blocks_bad, dirs_skipped, errors_shown;
-    uint64_t nlink_bad, nameless;
+    uint64_t nlink_bad, nameless, dup_names;
     uint32_t *refs;     /* entries naming each allocated inode, by set index */
+    struct de_namelist *names;  /* the walked directory's names, or NULL */
     bool root_seen;
     bool unlinked_dir;  /* the directory being walked has nlink 0 */
 };
@@ -6400,6 +7938,104 @@ static bool de_names_of_wanted(uint64_t ino)
     return false;
 }
 
+/* de_name_cmp's arena: qsort passes the comparator no context */
+static const uint8_t *de_name_arena;
+
+/* by hash, then length, then bytes: equal names sort next to each other */
+static int de_name_cmp(const void *a, const void *b)
+{
+    const struct de_name *x = a, *y = b;
+
+    if (x->hash != y->hash)
+        return x->hash < y->hash ? -1 : 1;
+    if (x->len != y->len)
+        return x->len < y->len ? -1 : 1;
+    return memcmp(de_name_arena + x->off, de_name_arena + y->off, x->len);
+}
+
+/* keep one entry's name (copied: the block it sits in is reused) */
+static void de_name_push(struct de_namelist *l, const uint8_t *name,
+                         uint8_t len, uint64_t ino)
+{
+    uint64_t h = 0xcbf29ce484222325ULL;
+
+    if (l->oom)
+        return;
+    if (l->n == l->cap) {
+        size_t ncap = l->cap ? l->cap * 2 : 256;
+        struct de_name *nv = realloc(l->v, ncap * sizeof(*nv));
+
+        if (!nv) {
+            l->oom = true;
+            return;
+        }
+        l->v = nv;
+        l->cap = ncap;
+    }
+    if (l->used + len > l->acap) {
+        size_t nacap = l->acap ? l->acap : 4096;
+        uint8_t *na;
+
+        while (nacap < l->used + len)
+            nacap *= 2;
+        na = realloc(l->arena, nacap);
+        if (!na) {
+            l->oom = true;
+            return;
+        }
+        l->arena = na;
+        l->acap = nacap;
+    }
+    memcpy(l->arena + l->used, name, len);
+    for (unsigned int i = 0; i < len; i++) {
+        h ^= name[i];
+        h *= 0x100000001b3ULL;
+    }
+    l->v[l->n].hash = h;
+    l->v[l->n].ino = ino;
+    l->v[l->n].off = l->used;
+    l->v[l->n].len = len;
+    l->n++;
+    l->used += len;
+}
+
+/* compare the names kept for directory dirino, report each name listed more
+ * than once, then forget them for the next directory */
+static void de_names_report(struct de_stats *st, uint64_t dirino)
+{
+    struct de_namelist *l = st->names;
+
+    if (!l)
+        return;
+    if (l->oom) {
+        err("dirents: directory %llu: out of memory, its names were not "
+            "compared", (unsigned long long)dirino);
+    } else if (l->n > 1) {
+        de_name_arena = l->arena;
+        qsort(l->v, l->n, sizeof(*l->v), de_name_cmp);
+        for (size_t i = 0; i + 1 < l->n; ) {
+            size_t j = i + 1;
+
+            while (j < l->n && de_name_cmp(&l->v[i], &l->v[j]) == 0)
+                j++;
+            if (j - i > 1) {
+                st->dup_names++;
+                de_report(st, "directory %llu: name '%.*s' is listed %zu "
+                          "times (inodes %llu and %llu%s)",
+                          (unsigned long long)dirino, (int)l->v[i].len,
+                          (const char *)(l->arena + l->v[i].off), j - i,
+                          (unsigned long long)l->v[i].ino,
+                          (unsigned long long)l->v[i + 1].ino,
+                          j - i > 2 ? ", ..." : "");
+            }
+            i = j;
+        }
+    }
+    l->n = 0;
+    l->used = 0;
+    l->oom = false;
+}
+
 /* resolve one entry: the allocated set, then the dinode it names */
 static void de_check_entry(int fd, const struct xfs_geo *geo,
                            const struct de_u64list *set, uint64_t dirino,
@@ -6412,6 +8048,8 @@ static void de_check_entry(int fd, const struct xfs_geo *geo,
     bool dotdot = namelen == 2 && name[0] == '.' && name[1] == '.';
 
     st->entries++;
+    if (st->names)
+        de_name_push(st->names, name, namelen, ino);
     if (de_names_of_wanted(ino))
         printf("  NAMES-OF: directory %llu entry '%.*s' names inode %llu "
                "(ftype %d)\n", (unsigned long long)dirino, (int)namelen, name,
@@ -6891,6 +8529,7 @@ static void check_dirents(int fd, const struct xfs_geo *geo)
     int pre_errors = errors;
     struct de_u64list set = { 0 }, dirs = { 0 };
     struct de_inolist inos = { 0 };
+    struct de_namelist names = { 0 };
     struct de_stats st = { 0 };
     uint8_t *dip = malloc(geo->inodesize);
     uint8_t *tdip = malloc(geo->inodesize);
@@ -6934,6 +8573,7 @@ static void check_dirents(int fd, const struct xfs_geo *geo)
         err("dirents: out of memory, audit incomplete");
         goto out;
     }
+    st.names = &names;
 
     for (uint32_t d = 0; d < dirs.n; d++) {
         uint64_t dirino = dirs.v[d];
@@ -6960,6 +8600,7 @@ static void check_dirents(int fd, const struct xfs_geo *geo)
                 de_walk_shortform(fd, geo, &set, dirino, dip, &st, tdip);
             } else
                 de_walk_blocks(fd, geo, &set, dirino, dip, &st, tdip);
+            de_names_report(&st, dirino);
             /* one line per directory under -v: a harness asserts the
              * walk's count against what it created */
             info("dirents: directory %llu format=%s entries=%llu blocks=%llu "
@@ -7018,7 +8659,8 @@ static void check_dirents(int fd, const struct xfs_geo *geo)
 out:
     printf("%s%s  (dirs=%llu entries=%llu blocks=%llu dangling=%llu mode0=%llu "
            "ftype_mismatch=%llu bad_blocks=%llu dirs_skipped=%llu "
-           "allocated=%u nlink_mismatch=%llu disconnected=%llu)\n",
+           "allocated=%u nlink_mismatch=%llu disconnected=%llu "
+           "duplicate_names=%llu)\n",
            verbose ? "Directory entries ....... " : "",
            errors == pre_errors ? "OK" : "ERRORS",
            (unsigned long long)st.dirs, (unsigned long long)st.entries,
@@ -7026,12 +8668,15 @@ out:
            (unsigned long long)st.mode0, (unsigned long long)st.ftype_bad,
            (unsigned long long)st.blocks_bad,
            (unsigned long long)st.dirs_skipped, set.n,
-           (unsigned long long)st.nlink_bad, (unsigned long long)st.nameless);
+           (unsigned long long)st.nlink_bad, (unsigned long long)st.nameless,
+           (unsigned long long)st.dup_names);
     free(dip);
     free(tdip);
     free(set.v);
     free(dirs.v);
     free(inos.v);
+    free(names.v);
+    free(names.arena);
     free(st.refs);
 }
 
@@ -7733,6 +9378,10 @@ static void fo_rebuild_freesp(int fd, const struct xfs_geo *geo, uint32_t agno,
     }
     for (uint32_t i = 0; i < n; i++)
         xtree_mark(xtree_free, agno, ext[i].start, ext[i].count);
+    /* and so do the trees' own blocks: the old ones are free space now */
+    xbt_drop(agno, (1u << XBT_BNO) | (1u << XBT_CNT));
+    xbt_add(agno, h, XBT_BNO);
+    xbt_add(agno, h + 1, XBT_CNT);
     total_bno_freeblks += newfree - summary->bno_freeblks;
     total_agf_freeblks += newfree - summary->agf_freeblks;
     summary->bno_freeblks = newfree;
@@ -7753,6 +9402,245 @@ out:
     free(blk);
     free(ext);
     free(cnt);
+}
+
+/*
+ * AGFL ALIASING -- a block on an AG's free list is reserved for that AG's
+ * free-space btrees: it must not also be free in the BNO btree, inside an
+ * inode chunk, named by an inode fork, or on the list twice.  A block both on
+ * the AGFL and free can be handed out twice: once by the allocator as free
+ * space, once by the free list to a btree.  The obligation-completion engine
+ * makes exactly this when it frees an extent a second time after its own
+ * freelist refill took it (D-OBLIGATION-COMPLETION-RERUN-CAN-FREE-A-REUSED-
+ * EXTENT-A-SECOND-TIME); nothing in this program asked before.
+ */
+static void check_agfl_aliasing(int fd, const struct xfs_geo *geo)
+{
+    uint64_t on_free = 0, on_chunk = 0, on_fork = 0, twice = 0, shown = 0;
+    uint32_t unread = 0;
+
+    if (!xtree_free || !xtree_chunk || !xtree_owned) {
+        printf("  AGFL aliasing ............ SKIPPED (no block map)\n");
+        return;
+    }
+    for (uint32_t agno = 0; agno < geo->agcount; agno++) {
+        uint64_t ag_base = geo->xfs_off +
+                           (uint64_t)agno * geo->agblocks * geo->blocksize;
+        uint8_t agf[MXFS_LBS_MAX], agfl[MXFS_LBS_MAX];
+        uint32_t nbno = (geo->sectsize - 0x24) / 4, flfirst, flcount;
+        uint8_t *seen;
+
+        if (read_at(fd, agf, geo->sectsize, ag_base + geo->sectsize) < 0 ||
+            get_be32(agf) != MXFS_AGF_MAGIC ||
+            read_at(fd, agfl, geo->sectsize, ag_base + 3 * geo->sectsize) < 0 ||
+            get_be32(agfl) != MXFS_AGFL_MAGIC) {
+            unread++;
+            continue;
+        }
+        flfirst = get_be32(agf + 0x28);
+        flcount = get_be32(agf + 0x30);
+        if (flcount > nbno || (flcount && flfirst >= nbno)) {
+            unread++;
+            continue;
+        }
+        seen = calloc((geo->agblocks + 7) / 8, 1);
+        if (!seen) {
+            unread++;
+            continue;
+        }
+        for (uint32_t i = 0; i < flcount; i++) {
+            uint32_t b = get_be32(agfl + 0x24 + (size_t)((flfirst + i) % nbno) * 4);
+            uint64_t g = (uint64_t)agno * xtree_agblocks + b;
+            uint8_t bit = (uint8_t)(1u << (g & 7));
+            const char *what = NULL;
+
+            if (b >= geo->agblocks)
+                continue;   /* the AGF check reports an out-of-range entry */
+            if (seen[b >> 3] & (1u << (b & 7))) {
+                twice++;
+                what = "on the AGFL twice";
+            } else if (xtree_free[g >> 3] & bit) {
+                on_free++;
+                what = "on the AGFL AND free in the BNO btree";
+            } else if (xtree_chunk[g >> 3] & bit) {
+                on_chunk++;
+                what = "on the AGFL AND inside an allocated inode chunk";
+            } else if (xtree_owned[g >> 3] & bit) {
+                on_fork++;
+                what = "on the AGFL AND named by an inode fork";
+            }
+            seen[b >> 3] |= (uint8_t)(1u << (b & 7));
+            if (what && shown++ < 16)
+                err("AG %u block %u is %s -- the block has two owners", agno, b, what);
+        }
+        free(seen);
+    }
+    if (on_free + on_chunk + on_fork + twice == 0)
+        printf("  AGFL aliasing ............ OK  (no free-list block is free, an inode home, fork-owned or listed twice%s)\n",
+               unread ? "; some AGs unreadable, reported above" : "");
+    else
+        printf("  AGFL aliasing ............ ERRORS  (free=%llu chunk=%llu fork=%llu twice=%llu%s)\n",
+               (unsigned long long)on_free, (unsigned long long)on_chunk,
+               (unsigned long long)on_fork, (unsigned long long)twice,
+               shown > 16 ? ", first 16 listed" : "");
+}
+
+/*
+ * BTREE BLOCK OWNERS -- a block of a free-space or inode btree belongs to that
+ * tree and to nothing else: it is never free in the BNO btree, on the AGFL,
+ * inside an allocated inode chunk, named by an inode fork, one of the AG's
+ * header blocks or inside the internal log, and no other tree, nor a second
+ * pointer in its own tree, reaches it.  A btree block that is also free is
+ * handed out by the allocator while the tree still reads and writes it.  The
+ * obligation-completion engine's second free of an extent that its own
+ * freelist refill had turned into the CNT btree's root made exactly that
+ * (D-OBLIGATION-COMPLETION-RERUN-CAN-FREE-A-REUSED-EXTENT-A-SECOND-TIME), and
+ * nothing here could see it: the AGFL check looks only at blocks still on the
+ * list, and the block had left it to become the root.
+ *
+ * Needs the fork walk's map, so it runs after check_fork_owners -- and after
+ * that pass's repairs, whose rebuilt trees the block list already follows.
+ */
+static int xbt_cmp(const void *a, const void *b)
+{
+    const struct xbt_ent *x = a, *y = b;
+
+    if (x->agno != y->agno)
+        return x->agno < y->agno ? -1 : 1;
+    if (x->agbno != y->agbno)
+        return x->agbno < y->agbno ? -1 : 1;
+    return (int)x->kind - (int)y->kind;
+}
+
+/* AG agno's AGFL entries as a map of its blocks; false when unreadable */
+static bool xbt_load_agfl(int fd, const struct xfs_geo *geo, uint32_t agno,
+                          uint8_t *map)
+{
+    uint64_t ag_base = geo->xfs_off +
+                       (uint64_t)agno * geo->agblocks * geo->blocksize;
+    uint8_t agf[MXFS_LBS_MAX], agfl[MXFS_LBS_MAX];
+    uint32_t nbno = (geo->sectsize - 0x24) / 4, flfirst, flcount;
+
+    memset(map, 0, (geo->agblocks + 7) / 8);
+    if (read_at(fd, agf, geo->sectsize, ag_base + geo->sectsize) < 0 ||
+        get_be32(agf) != MXFS_AGF_MAGIC ||
+        read_at(fd, agfl, geo->sectsize, ag_base + 3 * geo->sectsize) < 0 ||
+        get_be32(agfl) != MXFS_AGFL_MAGIC)
+        return false;
+    flfirst = get_be32(agf + 0x28);
+    flcount = get_be32(agf + 0x30);
+    if (flcount > nbno || (flcount && flfirst >= nbno))
+        return false;
+    for (uint32_t i = 0; i < flcount; i++) {
+        uint32_t b = get_be32(agfl + 0x24 + (size_t)((flfirst + i) % nbno) * 4);
+
+        if (b < geo->agblocks)
+            map[b >> 3] |= (uint8_t)(1u << (b & 7));
+    }
+    return true;
+}
+
+static void check_btree_block_owners(int fd, const struct xfs_geo *geo)
+{
+    uint64_t on_free = 0, on_agfl = 0, on_chunk = 0, on_fork = 0, on_fixed = 0;
+    uint64_t twice = 0, shown = 0, blocks = 0;
+    uint32_t h = ag_hdr_blocks(geo), unread = 0, loaded = UINT32_MAX;
+    uint32_t log_ag = UINT32_MAX;
+    uint64_t log_lo = 0, log_hi = 0;
+    uint8_t *agfl_map;
+    bool agfl_known = false;
+
+    if (!xtree_free || !xtree_chunk || !xtree_owned || xbt_lost) {
+        err("btree block owners: no whole block map (out of memory) -- the "
+            "free-space and inode btree blocks were not checked against "
+            "anything else that claims blocks");
+        return;
+    }
+    agfl_map = malloc((geo->agblocks + 7) / 8);
+    if (!agfl_map) {
+        err("btree block owners: out of memory for an AGFL map -- the "
+            "free-space and inode btree blocks were not checked");
+        return;
+    }
+    if (geo->logstart) {
+        log_ag = (uint32_t)(geo->logstart >> geo->agblklog);
+        log_lo = geo->logstart & ((1ULL << geo->agblklog) - 1);
+        log_hi = log_lo + geo->logblocks;
+    }
+    qsort(xbt, xbt_n, sizeof(*xbt), xbt_cmp);
+    for (size_t i = 0; i < xbt_n; i++) {
+        const struct xbt_ent *e = &xbt[i];
+        uint64_t g = (uint64_t)e->agno * xtree_agblocks + e->agbno;
+        uint8_t bit = (uint8_t)(1u << (g & 7));
+        const char *tree = xbt_name[e->kind];
+        const char *what[5];
+        int nwhat = 0;
+
+        /* the walks refuse out-of-range pointers and report them */
+        if (e->agno >= geo->agcount || e->agbno >= geo->agblocks ||
+            g >= xtree_nblocks)
+            continue;
+        if (i > 0 && xbt[i - 1].agno == e->agno && xbt[i - 1].agbno == e->agbno) {
+            twice++;
+            if (shown++ < 16) {
+                if (xbt[i - 1].kind == e->kind)
+                    err("AG %u block %u is reached twice in the %s btree -- "
+                        "two pointers to one block", e->agno, e->agbno, tree);
+                else
+                    err("AG %u block %u is a block of the %s btree AND of the "
+                        "%s btree -- the block has two owners", e->agno,
+                        e->agbno, xbt_name[xbt[i - 1].kind], tree);
+            }
+            continue;   /* the block's other owners were counted once, above */
+        }
+        blocks++;
+        if (e->agno != loaded) {
+            loaded = e->agno;
+            agfl_known = xbt_load_agfl(fd, geo, e->agno, agfl_map);
+            if (!agfl_known)
+                unread++;
+        }
+        if (xtree_free[g >> 3] & bit) {
+            on_free++;
+            what[nwhat++] = "free in the BNO btree";
+        }
+        if (agfl_known && (agfl_map[e->agbno >> 3] & (1u << (e->agbno & 7)))) {
+            on_agfl++;
+            what[nwhat++] = "on the AGFL";
+        }
+        if (xtree_chunk[g >> 3] & bit) {
+            on_chunk++;
+            what[nwhat++] = "inside an allocated inode chunk";
+        }
+        if (xtree_owned[g >> 3] & bit) {
+            on_fork++;
+            what[nwhat++] = "named by an inode fork";
+        }
+        if (e->agbno < h ||
+            (e->agno == log_ag && e->agbno >= log_lo && e->agbno < log_hi)) {
+            on_fixed++;
+            what[nwhat++] = e->agbno < h ? "an AG header block"
+                                         : "inside the internal log";
+        }
+        for (int w = 0; w < nwhat; w++)
+            if (shown++ < 16)
+                err("AG %u block %u is a block of the %s btree AND %s -- the "
+                    "block has two owners", e->agno, e->agbno, tree, what[w]);
+    }
+    free(agfl_map);
+    if (on_free + on_agfl + on_chunk + on_fork + on_fixed + twice == 0)
+        printf("  Btree block owners ....... OK  (%llu free-space and inode btree "
+               "block(s); none free, on the AGFL, an inode home, fork-owned, a "
+               "header or log block, or reached twice%s)\n",
+               (unsigned long long)blocks,
+               unread ? "; some AGFLs unreadable, reported above" : "");
+    else
+        printf("  Btree block owners ....... ERRORS  (free=%llu agfl=%llu "
+               "chunk=%llu fork=%llu hdrlog=%llu twice=%llu%s)\n",
+               (unsigned long long)on_free, (unsigned long long)on_agfl,
+               (unsigned long long)on_chunk, (unsigned long long)on_fork,
+               (unsigned long long)on_fixed, (unsigned long long)twice,
+               shown > 16 ? ", first 16 listed" : "");
 }
 
 static void check_fork_owners(int fd, const struct xfs_geo *geo,
@@ -8068,6 +9956,10 @@ static int do_show_quarantine(const char *device)
 
             for (b = 0; b < 512; b++)
                 if (aligned[b] != 0) { nonzero = true; break; }
+            /* a zero record with mkfs's clean-table certificate is free */
+            if (nonzero && chk_hb_cert_kind(aligned, slot,
+                                            mxfs_tauth_fs_gen(sup.fs_uuid)))
+                nonzero = false;
             if (nonzero && slot >= slice_count)
                 n_outofrange++;
             continue;
@@ -9098,15 +10990,22 @@ static int chk_put_sector(int fd, int dfd, uint64_t off, const void *buf)
 {
     uint8_t back[512];
 
-    if (write_at(fd, buf, 512, (off_t)off) < 0 || fsync(fd) != 0) {
+    if (write_at(fd, buf, 512, (off_t)off) < 0 || chk_fsync(fd) != 0) {
         fprintf(stderr, "repair: write of sector %llu failed: %s\n",
                 (unsigned long long)off, strerror(errno));
         return -1;
     }
-    if (mxfs_off_read_sector_direct(dfd, off, back) < 0 ||
-        memcmp(back, buf, 512) != 0) {
+    if (mxfs_off_read_sector_direct(dfd, off, back) < 0) {
+        fprintf(stderr, "repair: sector %llu could not be read back\n",
+                (unsigned long long)off);
+        chk_readback_failed();
+        return -1;
+    }
+    chk_test_readback_diff("put_sector", back);
+    if (memcmp(back, buf, 512) != 0) {
         fprintf(stderr, "repair: sector %llu does not read back as written\n",
                 (unsigned long long)off);
+        chk_readback_failed();
         return -1;
     }
     return 0;
@@ -9136,12 +11035,18 @@ static int chk_journal_put(int fd, int dfd, const struct mxfs_ondisk_super *sup,
 {
     j->phase = phase;
     j->stamp_s = (uint64_t)time(NULL);
+    /* the invocation writing this phase, whose mark a re-run may take over */
+    j->claim_token = chk_invocation_token;
     j->crc32c = chk_repair_journal_crc(j);
     if (chk_put_sector(fd, dfd, rec_unit(sup, sup->bootstrap_offset,
                                          CHK_BOOT_SEC_REPAIR), j) < 0)
         return -1;
     printf("  repair journal: %s (durable)\n", chk_rph_name(phase));
+    fflush(stdout);
     chk_repair_crash_point(chk_rph_name(phase));
+    /* TEST ONLY: CHK_MXFS_TEST_HOLD=<PHASE>:<s> holds a live repair right after
+     * it journalled that phase (a second run started then must refuse) */
+    chk_test_hold(chk_rph_name(phase));
     return 0;
 }
 
@@ -9150,7 +11055,7 @@ static bool chk_boot_rec_ok(const struct chk_bootstrap_rec *r,
 {
     struct chk_bootstrap_rec t = *r;
 
-    if (r->magic != MXFS_BOOTSTRAP_MAGIC_C || r->ver != 5 || r->state > 5 ||
+    if (r->magic != MXFS_BOOTSTRAP_MAGIC_C || !CHK_BOOTREC_VER_OK(r->ver) || r->state > 5 ||
         (r->state != 0 && r->owner_node == 0) ||
         memcmp(r->fs_uuid, sup->fs_uuid, 16) != 0)
         return false;
@@ -9379,11 +11284,12 @@ static int chk_zero_slice(int fd, int dfd, uint64_t off, uint64_t bytes)
         if (write_at(fd, zb, len, (off_t)(off + done)) < 0)
             goto out;
         if (done + len >= bytes / 2 && done < bytes / 2) {
-            fsync(fd);
+            if (chk_fsync(fd) != 0)
+                goto out;
             chk_repair_crash_point("SLICE_HALF");
         }
     }
-    if (fsync(fd) != 0) {
+    if (chk_fsync(fd) != 0) {
         fprintf(stderr, "repair: fsync after the slice overwrite failed: %s\n",
                 strerror(errno));
         goto out;
@@ -9391,11 +11297,15 @@ static int chk_zero_slice(int fd, int dfd, uint64_t off, uint64_t bytes)
     for (done = 0; done < bytes; done += chunk) {
         size_t len = bytes - done < chunk ? (size_t)(bytes - done) : chunk;
 
-        if (pread(dfd, rb, len, (off_t)(off + done)) != (ssize_t)len ||
-            memcmp(rb, zb, len) != 0) {
+        bool got = pread(dfd, rb, len, (off_t)(off + done)) == (ssize_t)len;
+
+        if (got)
+            chk_test_readback_diff("zero_slice", rb);
+        if (!got || memcmp(rb, zb, len) != 0) {
             fprintf(stderr, "repair: the slice does not read back as zero at "
                     "%llu — the target did not persist the overwrite\n",
                     (unsigned long long)(off + done));
+            chk_readback_failed();
             goto out;
         }
     }
@@ -9662,6 +11572,7 @@ static int do_accept_quarantine_loss(const char *device, long slice_arg,
                 "(is it mounted here?)\n", device, strerror(errno));
         return 4;
     }
+    chk_claim_snap(fd, device);     /* before anything this mode reads */
     dfd = open(device, O_RDONLY | O_DIRECT);
     if (dfd < 0) {
         fprintf(stderr, "repair: cannot open %s O_DIRECT: %s\n",
@@ -9733,6 +11644,38 @@ static int do_accept_quarantine_loss(const char *device, long slice_arg,
         j = jold;
         printf("  RESUMING the repair journalled at phase %s (run nonce "
                "%016llx)\n", chk_rph_name(phase), (unsigned long long)j.nonce);
+    }
+    /* any unfinished phase of this repair (SLOT_CLEARED included): a chk_mxfs
+     * mark on the volume is the stopped run's */
+    if (chk_repair_journal_valid(&jold, q.sup.fs_uuid) && jold.slot == q.slot &&
+        jold.phase >= CHK_RPH_LOCKED && jold.phase <= CHK_RPH_CHECK_COMPLETE) {
+        chk_claim_resume_dead(fd, device, jold.claim_token);
+    }
+    /* THE EARLY TAKE (above write_at), placed here: whether this run resumes a stopped
+     * one, and so whose mark the claim takes over, is read from the journal first.  The
+     * three records read before the claim -- the slot, the bootstrap record and the
+     * journal -- are read again under it, and a change refuses the run: what the repair
+     * decides from is then what the claimed volume holds */
+    chk_claim_take_early(fd);
+    if (chk_claim.held) {
+        uint8_t s2[512], b2[512], j2[512];
+
+        if (mxfs_off_read_sector_direct(dfd, q.sector_off, s2) < 0 ||
+            mxfs_off_read_sector_direct(dfd, q.sup.bootstrap_offset, b2) < 0 ||
+            mxfs_off_read_sector_direct(dfd, rec_unit(&q.sup, q.sup.bootstrap_offset,
+                                                      CHK_BOOT_SEC_REPAIR), j2) < 0) {
+            fprintf(stderr, "repair: cannot read the slot, the bootstrap record or the "
+                    "repair journal again under the claim; nothing written\n");
+            goto out;
+        }
+        if (memcmp(s2, q.sector, 512) || memcmp(b2, q.bootrec, 512) ||
+            memcmp(j2, jsec, 512)) {
+            fprintf(stderr, "repair: the %s changed between this run's first read and its "
+                    "claim (another writer on the volume); nothing written\n",
+                    memcmp(s2, q.sector, 512) ? "slot" :
+                    memcmp(b2, q.bootrec, 512) ? "bootstrap record" : "repair journal");
+            goto out;
+        }
     }
 
     /* a run that cleared the slot and stopped before closing the journal:
@@ -10141,6 +12084,90 @@ out:
     return rc;
 }
 
+/*
+ * Offline (do_upgrade_protogate has proved no heartbeat advancing): compute
+ * every home's probe bound from the table as it lies, write it into the home
+ * records, make that durable, and only then set MXFS_FORMAT_F_PROBEBOUND in
+ * the envelope `env` (MXFS_SUPER_SIZE bytes, as read).  A volume formatted
+ * before the bounds existed keeps zeros there, which would read as "bound 0"
+ * and hide every entry placed past its home.  Left unbounded (flag clear, the
+ * old walks) when the table has an entry no lookup reaches.  0, or -1 when a
+ * write failed.
+ */
+static int stamp_probe_bounds(int fd, uint8_t *env)
+{
+    struct mxfs_ondisk_super *s = (void *)env;
+    struct chk_bound_scan b;
+    uint32_t lbs = mxfs_super_lbs(s), per = 256, set = 0, max_bound = 0;
+    uint64_t vid = chk_volume_id(s);
+    uint8_t *buf = NULL;
+
+    if (s->flags & MXFS_FORMAT_F_PROBEBOUND) {
+        printf("upgrade: lock table already keeps probe bounds\n");
+        return 0;
+    }
+    if (chk_bound_scan(fd, s, &b) < 0)
+        return -1;
+    if (b.broken) {
+        printf("upgrade: %u never-used home(s) with an entry homed there elsewhere "
+               "(first: lock record %u): probe bounds NOT set, lock lookups keep "
+               "walking to a never-used slot; run a full check\n", b.broken,
+               b.first_broken);
+        chk_bound_scan_free(&b);
+        return 0;
+    }
+    if (posix_memalign((void **)&buf, 4096, (size_t)per * lbs) != 0) {
+        fprintf(stderr, "upgrade: out of memory for the lock table write\n");
+        chk_bound_scan_free(&b);
+        return -1;
+    }
+    for (uint32_t idx = 0; idx < CHK_CAW_SLOTS; idx += per) {
+        uint64_t off = rec_unit(s, s->disklock_offset, MXFS_DISKLOCK_HB_SLOTS + idx);
+        bool dirty = false;
+
+        memset(buf, 0, (size_t)per * lbs);
+        for (uint32_t j = 0; j < per; j++) {
+            uint8_t *r = b.tab + (size_t)(idx + j) * 512;
+            uint32_t bound = b.need[idx + j];
+
+            /* a record of no recognised kind is a home the module walks from
+             * unbounded; a never-used home has no entry anywhere but on it */
+            if (chk_caw_ours(r, vid)) {
+                memcpy(r + CHK_CAW_OFF_BOUND, &bound, 4);
+                dirty = true;
+                set++;
+                if (bound > max_bound)
+                    max_bound = bound;
+            }
+            memcpy(buf + (size_t)j * lbs, r, 512);
+        }
+        if (dirty && write_at(fd, buf, (size_t)per * lbs, off) < 0) {
+            fprintf(stderr, "upgrade: writing lock records %u..%u failed\n", idx, idx + per - 1);
+            free(buf);
+            chk_bound_scan_free(&b);
+            return -1;
+        }
+    }
+    free(buf);
+    chk_bound_scan_free(&b);
+    /* the bounds durable before the flag that makes the module trust them */
+    if (chk_fsync(fd) < 0) {
+        fprintf(stderr, "upgrade: flushing the lock table failed: %s\n", strerror(errno));
+        return -1;
+    }
+    s->flags |= MXFS_FORMAT_F_PROBEBOUND;
+    if (mxfs_fix_crc_and_write(fd, env, MXFS_SUPER_SIZE,
+                               offsetof(struct mxfs_ondisk_super, crc), 0) < 0)
+        return -1;
+    if (chk_fsync(fd) < 0) {
+        fprintf(stderr, "upgrade: flushing the envelope failed: %s\n", strerror(errno));
+        return -1;
+    }
+    printf("upgrade: probe bounds set on %u lock records (largest %u); the lock table "
+           "keeps them from here (MXFS_FORMAT_F_PROBEBOUND)\n", set, max_bound);
+    return 0;
+}
+
 static int do_upgrade_protogate(int fd)
 {
     struct mxfs_ondisk_super sup;
@@ -10162,7 +12189,33 @@ static int do_upgrade_protogate(int fd)
         fprintf(stderr, "upgrade: no MXFS envelope on this device\n");
         return 4;
     }
+    /* never stamp what it cannot vouch for: a CRC over a damaged envelope would
+     * make it one every module and tool trusts; and a format newer than this tool
+     * (flags it does not know, a later version or generation) is never taken back
+     * down to its own */
+    {
+        uint32_t stored = sup.crc, want;
+        struct mxfs_ondisk_super tmp = sup;
 
+        tmp.crc = 0;
+        want = crc32c(~0U, &tmp, sizeof(tmp));
+        if (stored != want) {
+            fprintf(stderr, "upgrade: the envelope's CRC does not match (stored 0x%08X, "
+                    "computed 0x%08X): refusing to stamp a damaged envelope.  Nothing "
+                    "can tell which of its bytes are damaged, so no tool recomputes "
+                    "its CRC safely: put back a known-good copy of the envelope (the "
+                    "first 4 KiB) or re-mkfs and restore.  Nothing has been written.\n",
+                    stored, want);
+            return 4;
+        }
+    }
+    if ((sup.flags & ~MXFS_FORMAT_F_KNOWN) || sup.version > MXFS_FORMAT_VERSION ||
+        ((sup.flags & MXFS_FORMAT_F_PROTOGATE) && sup.cluster_proto_gen > MXFS_PROTO_GEN)) {
+        fprintf(stderr, "upgrade: the volume's format is newer than this chk_mxfs "
+                "(flags 0x%x unknown, envelope version %u, generation %u): refusing\n",
+                sup.flags & ~MXFS_FORMAT_F_KNOWN, sup.version, sup.cluster_proto_gen);
+        return 4;
+    }
     /* ── offline proof: no ACTIVE heartbeat may advance across 3 s ── */
     for (slot = 0; slot < 64; slot++) {
         struct mxfs_disklock_heartbeat_hdr {
@@ -10256,20 +12309,28 @@ static int do_upgrade_protogate(int fd)
     }
     if ((sup.flags & MXFS_FORMAT_F_PROTOGATE) &&
         sup.cluster_proto_gen == MXFS_PROTO_GEN) {
-        printf("upgrade: envelope already gated (proto_gen=%u)\n",
-               sup.cluster_proto_gen);
+        printf("upgrade: envelope already gated (proto_gen=%u)\n", sup.cluster_proto_gen);
     } else {
         struct mxfs_ondisk_super *s = (void *)buf;
 
         s->flags |= MXFS_FORMAT_F_PROTOGATE;
         s->cluster_proto_gen = MXFS_PROTO_GEN;
         if (mxfs_fix_crc_and_write(fd, buf, MXFS_SUPER_SIZE,
-                                   offsetof(struct mxfs_ondisk_super, crc),
-                                   0) < 0)
+                                   offsetof(struct mxfs_ondisk_super, crc), 0) < 0)
             return 4;
+        /* the stamp durable before anything says it happened */
+        if (chk_fsync(fd) < 0) {
+            fprintf(stderr, "upgrade: flushing the envelope failed: %s\n",
+                    strerror(errno));
+            return 4;
+        }
         printf("upgrade: envelope gated (proto_gen=%u)\n",
                (unsigned)MXFS_PROTO_GEN);
     }
+
+    /* ── step 2b: probe bounds (MXFS_FORMAT_F_PROBEBOUND) ── */
+    if (stamp_probe_bounds(fd, buf) < 0)
+        return 4;
 
     /* ── step 3: XFS superblocks, secondaries first, primary LAST ── */
     xfs_off = sup.xfs_data_offset;
@@ -10519,8 +12580,11 @@ static int do_free_query_live(const char *device)
     xtree_free_query_report(&geo);
     free(xtree_chunk);
     free(xtree_free);
+    free(xtree_owned);
     xtree_chunk = NULL;
     xtree_free = NULL;
+    xtree_owned = NULL;
+    xbt_release();
     close(fd);
     return errors ? 4 : 0;
 }
@@ -10542,6 +12606,16 @@ static void usage(const char *prog)
     fprintf(stderr, "  -y   repair all, answer yes to everything\n");
     fprintf(stderr, "  -U   upgrade-protogate: stamp the C7 version gate "
                     "(offline, all nodes unmounted)\n");
+    fprintf(stderr, "  -r   take over the mark a stopped chk_mxfs / mxfs_admin run "
+                    "left and finish it:\n"
+                    "       only when that run is shown over (a run of this machine "
+                    "in an earlier boot,\n"
+                    "       or in this boot with its process gone; on a block device "
+                    "the boot must be in\n"
+                    "       this machine's boot record), or with -D HOST stating "
+                    "that host is down for\n"
+                    "       good (never taken for a run of this machine in this "
+                    "boot)\n");
     fprintf(stderr, "  -Q, --show-quarantine\n"
                     "       print every terminal recovery quarantine verdict "
                     "on this volume\n"
@@ -10622,6 +12696,81 @@ static void usage(const char *prog)
 }
 
 /* ─── Main ─── */
+
+/*
+ * A signature libblkid finds on an MXFS volume is a leftover: blkid has no
+ * MXFS prober, so it can only be another format's superblock or partition
+ * table that a format before mkfs.mxfs cleared them survived (an OCFS2
+ * superblock at 8 KiB made blkid, udev and Proxmox report a MeshXFS volume as
+ * ocfs2: D-MKFS-FORCE-LEAVES-FOREIGN-SIGNATURES-BLKID-REPORTS-MXFS-AS-OCFS2).
+ * It is not damage to the filesystem, so it is a note, not a finding.
+ *
+ * The leftovers come from wipefs's own listing (wipefs -n -p: offset first,
+ * type last), not from blkid -p, which prints no magic offset, so a note built
+ * from it could never name the line that removes the signature, and which does
+ * not report a GPT whose protective MBR the format overwrote although fdisk
+ * and gdisk still find its backup header at the end of the device.
+ *
+ * A leftover inside the envelope lies in bytes MXFS has not written (a write
+ * of its own would have replaced the magic), so the note names the wipefs -o
+ * line that zeroes exactly that magic.  One in the XFS data area may be the
+ * data of a file whose block sits there (a VM image's own backup GPT header on
+ * the device's last block), so it is named, and no erase line is printed.
+ */
+static void foreign_signature_note(const char *device)
+{
+    struct mxfs_ondisk_super sup;
+    char cmd[512], line[512];
+    FILE *p;
+    int fd;
+
+    if (strchr(device, '\'') ||
+        (access("/sbin/wipefs", X_OK) != 0 && access("/usr/sbin/wipefs", X_OK) != 0))
+        return;
+    /* only an MXFS volume's leftovers; anything else the check reports itself */
+    fd = open(device, O_RDONLY);
+    if (fd < 0)
+        return;
+    if (pread(fd, &sup, sizeof(sup), 0) != (ssize_t)sizeof(sup) ||
+        sup.magic != MXFS_FORMAT_MAGIC) {
+        close(fd);
+        return;
+    }
+    close(fd);
+    snprintf(cmd, sizeof(cmd), "wipefs -n -p -- '%s' 2>/dev/null", device);
+    p = popen(cmd, "r");
+    if (!p)
+        return;
+    while (fgets(line, sizeof(line), p)) {
+        char *first, *last, *end;
+        unsigned long long off;
+        bool envelope;
+
+        line[strcspn(line, "\n")] = '\0';
+        first = strchr(line, ',');
+        last = strrchr(line, ',');
+        if (line[0] == '#' || !first || !last[1])
+            continue;
+        *first = '\0';
+        errno = 0;
+        off = strtoull(line, &end, 0);
+        if (errno || end == line || *end)
+            continue;
+        envelope = off < sup.xfs_data_offset;
+        printf("note: a leftover '%s' signature at offset %s %s;\n"
+               "      blkid, udev, lsblk and fdisk may report this MXFS volume by it.\n",
+               last + 1, line,
+               envelope ? "in the MXFS envelope, in bytes MXFS has not written"
+                        : "in the XFS data area");
+        if (envelope)
+            printf("      With every node unmounted, remove it with: wipefs -o %s %s\n",
+                   line, device);
+        else
+            printf("      A file's data may sit there, so it is not to be erased by hand;\n"
+                   "      udev names the volume from its envelope (61-mxfs-probe.rules).\n");
+    }
+    pclose(p);
+}
 
 int main(int argc, char **argv)
 {
@@ -10722,10 +12871,33 @@ int main(int argc, char **argv)
         argv[argc] = NULL;
     }
 
-    while ((opt = getopt(argc, argv, "vapynhUQ")) != -1) {
+    /* a run that holds the offline claim clears it however it returns (a kill
+     * leaves it, for chk_mxfs -y -r to finish) */
+    atexit(chk_claim_atexit);
+    {
+        int ufd = open("/dev/urandom", O_RDONLY);
+
+        if (ufd < 0 || read(ufd, &chk_invocation_token, sizeof(chk_invocation_token)) !=
+                       (ssize_t)sizeof(chk_invocation_token))
+            chk_invocation_token = (uint64_t)time(NULL) ^ ((uint64_t)getpid() << 32);
+        if (ufd >= 0)
+            close(ufd);
+        if (!chk_invocation_token)
+            chk_invocation_token = 1;
+    }
+
+    while ((opt = getopt(argc, argv, "vapynhUQrD:")) != -1) {
         switch (opt) {
         case 'v':
             verbose = true;
+            break;
+        case 'r':
+            chk_takeover = chk_takeover_explicit = true;
+            break;
+        case 'D':
+            /* with -r: the host whose stopped chk_mxfs / mxfs_admin run the mark
+             * names is down for good (no proof of its death is possible from here) */
+            mxfs_off_owner_down = optarg;
             break;
         case 'a':
         case 'p':
@@ -10769,15 +12941,24 @@ int main(int argc, char **argv)
     if (ino_offset)
         return do_ino_offset(device, ino_offset_ino);
 
-    if (clear_bootstrap)
-        return do_clear_bootstrap(device);
+    /* both release their claim here, not only at exit: a release that failed (the
+     * volume left marked) is the run's failure, never exit 0 (code review of the
+     * claim, F8) */
+    if (clear_bootstrap) {
+        int brc = do_clear_bootstrap(device);
+
+        return chk_claim_end() < 0 && brc == 0 ? 4 : brc;
+    }
 
     if (show_quarantine)
         return do_show_quarantine(device);
 
-    if (do_accept)
-        return do_accept_quarantine_loss(device, accept_slice,
-                                         accept_confirm, accept_archive);
+    if (do_accept) {
+        int arc = do_accept_quarantine_loss(device, accept_slice,
+                                            accept_confirm, accept_archive);
+
+        return chk_claim_end() < 0 && arc == 0 ? 4 : arc;
+    }
 
     if (upgrade_protogate) {
         /* O_EXCL on a block device fails while it is mounted locally —
@@ -10790,10 +12971,28 @@ int main(int argc, char **argv)
                     "(is it mounted?)\n", device, strerror(errno));
             return 4;
         }
+        chk_claim_snap(ufd, device);
+        /* a marked volume carries a stopped run: -U (with or without -r) would
+         * stamp it and clear the mark, leaving a half-written repair or resize
+         * mountable.  That run is finished first, by its own tool */
+        if (chk_claim_state == 1 && chk_claim.sb0[MXFS_OFF_SB_INPROGRESS]) {
+            struct mxfs_off_owner o;
+            uint32_t own = mxfs_off_mark_owner(chk_claim.sb0, &o);
+
+            fprintf(stderr, "upgrade: %s is marked in progress by a %s run that did not "
+                    "finish; finish it first (%s), then run chk_mxfs -U.  Nothing has "
+                    "been written.\n", device, mxfs_off_tool_name(own),
+                    own == MXFS_OFF_TOOL_RESIZE ? "resize_mxfs -r" : "chk_mxfs -y -r");
+            close(ufd);
+            return 4;
+        }
+        chk_claim_take_early(ufd);
         int urc = do_upgrade_protogate(ufd);
 
+        if (chk_claim_end() < 0)
+            urc = 4;
         close(ufd);
-        return urc;
+        return chk_claim_refused ? 8 : urc;
     }
 
     printf("chk_mxfs v%s -- checking %s", CHK_MXFS_VERSION, device);
@@ -10802,6 +13001,7 @@ int main(int argc, char **argv)
     else if (repair == REPAIR_ALL)
         printf(" (repair all)");
     printf("\n");
+    foreign_signature_note(device);
 
     /*
      * 0.89.6 (ledger D-A-TEST-HARNESS-CAN-REPORT-A-VERDICT-ABOUT-MXFS,
@@ -10876,10 +13076,123 @@ int main(int argc, char **argv)
         }
     }
 
+    if (can_repair())
+        chk_claim_snap(fd, device);
+    if (repair == REPAIR_ALL)
+        chk_claim_take_early(fd);
     {
         int crc = full_check(fd);
 
+        /* a boot-time check that wrote nothing and found damage: if the volume
+         * changed under it since its snapshot (another node's offline writer, or a
+         * mount, began meanwhile), what it read was a volume being rewritten, not a
+         * verdict (code review of the claim, F5) */
+        /* only a run that never attempted a claim, or met contention -- never one
+         * whose own mark attempt stranded its mark (code re-review N5) */
+        if (repair == REPAIR_AUTO && crc == 4 && chk_claim_state == 1 && !chk_claim.held &&
+            !chk_claim.wrote && chk_claim.ss > 0 && chk_claim.ss <= 4096 &&
+            (chk_claim_refused == 0 || chk_claim_refused == -2)) {
+            uint8_t cur[4096] __attribute__((aligned(4096)));
+            uint8_t slots[MXFS_OFF_HB_SLOTS * MXFS_OFF_HB_RECORD_SIZE];
+            int rd = mxfs_off_plat_read(chk_claim.dfd, chk_claim.sb_off, cur, chk_claim.ss,
+                                        chk_claim.ss);
+
+            if (rd == 0 && cur[MXFS_OFF_SB_INPROGRESS] &&
+                memcmp(cur, chk_claim.mark, chk_claim.ss) == 0) {
+                /* this run's own mark left behind: not another node's work (the
+                 * exit below says whose it is: own_stranded) */
+            } else if (rd < 0 ||
+                memcmp(cur, chk_claim.sb0, chk_claim.ss) != 0 ||
+                mxfs_off_read_slots(&chk_claim, slots) < 0 ||
+                memcmp(slots, chk_claim.slots0, sizeof(slots)) != 0) {
+                printf("\nchk_mxfs: %s changed while this check read it (another node's "
+                       "offline writer or mount began meanwhile): its findings above are "
+                       "not a verdict; nothing repaired here\n", device);
+                (void)chk_claim_end();
+                close(fd);
+                return 0;
+            }
+        }
+        /* a claim refused AFTER its mark landed, whose mark could not be taken back
+         * (the restore refused by a mounting node's reservation, or a device with no
+         * COMPARE AND WRITE): the sector still reads as this run's own mark.  No
+         * other node's run holds the volume then, and no node clears that mark, so
+         * the exit must say whose it is and how it is finished (third code review of
+         * the claim, M2: a boot-time -a exited 0 "another offline writer holds",
+         * blaming another node for a mark every mount is then refused on).
+         * CHK_MXFS_OWN_MARK_EXIT=0 is the control: the exit as before. */
+        bool own_stranded = false;
+
+        /* (an early take refused after its mark landed strands it as well, in a run
+         * that then wrote nothing and so never set chk_claim_refused) */
+        if (chk_claim_state == 1 && !chk_claim.held &&
+            (chk_claim_refused || chk_early_take_rc) &&
+            chk_claim.ss > 0 && chk_claim.ss <= 4096 &&
+            !(getenv("CHK_MXFS_OWN_MARK_EXIT") &&
+              !strcmp(getenv("CHK_MXFS_OWN_MARK_EXIT"), "0"))) {
+            uint8_t cur[4096] __attribute__((aligned(4096)));
+
+            own_stranded = mxfs_off_plat_read(chk_claim.dfd, chk_claim.sb_off, cur,
+                                              chk_claim.ss, chk_claim.ss) == 0 &&
+                           cur[MXFS_OFF_SB_INPROGRESS] &&
+                           memcmp(cur, chk_claim.mark, chk_claim.ss) == 0;
+        }
+        if (chk_claim_end() < 0)
+            crc = 4;
         close(fd);
+        if (own_stranded) {
+            printf("\nchk_mxfs: this run's OWN mark is left on %s: its claim was refused "
+                   "after the mark landed and the mark could not be taken back (see "
+                   "above).  No other node's run holds the volume for it, and every "
+                   "mount is refused while the mark stands: when no node has the volume "
+                   "mounted and no offline writer runs, run chk_mxfs -y -r on this "
+                   "host\n", device);
+            /* never the boot-time "left to the other node" exit 0: nothing will
+             * repair what this run found, and nothing but that command clears it */
+            if (repair == REPAIR_AUTO && chk_claim_refused == -2)
+                return 4;
+        }
+        if (chk_claim_refused) {
+            if (chk_claim.wrote) {
+                /* lost part-way (another writer took the mark from under a
+                 * non-SCSI run, or a write failed): what was written stays */
+                printf("\nchk_mxfs: the repair stopped part-way: the claim was lost or "
+                       "a write failed after this run had written (see above).  If the "
+                       "volume stays marked, run chk_mxfs -y -r on this host once no "
+                       "offline writer runs; else chk_mxfs -n\n");
+                return 4;
+            }
+            /* another offline writer (a resize, an mxfs_admin, another node's
+             * repair) holds or just took the volume, or a node mounted it:
+             * nothing was written here.  At boot (-a, fsck.mxfs on many nodes
+             * at once) that is the ordinary case: one node repairs, the others
+             * leave it to that one.  And a device this tool cannot claim (no
+             * COMPARE AND WRITE, not SCSI and not DRBD) is left alone at boot
+             * rather than dropping the node to its emergency shell. */
+            /* a volume not yet in the run-exclusion format (a node booting
+             * during an upgrade, before chk_mxfs -U ran) is left alone the same
+             * way: no offline write may land on it, and refusing the boot for
+             * that would take down every node of a rolling upgrade */
+            if (repair == REPAIR_AUTO && chk_claim_refused == -2) {
+                chk_auto_wait_mark(device);
+                printf("\nchk_mxfs: another offline writer holds, or a node has mounted, %s "
+                       "(see above); nothing repaired here\n", device);
+                return 0;
+            }
+            /* damage this run found that NO run will repair: never exit 0 (code
+             * review of the claim, F4) -- a device class no offline write can be
+             * claimed on */
+            if (repair == REPAIR_AUTO && chk_claim_refused == -3) {
+                printf("\nchk_mxfs: damage found and NOT repaired: no offline write can "
+                       "be claimed on this device class for %s (see above)\n", device);
+                return 4;
+            }
+            /* any other refusal (a read that failed, a superblock that is not
+             * one, a -y run) is a refusal, never "nothing to do" */
+            printf("\nchk_mxfs: repair refused: the volume could not be claimed for "
+                   "an offline write (see above); nothing has been written\n");
+            return 8;
+        }
         return crc;
     }
 }
@@ -11019,15 +13332,30 @@ static int full_check(int fd)
      * discarded journal slice can leave behind. */
     check_fork_owners(fd, &geo, ag_summaries);
 
+    /* 7f. AGFL blocks against free space, inode chunks and forks (needs the
+     * fork walk's map, so after 7e). */
+    check_agfl_aliasing(fd, &geo);
+
+    /* 7g. The free-space and inode btrees' own blocks against free space,
+     * the AGFL, inode chunks, forks, the headers, the log and each other. */
+    check_btree_block_owners(fd, &geo);
+
     /* 8. Summary report */
     xtree_report(&geo);
     print_summary(fd, &geo, ag_summaries);
 
     free(ag_summaries);
 
-    /* fsync if we wrote repairs */
-    if (repaired > 0)
-        fsync(fd);
+    /* fsync if we wrote repairs: a write-back that fails is repairs that did not
+     * land, never 'corrected' (code review of the claim, F2): the claim keeps the
+     * volume marked and the run says so */
+    if (repaired > 0 && chk_fsync(fd) != 0) {
+        fprintf(stderr, "chk_mxfs: writing back the repairs failed: %s; the volume stays "
+                "marked in progress -- when no offline writer runs on any node, run "
+                "chk_mxfs -y -r on this host\n", strerror(errno));
+        chk_claim.write_failed = true;
+        return 4;
+    }
 
     printf("\nchk_mxfs: ");
     if (unreplayed) {

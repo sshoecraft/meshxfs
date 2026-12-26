@@ -1,0 +1,3 @@
+# 0.90.135 build 9CAF63701C3F50BBD7FB2CD: full 2-node CAW suite (guard_census, host rows last, defaults)
+sleep 75
+./run.sh 2/disk/caw/direct --group g2c

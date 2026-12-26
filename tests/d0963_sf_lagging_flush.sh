@@ -3,7 +3,7 @@
 # its next removal's refresh as if it were a peer's image.
 #
 # D-PEER-STATS-A-NAME-THE-DELETER-UNLINKED-AND-SYNCED-WHILE-ITS-DIRECTORY-
-# PUBLICATION-IS-IN-FLIGHT-0963.  The board capture (tests/evidence/
+# PUBLICATION-IS-IN-FLIGHT-0963.  The board capture (/mxfs/evidence/
 # run_cache_coherency_20260912T161757Z, dir ino 2246 on test2) showed the chain:
 # the deleter's shortform fork was refreshed against the platter before every
 # removal; xfsaild's write of the directory inode (all nine P56-DIRWRITEs by
@@ -71,7 +71,7 @@ B=${MXFS_NODE_LIST##*,}
 SSH=tools/mxfs_sshpass.sh
 MNT=${MXFS_MNT:-/mnt/shared}
 P=/sys/module/mxfs/parameters
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0963lag_${MODE}_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0963lag_${MODE}_$LABEL
 mkdir -p "$OUT"
 # rs/rsx/measure/capture_require/value_now_into/window_into (tests/lib/rig.sh):
 # every capture a verdict is taken from crosses the boundary in the parent

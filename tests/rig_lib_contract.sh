@@ -21,7 +21,7 @@ set -u
 LABEL=${1:?label}
 N=${2:-test1}
 cd "$(dirname "$0")/.." || exit 2
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_riglib_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_riglib_$LABEL
 mkdir -p "$OUT"
 . tests/lib/rig.sh
 fails=0

@@ -1,0 +1,14 @@
+# build F6DB8C864811D09DAE5AF9C (reload_next_keep_owed: a live store record ahead of the image or a pending-transition certificate,
+# unl_bucket_resolve, resv_ahead=32 default). Alone on the rig: no other lane reconfigures SCST while a
+# power-cut victim's commands are outstanding. 15 laps, derived worst 15 x 1025 s.
+export GROUP=g2d
+export CONFIG=2/net/mesh/mpath
+export MODE=powercut
+tests/resv_ahead_recovery_lap.sh pcb5 6
+export MODE=partition
+tests/resv_ahead_recovery_lap.sh ptb5 3
+export MODE=powercut
+export EXTRA_MODARGS=reload_next_keep_owed=0
+tests/resv_ahead_recovery_lap.sh pcctlowed5 3
+export EXTRA_MODARGS=unl_bucket_resolve=0
+tests/resv_ahead_recovery_lap.sh pcctlunl5 3

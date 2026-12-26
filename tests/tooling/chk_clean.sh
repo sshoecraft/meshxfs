@@ -167,7 +167,11 @@ if [ "$RANK" = 1 ]; then
     else
         "$CHK" -v "$DEV" > "$out" 2>&1; rc=$?
     fi
-    errs=$(grep -ciE 'error|corrupt|bad magic|inconsistent' "$out" 2>/dev/null)
+    # chk_mxfs's own closing line names its error count, "0 error(s) found"
+    # included; counted as a match it made errs 1 on a volume with none
+    # (2/net/mesh/mpath chk_clean 2026-10-25T13:22:34Z graded CORRUPT on
+    # "0 error(s) found with 1 journal slice(s) not replayed").
+    errs=$(grep -viE '^chk_mxfs: 0 error\(s\) found' "$out" 2>/dev/null | grep -ciE 'error|corrupt|bad magic|inconsistent')
     # The cross-tree aliasing check and the COLD superblock inode count are the
     # two numbers worth carrying onto the board.  sb_icount is kept lazily by
     # MXFS and written only at unmount, so this -- with every node out -- is the
@@ -207,7 +211,7 @@ if [ "$RANK" = 1 ]; then
         "$CHK" --geometry "$DEV" > "$geo" 2>&1
         platter_uuid=$(sed -n 's/^ *UUID: *//p' "$out" | head -1 | tr -d ' \r')
         witness_line=$(python3 "$tree/tests/tooling/alloc_witness_verdict.py" \
-            "$tree/tests/evidence/alloc_witness/${run_id:-norun}" "$out" "$geo" "${run_id:-norun}" "$platter_uuid" 2>&1 | tail -1)
+            "/mxfs/evidence/alloc_witness/${run_id:-norun}" "$out" "$geo" "${run_id:-norun}" "$platter_uuid" 2>&1 | tail -1)
         rm -f "$geo"
         case "$witness_line" in release=*) ;; *) witness_line="release=INDETERMINATE reason=verdict helper failed: $witness_line" ;; esac
     fi
@@ -297,7 +301,14 @@ coord_barrier "chk_clean_audited"
 verdict=CLEAN
 release=structural-only
 if [ "$RANK" = 1 ]; then
-    if [ "$rc" -ne 0 ] || [ "${errs:-0}" -gt 0 ]; then
+    # rc 8 is chk_mxfs's "not a verdict": a journal slice no mount has
+    # replayed, so the metadata it walked is a checkpoint, not the
+    # filesystem (tools/chk_mxfs.c full_check).  It established nothing,
+    # which is INDETERMINATE, not a corruption finding; the slice left behind
+    # is a failure of the unmount before the audit, recorded on its own.
+    if [ "$rc" -eq 8 ] && [ "${errs:-0}" -eq 0 ]; then
+        verdict=INDETERMINATE
+    elif [ "$rc" -ne 0 ] || [ "${errs:-0}" -gt 0 ]; then
         verdict=CORRUPT
     elif [ "${outbytes:-0}" -lt 1 ] || [ -z "$alias_line" ] || [ -z "$icount" ]; then
         verdict=INDETERMINATE
@@ -339,7 +350,11 @@ if [ "$RANK" = 1 ]; then
     CORRUPT)
         emit FAIL "$m" "the cold audit found a structural violation; this node was left unmounted so a remount does not rewrite the image that proves it" ;;
     INDETERMINATE)
-        emit FAIL "$m" "the audit established nothing — no output, or the cross-tree check and cold inode count were never reported; not checked is not clean" ;;
+        if [ "$rc" -eq 8 ]; then
+            emit FAIL "$m" "the audit established nothing: a journal slice no mount had replayed was on the device, so a node's unmount before the audit did not leave it clean; not checked is not clean"
+        else
+            emit FAIL "$m" "the audit established nothing — no output, or the cross-tree check and cold inode count were never reported; not checked is not clean"
+        fi ;;
     *)
         if [ "$remounted" != 1 ]; then
             emit FAIL "$m" "the audit was clean but this node could not remount; the fleet is degraded"

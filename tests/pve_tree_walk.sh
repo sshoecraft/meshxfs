@@ -52,7 +52,7 @@
 #   SAMPLE_S       sampling interval (default 0.5)
 #   ARM_S          seconds ahead "both" is armed (default 10)
 #   SEED_DIRS / SEED_FILES   the seed's shape per host (default 4 x 100)
-# Evidence: tests/evidence/pve_tree_walk/<UTC stamp>-<addr>/
+# Evidence: /mxfs/evidence/pve_tree_walk/<UTC stamp>-<addr>/
 set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 SSHP="$REPO/tools/mxfs_sshpass.sh"
@@ -72,7 +72,7 @@ SEED_BUDGET=${SEED_BUDGET:-60}
 PHASES=("$@")
 [ "${#PHASES[@]}" -gt 0 ] || PHASES=(p0 p0 p1 both)
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-EVID="$REPO/tests/evidence/pve_tree_walk/$STAMP-${PAIR[0]}"
+EVID="/mxfs/evidence/pve_tree_walk/$STAMP-${PAIR[0]}"
 mkdir -p "$EVID" || exit 1
 
 say() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$EVID/log"; }

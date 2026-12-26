@@ -43,7 +43,7 @@ Options:
 
 When `mount -t mxfs /dev/sdX /mnt` is called without offset options, the kernel module:
 1. Reads the first 4KB of the device (offset 0)
-2. Validates MeshXFS magic (0x5346584D), version, and CRC32C
+2. Validates MeshXFS magic (0x5346584D "MXFS"), version, and CRC32C
 3. Extracts `journal_offset`, `disklock_offset`, and `xfs_data_offset` from the superblock
 4. Creates an xfs_dev clone (PAL bdev with base_offset = xfs_data_offset) for all XFS I/O
 5. Proceeds with normal mount using the detected offsets

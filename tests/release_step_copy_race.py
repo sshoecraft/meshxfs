@@ -8,7 +8,7 @@ it after the rename died with shutil.Error (No such file or directory), and the 
 verdict.
 
 This builds a scratch tree (a copy of TREE's data/, its own-rig boards and CHANGELOG.md; TREE is
-this tree unless named, and a sibling checkout that has no tests/evidence/ names the one that
+this tree unless named, and a sibling checkout that has no /mxfs/evidence/ names the one that
 does), starts a writer process that saves the scratch queue in a loop through tools/defects.py
 save() itself (MXFS_DEFECTS points it at the scratch queue), and while it writes, runs the lap's
 own scratch_tree on the scratch tree, with the lap's ROOT pointed there, COPIES times. Each copy that raises is a

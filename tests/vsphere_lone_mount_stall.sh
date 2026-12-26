@@ -27,7 +27,7 @@
 #   With join_after_seconds, vstest2 mounts (peer=vstest1) that many seconds
 #   after vstest1's mount returned — the original round's order, 12 s apart —
 #   and both nodes are sampled.  Without it vstest2 stays up and unmounted.
-#   Evidence lands in tests/evidence/vsphere_lone_mount_stall/<timestamp>/.
+#   Evidence lands in /mxfs/evidence/vsphere_lone_mount_stall/<timestamp>/.
 #
 # Budgets (derived, not padded): guest reset to ssh-ready was measured under a
 # minute on esxhost2 -> 120 s; iSCSI login + reservation clear + format are
@@ -49,7 +49,7 @@ SCRATCH_KEY=0x5eed
 
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 SSH="$HERE/tools/mxfs_sshpass.sh"
-EV="$HERE/tests/evidence/vsphere_lone_mount_stall/$(date +%Y%m%dT%H%M%S)"
+EV="/mxfs/evidence/vsphere_lone_mount_stall/$(date +%Y%m%dT%H%M%S)"
 mkdir -p "$EV"
 exec > >(tee -a "$EV/run.log") 2>&1
 

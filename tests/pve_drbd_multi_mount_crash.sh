@@ -41,7 +41,7 @@ RECOVER_BOUND_S=120
 MOUNT_BOUND_S=360
 
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-OUT=$REPO/tests/evidence/pve_drbd_multi_mount/$STAMP-$(cat VERSION)
+OUT=/mxfs/evidence/pve_drbd_multi_mount/$STAMP-$(cat VERSION)
 mkdir -p "$OUT"
 exec > >(tee "$OUT/run.log") 2>&1
 FAILS=0

@@ -78,9 +78,9 @@ B=${MXFS_NODE_LIST##*,}          # fill partner, then the probe that images the 
 export MXFS_CONFIG=${MXFS_CONFIG:-2/net/mesh/direct}
 TR=$(python3 tools/configuration.py get "$MXFS_CONFIG" transport) || exit 2
 SI=/src/mxfs/tools/slice_image.py
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0531ssr_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0531ssr_$LABEL
 mkdir -p "$OUT"
-IMG=/src/mxfs/$OUT               # the same directory as the nodes see it (NFS)
+IMG=$OUT               # the nodes mount /mxfs/evidence at the same path
 fails=0
 # ck: tests/lib/rig.sh (sourced above) provides it, and its version ABORTs on an EMPTY value instead of printing a FAIL about MXFS
 # ckge: tests/lib/rig.sh (sourced above) provides it, and its version ABORTs on an EMPTY value instead of printing a FAIL about MXFS

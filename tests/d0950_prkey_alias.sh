@@ -68,7 +68,7 @@ GRACE_S=30
 [ "$VICTIM" = "$PEER" ] && { echo "FAIL: victim and peer must differ"; exit 1; }
 
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-OUT="$REPO/tests/evidence/${STAMP}_d0950_prkey_alias"
+OUT="/mxfs/evidence/${STAMP}_d0950_prkey_alias"
 mkdir -p "$OUT"
 say() { echo "[d0950/$VICTIM] $*"; }
 VERDICT=inconclusive

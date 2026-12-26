@@ -10,8 +10,8 @@
 # Clone of tests/sess415_armed_board_0282.sh with the same stage caps
 # (budget): prep 300, params 60, board 1400 (sess415-derived walls).
 cd /src/mxfs || exit 1
-LOG=tests/evidence/sess416_board_0286.log
-EV=tests/evidence/sess416_board_0286
+LOG=/mxfs/evidence/sess416_board_0286.log
+EV=/mxfs/evidence/sess416_board_0286
 mkdir -p "$EV"
 {
   echo "=== sess416 armed board start $(date -u +%FT%TZ) build=$(cat VERSION) sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') ==="

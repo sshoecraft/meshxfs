@@ -49,7 +49,7 @@ MB=${CALIB_MB:-512}
 CHK=tools/chk_mxfs
 MKFS=tools/mkfs_mxfs
 PATCH=tools/xfs_block_patch.py
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_chkcalib_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_chkcalib_$LABEL
 mkdir -p "$OUT"
 fails=0
 ck()   { if [ "$2" = "$3" ]; then echo "  PASS $1 ($2)"; else echo "  FAIL $1 got=$2 want=$3"; fails=$((fails+1)); fi; }

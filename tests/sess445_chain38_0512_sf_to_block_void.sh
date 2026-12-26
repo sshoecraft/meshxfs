@@ -18,10 +18,10 @@
 # ~60 s harvest (32-node journalctl pulls) -> bound 240; fleet grep 32 x ssh
 # ~20 s -> bound 90.
 cd /src/mxfs || exit 1
-while ! grep -q "^DONE" tests/evidence/sess444_chain37_0511_icreate_refuse_negative2_s444f.log 2>/dev/null; do sleep 30; done
+while ! grep -q "^DONE" /mxfs/evidence/sess444_chain37_0511_icreate_refuse_negative2_s444f.log 2>/dev/null; do sleep 30; done
 LABEL=${1:-s445a}
-LOG=tests/evidence/sess445_chain38_0512_sf_to_block_void_$LABEL.log
-EV=tests/evidence/sess445_chain38_0512_sf_to_block_void_$LABEL
+LOG=/mxfs/evidence/sess445_chain38_0512_sf_to_block_void_$LABEL.log
+EV=/mxfs/evidence/sess445_chain38_0512_sf_to_block_void_$LABEL
 mkdir -p "$EV"
 SSH=tools/mxfs_sshpass.sh
 PASS=$(tools/mxfs_secrets.sh passfile 2>/dev/null)

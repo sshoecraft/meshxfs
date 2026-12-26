@@ -24,9 +24,7 @@
 #   NOREACH    every arm passed: the control never showed the defect, so the
 #              A/B proves nothing about the fix
 #
-# Runs from the checkout holding this script, so a sibling
-# (tools/sibling_sync.sh) boards its own build while the main tree's module
-# stays loaded elsewhere.
+# Runs from the tree holding this script, on its own build.
 #
 # Bounds, derived, never chosen: each run.sh call is bounded by the sum of its
 # rows' BUDGET_S from tests/suite/manifest or tests/tooling/manifest (a linear
@@ -56,7 +54,7 @@ rows_bound() { # <rows...>: the bound of one run.sh call boarding them
     echo "$t"
 }
 
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_swab_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_swab_$LABEL
 mkdir -p "$OUT"
 pre_bound=0
 [ -n "$PRE_ROWS" ] && { pre_bound=$(rows_bound $PRE_ROWS) || exit 2; }
@@ -97,7 +95,7 @@ for p in $(seq 1 "$PAIRS"); do
       for pat in $(echo "$PROBES" | tr '|' ' '); do
         c=0
         for r in $GRADE; do
-          for k in tests/evidence/run_${r}_${rid}/kernlog_*.gz; do
+          for k in /mxfs/evidence/run_${r}_${rid}/kernlog_*.gz; do
             [ -f "$k" ] || continue
             if [ -n "${SCOPE_MARK:-}" ]; then
               c=$((c + $(zcat "$k" | awk -v m="$SCOPE_MARK" -v p="$pat" \

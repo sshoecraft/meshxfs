@@ -100,6 +100,35 @@
 #              kill, and the unmount answers busy).  The rejoin must give up on
 #              the unmount after its rounds and restart the host itself, which
 #              must come back and mount by itself; participant 0 carries on.
+#   withdraw-holder
+#              as withdraw-p1, while a second holder keeps participant 1's
+#              shut-down filesystem alive outside its mount point, where the
+#              rejoin's holder stop does not look: HOLDER=bind (default) a
+#              bind mount of a directory of the mount at /mnt/pvefail-bind,
+#              HOLDER=bind2 two of them (/mnt/pvefail-bind2 as well: the
+#              unit's stop on the rejoin's restart unmounts the first mount of
+#              the device it finds, so one bind never outlives the restart),
+#              HOLDER=ns a process in a mount namespace of its own (unshare
+#              -m --propagation private, made after the host's other MXFS
+#              filesystems are stopped, and checked to hold only this one)
+#              keeping that namespace's copy of the
+#              mount until the rejoin says it waits for it.  REJOIN_ALL (1
+#              default, or 0) is written to participant 1's drbd-fence.conf as
+#              rejoin_unmount_all= for the step, and the module's
+#              mount_refuse_shutdown_sb is 0 there for it, so only the program
+#              differs between the arms.  Reports 'RESULT: REJOINED' (the
+#              rejoin brought back a mount that takes writes, the bind mount
+#              made again and taking writes, no mount handed the shut-down
+#              filesystem, and with HOLDER=ns the other namespace named while
+#              it waited), 'RESULT: STAYED-DOWN' (no rejoin within the bound,
+#              the journal saying the mount shut down again or the unit ended
+#              without mounting, or the unit's own mounts failing on a mount
+#              handed the shut-down filesystem: mount_failures >= 1 and
+#              reuse_shutdown >= 1) or 'RESULT: OTHER'; then releases the holder,
+#              brings participant 1 back and checks every fsynced file.  It
+#              fails only when the pair cannot be put back or a file is wrong.
+#              Virtual machines only: a rejoin that cannot free the device
+#              restarts its host.
 #   withdraw-guests
 #              as withdraw-p1, while GUESTS Proxmox VMs whose disks are on the
 #              mount run on participant 1, frozen (SIGSTOP) as a host short of
@@ -113,8 +142,13 @@
 # UpToDate/UpToDate, running one MXFS build.  A step that fails stops the run.
 #
 # Env:
-#   PVE_PAIR       "<addr> <addr>" (default "192.168.1.80 192.168.1.81");
-#                  participant 0 is the lower address, as the fence decides
+#   PVE_PAIR       "<addr> <addr>" or <addr>,<addr> (default "192.168.1.80
+#                  192.168.1.81", the physical pair); participant 0 is the
+#                  lower address, as the fence decides.  A nested pair is lab
+#                  VMs and comes from the VM pool: run from a lap queue with
+#                  '#@pool 2 <role>' (roles pvedrbda, pvedrbdb) and the pair is
+#                  the addresses of the VMs it hands over in MXFS_POOL_NODES;
+#                  a PVE_PAIR naming a pool VM is refused (tests/lib/pvepair.sh)
 #   RES / MNT      DRBD resource and mount point (default mxfs, /mnt/shared)
 #   BOOT_BUDGET    seconds from a reset to the host answering ssh (default 300:
 #                  the HP Z400 pair boots in ~3 min, 2 of them retrying iSCSI
@@ -135,6 +169,19 @@
 #                  for the step and off again after it, e.g.
 #                  'P960-AUTH|P-TAUTH-TAKEOVER-REQUEST-DECLINED'; '%s%pV' turns
 #                  on every debug line that goes through the module's logger
+#   SHELL_LEAVE    withdraw steps: 0 or 1, written as MXFS_REJOIN_LEAVE_DRBD=
+#                  to each withdrawing host's /etc/mxfs/rejoin.conf for the
+#                  step and put back after it (unset: the file is left as it
+#                  is).  The kernel's fenced uevent starts the shell rejoin
+#                  (mxfs-rejoin@<dev>, tools/mxfs_rejoin.sh) at once on any
+#                  MeshXFS mount, DRBD-backed included, while the DRBD
+#                  program's guard looks every 5 s and only at a mount still
+#                  mounted and shut down.  With 0 the shell program takes the
+#                  mount first and the DRBD program's rejoin never runs; with
+#                  1 it leaves a device an mxfs-drbd@ unit manages to the
+#                  guard.  The step prints 'RESULT: REJOINED|SHELL-TOOK-IT|
+#                  OTHER' from both programs' journals and the survivor's
+#                  kernel log before it grades the rejoin
 #   READ_LIMIT_S   how long a slow fsynced-set read is let run, for its
 #                  evidence, past the 60 s bound that grades it (default 300)
 #   PHYSICAL_RESET_OK
@@ -155,7 +202,7 @@
 #                  PVE_POWER_ON='tools/pve_power.sh on {addr}' (a reset, then
 #                  a boot isolated from the peer with DRBD held, until "on")
 #
-# Evidence: tests/evidence/pve_pair_failover/<UTC stamp>/<step>/ — each host's
+# Evidence: /mxfs/evidence/pve_pair_failover/<UTC stamp>/<step>/ — each host's
 # kernel log and boot-program journal since the step began, and fio's json.
 #
 # DESTRUCTIVE to whatever else runs on the hosts: guests on them die with the
@@ -163,7 +210,11 @@
 set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 SSHP="$REPO/tools/mxfs_sshpass.sh"
-read -r -a PAIR <<<"${PVE_PAIR:-192.168.1.80 192.168.1.81}"
+# a comma may stand for the space, so a lap-queue line can set it unquoted
+. "$REPO/tools/mxfs_lab.sh"
+. "$REPO/tests/lib/pvepair.sh"
+pvepair_resolve pve_pair_failover || exit 2
+read -r -a PAIR <<<"${PVE_PAIR//,/ }"
 [ "${#PAIR[@]}" = 2 ] || { echo "pve_pair_failover: PVE_PAIR must name two hosts"; exit 2; }
 RES=${RES:-mxfs}
 MNT=${MNT:-/mnt/shared}
@@ -227,16 +278,33 @@ RBLK_REFUSED='P-RBLK-(COVERS|DENY)-[A-Z-]+|P-RBLK-TERMINAL|P240-RBLK-[A-Z-]+'
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 # Named for the pair too: two pairs' runs started in the same second shared
 # one directory, and their logs interleaved.
-EVID="$REPO/tests/evidence/pve_pair_failover/$STAMP-${PAIR[0]}"
+EVID="/mxfs/evidence/pve_pair_failover/$STAMP-${PAIR[0]}"
 mkdir -p "$EVID" || exit 1
 
 say() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$EVID/log"; }
 # LEFT names what a failed step leaves changed on a host, so it can be undone.
 LEFT=""
+# UNDO_HOST/UNDO_CMD: a step's own arming on one host (its holder, its conf,
+# a module switch), which die undoes before it exits.  A lap queue runs the
+# next step at once, and lapq_dhr3's first failed withdraw-holder left its bind
+# holder mounted, so the next three binds stacked on it ('2') and failed too.
+UNDO_HOST=""; UNDO_CMD=""
 die() {
     local h
     say "FAIL: $*"; [ -z "$LEFT" ] || say "LEFT: $LEFT"
+    if [ -n "$UNDO_HOST" ] && [ -n "$UNDO_CMD" ]; then
+        on "$UNDO_HOST" "$UNDO_CMD; echo UNDONE" 40 | grep -q UNDONE \
+            && say "UNDONE on $UNDO_HOST: $UNDO_CMD" \
+            || say "LEFT: could not undo on $UNDO_HOST: $UNDO_CMD"
+    fi
     for h in "${P0:-}" "${P1:-}"; do [ -z "$h" ] || { stop_loads "$h"; dyndbg "$h" -p; }; done
+    for h in ${SHELL_ARMED:-}; do shell_restore "$h" || say "LEFT: $h: put $REJOIN_CONF back from $REJOIN_CONF.pvefail-orig (or remove it if $REJOIN_CONF.pvefail-absent exists)"; done
+    for h in "${!OTHERS_STOPPED[@]}"; do
+        [ -n "${OTHERS_STOPPED[$h]}" ] || continue
+        on "$h" "systemctl start --no-block ${OTHERS_STOPPED[$h]} && echo STARTED" 30 | grep -q STARTED \
+            && say "LEFT: $h:${OTHERS_STOPPED[$h]} started again (not waited for)" \
+            || say "LEFT: $h:${OTHERS_STOPPED[$h]} stopped for the step: systemctl start them there"
+    done
     exit 1
 }
 # dyndbg <host> <+p|-p>: the DYNDBG formats on or off on <host>
@@ -298,12 +366,24 @@ mounted_ok() {  # <state line>
 # named in the paths its files were written under.
 declare -A NAME
 need_pair_up() {
-    local s0 s1 t0
+    local s0 s1 t0 h st healed=""
     t0=$(date +%s)
     while :; do
         s0=$(state "$P0"); s1=$(state "$P1")
         pair_ok "$s0" && pair_ok "$s1" && break
         [ $(( $(date +%s) - t0 )) -lt "$PAIR_UP_WAIT" ] || break
+        # A unit an earlier run left failed with no mount comes back only when
+        # it is started: lapq_dhr4 lap 12 waited its whole PAIR_UP_WAIT on one
+        # and measured nothing.  Once per host, and only while waiting.
+        for h in "$P0" "$P1"; do
+            [ "$h" = "$P0" ] && st=$s0 || st=$s1
+            case " $healed " in *" $h "*) continue ;; esac
+            if [ "$(field "$st" unit)" = failed ] && [ "$(field "$st" mnt)" = none ]; then
+                healed="$healed $h"
+                say "  $h: mxfs-drbd@$RES had ended failed without a mount before this run ($st); starting it again once"
+                on "$h" "systemctl restart --no-block mxfs-drbd@$RES; echo STARTED" 30 > /dev/null
+            fi
+        done
         sleep 5
     done
     PAIR_UP_WAIT=0
@@ -1011,8 +1091,110 @@ step_promotion_race() {
 # its guard rejoin it with no host restart; a host not paused must carry on
 # with no I/O error and refuse nothing; both end mounted with every fsynced
 # file intact.
+# SHELL_LEAVE (the env list above): the shell rejoin's arm on a withdrawing
+# host, its original rejoin.conf kept (a backup an earlier failed run left is
+# kept as the original), and put back.  shell_arm prints 'ARM <the line>
+# prog=<n> rejoin=<the file's MXFS_REJOIN line>': prog is how many default
+# lines of the switch the installed program has (0: a build without it).
+SHELL_LEAVE=${SHELL_LEAVE:-}
+REJOIN_CONF=/etc/mxfs/rejoin.conf
+SHELL_ARMED=""
+shell_arm() {  # <host> <0|1>
+    on "$1" "c=$REJOIN_CONF; mkdir -p /etc/mxfs; [ -e \$c.pvefail-orig ] || [ -e \$c.pvefail-absent ] || { if [ -e \$c ]; then cp -a \$c \$c.pvefail-orig; else : > \$c.pvefail-absent; fi; }; touch \$c; sed -i '/^MXFS_REJOIN_LEAVE_DRBD=/d' \$c; echo MXFS_REJOIN_LEAVE_DRBD=$2 >> \$c; echo \"ARM \$(grep '^MXFS_REJOIN_LEAVE_DRBD=' \$c | tail -1) prog=\$(grep -c '^MXFS_REJOIN_LEAVE_DRBD=' /usr/sbin/mxfs_rejoin) rejoin=\$(grep '^MXFS_REJOIN=' \$c | tail -1)\"" 15
+}
+shell_restore() {  # <host>
+    on "$1" "c=$REJOIN_CONF; if [ -e \$c.pvefail-orig ]; then mv -f \$c.pvefail-orig \$c; elif [ -e \$c.pvefail-absent ]; then rm -f \$c \$c.pvefail-absent; fi; echo RESTORED" 20 | grep -q RESTORED || return 1
+    SHELL_ARMED=$(tr ' ' '\n' <<<"$SHELL_ARMED" | grep -vxF -- "$1" | tr '\n' ' ')
+}
+# pause_alone <host>: the heartbeat pause (dl_inject_hb_pause_ms) is one-shot
+# and global: the first MXFS mount whose heartbeat thread reads it takes it.
+# On a host with two MXFS mounts (nested pair B: mxfs on /dev/drbd0, mxfs2 on
+# /dev/drbd1) a step withdrew either one -- lapq_rjr1 withdrew /dev/drbd1 in
+# two laps of five -- while a step's holders, census_dead (drbdadm sh-dev
+# $RES) and pve_pair_update.sh's reformat act on RES alone
+# (D-PVE-PAIR-WITHDRAW-PAUSE-TAKES-WHICHEVER-MOUNT-BEATS-FIRST-CENSUS-READS-RES).
+# So for the step every other active mxfs-drbd@ unit on the host is stopped,
+# and RES's mount must be its only MXFS mount before the pause is armed.
+# others_back starts those units again once the step has put RES back; die
+# starts them without waiting.
+declare -A OTHERS_STOPPED
+pause_alone() {  # <host>
+    local h=$1 units u out
+    units=$(on "$h" "systemctl list-units --plain --no-legend --state=active 'mxfs-drbd@*.service' | awk '{print \$1}' | grep -vxF 'mxfs-drbd@$RES.service'" 20)
+    OTHERS_STOPPED[$h]=""
+    for u in $units; do
+        on "$h" "timeout 90 systemctl stop $u && echo STOPPED" 100 | grep -q STOPPED \
+            || die "could not stop $u on $h, so the heartbeat pause could land on its mount instead of $RES's"
+        OTHERS_STOPPED[$h]="${OTHERS_STOPPED[$h]} $u"
+    done
+    # Counted by filesystem (the device number in mountinfo), not by mount
+    # point: the withdraw-holder step's bind holder is a second mount point of
+    # RES's own filesystem, the same superblock and heartbeat, and counting it
+    # refused all eight of lapq_dhr3's steps before their pause ('MXFS mounts
+    # are [/mnt/shared /mnt/pvefail-bind ]').  self = RES's filesystem.
+    out=$(on "$h" "w=\$(mountpoint -d $MNT 2>/dev/null); awk -v w=\"\$w\" '{ for (i = 7; i <= NF; i++) if (\$i == \"-\") { if (\$(i + 1) == \"mxfs\") print (\$3 == w ? \"self\" : \"other\"), \$3, \$5; break } }' /proc/self/mountinfo" 20)
+    grep -q '^self ' <<<"$out" && ! grep -q '^other ' <<<"$out" \
+        || die "$h's MXFS filesystems are [$(tr '\n' ';' <<<"$out")], not $RES's at $MNT alone, so the heartbeat pause could land on another one"
+    say "  $h: $RES's filesystem is its only MXFS filesystem for the step ($(grep -c '^self ' <<<"$out") mount point(s): $(awk '/^self /{print $3}' <<<"$out" | tr '\n' ' '))${OTHERS_STOPPED[$h]:+ (stopped for it:${OTHERS_STOPPED[$h]})}"
+}
+others_back() {  # <host>
+    local h=$1 u r m s
+    for u in ${OTHERS_STOPPED[$h]:-}; do
+        r=${u#mxfs-drbd@}; r=${r%.service}
+        m=$(on "$h" "sed -n 's/^MOUNTPOINT=//p' /etc/mxfs/drbd-$r.conf | tail -1" 20)
+        [ -n "$m" ] || die "$h: /etc/mxfs/drbd-$r.conf names no MOUNTPOINT, so $u's return cannot be checked"
+        on "$h" "systemctl start --no-block $u && echo STARTED" 30 | grep -q STARTED || die "could not start $u on $h again"
+        s=0
+        until [ "$(on "$h" "awk '\$2 == \"$m\" && \$3 == \"mxfs\"' /proc/mounts | wc -l" 20)" = 1 ]; do
+            [ "$s" -lt "$OUTAGE_BUDGET" ] || die "$u on $h did not mount $m again within ${OUTAGE_BUDGET}s of its start"
+            sleep 5; s=$(( s + 5 ))
+        done
+        say "  $h: $u mounted $m again ${s} s after its start"
+    done
+    OTHERS_STOPPED[$h]=""
+}
+# withdrawn_dev <host> <since epoch>: the devices whose mounts self-fenced on
+# <host> since then, from the kernel's 'mxfs (<dev>): P131-SELF-FENCE' lines
+withdrawn_dev() {
+    on "$1" "journalctl -k --no-pager -o cat --since @$2 | grep -aoE 'mxfs \\([^)]+\\): P131-SELF-FENCE' | sed 's/^mxfs (//; s/).*//' | sort -u | tr '\n' ',' | sed 's/,\$//'" 30
+}
+# shell_result <host> <since epoch> <rejoined after s, or empty> [survivor]:
+# which program brought <host>'s withdrawn mount back, read from the shell
+# rejoin's journal (identifier mxfs_rejoin: the mxfs-rejoin@ unit's stdout;
+# 'journalctl -u mxfs-rejoin@*' answers 'Failed to add filter for units: No
+# data available' on the PVE 9 hosts, lapq_rjr1 lap 3), the DRBD program's and
+# the survivor's kernel log (how it ended the fenced incarnation: DRBD stepped
+# down, P238-DRBD-FENCE-PEER-SECONDARY, or the link gone, -WITNESSED; or not
+# yet, -NOT-YET); prints the RESULT line.  REJOINED: the DRBD program's rejoin
+# brought it back and the shell program unmounted nothing (with SHELL_LEAVE=1
+# it also said it left the device); SHELL-TOOK-IT: the shell program unmounted
+# it and the DRBD program's rejoin never started.
+shell_result() {
+    local h=$1 t0=$2 rj=$3 sv=${4:-} sh dr k left unm refused again started cert notyet verdict
+    sh=$(on "$h" "journalctl --no-pager -o cat --since @$t0 -t mxfs_rejoin | grep -a 'mxfs_rejoin\['" 30)
+    dr=$(on "$h" "journalctl --no-pager -o cat -t mxfs-drbd-fence --since @$t0" 30)
+    left=$(grep -c 'left to the DRBD program' <<<"$sh"); unm=$(grep -c ': unmounted ' <<<"$sh")
+    refused=$(grep -cE 'mount of .* refused \(try' <<<"$sh"); again=$(grep -c 'a new incarnation' <<<"$sh")
+    started=$(grep -c 'Rejoining (' <<<"$dr")
+    cert=na; notyet=na
+    if [ -n "$sv" ]; then
+        k=$(on "$sv" "journalctl -k --no-pager -o cat --since @$t0 | grep -aoE 'P238-DRBD-FENCE-(PEER-SECONDARY|WITNESSED|NOT-YET)'" 30)
+        cert=$(grep -cE 'PEER-SECONDARY|WITNESSED' <<<"$k"); notyet=$(grep -c 'NOT-YET' <<<"$k")
+    fi
+    if [ -n "$rj" ] && [ "$unm" = 0 ] && [ "$started" -ge 1 ] && { [ "$SHELL_LEAVE" != 1 ] || [ "$left" -ge 1 ]; }; then
+        verdict=REJOINED
+    elif [ -z "$rj" ] && [ "$unm" -ge 1 ] && [ "$started" = 0 ]; then
+        verdict=SHELL-TOOK-IT
+    else
+        verdict=OTHER
+    fi
+    printf '%s\n' "$sh" > "$EVID/shell_rejoin.$h"
+    say "RESULT: $verdict host=$h leave_drbd=$SHELL_LEAVE rejoined_s=${rj:-none} shell_left=$left shell_unmounted=$unm shell_refused=$refused shell_mounted=$again drbd_rejoin_started=$started survivor_certified=$cert survivor_not_yet=$notyet first_shell=[$(head -1 <<<"$sh" | cut -c1-140)]"
+    echo "RESULT: $verdict host=$h leave_drbd=$SHELL_LEAVE rejoined_s=${rj:-none} shell_left=$left shell_unmounted=$unm shell_refused=$refused shell_mounted=$again drbd_rejoin_started=$started survivor_certified=$cert survivor_not_yet=$notyet"
+}
+
 withdraw() {
-    local step=$1 h t0 s out
+    local step=$1 h t0 s out rc sv=""
     local -A boot
     shift
     write_sets "$step"; start_loads "$step"
@@ -1020,11 +1202,24 @@ withdraw() {
     for h in "$P0" "$P1"; do
         boot[$h]=$(boot_id "$h")
         dyndbg "$h" +p || die "could not turn on the debug lines '$DYNDBG' on $h"
+        case " $* " in *" $h "*) ;; *) sv=$h ;; esac
     done
     [ -z "${DYNDBG:-}" ] || say "$step: debug lines on, on both hosts: $DYNDBG"
     # The guard allows 3 rejoins an hour and keeps their times on disk, across
     # restarts; earlier steps and runs must not spend this step's.
     for h in "$@"; do on "$h" "rm -f /var/lib/mxfs/drbd-rejoin.$RES" 15 >/dev/null; done
+    if [ -n "$SHELL_LEAVE" ]; then
+        case "$SHELL_LEAVE" in 0|1) ;; *) die "SHELL_LEAVE must be 0 or 1, not '$SHELL_LEAVE'" ;; esac
+        for h in "$@"; do
+            out=$(shell_arm "$h" "$SHELL_LEAVE")
+            SHELL_ARMED="$SHELL_ARMED $h"
+            case "$out" in
+                "ARM MXFS_REJOIN_LEAVE_DRBD=$SHELL_LEAVE prog=1 rejoin="|"ARM MXFS_REJOIN_LEAVE_DRBD=$SHELL_LEAVE prog=1 rejoin=MXFS_REJOIN=1") ;;
+                *) die "could not set the shell rejoin's arm on $h, or its installed /usr/sbin/mxfs_rejoin has no MXFS_REJOIN_LEAVE_DRBD (deploy the tree first), or its rejoin.conf turns the program off: '$out'" ;;
+            esac
+        done
+        say "$step: MXFS_REJOIN_LEAVE_DRBD=$SHELL_LEAVE in $REJOIN_CONF on $* for the step"
+    fi
     if [ "$JOIN_ANNOUNCE_DELAY_MS" -gt 0 ]; then
         for h in "$@"; do
             on "$h" "echo $JOIN_ANNOUNCE_DELAY_MS > /sys/module/mxfs/parameters/dbg_join_announce_delay_ms && echo ARMED" 15 | grep -q ARMED \
@@ -1032,6 +1227,7 @@ withdraw() {
         done
         say "$step: the rejoin's mount on $* will beat on its slot ${JOIN_ANNOUNCE_DELAY_MS} ms before announcing itself"
     fi
+    for h in "$@"; do pause_alone "$h"; done
     say "$step: pausing the MXFS heartbeat of $* for $(( WITHDRAW_PAUSE_MS / 1000 )) s under load on both, past the 60 s authority lease"
     t0=$(date +%s); STEP_T0=$t0
     for h in "$@"; do
@@ -1040,11 +1236,16 @@ withdraw() {
     done
     LEFT="a withdrawn mount the guard did not rejoin stays down on $*: systemctl restart mxfs-drbd@$RES there"
     for h in "$@"; do
-        s=$(wait_journal "$h" "$t0" "rejoined: " "$WITHDRAW_BUDGET") \
-            || die "$h's guard did not rejoin its withdrawn mount within ${WITHDRAW_BUDGET}s of the pause"
+        rc=0
+        s=$(wait_journal "$h" "$t0" "rejoined: " "$WITHDRAW_BUDGET") || { rc=1; s=""; }
+        if [ -n "$SHELL_LEAVE" ]; then
+            shell_result "$h" "$t0" "$s" "$sv"
+            shell_restore "$h" || die "could not put $h's $REJOIN_CONF back"
+        fi
+        [ "$rc" = 0 ] || die "$h's guard did not rejoin its withdrawn mount within ${WITHDRAW_BUDGET}s of the pause"
         out=$(on "$h" "journalctl -k --no-pager -o cat --since @$t0 | grep -aoE 'P-HB-INJECT-PAUSE|P290-AUTH-CLOSED|P290-AUTH-WITHDRAW|P131-SELF-FENCE' | sort | uniq -c | tr '\n' ' '" 30)
         grep -q -E 'P290-AUTH-WITHDRAW|P131-SELF-FENCE' <<<"$out" || die "$h rejoined, but its kernel log shows no withdrawal: ${out:-nothing}"
-        say "  $h withdrew ($out) and its guard rejoined it: mounted again $s s after the pause"
+        say "  $h withdrew ($out; withdrawn_dev=$(withdrawn_dev "$h" "$t0")) and its guard rejoined it: mounted again $s s after the pause"
     done
     for h in "$P0" "$P1"; do
         s=$(wait_mounted "$h" "$OUTAGE_BUDGET") || die "$h is not a full half of the pair again within ${OUTAGE_BUDGET}s"
@@ -1066,6 +1267,7 @@ withdraw() {
     # met (parks, transition answers) is evidence too, and the collection
     # above was taken before them
     collect "$step" "$t0"
+    for h in "$@"; do others_back "$h"; done
     for h in "$P0" "$P1"; do dyndbg "$h" -p; done
     STEP_T0=""
 }
@@ -1119,6 +1321,7 @@ step_withdraw_held() {
     on "$P1" "mkdir -p $MNT/pvefail/held && mount -t tmpfs -o size=1m mxfs-held $MNT/pvefail/held && echo HELD" 20 | grep -q HELD \
         || die "could not mount a tmpfs inside $P1's mount"
     LEFT="a tmpfs on $MNT/pvefail/held on $P1: umount it there"
+    pause_alone "$P1"
     say "withdraw-held: a tmpfs inside $P1's mount holds it; pausing $P1's MXFS heartbeat for $(( WITHDRAW_PAUSE_MS / 1000 )) s under load on both"
     t0=$(date +%s)
     on "$P1" "echo $WITHDRAW_PAUSE_MS > /sys/module/mxfs/parameters/dl_inject_hb_pause_ms && echo ARMED" 15 | grep -q ARMED \
@@ -1132,6 +1335,8 @@ step_withdraw_held() {
     say "  $P1's rejoin before the restart: $(tr '\n' '|' <<<"$out" | cut -c1-400)"
     s=$(wait_mounted "$P1" "$REJOIN_BUDGET") || die "$P1 did not mount again within ${REJOIN_BUDGET}s of answering"
     say "  $P1 mounted again $s s after answering"
+    # the restart started every unit at boot; this only waits for their mounts
+    others_back "$P1"
     out=$(on "$P0" "journalctl -k --no-pager -o cat --since @$t0 | grep -aoE 'P163-RECOVERY-COMPLETE|P-RBLK-[A-Z-]+|P240-RBLK-[A-Z-]+' | sort | uniq -c | tr '\n' ' '" 30)
     grep -q P163-RECOVERY-COMPLETE <<<"$out" || die "$P0 did not complete the recovery of $P1: ${out:-no recovery lines}"
     grep -qE "$RBLK_REFUSED" <<<"$out" && die "$P0 refused operations as RECOVERY_BLOCKED: $out"
@@ -1141,6 +1346,197 @@ step_withdraw_held() {
     say "  $P0 carried on: $out"
     collect withdraw-held "$t0"
     verify_sets withdraw-held
+}
+
+# withdraw-holder: participant 1 withdraws while a second holder keeps its
+# shut-down filesystem alive outside its mount point (the step list above).
+# The DRBD program's rejoin unmounted only the unit's mount point, so the
+# filesystem lived on in the holder, and the unit's boot program mounted that
+# dead filesystem again (or was refused it): the node never came back while
+# the holder lived (D-REJOIN-MOUNTS-AGAIN-WHILE-ANOTHER-MOUNT-HOLDS-THE-SHUT-
+# DOWN-SUPERBLOCK).  rejoin_unmount_all=1 takes every mount of the device off
+# and waits for the device to be free first.
+HOLDER=${HOLDER:-bind}
+REJOIN_ALL=${REJOIN_ALL:-1}
+FENCE_CONF=/etc/mxfs/drbd-fence.conf
+HOLD_BIND=/mnt/pvefail-bind
+HOLD_BIND2=/mnt/pvefail-bind2
+step_withdraw_holder() {
+    local t0 t1 s out b1 ref0 nspid="" nsm verdict named=0 bind=na wr=fail reuse=? mfail=0 rj_s="" first="" end st b binds restarts
+    case "$HOLDER" in bind|bind2|ns) ;; *) die "HOLDER must be bind, bind2 or ns, not '$HOLDER'" ;; esac
+    case "$REJOIN_ALL" in 0|1) ;; *) die "REJOIN_ALL must be 0 or 1, not '$REJOIN_ALL'" ;; esac
+    out=$(on "$P1" "grep -c '^def rejoin_take_every_mount_off' /usr/sbin/mxfs-drbd-fence-self" 15)
+    [ "${out:-0}" -ge 1 ] 2>/dev/null || die "$P1's installed /usr/sbin/mxfs-drbd-fence-self has no rejoin_unmount_all: deploy the tree first"
+    write_sets withdraw-holder; start_loads withdraw-holder
+    sleep 10
+    b1=$(boot_id "$P1")
+    on "$P1" "rm -f /var/lib/mxfs/drbd-rejoin.$RES" 15 >/dev/null
+    # What an earlier failed run of this step may have left on P1, cleared
+    # before anything is armed: its bind holder (a second bind stacks on it and
+    # the holder check reads 2), its namespace holder (/run/pvefail_ns.pid: it
+    # pins the filesystem), and the module's refusal, whose value before the
+    # first arm is kept in /run/pvefail_refuse.orig (a failed run left it 0,
+    # and the next run read 0 as the value to put back).
+    out=$(on "$P1" "n=0; while grep -q ' $HOLD_BIND ' /proc/mounts && [ \$n -lt 4 ]; do umount $HOLD_BIND && n=\$((n + 1)) || break; done; while grep -q ' $HOLD_BIND2 ' /proc/mounts && [ \$n -lt 8 ]; do umount $HOLD_BIND2 && n=\$((n + 1)) || break; done; k=0; p=\$(cat /run/pvefail_ns.pid 2>/dev/null); if [ -n \"\$p\" ] && [ \"\$(cat /proc/\$p/comm 2>/dev/null)\" = sleep ]; then kill \$p && k=1; fi; rm -f /run/pvefail_ns.pid; [ -e /run/pvefail_refuse.orig ] || cat /sys/module/mxfs/parameters/mount_refuse_shutdown_sb > /run/pvefail_refuse.orig; echo \"CLEAN binds_removed=\$n ns_killed=\$k left=\$(grep -cE ' ($HOLD_BIND|$HOLD_BIND2) ' /proc/mounts) refuse_orig=\$(cat /run/pvefail_refuse.orig)\"" 30)
+    grep -q '^CLEAN .* left=0 ' <<<"$out" || die "could not clear what an earlier run left on $P1: '$out'"
+    say "  $P1 before the arm: $out"
+    ref0=$(sed -n 's/.* refuse_orig=\([0-9]*\).*/\1/p' <<<"$out")
+    case "$ref0" in 0|1) ;; *) die "$P1's module has no mount_refuse_shutdown_sb (read '$ref0')" ;; esac
+    # the arm, and the module's own refusal off, so only the program differs;
+    # a backup an earlier failed run left is kept as the original
+    UNDO_HOST=$P1
+    UNDO_CMD="c=$FENCE_CONF; if [ -e \$c.pvefail-orig ]; then mv -f \$c.pvefail-orig \$c; elif [ -e \$c.pvefail-absent ]; then rm -f \$c \$c.pvefail-absent; fi; echo \$(cat /run/pvefail_refuse.orig 2>/dev/null || echo $ref0) > /sys/module/mxfs/parameters/mount_refuse_shutdown_sb; rm -f /run/pvefail_refuse.orig"
+    out=$(on "$P1" "c=$FENCE_CONF; mkdir -p /etc/mxfs; [ -e \$c.pvefail-orig ] || [ -e \$c.pvefail-absent ] || { if [ -e \$c ]; then cp -a \$c \$c.pvefail-orig; else : > \$c.pvefail-absent; fi; }; touch \$c; sed -i '/^rejoin_unmount_all=/d' \$c; echo rejoin_unmount_all=$REJOIN_ALL >> \$c; echo 0 > /sys/module/mxfs/parameters/mount_refuse_shutdown_sb; echo \"ARM \$(grep '^rejoin_unmount_all=' \$c | tail -1) refuse=\$(cat /sys/module/mxfs/parameters/mount_refuse_shutdown_sb)\"" 15)
+    [ "$out" = "ARM rejoin_unmount_all=$REJOIN_ALL refuse=0" ] || die "could not set the arm on $P1: '$out'"
+    LEFT="$P1: put $FENCE_CONF back from $FENCE_CONF.pvefail-orig (or remove it if $FENCE_CONF.pvefail-absent exists), echo $ref0 > /sys/module/mxfs/parameters/mount_refuse_shutdown_sb"
+    # Every other MXFS filesystem on P1 is stopped BEFORE the holder is made:
+    # a namespace holder copies every mount there is when it is made.  Made
+    # first (lapq_dhr4 lap 7), it kept the other resource's filesystem
+    # (/mnt/shared2 on /dev/drbd1) alive after pause_alone unmounted it here,
+    # that unit's drbdadm secondary failed (rc=11), and the one-shot heartbeat
+    # pause landed on it: withdrawn_dev=drbd1.
+    pause_alone "$P1"
+    case "$HOLDER" in
+    bind|bind2)
+        UNDO_CMD="while grep -q ' $HOLD_BIND ' /proc/mounts; do umount $HOLD_BIND || break; done; while grep -q ' $HOLD_BIND2 ' /proc/mounts; do umount $HOLD_BIND2 || break; done; $UNDO_CMD"
+        out=$(on "$P1" "mkdir -p $MNT/pvefail/holder && echo held > $MNT/pvefail/holder/f && sync -f $MNT/pvefail/holder && mkdir -p $HOLD_BIND && mount --bind $MNT/pvefail/holder $HOLD_BIND && grep -c ' $HOLD_BIND mxfs ' /proc/mounts" 20)
+        [ "$out" = 1 ] || die "could not bind-mount a directory of $P1's mount at $HOLD_BIND: '$out'"
+        LEFT="$LEFT; umount $HOLD_BIND there"
+        if [ "$HOLDER" = bind2 ]; then
+            # A second one.  The unit's stop on the rejoin's restart unmounts
+            # the first MXFS mount of the device it still finds (cmd_stop,
+            # mxfs_mounted_on), so a single bind holder never outlives the
+            # restart (lapq_dhr4 laps 5 and 9: 'unmounted /mnt/pvefail-bind',
+            # then a fresh mount); a second one does.
+            out=$(on "$P1" "mkdir -p $HOLD_BIND2 && mount --bind $MNT/pvefail/holder $HOLD_BIND2 && grep -c ' $HOLD_BIND2 mxfs ' /proc/mounts" 20)
+            [ "$out" = 1 ] || die "could not bind-mount a directory of $P1's mount at $HOLD_BIND2: '$out'"
+            LEFT="$LEFT; umount $HOLD_BIND2 there"
+        fi
+        ;;
+    ns)
+        nspid=$(on "$P1" "setsid nohup unshare -m --propagation private sleep 3600 > /dev/null 2>&1 < /dev/null & p=\$!; echo \$p > /run/pvefail_ns.pid; echo \$p" 20)
+        UNDO_CMD="p=\$(cat /run/pvefail_ns.pid 2>/dev/null); [ -n \"\$p\" ] && [ \"\$(cat /proc/\$p/comm 2>/dev/null)\" = sleep ] && kill \$p; rm -f /run/pvefail_ns.pid; $UNDO_CMD"
+        sleep 1
+        # the namespace's own MXFS filesystems, by device number as
+        # pause_alone counts them: RES's at $MNT and nothing else
+        nsm=$(on "$P1" "w=\$(mountpoint -d $MNT 2>/dev/null); awk -v w=\"\$w\" '{ for (i = 7; i <= NF; i++) if (\$i == \"-\") { if (\$(i + 1) == \"mxfs\") print (\$3 == w ? \"self\" : \"other\"), \$3, \$5; break } }' /proc/$nspid/mountinfo 2>/dev/null" 15)
+        grep -q "^self [^ ]* $MNT\$" <<<"$nsm" && ! grep -q '^other ' <<<"$nsm" \
+            || die "the namespace holder on $P1 (pid ${nspid:-none}) holds [$(tr '\n' ';' <<<"$nsm")], not $RES's filesystem at $MNT alone"
+        say "  $P1: the namespace holder (pid $nspid) holds $RES's filesystem alone ($(grep -c '^self ' <<<"$nsm") mount point(s))"
+        LEFT="$LEFT; kill $nspid there"
+        ;;
+    esac
+    say "withdraw-holder: holder=$HOLDER rejoin_unmount_all=$REJOIN_ALL on $P1 (mount_refuse_shutdown_sb 0 for the step, was $ref0); pausing $P1's MXFS heartbeat for $(( WITHDRAW_PAUSE_MS / 1000 )) s under load on both"
+    t0=$(date +%s); STEP_T0=$t0
+    on "$P1" "echo $WITHDRAW_PAUSE_MS > /sys/module/mxfs/parameters/dl_inject_hb_pause_ms && echo ARMED" 15 | grep -q ARMED \
+        || die "could not pause $P1's heartbeat"
+    if [ "$HOLDER" = ns ] && [ "$REJOIN_ALL" = 1 ]; then
+        # the rejoin waits for the device to be free and names what holds it;
+        # the namespace is let go once it has
+        wait_journal "$P1" "$t0" "waiting for mounts in other namespaces: mnt:[" "$WITHDRAW_BUDGET" > /dev/null && named=1
+        on "$P1" "kill $nspid 2>/dev/null; echo released" 15 > /dev/null
+        say "  the other namespace's holder (pid $nspid) released $(( $(date +%s) - t0 )) s after the pause; named before that: $named"
+    fi
+    # the first verdict line: a rejoin, or the program as it was staying down
+    end=$(( t0 + WITHDRAW_BUDGET ))
+    while [ "$(date +%s)" -lt "$end" ]; do
+        first=$(on "$P1" "journalctl --no-pager -o cat -t mxfs-drbd-fence --since @$t0 | grep -aE 'rejoined: |has shut down again|without mounting' | head -1" 20)
+        [ -n "$first" ] && break
+        sleep 5
+    done
+    case "$first" in *"rejoined: "*) rj_s=$(( $(date +%s) - t0 )) ;; esac
+    if [ -n "$rj_s" ]; then
+        # a full half of the pair: the boot program promotes and mounts only
+        # Connected and UpToDate, so this should hold at once
+        wait_mounted "$P1" 60 > /dev/null && st=pair_ok
+        out=$(on "$P1" "touch $MNT/pvefail/holder-w && rm $MNT/pvefail/holder-w && echo W_OK" 30)
+        [ "$out" = W_OK ] && wr=ok
+        if [ "$HOLDER" != ns ]; then
+            # every bind holder made again on the remounted filesystem and
+            # taking writes
+            binds=$HOLD_BIND; [ "$HOLDER" = bind2 ] && binds="$HOLD_BIND $HOLD_BIND2"
+            bind=ok
+            for b in $binds; do
+                out=$(on "$P1" "grep -c ' $b mxfs ' /proc/mounts; echo x > $b/w && rm $b/w && echo BW_OK" 30)
+                grep -q BW_OK <<<"$out" && [ "$(head -1 <<<"$out")" = 1 ] || bind=fail
+            done
+        fi
+    fi
+    reuse=$(on "$P1" "journalctl -k --no-pager -o cat --since @$t0 | grep -a 'P-MOUNT-REUSE' | grep -ac 'shutdown=1'" 30)
+    # The boot program's own failed mounts.  Handed the shut-down filesystem,
+    # each says 'mount of <dev> on <mnt> failed (rc=1, attempt N of 6): ...
+    # filesystem was mounted, but any subsequent operation failed', none of the
+    # three lines the wait above looks for: lapq_dhr4 lap 11 stayed down through
+    # five of them (reuse_shutdown=5) and was graded OTHER with first=[].
+    mfail=$(on "$P1" "journalctl --no-pager -o cat -t mxfs-drbd-fence --since @$t0 | grep -acE 'mount of [^ ]+ on [^ ]+ failed [(]rc='" 30)
+    [ -n "$first" ] || first=$(on "$P1" "journalctl --no-pager -o cat -t mxfs-drbd-fence --since @$t0 | grep -aE 'mount of [^ ]+ on [^ ]+ failed [(]rc=' | head -1" 30)
+    on "$P1" "journalctl --no-pager -o short-unix -t mxfs-drbd-fence --since @$t0 | cut -c1-300" 30 > "$EVID/withdraw-holder.journal.$P1"
+    if [ -n "$rj_s" ] && [ "${st:-}" = pair_ok ] && [ "$wr" = ok ] && [ "$reuse" = 0 ] && [ "${mfail:-0}" = 0 ] \
+       && [ "$bind" != fail ] && { [ "$HOLDER" != ns ] || [ "$named" = 1 ]; }; then
+        verdict=REJOINED
+    elif [ -z "$rj_s" ] && { grep -qE 'has shut down again|without mounting' <<<"$first" \
+            || { [ "${mfail:-0}" -ge 1 ] 2>/dev/null && [ "${reuse:-0}" -ge 1 ] 2>/dev/null; }; }; then
+        verdict=STAYED-DOWN
+    else
+        verdict=OTHER
+    fi
+    out="holder=$HOLDER rejoin_unmount_all=$REJOIN_ALL rejoined_s=${rj_s:-none} named_other_ns=$named bind=$bind write_after=$wr reuse_shutdown=$reuse mount_failures=${mfail:-?} withdrawn_dev=$(withdrawn_dev "$P1" "$t0") first=[$(cut -c1-160 <<<"$first")]"
+    say "RESULT: $verdict $out"
+    echo "RESULT: $verdict $out"
+    # put the pair back: the holder let go, the arm and the refusal restored,
+    # and participant 1 rejoined (its guard does it once nothing else holds the
+    # device; a unit that ended without mounting is started again)
+    if [ "$HOLDER" != ns ]; then
+        on "$P1" "umount $HOLD_BIND 2>/dev/null; umount $HOLD_BIND2 2>/dev/null; echo done" 20 > /dev/null
+    else
+        on "$P1" "kill $nspid 2>/dev/null; rm -f /run/pvefail_ns.pid; echo done" 15 > /dev/null
+    fi
+    on "$P1" "c=$FENCE_CONF; if [ -e \$c.pvefail-orig ]; then mv -f \$c.pvefail-orig \$c; elif [ -e \$c.pvefail-absent ]; then rm -f \$c \$c.pvefail-absent; fi; echo $ref0 > /sys/module/mxfs/parameters/mount_refuse_shutdown_sb; rm -f /run/pvefail_refuse.orig /var/lib/mxfs/drbd-rejoin.$RES; echo RESTORED" 20 | grep -q RESTORED \
+        || die "could not put $P1's drbd-fence.conf and mount_refuse_shutdown_sb back"
+    UNDO_HOST=""; UNDO_CMD=""
+    LEFT="a withdrawn mount on $P1 that did not come back: systemctl restart mxfs-drbd@$RES there"
+    sleep 10
+    # The unit is started again whenever it ends without a mount while this
+    # waits, not only if it has by now.  In lapq_dhr4 lap 11 (a control) it was
+    # still retrying 10 s after the release; its last mount then ran while DRBD
+    # was still Primary (the control never stepped down while the holder
+    # lived), the survivor could not certify the old incarnation ended, the
+    # mount barrier gave up after 122 s, the unit failed, and nothing started
+    # it: the pair stayed down and the next queued lap measured nothing.
+    t1=$(date +%s); restarts=0; s=""
+    while [ $(( $(date +%s) - t1 )) -lt "$WITHDRAW_BUDGET" ]; do
+        st=$(state "$P1")
+        pair_ok "$st" && { s=$(( $(date +%s) - t1 + 10 )); break; }
+        case "$(field "$st" unit)" in
+        failed|inactive)
+            if [ "$(field "$st" mnt)" = none ] && [ "$restarts" -lt 2 ]; then
+                restarts=$((restarts + 1))
+                say "  $P1's unit ended without a mount ($st); starting it again ($restarts of at most 2)"
+                on "$P1" "systemctl restart --no-block mxfs-drbd@$RES; echo STARTED" 30 > /dev/null
+            fi
+            ;;
+        esac
+        sleep 5
+    done
+    if [ -z "$s" ]; then
+        say "  $P1 at the bound: ${st:-no answer}"
+        die "$P1 is not a full half of the pair again within ${WITHDRAW_BUDGET}s of the holder's release"
+    fi
+    say "  $P1 is a full half of the pair again $s s after the holder's release"
+    [ "$(boot_id "$P1")" = "$b1" ] || die "$P1 restarted during the step"
+    LEFT=""
+    # every fsynced file first: in the control participant 1 may not step down
+    # while the holder lives, and participant 0 turns its wait for that into
+    # I/O errors after fence_blocked_after_ms, which fails the step below
+    collect withdraw-holder "$t0"
+    verify_sets withdraw-holder
+    census_dead withdraw-holder "$t0"
+    collect withdraw-holder "$t0"
+    others_back "$P1"
+    STEP_T0=""
+    out=$(load_result "$P0")
+    [ "$(sed -n 's/.*err=\([0-9]*\).*/\1/p' <<<"$out")" = 0 ] || die "$P0, which did not withdraw, saw an I/O error: ${out:-no result}"
+    say "  $P0 carried on: $out"
 }
 
 # withdraw-guests: participant 1 withdraws while GUESTS VMs whose disks are on
@@ -1179,6 +1575,7 @@ step_withdraw_guests() {
     sleep 10
     on "$P1" "rm -f /var/lib/mxfs/drbd-rejoin.$RES" 15 >/dev/null
     b1=$(boot_id "$P1")
+    pause_alone "$P1"
     say "withdraw-guests: pausing $P1's MXFS heartbeat for $(( WITHDRAW_PAUSE_MS / 1000 )) s under load on both"
     t0=$(date +%s)
     on "$P1" "echo $WITHDRAW_PAUSE_MS > /sys/module/mxfs/parameters/dl_inject_hb_pause_ms && echo ARMED" 15 | grep -q ARMED \
@@ -1218,6 +1615,7 @@ print(\"THIN err=%d write_ios=%d lat_max_ms=%.0f\" % (j[\"error\"], j[\"write\"]
     LEFT=""
     collect withdraw-guests "$t0"
     verify_sets withdraw-guests
+    others_back "$P1"
     awk -v s="$sd" -v b="$STEPDOWN_BUDGET" 'BEGIN { exit !(s <= b) }' \
         || die "$P1's rejoin took $sd s from its start to its unmount of the shut-down mount (budget ${STEPDOWN_BUDGET}s)"
 }
@@ -1273,7 +1671,7 @@ STEPS=("$@")
 [ "${#STEPS[@]}" -gt 0 ] || STEPS=(p1-crash reboot power-cut p0-crash)
 for s in "${STEPS[@]}"; do
     case "$s" in
-        p1-crash|p0-crash|power-cut|reboot|promotion-race|withdraw-both|withdraw-p1|withdraw-p0|withdraw-held|withdraw-guests|answering-restart|alone-restart|slow-beat) ;;
+        p1-crash|p0-crash|power-cut|reboot|promotion-race|withdraw-both|withdraw-p1|withdraw-p0|withdraw-held|withdraw-holder|withdraw-guests|answering-restart|alone-restart|slow-beat) ;;
         survivor-restart|released-restart|stale-promotion|p0-poweroff)
             [ -n "${PVE_POWER_ON:-}" ] || { echo "$s keeps a host powered off: set PVE_POWER_ON to the command that powers one on"; exit 2; } ;;
         *) echo "unknown step: $s"; exit 2 ;;

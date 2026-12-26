@@ -19,7 +19,7 @@ cd /src/mxfs || exit 1
 C=${1:?creator}; R=${2:?reader}; ND=${3:-20}; NF=${4:-200}; LABEL=${5:-rdpace}
 SSH=tools/mxfs_sshpass.sh
 MNT=${MXFS_MNT:-/mnt/shared}
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_readdir_peer_pace_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_readdir_peer_pace_$LABEL
 mkdir -p "$OUT"
 filt() { grep -av '^Unauthorized\|^Warning:\|^If you'; }
 rs() { timeout "$1" $SSH "$2" "$3" 2>/dev/null | filt; }

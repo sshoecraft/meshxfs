@@ -26,7 +26,7 @@
 # takeover arm carries a SECOND heartbeat expiry (prover killed at +~90 s,
 # expires +62 s, fence+takeover+seal+3 replays): TCK_EXTRA_RECOV=70 widens the
 # churn budget and recovery bound by exactly that, wrapper 260+70.
-# the source-tree rule: lives in tests/.  Evidence under tests/evidence/ (never the scratchpad).
+# the source-tree rule: lives in tests/.  Evidence under /mxfs/evidence/ (never the scratchpad).
 #
 # Usage: tests/rman_matrix.sh <evidence_dir> [arm ...]      (default: all arms)
 

@@ -1,0 +1,13 @@
+[Unit]
+Description=Mount the MeshXFS filesystem on /dev/%i again after the cluster fenced this node from it
+# started by packaging/61-mxfs-rejoin.rules on mxfs.ko's MXFS_EVENT=fenced uevent
+After=network-online.target iscsid.service multipathd.service
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/mxfs_rejoin %i
+# it ends by itself: the mount is back, someone else unmounted it, or it gave up
+Restart=no

@@ -32,7 +32,7 @@ MNT=${MXFS_MNT:-/mnt/shared}
 # mxfs_dev_resolve (tests/lib/rig.sh) ABORTs on anything else, never defaults
 . "$(dirname "$0")/lib/rig.sh"
 mxfs_dev_resolve "$NODE"; DEV=$MXFS_DEV_RESOLVED
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_fph_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_fph_$LABEL
 mkdir -p "$OUT"
 fails=0
 filt() { grep -av '^Unauthorized\|^Warning:\|^If you'; }

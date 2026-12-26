@@ -28,8 +28,8 @@
 set -u
 cd /src/mxfs || exit 1
 LABEL=${1:-s479a}
-GATE=${GATE:-tests/evidence/sess475_chain116_d0133_s479k.log}
-LOG=tests/evidence/sess479_chain119_board_$LABEL.log
+GATE=${GATE:-/mxfs/evidence/sess475_chain116_d0133_s479k.log}
+LOG=/mxfs/evidence/sess479_chain119_board_$LABEL.log
 PROD_KO=${PROD_KO:?PROD_KO required}
 PROD_SV=${PROD_SV:?PROD_SV required}
 BOARD_BUDGET=${BOARD_BUDGET:-1323}

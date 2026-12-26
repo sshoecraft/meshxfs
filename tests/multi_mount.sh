@@ -107,7 +107,7 @@ mnt_of() { echo "/mnt/mm$1"; }
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 SHAPE=
 [ -n "${MM_NODES_A:-}${MM_NODES_B:-}" ] && SHAPE=-A_${MM_NODES_A//,/_}-B_${MM_NODES_B//,/_}
-OUT=$REPO/tests/evidence/multi_mount/$STAMP-$TRANSPORT$SHAPE${MM_PEERS:+-peers}${MM_CRASH:+-crash}${MM_OPT_A:+-optA_${MM_OPT_A//[=,]/_}}${MM_OPT_B:+-optB_${MM_OPT_B//[=,]/_}}-$ORDER-$(cat VERSION)
+OUT=/mxfs/evidence/multi_mount/$STAMP-$TRANSPORT$SHAPE${MM_PEERS:+-peers}${MM_CRASH:+-crash}${MM_OPT_A:+-optA_${MM_OPT_A//[=,]/_}}${MM_OPT_B:+-optB_${MM_OPT_B//[=,]/_}}-$ORDER-$(cat VERSION)
 mkdir -p "$OUT"
 exec > >(tee "$OUT/run.log") 2>&1
 TAG=MMOUNT-$STAMP-$$

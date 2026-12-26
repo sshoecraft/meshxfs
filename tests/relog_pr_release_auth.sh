@@ -47,7 +47,7 @@ cd "$(dirname "$0")/.." || exit 1
 A=${1:?shared-holder node}; B=${2:?EX-requester node}; LAPS=${3:-4}; LABEL=${4:-prauth}
 SSH=tools/mxfs_sshpass.sh
 MNT=${MXFS_MNT:-/mnt/shared}
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_relogprauth_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_relogprauth_$LABEL
 mkdir -p "$OUT"
 . "$(dirname "$0")/lib/rig.sh"
 PARAMS=/sys/module/mxfs/parameters

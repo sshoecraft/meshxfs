@@ -33,7 +33,7 @@ PEER=${PEER:-}
 CNTS="p71_underflows recycle_bast_dropped recycle_grant_cached recycle_grant_phantom noino_bast_reclaimable"
 SSH=tools/mxfs_sshpass.sh
 MNT=${MXFS_MNT:-/mnt/shared}
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0532_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0532_$LABEL
 mkdir -p "$OUT"
 filt() { grep -av '^Unauthorized\|^Warning:\|^If you'; }
 rs() { timeout "$1" $SSH "$2" "$3" 2>/dev/null | filt; }

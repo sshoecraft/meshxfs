@@ -1,0 +1,19 @@
+# build FAE0805B5BAFABA0C1591DD on g2e: chattr flags across nodes (stderr now captured), then the
+# D-PR-SURRENDER integrity-half rows at 2/disk/caw/mpath with the thaw after the survivor's recovery.
+sleep 180
+export GROUP=g2e
+export CONFIG=2/net/mesh/direct4k
+export MXFS_CONFIG_LOCK_WAIT_S=600
+tests/chattr_flags_lap.sh cf3
+export MXFS_TEST_ENV=PF_THAW_AFTER_RECOVERY=60
+./run.sh 2/disk/caw/mpath --group g2e prep_cluster
+./run.sh 2/disk/caw/mpath --group g2e path_fenced_return
+./run.sh 2/disk/caw/mpath --group g2e prep_cluster
+./run.sh 2/disk/caw/mpath --group g2e path_fenced_return
+./run.sh 2/disk/caw/mpath --group g2e prep_cluster
+./run.sh 2/disk/caw/mpath --group g2e path_fenced_return
+export MXFS_EXTRA_MODARGS=pr_surrender_resident=0
+./run.sh 2/disk/caw/mpath --group g2e prep_cluster
+./run.sh 2/disk/caw/mpath --group g2e path_fenced_return
+./run.sh 2/disk/caw/mpath --group g2e prep_cluster
+./run.sh 2/disk/caw/mpath --group g2e path_fenced_return

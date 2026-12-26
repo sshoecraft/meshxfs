@@ -6,7 +6,7 @@
 #
 # Usage: tools/lapq_rows.sh <queue-label> [<queue-label> ...]
 #   <queue-label> is the label given to tests/lap_queue.sh (its log is
-#   tests/evidence/lapq_<label>.log).
+#   /mxfs/evidence/lapq_<label>.log).
 #
 # For each lap the queue log names, the board logs that lap wrote are found by
 # the lap's own label (the second word of a tests/board_4node_chain.sh command,
@@ -17,7 +17,7 @@
 # run.sh line that says so.
 set -u
 cd "$(dirname "$0")/.." || exit 2
-ev=tests/evidence
+ev=/mxfs/evidence
 for label in "$@"; do
     log=$ev/lapq_$label.log
     [ -r "$log" ] || { echo "== $label: no $log"; continue; }

@@ -36,7 +36,7 @@ GATE_S=${GATE_S:-20}
 SSH=tools/mxfs_sshpass.sh
 VIRSH="virsh -c qemu:///system"
 T=/sys/kernel/scst_tgt/targets/iscsi
-OUT=tests/evidence/scst_gate_$(date -u +%Y%m%dT%H%M%SZ)
+OUT=/mxfs/evidence/scst_gate_$(date -u +%Y%m%dT%H%M%SZ)
 mkdir -p "$OUT"
 fails=0
 ck() { if [ "$2" = "$3" ]; then echo "  PASS $1"; else echo "  FAIL $1 got=$2 want=$3"; fails=$((fails + 1)); fi; }

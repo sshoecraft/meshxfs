@@ -1,0 +1,10 @@
+[Unit]
+Description=mxfs netconsole panic capture to clyde
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/modprobe netconsole netconsole=@/eth0,6666@192.168.120.1/
+RemainAfterExit=yes
+[Install]
+WantedBy=multi-user.target

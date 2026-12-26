@@ -1,0 +1,27 @@
+# MeshXFS volumes as udev, lsblk -f, /dev/disk/by-uuid and Proxmox see them.
+#
+# blkid has no MXFS prober, so the builtin in 60-persistent-storage.rules
+# reports nothing for a MeshXFS volume, or a stale signature another format
+# left outside MXFS's own regions (an OCFS2 superblock at 8 KiB made a MeshXFS
+# volume show as ocfs2).  This file sorts after that one, so its import is the
+# last word: an MXFS envelope at offset 0 with a matching CRC is the volume.
+# mxfs_admin -e prints the ID_FS_* properties, or nothing and exits 1 on
+# anything else.  Replaces 60-mxfs-blkid.rules, which only filled in a type
+# blkid had left empty, and ran before blkid, so it never did.
+ACTION=="remove", GOTO="mxfs_probe_end"
+SUBSYSTEM!="block", GOTO="mxfs_probe_end"
+KERNEL=="ram*|zram*|sr*|fd*", GOTO="mxfs_probe_end"
+ENV{MXFS_PRIOR_UUID_ENC}="$env{ID_FS_UUID_ENC}"
+ENV{MXFS_PRIOR_LABEL_ENC}="$env{ID_FS_LABEL_ENC}"
+IMPORT{program}="/usr/sbin/mxfs_admin -e $devnode"
+ENV{ID_FS_TYPE}!="mxfs", GOTO="mxfs_probe_end"
+# an import skips an empty value, so it cannot clear a label the stale
+# signature gave the device: unless the envelope has a label of its own
+# (MXFS_LABELLED=1 from the import), clear it here
+ENV{MXFS_LABELLED}!="1", ENV{ID_FS_LABEL}="", ENV{ID_FS_LABEL_ENC}=""
+# drop the links a stale signature made under its own UUID and label
+ENV{MXFS_PRIOR_UUID_ENC}=="?*", SYMLINK-="disk/by-uuid/$env{MXFS_PRIOR_UUID_ENC}"
+ENV{MXFS_PRIOR_LABEL_ENC}=="?*", SYMLINK-="disk/by-label/$env{MXFS_PRIOR_LABEL_ENC}"
+ENV{ID_FS_UUID_ENC}=="?*", SYMLINK+="disk/by-uuid/$env{ID_FS_UUID_ENC}"
+ENV{ID_FS_LABEL_ENC}=="?*", SYMLINK+="disk/by-label/$env{ID_FS_LABEL_ENC}"
+LABEL="mxfs_probe_end"

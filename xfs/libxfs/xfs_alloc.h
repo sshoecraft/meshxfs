@@ -8,6 +8,7 @@
 
 struct xfs_buf;
 struct xfs_btree_cur;
+struct xfs_inode;
 struct xfs_mount;
 struct xfs_perag;
 struct xfs_trans;
@@ -227,6 +228,9 @@ int xfs_alloc_read_agf(struct xfs_perag *pag, struct xfs_trans *tp, int flags,
 int xfs_alloc_read_agfl(struct xfs_perag *pag, struct xfs_trans *tp,
 		struct xfs_buf **bpp);
 int xfs_alloc_fix_freelist(struct xfs_alloc_arg *args, uint32_t alloc_flags);
+/* TEST ONLY: the obligation engine's re-run positive control (xfs_alloc.c) */
+int mxfs_dbg_alloc_agfl_exact(struct xfs_trans *tp, struct xfs_perag *pag,
+		struct xfs_buf *agbp, xfs_agblock_t bno, xfs_extlen_t len);
 int xfs_free_extent_fix_freelist(struct xfs_trans *tp, struct xfs_perag *pag,
 		struct xfs_buf **agbp);
 
@@ -264,6 +268,11 @@ xfs_buf_to_agfl_bno(
 int xfs_free_extent_later(struct xfs_trans *tp, xfs_fsblock_t bno,
 		xfs_filblks_t len, const struct xfs_owner_info *oinfo,
 		enum xfs_ag_resv_type type, unsigned int free_flags);
+/* MXFS: the same, recording which inode's extent map the free came from */
+int xfs_free_extent_later_from(struct xfs_trans *tp, xfs_fsblock_t bno,
+		xfs_filblks_t len, const struct xfs_owner_info *oinfo,
+		enum xfs_ag_resv_type type, unsigned int free_flags,
+		struct xfs_inode *ip, int whichfork);
 
 /* Don't issue a discard for the blocks freed. */
 #define XFS_FREE_EXTENT_SKIP_DISCARD	(1U << 0)
@@ -273,6 +282,42 @@ int xfs_free_extent_later(struct xfs_trans *tp, xfs_fsblock_t bno,
 
 #define XFS_FREE_EXTENT_ALL_FLAGS	(XFS_FREE_EXTENT_SKIP_DISCARD | \
 					 XFS_FREE_EXTENT_REALTIME)
+
+/*
+ * MXFS (D-2CAW-SOAK-FREE-FROM-A-STALE-EXTENT-MAP-SKIPPED-ONLY-BECAUSE-STILL-FREE):
+ * the inode whose extent map queued a free, snapshotted at queue time, so the
+ * stale-map guard in xfs_free_ag_extent (P3-SKIP-DBLFREE) can name the freeing
+ * incarnation and its history.  The free runs later, from a deferred-op
+ * finish, when the inode may be gone.  fo_ino == 0: the free was not queued
+ * from an inode's map (btree blocks, AGFL, log recovery).  Log-only: nothing
+ * decides on it.
+ */
+#define MXFS_FREE_ORIGIN_FRAMES	10
+struct mxfs_free_origin {
+	uint64_t		fo_ino;
+	u64			fo_ns;		/* ktime ns at queue time */
+	u64			fo_rl_ns;	/* i_mxfs_rl_ns */
+	uint32_t		fo_gen;		/* VFS i_generation in core */
+	uint32_t		fo_dlm_mode;
+	uint32_t		fo_rl_gen;
+	uint32_t		fo_rl_prev_gen;
+	pid_t			fo_pid;
+	uint8_t			fo_rl_src;
+	uint8_t			fo_rl_prev_src;
+	uint8_t			fo_dlm_stale;
+	uint8_t			fo_dlm_stale_src;	/* i_dlm_stale_src */
+	uint8_t			fo_noino_released;	/* MXFS_IF_NOINO_RELEASED */
+	uint8_t			fo_incarn_stale;	/* MXFS_IF_INCARN_STALE */
+	uint8_t			fo_fork;
+	uint8_t			fo_nframes;
+	unsigned long		fo_frames[MXFS_FREE_ORIGIN_FRAMES]; /* queue-site stack */
+};
+void mxfs_free_origin_fill(struct mxfs_free_origin *fo, struct xfs_inode *ip,
+		int whichfork);
+/* C3 owner check at queue time, log and count only (xfs_mxfs_dlm.c) */
+void mxfs_free_owner_check(struct xfs_trans *tp, struct xfs_inode *ip,
+		int whichfork, xfs_fsblock_t bno, xfs_filblks_t len,
+		const struct mxfs_free_origin *fo);
 
 /*
  * List of extents to be free "later".
@@ -289,6 +334,8 @@ struct xfs_extent_free_item {
 	/* MXFS: -EAGAIN requeue cycles consumed waiting out a peer-held AG
 	 * DLM in xfs_extent_free_finish_item (both alloc sites zalloc). */
 	unsigned int		xefi_agwait;
+	/* MXFS: who queued it (zeroed by both alloc sites' zalloc) */
+	struct mxfs_free_origin	xefi_origin;
 };
 
 #define XFS_EFI_SKIP_DISCARD	(1U << 0) /* don't issue discard */

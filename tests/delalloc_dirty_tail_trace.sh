@@ -49,7 +49,7 @@ F=$MNT/t.dat
 BIN=/tmp/ddtt_$LABEL
 SRC=/src/mxfs/tests/delalloc_dirty_tail_race.c
 TR=/sys/kernel/tracing
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_ddtt_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_ddtt_$LABEL
 mkdir -p "$OUT"
 fails=0
 . "$(dirname "$0")/lib/rig.sh"

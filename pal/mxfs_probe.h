@@ -36,8 +36,21 @@
 					      "mxfs: probe site");	\
 		DYNAMIC_DEBUG_BRANCH(mxfs_probe_site);			\
 	})
+/*
+ * mxfs_probe_named_on("P-NAME"): the same, on a site whose format carries the
+ * probe's own name ("mxfs: P-NAME site"), so a row that turns one probe on by
+ * format (tests/fleet_dyndbg.sh DYNDBG_FORMATS=P-NAME) turns on the work that
+ * goes with it, a stack dump, with it.  `name` is a string literal.
+ */
+#define mxfs_probe_named_on(name)					\
+	({								\
+		DEFINE_DYNAMIC_DEBUG_METADATA(mxfs_probe_named_site,	\
+					      "mxfs: " name " site");	\
+		DYNAMIC_DEBUG_BRANCH(mxfs_probe_named_site);		\
+	})
 #else
 #define mxfs_probe_on()			(0)
+#define mxfs_probe_named_on(name)	(0)
 #endif
 #define mxfs_probe_stack()						\
 	do {								\
@@ -69,6 +82,7 @@
 #else
 /* user-mode builds of dlm/ print probes at the PAL's debug level */
 #define mxfs_probe_on()			(0)
+#define mxfs_probe_named_on(name)	(0)
 #define mxfs_probe(fmt, ...)		mxfs_pal_log(MXFS_LOG_DEBUG, fmt, ##__VA_ARGS__)
 #define mxfs_probe_ratelimited(fmt, ...) mxfs_pal_log(MXFS_LOG_DEBUG, fmt, ##__VA_ARGS__)
 #define mxfs_probe_once(fmt, ...)	mxfs_pal_log(MXFS_LOG_DEBUG, fmt, ##__VA_ARGS__)

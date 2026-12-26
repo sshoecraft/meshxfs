@@ -20,9 +20,22 @@
  *     reaches M and is refused, and the record still names V.
  *   3 a member that never answers: M ignores the seal; the barrier fails
  *     -EAGAIN after its bound, so the snapshot is retried rather than taken.
+ *   4 a member that is itself a sealed victim: P has sealed M (a first death,
+ *     fenced, its recovery running) and M answers nothing.  With
+ *     dl_seal_skip_dead=1 the barrier does not wait for M and returns 0 at
+ *     once; with 0 (the control) it waits out its bound and fails -EAGAIN
+ *     (D-SEAL-BARRIER-WAITS-ON-A-FENCED-MEMBER-SO-A-SECOND-DEATH-STALLS-SURVIVORS-31S).
+ *   5 a member whose own recovery is RECOVERY_BLOCKED: M is not sealed on P,
+ *     answers nothing, and P's recovery-blocked oracle names it.  With
+ *     dl_seal_skip_blocked=1 the barrier does not wait for it; with 0 (the
+ *     control) it fails -EAGAIN after its bound; an unanswering M the oracle
+ *     does not name still fails the barrier.
  */
 #define NNODES 3
 #include "dlm_mesh.h"
+
+extern int mxfs_dl_seal_skip_dead;
+extern int mxfs_dl_seal_skip_blocked;
 
 /* does R's platter record name `node` as its exclusive holder? */
 static int held_by(const struct mxfs_resource_id *r, mxfs_node_id_t node)
@@ -59,6 +72,32 @@ static int sealed_on(struct vnode *n, mxfs_node_id_t victim)
             s = 1;
     mxfs_pal_rwlock_unlock(n->dlm->table_rwlock);
     return s;
+}
+
+/* take `victim` out of n's sealed owners (the test's stand-in for a member
+ * that was never sealed) */
+static void unseal_on(struct vnode *n, mxfs_node_id_t victim)
+{
+    int i;
+
+    mxfs_pal_rwlock_wrlock(n->dlm->table_rwlock);
+    for (i = 0; i < n->dlm->sealed_owner_count; i++) {
+        if (n->dlm->sealed_owners[i].node != victim)
+            continue;
+        n->dlm->sealed_owners[i] = n->dlm->sealed_owners[n->dlm->sealed_owner_count - 1];
+        n->dlm->sealed_owner_count--;
+        i--;
+    }
+    mxfs_pal_rwlock_unlock(n->dlm->table_rwlock);
+}
+
+/* the prover's RECOVERY_BLOCKED oracle, answering for one node */
+static mxfs_node_id_t blocked_node;
+
+static int blocked_cb(void *data, mxfs_node_id_t node)
+{
+    (void)data;
+    return blocked_node && node == blocked_node;
 }
 
 int main(void)
@@ -127,6 +166,54 @@ int main(void)
     CHECK(rc == -EAGAIN && ms >= 4000 && ms < 6000,
           "3 an unanswered member fails the barrier -EAGAIN after its bound (rc=%d ms=%llu)",
           rc, (unsigned long long)ms);
+
+    /* ── 4 a member that is itself a sealed victim ── */
+    rc = mxfs_dlm_seal_owner(P->dlm, M->id, M->inc);
+    CHECK(rc == 0 && sealed_on(P, M->id), "4 P has sealed M, a first victim (rc=%d)", rc);
+    M->drop_seals = 1000;       /* a dead first victim answers nothing */
+    mxfs_dl_seal_skip_dead = 0;
+    t0 = mxfs_pal_time_ms();
+    rc = mxfs_dlm_seal_barrier(P->dlm, V->id, V->inc);
+    ms = mxfs_pal_time_ms() - t0;
+    CHECK(rc == -EAGAIN && ms >= 4000 && ms < 6000,
+          "4 control dl_seal_skip_dead=0: the barrier waits out its bound for sealed M (rc=%d ms=%llu)",
+          rc, (unsigned long long)ms);
+    mxfs_dl_seal_skip_dead = 1;
+    t0 = mxfs_pal_time_ms();
+    rc = mxfs_dlm_seal_barrier(P->dlm, V->id, V->inc);
+    ms = mxfs_pal_time_ms() - t0;
+    CHECK(rc == 0 && ms < 1000,
+          "4 dl_seal_skip_dead=1: the barrier does not wait for sealed M (rc=%d ms=%llu)",
+          rc, (unsigned long long)ms);
+
+    /* ── 5 a member whose own recovery is RECOVERY_BLOCKED: not sealed on P,
+     *    answers nothing ── */
+    unseal_on(P, M->id);
+    CHECK(!sealed_on(P, M->id), "5 M is not sealed on P");
+    blocked_node = M->id;
+    P->dlm->recovery_blocked_cb = blocked_cb;
+    mxfs_dl_seal_skip_blocked = 0;
+    t0 = mxfs_pal_time_ms();
+    rc = mxfs_dlm_seal_barrier(P->dlm, V->id, V->inc);
+    ms = mxfs_pal_time_ms() - t0;
+    CHECK(rc == -EAGAIN && ms >= 4000 && ms < 6000,
+          "5 control dl_seal_skip_blocked=0: the barrier waits out its bound for blocked M (rc=%d ms=%llu)",
+          rc, (unsigned long long)ms);
+    mxfs_dl_seal_skip_blocked = 1;
+    t0 = mxfs_pal_time_ms();
+    rc = mxfs_dlm_seal_barrier(P->dlm, V->id, V->inc);
+    ms = mxfs_pal_time_ms() - t0;
+    CHECK(rc == 0 && ms < 1000,
+          "5 dl_seal_skip_blocked=1: the barrier does not wait for blocked M (rc=%d ms=%llu)",
+          rc, (unsigned long long)ms);
+    blocked_node = 0;
+    t0 = mxfs_pal_time_ms();
+    rc = mxfs_dlm_seal_barrier(P->dlm, V->id, V->inc);
+    ms = mxfs_pal_time_ms() - t0;
+    CHECK(rc == -EAGAIN && ms >= 4000,
+          "5 an unanswering M that is not blocked still fails the barrier (rc=%d ms=%llu)",
+          rc, (unsigned long long)ms);
+    P->dlm->recovery_blocked_cb = NULL;
 
     node_down(V);
     node_down(M);

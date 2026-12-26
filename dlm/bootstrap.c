@@ -17,6 +17,51 @@
 #define BS_NOCAW_TOMB		(1u << 13)
 #define BS_NOCAW_TAKEOVER	(1u << 14)
 
+/*
+ * (D-MOUNT-BOOTSTRAP-SCAN-IGNORES-SIGKILL-FOR-THE-DEAD-WINDOW) The survivor
+ * scan polls the heartbeat table for a whole dead window, and a mount killed
+ * inside it used to return only when the window ended (43 s measured after a
+ * SIGKILL to the boot unit on the DRBD rig).  Each poll now checks for a fatal
+ * signal and ends the scan -EINTR, so the mount is refused within one poll.
+ * 0 polls the window out as before: the same-build control.
+ */
+#ifdef __KERNEL__
+#include <linux/moduleparam.h>
+static int mxfs_boot_scan_killable = 1;
+module_param_named(boot_scan_killable, mxfs_boot_scan_killable, int, 0644);
+MODULE_PARM_DESC(boot_scan_killable,
+		 "the bootstrap's survivor scan ends at a fatal signal to the "
+		 "mounting process (1, default); 0 = it polls its window out "
+		 "(same-build control)");
+#else
+static int mxfs_boot_scan_killable = 1;
+#endif
+
+/*
+ * D-MOUNT-HAS-A-FIXED-FIVE-SECOND-FLOOR-ON-ANY-LUN: the survivor scan slept
+ * its whole early poll (MXFS_BOOTSTRAP_SCAN_EARLY_MS, 2500 ms) before its
+ * first re-read, while a live member's record changes at every heartbeat
+ * (MXFS_DISKLOCK_HB_INTERVAL_MS, 2000 ms), so every mount into a running
+ * cluster paid the full 2.5 s here.  boot_scan_poll_ms > 0 re-reads at that
+ * cadence instead (held to 50 ms .. the early poll), so the scan ends at the
+ * first pass after a live record changes; the window, the whole-record change
+ * test and the outage path are unchanged, since the scan still ends only on a
+ * change or at the window's end.  0 sleeps the early poll before each pass as
+ * before: the same-build control.  Default 250 since lapq_rmt3: the scan
+ * ended in 0.8-1.3 s against 2.5-2.6 s, and never missed the live member.
+ */
+#ifdef __KERNEL__
+static int mxfs_boot_scan_poll_ms = 250;
+module_param_named(boot_scan_poll_ms, mxfs_boot_scan_poll_ms, int, 0644);
+MODULE_PARM_DESC(boot_scan_poll_ms,
+		 "the survivor scan re-reads the heartbeat table every N ms "
+		 "(50 .. the 2500 ms early poll) and ends at the first pass "
+		 "after a record changed (default 250); 0 = it sleeps the early "
+		 "poll before each pass (same-build control)");
+#else
+static int mxfs_boot_scan_poll_ms = 250;
+#endif
+
 const char *mxfs_bootstrap_state_name(uint16_t state)
 {
 	switch (state) {
@@ -53,7 +98,7 @@ uint32_t mxfs_bootstrap_rec_crc(const struct mxfs_bootstrap_rec *r)
 
 bool mxfs_bootstrap_rec_valid(const struct mxfs_bootstrap_rec *r)
 {
-	if (r->magic != MXFS_BOOTSTRAP_MAGIC || r->ver != MXFS_BOOTSTRAP_VERSION)
+	if (r->magic != MXFS_BOOTSTRAP_MAGIC || r->ver != MXFS_BOOTSTRAP_REC_VERSION)
 		return false;
 	if (r->state > MXFS_BOOTSTRAP_REFUSED)
 		return false;
@@ -67,7 +112,7 @@ void mxfs_bootstrap_rec_init_idle(struct mxfs_bootstrap_rec *r,
 {
 	memset(r, 0, sizeof(*r));
 	r->magic = MXFS_BOOTSTRAP_MAGIC;
-	r->ver = MXFS_BOOTSTRAP_VERSION;
+	r->ver = MXFS_BOOTSTRAP_REC_VERSION;
 	r->state = MXFS_BOOTSTRAP_IDLE;
 	memcpy(r->fs_uuid, fs_uuid, 16);
 	r->fs_gen = fs_gen;
@@ -640,7 +685,7 @@ static void bs_complete_edit(struct mxfs_bootstrap_rec *r, void *arg)
 	r->complete_stamp_ms = mxfs_pal_time_ms();
 }
 
-int mxfs_bootstrap_complete(struct mxfs_bootstrap *b)
+int mxfs_bootstrap_complete(struct mxfs_bootstrap *b, uint64_t handed)
 {
 	uint64_t complete;
 
@@ -655,15 +700,30 @@ int mxfs_bootstrap_complete(struct mxfs_bootstrap *b)
 	if (b->img.escrow.state == MXFS_BOOT_ESCROW_K_REPLAY_OK &&
 	    b->img.escrow.slot < 64)
 		complete |= 1ULL << b->img.escrow.slot;
-	if (complete != b->img.victim_bitmap ||
+	/* a handed slot is an unresolved sealed victim the caller proved is an
+	 * OPEN obligation case: it must be sealed and must carry no bit (and
+	 * cannot be K, whose sector the adoption overwrote) */
+	if ((handed & complete) || (handed & ~b->img.victim_bitmap)) {
+		mxfs_pal_log(MXFS_LOG_ERR,
+			     "mxfs: P-BOOT-HANDED-INVALID victims=0x%016llx "
+			     "complete=0x%016llx handed=0x%016llx -- a handed slot "
+			     "is outside the sealed set or already resolved; "
+			     "RECOVERY_COMPLETE refused",
+			     (unsigned long long)b->img.victim_bitmap,
+			     (unsigned long long)complete,
+			     (unsigned long long)handed);
+		return -EINVAL;
+	}
+	if ((complete | handed) != b->img.victim_bitmap ||
 	    b->img.registrants_done != b->img.registrants) {
 		mxfs_pal_log(MXFS_LOG_ERR,
 			     "mxfs: P-BOOT-INCOMPLETE victims=0x%016llx "
-			     "complete=0x%016llx registrants=%u/%u -- global "
-			     "RECOVERY_COMPLETE refused while any sealed victim or "
-			     "registrant is unresolved",
+			     "complete=0x%016llx handed=0x%016llx registrants=%u/%u "
+			     "-- global RECOVERY_COMPLETE refused while any sealed "
+			     "victim or registrant is unresolved",
 			     (unsigned long long)b->img.victim_bitmap,
 			     (unsigned long long)b->img.complete_bitmap,
+			     (unsigned long long)handed,
 			     b->img.registrants_done, b->img.registrants);
 		return -EBUSY;
 	}
@@ -1085,21 +1145,31 @@ int mxfs_bootstrap_manifest_read(struct mxfs_bootstrap *b, uint64_t term,
  * fs_gen filters pre-mkfs ghosts exactly as the claim path does.  Records
  * beyond `slice_count` are victims without a slice (class 3, fence only).
  */
+static int bs_build_victims(const struct mxfs_disklock_heartbeat *a,
+			    uint32_t fs_gen, uint32_t slice_count,
+			    struct mxfs_bootstrap_mf_entry *e, unsigned int max,
+			    unsigned int *n_out, uint64_t *victims_out,
+			    unsigned int *noident_out, unsigned int *torn_out,
+			    unsigned int *terminal_out);
+
 int mxfs_bootstrap_survivor_scan(mxfs_bdev_t *dev, uint64_t disklock_offset,
 				 uint32_t fs_gen, uint32_t slice_count,
 				 uint32_t window_ms, uint32_t early_ms,
+				 uint32_t legacy_window_ms,
 				 struct mxfs_bootstrap_mf_entry *e,
 				 unsigned int max, unsigned int *n_out,
 				 uint64_t *victims_out, unsigned int *moved_out,
 				 unsigned int *unread_out,
-				 unsigned int *noident_out)
+				 unsigned int *noident_out,
+				 struct mxfs_bootstrap_scan_base *base_out)
 {
 	struct mxfs_disklock_heartbeat *a, *b;
-	uint64_t t0, now;
+	struct mxfs_disklock_hbscan scan;
+	uint64_t t0, now, pass_start;
 	unsigned int slot, n = 0, moved = 0, unread = 0, noident = 0, occupied = 0;
-	unsigned int terminal = 0;
+	unsigned int terminal = 0, passes = 0, torn = 0;
 	uint64_t victims = 0;
-	int rc = 0;
+	int rc = 0, poll_ms;
 
 	if (!dev || !e || !n_out || !victims_out || !moved_out || !unread_out ||
 	    !noident_out)
@@ -1112,10 +1182,21 @@ int mxfs_bootstrap_survivor_scan(mxfs_bdev_t *dev, uint64_t disklock_offset,
 		rc = -ENOMEM;
 		goto out;
 	}
+	/* dl_prelude_table_read: the baseline from one table read; the poll
+	 * passes below re-read only the occupied slots, one command each */
+	mxfs_disklock_hbscan_begin(&scan, dev, disklock_offset,
+				   MXFS_HBSCAN_PRELUDE, "boot-baseline");
 	for (slot = 0; slot < MXFS_DISKLOCK_HB_SLOTS; slot++) {
-		rc = mxfs_pal_bdev_read_prio(dev, disklock_offset +
-					     (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE,
-					     &a[slot], sizeof(a[slot]));
+		if (scan.tbl) {
+			memcpy(&a[slot], mxfs_disklock_hbscan_rec(&scan, slot),
+			       sizeof(a[slot]));
+			rc = 0;
+		} else {
+			rc = mxfs_pal_bdev_read_prio(dev, disklock_offset +
+						     (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE,
+						     &a[slot], sizeof(a[slot]));
+			scan.slot_reads++;
+		}
 		if (rc) {
 			memset(&a[slot], 0xFF, sizeof(a[slot]));   /* unreadable: never "empty" */
 			unread++;
@@ -1136,6 +1217,7 @@ int mxfs_bootstrap_survivor_scan(mxfs_bdev_t *dev, uint64_t disklock_offset,
 			occupied++;
 		}
 	}
+	mxfs_disklock_hbscan_end(&scan);
 	if (!occupied) {
 		mxfs_pal_log(MXFS_LOG_DEBUG,
 			     "mxfs: P-BOOT-SCAN-EMPTY no occupied heartbeat record "
@@ -1144,13 +1226,73 @@ int mxfs_bootstrap_survivor_scan(mxfs_bdev_t *dev, uint64_t disklock_offset,
 		goto out;
 	}
 	/*
+	 * D-TOTAL-OUTAGE-BOOTSTRAP-SCANS-TWO-60S-LEASE-WINDOWS-NOT-THE-12S-DEATH-
+	 * WINDOW: the live monitor declares a silent member only after the
+	 * longer of its own death window and the one the member published
+	 * (hb_dead_threshold_for, a record that published none held to its
+	 * attachment's legacy window), so a record unchanged for that long has a
+	 * writer that is dead or out of authority by the same rule the running
+	 * cluster applies.  The scan is a failure detector; safety is the fence of
+	 * every victim before any replay.
+	 */
+	if (legacy_window_ms) {
+		uint32_t pmax = 0, base = window_ms, pw;
+		unsigned int nlegacy = 0;
+
+		for (slot = 0; slot < MXFS_DISKLOCK_HB_SLOTS; slot++) {
+			if (a[slot].magic != MXFS_DISKLOCK_MAGIC || a[slot].flags == 0 ||
+			    a[slot].flags == MXFS_DISKLOCK_FLAG_RETIRE_PENDING ||
+			    a[slot].fs_gen != fs_gen)
+				continue;
+			pw = mxfs_hb_published_window(&a[slot]);
+			if (!pw) {
+				pw = legacy_window_ms;
+				nlegacy++;
+			}
+			if (pw > pmax)
+				pmax = pw;
+		}
+		if (pmax > window_ms)
+			window_ms = pmax;
+		mxfs_pal_log(MXFS_LOG_INFO,
+			     "mxfs: P-BOOT-SCAN-WINDOW base_ms=%u published_max_ms=%u "
+			     "legacy_records=%u legacy_ms=%u window_ms=%u occupied=%u -- "
+			     "each record is watched for the longest death window an "
+			     "occupied record's writer published (this node's own at "
+			     "least), and the scan ends only at a read pass that started "
+			     "that long after the baseline (boot_scan_peer_window=1)",
+			     base, pmax, nlegacy, legacy_window_ms, window_ms, occupied);
+	}
+	/*
 	 * Poll: re-read at early_ms cadence; ANY change ends the scan (a
 	 * survivor exists).  Only a table frozen for the whole window is a total
-	 * outage.  Elapsed time is the reader's monotonic clock.
+	 * outage.  Elapsed time is the reader's monotonic clock.  With
+	 * legacy_window_ms the window is measured to the START of the last pass:
+	 * every terminal read is issued at least the window after the baseline
+	 * reads completed, however long a pass takes.
 	 */
 	t0 = mxfs_pal_time_ms();
+	/* read once: every pass of this scan sleeps the same cadence */
+	poll_ms = mxfs_boot_scan_poll_ms;
+	if (poll_ms <= 0 || (uint32_t)poll_ms >= early_ms)
+		poll_ms = (int)early_ms;
+	else if (poll_ms < 50)
+		poll_ms = 50;
 	for (;;) {
-		mxfs_pal_sleep_ms(early_ms);
+		mxfs_pal_sleep_ms((uint32_t)poll_ms);
+		passes++;
+		if (mxfs_boot_scan_killable && mxfs_pal_fatal_signal_pending()) {
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P-BOOT-SCAN-KILLED elapsed_ms=%llu window_ms=%u "
+				     "moved=%u -- the mounting process has a fatal signal "
+				     "pending; the scan ends here and the mount is refused "
+				     "(-EINTR).  Nothing was written: the scan only reads",
+				     (unsigned long long)(mxfs_pal_time_ms() - t0),
+				     window_ms, moved);
+			rc = -EINTR;
+			goto out;
+		}
+		pass_start = mxfs_pal_time_ms();
 		for (slot = 0; slot < MXFS_DISKLOCK_HB_SLOTS; slot++) {
 			if (a[slot].magic != MXFS_DISKLOCK_MAGIC || a[slot].flags == 0 ||
 			    a[slot].fs_gen != fs_gen)
@@ -1174,14 +1316,83 @@ int mxfs_bootstrap_survivor_scan(mxfs_bdev_t *dev, uint64_t disklock_offset,
 			}
 		}
 		now = mxfs_pal_time_ms();
-		if (moved || now - t0 >= window_ms)
+		if (moved)
+			break;
+		if ((legacy_window_ms ? pass_start : now) - t0 >= window_ms)
 			break;
 	}
+	mxfs_pal_log(MXFS_LOG_DEBUG,
+		     "mxfs: P-BOOT-SCAN-END moved=%u unread=%u occupied=%u "
+		     "elapsed_ms=%llu passes=%u poll_ms=%d window_ms=%u -- the "
+		     "survivor scan's polling ended (boot_scan_poll_ms=%d)",
+		     moved, unread, occupied,
+		     (unsigned long long)(mxfs_pal_time_ms() - t0), passes,
+		     poll_ms, window_ms, mxfs_boot_scan_poll_ms);
 	*moved_out = moved;
 	*unread_out = unread;
 	if (moved || unread)
 		goto out;
 	/* frozen for the whole window: build the victim entries */
+	rc = bs_build_victims(a, fs_gen, slice_count, e, max, &n, &victims,
+			      &noident, &torn, &terminal);
+	if (rc)
+		goto out;
+	unread += torn;
+	*n_out = n;
+	*victims_out = victims;
+	*noident_out = noident;
+	*unread_out = unread;
+	if (n == 0 && terminal)
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-BOOT-SCAN-TERMINAL-ONLY %u occupied record(s) "
+			     "unchanged for %llu ms, %u of them terminal guard(s) and "
+			     "no victim -- not an outage; the ordinary path claims a "
+			     "slot and admission imports the quarantine(s)",
+			     occupied, (unsigned long long)(mxfs_pal_time_ms() - t0),
+			     terminal);
+	else
+		mxfs_pal_log(MXFS_LOG_DEBUG,
+			     "mxfs: P-BOOT-SCAN-FROZEN %u occupied record(s) unchanged for "
+			     "%llu ms -- TOTAL OUTAGE: %u victim(s) victims=0x%016llx "
+			     "noident=%u terminal_guards=%u torn=%u", occupied,
+			     (unsigned long long)(mxfs_pal_time_ms() - t0), n,
+			     (unsigned long long)victims, noident, terminal,
+			     unread);
+	/*
+	 * Hand the baseline to a caller that will confirm from it after its
+	 * claim (mxfs_bootstrap_seal_rescan).  Only a clean frozen verdict: every
+	 * slot was read, so every byte of the baseline is the platter's.  t0 is
+	 * the instant the baseline reads had all completed.
+	 */
+	if (base_out && !unread) {
+		base_out->rec = a;
+		base_out->done_ms = t0;
+		base_out->window_ms = window_ms;
+		base_out->occupied = occupied;
+		a = NULL;
+	}
+out:
+	mxfs_pal_free(a);
+	mxfs_pal_free(b);
+	return rc;
+}
+
+/*
+ * The victim entries of a frozen table: every member-shaped record in `a`
+ * (the baseline a scan judged unchanged for its window).  Torn terminal
+ * verdicts are counted in *torn_out (the caller fails closed on them),
+ * terminal guards in *terminal_out.  -EOVERFLOW when more than `max`.
+ */
+static int bs_build_victims(const struct mxfs_disklock_heartbeat *a,
+			    uint32_t fs_gen, uint32_t slice_count,
+			    struct mxfs_bootstrap_mf_entry *e, unsigned int max,
+			    unsigned int *n_out, uint64_t *victims_out,
+			    unsigned int *noident_out, unsigned int *torn_out,
+			    unsigned int *terminal_out)
+{
+	unsigned int slot, n = 0, noident = 0, torn = 0, terminal = 0;
+	uint64_t victims = 0;
+
 	for (slot = 0; slot < MXFS_DISKLOCK_HB_SLOTS; slot++) {
 		const struct mxfs_disklock_heartbeat *r = &a[slot];
 		struct mxfs_bootstrap_mf_entry *me;
@@ -1233,7 +1444,7 @@ int mxfs_bootstrap_survivor_scan(mxfs_bdev_t *dev, uint64_t disklock_offset,
 				continue;
 			}
 			if (trc == -EBADMSG) {
-				unread++;                   /* torn verdict: fail closed */
+				torn++;                     /* torn verdict: fail closed */
 				mxfs_pal_log(MXFS_LOG_ERR,
 					     "mxfs: P-BOOT-SCAN-GUARD-TORN slot=%u node=%u "
 					     "inc=%llu -- QUARANTINED descriptor with an "
@@ -1244,10 +1455,8 @@ int mxfs_bootstrap_survivor_scan(mxfs_bdev_t *dev, uint64_t disklock_offset,
 			}
 			/* -EAGAIN (sub-terminal descriptor) / -EPROTO: a victim as before */
 		}
-		if (n >= max) {
-			rc = -EOVERFLOW;
-			goto out;
-		}
+		if (n >= max)
+			return -EOVERFLOW;
 		me = &e[n++];
 		memset(me, 0, sizeof(*me));
 		me->slot = (uint16_t)slot;
@@ -1313,26 +1522,125 @@ int mxfs_bootstrap_survivor_scan(mxfs_bdev_t *dev, uint64_t disklock_offset,
 	*n_out = n;
 	*victims_out = victims;
 	*noident_out = noident;
-	*unread_out = unread;
-	if (n == 0 && terminal)
+	*torn_out = torn;
+	*terminal_out = terminal;
+	return 0;
+}
+
+/*
+ * THE SEAL RESCAN (D-BOOTSTRAP-MOUNT-HAS-A-25S-SCAN-FLOOR-AND-RAN-35-41S-WHEN-
+ * SHARED-STORAGE-SLOWED).  The design review's terms for the survivor scan are
+ * one dead window and two samples, and a seal from a FRESH scan after winning
+ * CLAIMED.  The bootstrap ran a second whole survivor scan for the seal, with
+ * its own baseline and its own window, so every bootstrap mount spent two
+ * windows (25.5 s of a 30 s budget on the 12 s SCSI window) before it touched
+ * anything else.
+ *
+ * This is the seal's fresh sample taken against the ENTRY scan's baseline: one
+ * read of all 64 records, issued after the claim and at least the entry
+ * scan's window after its baseline reads completed, compared whole-record
+ * against that baseline.  Unchanged across both means unchanged for the window,
+ * the rule the live monitor declares by.  A second window would only add the
+ * chance to see a record silent that long resume, and such a writer is out
+ * of authority by that same rule and is fenced before any replay either way.
+ * Comparing against the old baseline, not a new one, is stricter than the
+ * second scan in two ways: a write that landed between the entry scan's last
+ * pass and the claim is a change here (a re-baseline absorbed it), and so is a
+ * slot that was free or not member-shaped at the baseline and is now written
+ * (the entry scan never re-read those).
+ *
+ * Fails closed: an unreadable slot counts in *unread_out and any change in
+ * *moved_out, and the caller releases its claim and refuses as it does for the
+ * full scan.  -ERANGE when the read could not be issued a whole window after
+ * the baseline (it cannot be, by construction, but it is checked and not
+ * assumed); the caller then runs the full scan.
+ */
+int mxfs_bootstrap_seal_rescan(mxfs_bdev_t *dev, uint64_t disklock_offset,
+			       uint32_t fs_gen, uint32_t slice_count,
+			       const struct mxfs_bootstrap_scan_base *base,
+			       struct mxfs_bootstrap_mf_entry *e,
+			       unsigned int max, unsigned int *n_out,
+			       uint64_t *victims_out, unsigned int *moved_out,
+			       unsigned int *unread_out,
+			       unsigned int *noident_out)
+{
+	struct mxfs_disklock_heartbeat *f;
+	struct mxfs_disklock_hbscan scan;
+	uint64_t issue, victims = 0;
+	unsigned int slot, n = 0, moved = 0, unread = 0, noident = 0;
+	unsigned int torn = 0, terminal = 0;
+	int rc = 0;
+
+	if (!dev || !base || !base->rec || !e || !n_out || !victims_out ||
+	    !moved_out || !unread_out || !noident_out)
+		return -EINVAL;
+	*n_out = 0; *victims_out = 0; *moved_out = 0; *unread_out = 0;
+	*noident_out = 0;
+	issue = mxfs_pal_time_ms();
+	if (issue < base->done_ms || issue - base->done_ms < base->window_ms) {
 		mxfs_pal_log(MXFS_LOG_WARN,
-			     "mxfs: P-BOOT-SCAN-TERMINAL-ONLY %u occupied record(s) "
-			     "unchanged for %llu ms, %u of them terminal guard(s) and "
-			     "no victim -- not an outage; the ordinary path claims a "
-			     "slot and admission imports the quarantine(s)",
-			     occupied, (unsigned long long)(mxfs_pal_time_ms() - t0),
-			     terminal);
-	else
-		mxfs_pal_log(MXFS_LOG_DEBUG,
-			     "mxfs: P-BOOT-SCAN-FROZEN %u occupied record(s) unchanged for "
-			     "%llu ms -- TOTAL OUTAGE: %u victim(s) victims=0x%016llx "
-			     "noident=%u terminal_guards=%u torn=%u", occupied,
-			     (unsigned long long)(mxfs_pal_time_ms() - t0), n,
-			     (unsigned long long)victims, noident, terminal,
-			     unread);
-out:
-	mxfs_pal_free(a);
-	mxfs_pal_free(b);
+			     "mxfs: P-BOOT-RESCAN-GAP-SHORT gap_ms=%lld window_ms=%u "
+			     "-- the seal's sample would not be a whole window after "
+			     "the entry baseline; the full scan runs instead",
+			     (long long)(issue - base->done_ms), base->window_ms);
+		return -ERANGE;
+	}
+	f = mxfs_pal_alloc(sizeof(*f) * MXFS_DISKLOCK_HB_SLOTS);
+	if (!f)
+		return -ENOMEM;
+	mxfs_disklock_hbscan_begin(&scan, dev, disklock_offset,
+				   MXFS_HBSCAN_PRELUDE, "seal-rescan");
+	for (slot = 0; slot < MXFS_DISKLOCK_HB_SLOTS; slot++) {
+		if (scan.tbl) {
+			memcpy(&f[slot], mxfs_disklock_hbscan_rec(&scan, slot),
+			       sizeof(f[slot]));
+		} else {
+			rc = mxfs_pal_bdev_read_prio(dev, disklock_offset +
+						     (uint64_t)slot * MXFS_DISKLOCK_RECORD_SIZE,
+						     &f[slot], sizeof(f[slot]));
+			scan.slot_reads++;
+			if (rc) {
+				unread++;
+				rc = 0;
+				continue;
+			}
+		}
+		if (memcmp(&base->rec[slot], &f[slot], sizeof(f[slot])) != 0) {
+			moved++;
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "mxfs: P-BOOT-RESCAN-MOVED slot=%u node=%u->%u "
+				     "inc=%llu->%llu flags=0x%x->0x%x -- the record differs "
+				     "from the entry scan's baseline: something wrote the "
+				     "heartbeat table since, so this is not a frozen outage",
+				     slot, base->rec[slot].node_id, f[slot].node_id,
+				     (unsigned long long)base->rec[slot].epoch,
+				     (unsigned long long)f[slot].epoch,
+				     base->rec[slot].flags, f[slot].flags);
+		}
+	}
+	mxfs_disklock_hbscan_end(&scan);
+	if (!moved && !unread) {
+		rc = bs_build_victims(f, fs_gen, slice_count, e, max, &n, &victims,
+				      &noident, &torn, &terminal);
+		unread += torn;
+	}
+	mxfs_pal_log(MXFS_LOG_INFO,
+		     "mxfs: P-BOOT-SEAL-RESCAN gap_ms=%llu window_ms=%u moved=%u "
+		     "unread=%u victims=%u victim_mask=0x%016llx noident=%u "
+		     "terminal_guards=%u ms=%llu rc=%d -- the seal's fresh sample, "
+		     "after the claim, compared with the entry scan's baseline "
+		     "(boot_seal_rescan_bounded=1)",
+		     (unsigned long long)(issue - base->done_ms), base->window_ms,
+		     moved, unread, n, (unsigned long long)victims, noident,
+		     terminal, (unsigned long long)(mxfs_pal_time_ms() - issue), rc);
+	if (rc == 0) {
+		*n_out = n;
+		*victims_out = victims;
+		*moved_out = moved;
+		*unread_out = unread;
+		*noident_out = noident;
+	}
+	mxfs_pal_free(f);
 	return rc;
 }
 
@@ -1636,6 +1944,181 @@ int mxfs_bootstrap_takeover_clear(struct mxfs_bootstrap *b,
  */
 #define MXFS_SLIFE_ZERO_CHUNK   (64u << 10)
 
+/*
+ * slife_zero_threads (D-FIRST-MOUNT-SLICE-ZERO-SERIAL-FUA-TAKES-16S-UNDER-
+ * TARGET-LOAD-PREP-OVERRAN): the claim-time zero's 1019-1024 FUA writes and its
+ * read-back of every chunk ran one command at a time, ~32 ms a command under
+ * target load (lapq_fkc1: write_ms 32-33 s, read_ms 31-35 s of a 64-67 s
+ * zero).  > 1: the same writes, still FUA each, run on that many PAL threads
+ * over disjoint chunk ranges, and all of them complete before the flush; then
+ * the same read-back of every byte runs on that many threads, and all of them
+ * complete (any non-zero chunk or failed read refusing the mount) before
+ * READY.  What makes the zero durable is unchanged: FUA on every write (the
+ * flush is blkdev_issue_flush, which a write-through-reporting device
+ * completes without a command), the read-back proof whole.  16 is the default
+ * since lapq_slz2 (under host-disk load the zero took 69-74 s at 1 and
+ * 6.2-6.8 s at 16; quiet 0.87-1.20 s at 1 and 0.38-0.43 s at 16, lapq_slz1;
+ * a 0xa5 prefill left no sector in either arm, read from the host image, and
+ * a poisoned read-back refused the mount, lapq_slz1/slz3).  1 = one command
+ * at a time, as before: the control.  At most 32.
+ *
+ * TEST ONLY, default 0: slife_dbg_readback_poison (one-shot) makes the next
+ * claim's read-back see one non-zero byte in its first chunk, which must
+ * refuse the mount like a real one (slife_readback_refused_n counts every
+ * refusal); slife_dbg_prefill writes the payload with a non-zero pattern
+ * (0xa5) before the zero, so the zero must replace it.
+ */
+#define MXFS_SLIFE_ZERO_THREADS_MAX	32
+#ifdef __KERNEL__
+static int mxfs_slife_zero_threads = 16;
+module_param_named(slife_zero_threads, mxfs_slife_zero_threads, int, 0644);
+MODULE_PARM_DESC(slife_zero_threads,
+		 "threads the first mount's log-slice zero writes (FUA) and reads back with, over disjoint chunk ranges (16, default; 1 = one command at a time, as before, the control; at most 32)");
+static int mxfs_slife_dbg_readback_poison;
+module_param_named(slife_dbg_readback_poison, mxfs_slife_dbg_readback_poison, int, 0644);
+MODULE_PARM_DESC(slife_dbg_readback_poison,
+		 "TEST ONLY, one-shot (default 0): the next slice zero's read-back sees one non-zero byte, which must refuse the mount");
+static int mxfs_slife_dbg_prefill;
+module_param_named(slife_dbg_prefill, mxfs_slife_dbg_prefill, int, 0644);
+MODULE_PARM_DESC(slife_dbg_prefill,
+		 "TEST ONLY (default 0): the slice payload is written with 0xa5 before the zero, so the zero must replace it");
+static int mxfs_slife_readback_refused_n;
+module_param_named(slife_readback_refused_n, mxfs_slife_readback_refused_n, int, 0644);
+MODULE_PARM_DESC(slife_readback_refused_n,
+		 "slice zeros whose read-back found a non-zero chunk and refused the mount");
+#else
+static int mxfs_slife_zero_threads = 16;
+static int mxfs_slife_dbg_readback_poison;
+static int mxfs_slife_dbg_prefill;
+static int mxfs_slife_readback_refused_n;
+#endif
+
+/* one range of chunks of the claim-time zero, written (FUA) or read back */
+struct slife_zero_part {
+	mxfs_bdev_t	*dev;
+	uint64_t	 payload_off, payload_len;
+	uint64_t	 lo, hi;		/* byte offsets into the payload */
+	const uint8_t	*zb;			/* the zero chunk, shared, read-only */
+	uint8_t		*rb;			/* this part's read buffer */
+	int		 readback;
+	int		 poison;		/* TEST: corrupt this part's first read */
+	int		 rc;
+	int		 mismatch;
+	uint64_t	 bad_off;
+};
+
+static void slife_zero_range(struct slife_zero_part *p)
+{
+	uint64_t done;
+
+	for (done = p->lo; done < p->hi; done += MXFS_SLIFE_ZERO_CHUNK) {
+		uint32_t len = (uint32_t)((p->payload_len - done) < MXFS_SLIFE_ZERO_CHUNK ?
+					  (p->payload_len - done) : MXFS_SLIFE_ZERO_CHUNK);
+		int rc;
+
+		if (!p->readback) {
+			rc = mxfs_pal_bdev_write_fua(p->dev, p->payload_off + done,
+						     p->zb, len);
+		} else {
+			rc = mxfs_pal_bdev_read_prio(p->dev, p->payload_off + done,
+						     p->rb, len);
+			if (!rc && p->poison) {
+				p->rb[0] ^= 0x01;
+				p->poison = 0;
+			}
+			if (!rc && memcmp(p->rb, p->zb, len) != 0) {
+				p->mismatch = 1;
+				rc = -EIO;
+			}
+		}
+		if (rc) {
+			p->rc = rc;
+			p->bad_off = p->payload_off + done;
+			return;
+		}
+	}
+}
+
+static void slife_zero_part_fn(void *arg)
+{
+	slife_zero_range(arg);
+}
+
+/*
+ * One pass of the zero (readback 0: the FUA writes; 1: the read-back) over
+ * the whole payload on nthr parts; every part has finished when it returns.
+ * 0, or the first failing part's rc with *bad_off / *mismatch set.
+ */
+static int slife_zero_pass(mxfs_bdev_t *dev, uint64_t payload_off,
+			   uint64_t payload_len, const uint8_t *zb, int readback,
+			   int nthr, int poison, uint64_t *bad_off, int *mismatch)
+{
+	struct slife_zero_part *parts;
+	mxfs_thread_t **thr;
+	uint64_t nchunks = (payload_len + MXFS_SLIFE_ZERO_CHUNK - 1) /
+			   MXFS_SLIFE_ZERO_CHUNK;
+	uint64_t per;
+	int k, rc = 0;
+
+	if (nthr < 1)
+		nthr = 1;
+	if ((uint64_t)nthr > nchunks)
+		nthr = (int)nchunks;
+	parts = mxfs_pal_alloc(sizeof(*parts) * MXFS_SLIFE_ZERO_THREADS_MAX);
+	thr = mxfs_pal_alloc(sizeof(*thr) * MXFS_SLIFE_ZERO_THREADS_MAX);
+	if (!parts || !thr) {
+		mxfs_pal_free(parts);
+		mxfs_pal_free(thr);
+		return -ENOMEM;
+	}
+	memset(parts, 0, sizeof(*parts) * MXFS_SLIFE_ZERO_THREADS_MAX);
+	memset(thr, 0, sizeof(*thr) * MXFS_SLIFE_ZERO_THREADS_MAX);
+	per = (nchunks + nthr - 1) / nthr;
+	for (k = 0; k < nthr; k++) {
+		struct slife_zero_part *p = &parts[k];
+		uint64_t lo = (uint64_t)k * per * MXFS_SLIFE_ZERO_CHUNK;
+		uint64_t hi = lo + per * MXFS_SLIFE_ZERO_CHUNK;
+
+		p->dev = dev;
+		p->payload_off = payload_off;
+		p->payload_len = payload_len;
+		p->lo = lo < payload_len ? lo : payload_len;
+		p->hi = hi < payload_len ? hi : payload_len;
+		p->zb = zb;
+		p->readback = readback;
+		p->poison = (k == 0) ? poison : 0;
+		if (readback) {
+			p->rb = mxfs_pal_alloc_io(MXFS_SLIFE_ZERO_CHUNK);
+			if (!p->rb)
+				p->rc = -ENOMEM;
+		}
+	}
+	/* parts 1.. on threads (a part whose thread cannot start runs here) */
+	for (k = 1; k < nthr; k++)
+		if (!parts[k].rc && parts[k].lo < parts[k].hi)
+			thr[k] = mxfs_pal_thread_create(slife_zero_part_fn, &parts[k]);
+	if (!parts[0].rc)
+		slife_zero_range(&parts[0]);
+	for (k = 1; k < nthr; k++) {
+		if (thr[k])
+			mxfs_pal_thread_join(thr[k]);
+		else if (!parts[k].rc && parts[k].lo < parts[k].hi)
+			slife_zero_range(&parts[k]);
+	}
+	for (k = 0; k < nthr; k++) {
+		if (parts[k].rc && !rc) {
+			rc = parts[k].rc;
+			*bad_off = parts[k].bad_off;
+			*mismatch = parts[k].mismatch;
+		}
+		if (parts[k].rb)
+			mxfs_pal_free_io(parts[k].rb);
+	}
+	mxfs_pal_free(parts);
+	mxfs_pal_free(thr);
+	return rc;
+}
+
 const char *mxfs_slife_state_name(uint32_t state)
 {
 	switch (state) {
@@ -1748,9 +2231,9 @@ int mxfs_slife_claim_init(mxfs_bdev_t *dev, uint64_t region_off,
 			  uint32_t *after, uint32_t *zero_ms)
 {
 	struct mxfs_slife_record rec;
-	uint64_t off, done, t0, t_written, t_flushed;
+	uint64_t off, t0, t_written, t_flushed, bad_off = 0;
 	uint8_t *zb = NULL, *rb = NULL;
-	int rc;
+	int rc, nthr, mismatch = 0, poison;
 
 	if (before)
 		*before = 0;
@@ -1803,19 +2286,33 @@ int mxfs_slife_claim_init(mxfs_bdev_t *dev, uint64_t region_off,
 		goto out;
 	}
 	memset(zb, 0, MXFS_SLIFE_ZERO_CHUNK);
-	t0 = mxfs_pal_time_ms();
-	for (done = 0; done < payload_len; done += MXFS_SLIFE_ZERO_CHUNK) {
-		uint32_t len = (uint32_t)((payload_len - done) < MXFS_SLIFE_ZERO_CHUNK ?
-					  (payload_len - done) : MXFS_SLIFE_ZERO_CHUNK);
-
-		rc = mxfs_pal_bdev_write_fua(dev, payload_off + done, zb, len);
-		if (rc) {
-			mxfs_pal_log(MXFS_LOG_ERR,
-				     "mxfs: P-SLIFE-ZERO-IO slice=%u off=%llu rc=%d -- "
-				     "the zero did not complete; record left ZEROING",
-				     slice, (unsigned long long)(payload_off + done), rc);
+	nthr = READ_ONCE(mxfs_slife_zero_threads);
+	if (nthr < 1)
+		nthr = 1;
+	if (nthr > MXFS_SLIFE_ZERO_THREADS_MAX)
+		nthr = MXFS_SLIFE_ZERO_THREADS_MAX;
+	if (READ_ONCE(mxfs_slife_dbg_prefill)) {
+		/* TEST: the payload holds something else, as an earlier
+		 * incarnation's log would; the zero must replace every byte */
+		memset(rb, 0xa5, MXFS_SLIFE_ZERO_CHUNK);
+		rc = slife_zero_pass(dev, payload_off, payload_len, rb, 0, nthr, 0,
+				     &bad_off, &mismatch);
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-SLIFE-DBG-PREFILL slice=%u len=%llu rc=%d -- TEST: "
+			     "the payload was written with 0xa5 before the zero",
+			     slice, (unsigned long long)payload_len, rc);
+		if (rc)
 			goto out;
-		}
+	}
+	t0 = mxfs_pal_time_ms();
+	rc = slife_zero_pass(dev, payload_off, payload_len, zb, 0, nthr, 0,
+			     &bad_off, &mismatch);
+	if (rc) {
+		mxfs_pal_log(MXFS_LOG_ERR,
+			     "mxfs: P-SLIFE-ZERO-IO slice=%u off=%llu rc=%d -- "
+			     "the zero did not complete; record left ZEROING",
+			     slice, (unsigned long long)bad_off, rc);
+		goto out;
 	}
 	/* 3. flush barrier, then prove it: read every byte back */
 	t_written = mxfs_pal_time_ms();
@@ -1827,24 +2324,23 @@ int mxfs_slife_claim_init(mxfs_bdev_t *dev, uint64_t region_off,
 		goto out;
 	}
 	t_flushed = mxfs_pal_time_ms();
-	for (done = 0; done < payload_len; done += MXFS_SLIFE_ZERO_CHUNK) {
-		uint32_t len = (uint32_t)((payload_len - done) < MXFS_SLIFE_ZERO_CHUNK ?
-					  (payload_len - done) : MXFS_SLIFE_ZERO_CHUNK);
-
-		rc = mxfs_pal_bdev_read_prio(dev, payload_off + done, rb, len);
-		if (rc)
-			goto out;
-		if (memcmp(rb, zb, len) != 0) {
-			mxfs_pal_log(MXFS_LOG_ERR,
-				     "mxfs: P-SLIFE-ZERO-READBACK slice=%u off=%llu -- "
-				     "the zeroed payload does not read back as zero; the "
-				     "target did not persist the zero.  Record left "
-				     "ZEROING, mount refused",
-				     slice, (unsigned long long)(payload_off + done));
-			rc = -EIO;
-			goto out;
-		}
+	poison = READ_ONCE(mxfs_slife_dbg_readback_poison) != 0;
+	if (poison)
+		WRITE_ONCE(mxfs_slife_dbg_readback_poison, 0);
+	rc = slife_zero_pass(dev, payload_off, payload_len, zb, 1, nthr, poison,
+			     &bad_off, &mismatch);
+	if (rc && mismatch) {
+		mxfs_slife_readback_refused_n++;
+		mxfs_pal_log(MXFS_LOG_ERR,
+			     "mxfs: P-SLIFE-ZERO-READBACK slice=%u off=%llu poison=%d -- "
+			     "the zeroed payload does not read back as zero; the "
+			     "target did not persist the zero.  Record left "
+			     "ZEROING, mount refused",
+			     slice, (unsigned long long)bad_off, poison ? 1 : 0);
+		goto out;
 	}
+	if (rc)
+		goto out;
 	if (zero_ms)
 		*zero_ms = (uint32_t)(mxfs_pal_time_ms() - t0);
 	/*
@@ -1859,8 +2355,8 @@ int mxfs_slife_claim_init(mxfs_bdev_t *dev, uint64_t region_off,
 
 		mxfs_pal_log(MXFS_LOG_INFO,
 			     "mxfs: P-SLIFE-ZERO-PHASES slice=%u chunks=%llu chunk_bytes=%u "
-			     "write_ms=%llu flush_ms=%llu read_ms=%llu total_ms=%llu -- the "
-			     "claim-time zero's serial FUA writes, flush and read-back",
+			     "write_ms=%llu flush_ms=%llu read_ms=%llu total_ms=%llu threads=%d -- the "
+			     "claim-time zero's FUA writes, flush and read-back",
 			     slice,
 			     (unsigned long long)((payload_len + MXFS_SLIFE_ZERO_CHUNK - 1) /
 						  MXFS_SLIFE_ZERO_CHUNK),
@@ -1868,7 +2364,7 @@ int mxfs_slife_claim_init(mxfs_bdev_t *dev, uint64_t region_off,
 			     (unsigned long long)(t_written - t0),
 			     (unsigned long long)(t_flushed - t_written),
 			     (unsigned long long)(t_read - t_flushed),
-			     (unsigned long long)(t_read - t0));
+			     (unsigned long long)(t_read - t0), nthr);
 	}
 
 	/* 4. READY, durable, only now */

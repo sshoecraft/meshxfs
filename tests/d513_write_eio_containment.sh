@@ -86,7 +86,7 @@ PROBE=${FLEET%% *}
 [ "$VICTIM" = "$CONTROL" ] && { echo "FAIL: victim == control"; exit 1; }
 
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-OUT="$REPO/tests/evidence/${STAMP}_d513_write_eio"
+OUT="/mxfs/evidence/${STAMP}_d513_write_eio"
 mkdir -p "$OUT"
 echo "=== d513_write_eio_containment: N=$N victim=$VICTIM control=$CONTROL arm=$ARM skip_control=$SKIP_CONTROL @ $STAMP ==="
 

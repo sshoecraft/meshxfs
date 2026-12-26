@@ -18,19 +18,19 @@
 # prep 300, node_death_replay 500 (walls 376-382 s on 0.54.0), unlinker_death
 # 400 (chain 56 bound).  Waits for chain 58 DONE.
 cd /src/mxfs || exit 1
-while ! grep -q "^DONE" tests/evidence/sess448_chain58_phase5_s448a.log 2>/dev/null; do sleep 30; done
+while ! grep -q "^DONE" /mxfs/evidence/sess448_chain58_phase5_s448a.log 2>/dev/null; do sleep 30; done
 LABEL=${1:-s448b}
-LOG=tests/evidence/sess448_chain59_iclus_relmark_lab_$LABEL.log
+LOG=/mxfs/evidence/sess448_chain59_iclus_relmark_lab_$LABEL.log
 sweep() { # $1 pattern -> per-node counts since 15 min
   for i in $(seq 1 32); do printf "%s " "$(timeout 20 tools/mxfs_sshpass.sh test$i "journalctl -k --since -15min --no-pager 2>/dev/null | grep -ac '$1'" 2>/dev/null | tr -dc '0-9')"; done; echo
 }
 {
   echo "=== sess448 chain59 start $(date -u +%FT%TZ) VERSION=$(cat VERSION) ==="
   OLD=$(modinfo mxfs.ko | awk '/srcversion/{print $2}')
-  timeout 300 make modules KCFLAGS=-DMXFS_ICLUS_RELMARK_READY=1 > tests/evidence/sess448_chain59_build_lab_$LABEL.log 2>&1; brc=$?
+  timeout 300 make modules KCFLAGS=-DMXFS_ICLUS_RELMARK_READY=1 > /mxfs/evidence/sess448_chain59_build_lab_$LABEL.log 2>&1; brc=$?
   NEW=$(modinfo mxfs.ko | awk '/srcversion/{print $2}')
   LAB=$(modinfo mxfs.ko | grep -c 'mxfs_iclus_relmark_lab')
-  echo "STAGE build_lab rc=$brc old_sv=$OLD new_sv=$NEW errors=$(grep -c 'error:' tests/evidence/sess448_chain59_build_lab_$LABEL.log) modinfo_lab=$LAB iclusstr=$(strings -a mxfs.ko | grep -c 'P-RELMARK-ICLUS')"
+  echo "STAGE build_lab rc=$brc old_sv=$OLD new_sv=$NEW errors=$(grep -c 'error:' /mxfs/evidence/sess448_chain59_build_lab_$LABEL.log) modinfo_lab=$LAB iclusstr=$(strings -a mxfs.ko | grep -c 'P-RELMARK-ICLUS')"
   if [ "$brc" -ne 0 ] || [ "$LAB" -ne 1 ] || [ "$(strings -a mxfs.ko | grep -c 'P-RELMARK-ICLUS')" -eq 0 ]; then echo "ABORT: lab build failed or not a lab build"; echo "DONE $(date -u +%FT%TZ)"; exit 1; fi
   MXFS_EXTRA_MODARGS='icluster_dlm=1' timeout 300 ./run.sh 32/disk/caw/mpath prep_cluster; prc=$?; echo "STAGE prep_lab rc=$prc"
   echo "LAB-ADMITTED nodes: $(sweep 'ICLUS-RELMARK-LAB-BUILD')"
@@ -39,7 +39,7 @@ sweep() { # $1 pattern -> per-node counts since 15 min
   for lap in 1 2 3; do
     [ $lap -gt 1 ] && { MXFS_EXTRA_MODARGS='icluster_dlm=1' timeout 300 ./run.sh 32/disk/caw/mpath prep_cluster; echo "STAGE prep_ndr$lap rc=$?"; }
     T0=$(date +%s); timeout 500 ./run.sh 32/disk/caw/mpath node_death_replay; echo "STAGE node_death_replay$lap rc=$? wall=$(( $(date +%s) - T0 ))s"
-    D=$(ls -dt tests/evidence/board_*_node_death_replay | head -1); echo "EVIDENCE $D"
+    D=$(ls -dt /mxfs/evidence/board_*_node_death_replay | head -1); echo "EVIDENCE $D"
     for l in shared single; do
       echo "LAP$lap $l: $(grep -a '^VERDICT\|WAIT ' $D/$l.log 2>/dev/null | head -2 | cut -c1-140 | tr '\n' ' ')"
       grep -a 'victim_slot=' $D/$l.log 2>/dev/null | sed 's/^/LAP'$lap' '$l' /' | grep -ao 'LAP[0-9] [a-z]* victim_slot=[0-9]* \|WOULD_APPLY=[0-9]*\|REDUNDANT_CLEAN=[0-9]*\|redundant_skipped=[0-9]*\|relmarks=[0-9]*\|relmark_overflow=[0-9]*' | tr '\n' ' '; echo
@@ -52,14 +52,14 @@ sweep() { # $1 pattern -> per-node counts since 15 min
   done
   for i in 1 2; do
     MXFS_EXTRA_MODARGS='icluster_dlm=1' timeout 300 ./run.sh 32/disk/caw/mpath prep_cluster; echo "STAGE prep_oud$i rc=$?"
-    EV=tests/evidence/sess448_chain59_oud${i}_$LABEL; mkdir -p "$EV"
+    EV=/mxfs/evidence/sess448_chain59_oud${i}_$LABEL; mkdir -p "$EV"
     T0=$(date +%s); timeout 400 tests/openunlink_deaths.sh unlinker_death test1 test2 > "$EV/deaths.txt" 2>&1; rc=$?
     echo "STAGE unlinker_death$i rc=$rc wall=$(( $(date +%s) - T0 ))s $(grep -a 'RESULT' "$EV/deaths.txt" | head -1 | cut -c1-160)"
     echo "OUD$i ICLUS-UNMARKED: $(sweep 'P-RELMARK-ICLUS-UNMARKED')"
   done
   # back to the PRODUCTION build
-  timeout 300 make modules > tests/evidence/sess448_chain59_build_prod_$LABEL.log 2>&1; brc=$?
-  echo "STAGE build_prod rc=$brc sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') modinfo_lab=$(modinfo mxfs.ko | grep -c 'mxfs_iclus_relmark_lab') errors=$(grep -c 'error:' tests/evidence/sess448_chain59_build_prod_$LABEL.log)"
+  timeout 300 make modules > /mxfs/evidence/sess448_chain59_build_prod_$LABEL.log 2>&1; brc=$?
+  echo "STAGE build_prod rc=$brc sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') modinfo_lab=$(modinfo mxfs.ko | grep -c 'mxfs_iclus_relmark_lab') errors=$(grep -c 'error:' /mxfs/evidence/sess448_chain59_build_prod_$LABEL.log)"
   timeout 300 ./run.sh 32/disk/caw/mpath prep_cluster; echo "STAGE prep_prod rc=$?"
   echo "DONE $(date -u +%FT%TZ)"
 } >> "$LOG" 2>&1

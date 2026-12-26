@@ -19,4 +19,4 @@ Ruling: docs/rulings/item5-inc3-4-completion-takeover-stopship.md. Design text: 
 - 3c: engine (xfs_mxfs_dlm.c), credential + RECOVERY_INSTALLING/EXCLUSIVE pag fields, transfer op (dlm_caw.c, purge-class CAS with mint) + receipts, proof + advance_obl_done, DONE cleanup, dependency requeue in the reap loop, custodian check under the guard, RMAPBT gate, verdict flip (xfs_log.c 1435), tests.
 
 ## Timing rule this session
-Chain 88 builds at its start; chain 89 builds LAB then prod; chains 90-93 must run the unmodified 0.63.0 prod build. Source edits only after chain 89's prod build log exists (tests/evidence/sess461_chain89_build_prod_*.log) — the tree must be compile-clean whenever a chain build starts.
+Chain 88 builds at its start; chain 89 builds LAB then prod; chains 90-93 must run the unmodified 0.63.0 prod build. Source edits only after chain 89's prod build log exists (/mxfs/evidence/sess461_chain89_build_prod_*.log) — the tree must be compile-clean whenever a chain build starts.

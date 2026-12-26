@@ -120,7 +120,7 @@ NODES=$(tools/mxfs_lab.sh group "$GROUP")
 . tests/lib/runlock.sh
 vmhold_take "unstaged_slot_ab $LABEL" $NODES \
     || { echo "RESULT: ABORT label=$LABEL -- could not hold $NODES"; exit 2; }
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_unstaged_slot_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_unstaged_slot_$LABEL
 mkdir -p "$OUT"
 MARK="UNSTAGED-SLOT-$LABEL-$$"
 P=/sys/module/mxfs/parameters

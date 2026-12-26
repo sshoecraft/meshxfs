@@ -34,7 +34,7 @@ POWER="$HERE/tools/node_power.sh"
 S=${1:-vstest1}; V=${2:-vstest2}; ATTEMPTS=${3:-1}
 SHARED_WWID=${SHARED_WWID:-naa.6000c2952d4cf17b9c6f50c882f9dda9}
 WRITERS=${WRITERS:-8}; RING_MB=${RING_MB:-64}; RUN_S=${RUN_S:-6}; WATCH_S=${WATCH_S:-20}
-OUT=${OUT:-$HERE/tests/evidence/vsphere/quiesce-$(date -u +%Y%m%dT%H%M%SZ)}
+OUT=${OUT:-/mxfs/evidence/vsphere/quiesce-$(date -u +%Y%m%dT%H%M%SZ)}
 mkdir -p "$OUT"
 gssh() { local t=$1 n=$2; shift 2; timeout "$t" "$SSH" "$n.vm.localdomain" "$@" 2>&1 | grep -avE '^Warning: Permanently|^Unauthorized access|^If you are not|^$'; }
 DEV_OF='for d in /sys/block/sd*; do [ "$(cat $d/device/wwid 2>/dev/null)" = "@WWID@" ] && { echo /dev/${d##*/}; exit 0; }; done; exit 1'

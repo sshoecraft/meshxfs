@@ -22,7 +22,7 @@ implementation. Nothing here restores the withdrawn deployment clause.
 ## 1. What the live-loser lap established, and the ordering it did not
 
 The alive-but-silent victim lap (0.89.19,
-`tests/evidence/20260920T134039Z_fcut7_s86b_cut7`) establishes that a live,
+`/mxfs/evidence/20260920T134039Z_fcut7_s86b_cut7`) establishes that a live,
 actively issuing node can meet reservation conflicts, confirm through PR IN
 that its own registration is gone, withdraw its mount without taking the node
 down, and **stay** withdrawn when the target later becomes permissive. That

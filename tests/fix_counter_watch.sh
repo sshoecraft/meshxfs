@@ -25,7 +25,7 @@
 #
 # Usage: tests/fix_counter_watch.sh LABEL STOPFILE NODE [NODE ...]
 #   Runs until STOPFILE exists.  Launch it detached (nohup setsid ... &).
-# Output: tests/evidence/fix_counter_watch_<LABEL>.out, one line per node per
+# Output: /mxfs/evidence/fix_counter_watch_<LABEL>.out, one line per node per
 #   sample: <iso> <node> src=<srcversion> up=<uptime, s>
 #   nogrant= phantom= dup= rearm= partial= below= retarget= parked=
 #   fmtbehind= fmtkeep= relay=
@@ -39,7 +39,7 @@ shift 2
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$HERE" || exit 1
 SSH="$HERE/tools/mxfs_sshpass.sh"
-O="tests/evidence/fix_counter_watch_$LABEL.out"
+O="/mxfs/evidence/fix_counter_watch_$LABEL.out"
 T=$(mktemp -d)
 REMOTE='P=/sys/module/mxfs/parameters
 d=$(dmesg 2>/dev/null)

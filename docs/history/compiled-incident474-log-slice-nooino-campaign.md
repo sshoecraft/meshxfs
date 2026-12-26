@@ -52,7 +52,7 @@ established at handoff — this is where incident474 begins as an open incident.
 `docs/history/docs/history/docs/history/compiled-incident474-log-slice-nooino-campaign.md`: incident474
 ledgered as two arms — `D-NOINO-RELFENCE-AIL-FREEZE-474` (arm A) and
 `D-WITHDRAWN-NODE-CASCADE-NONCONTAINMENT-474` (arm B), critical, evidence moved off
-volatile scratchpad to `tests/evidence/incident474/*.klog.gz`. Built 0.11.475/476: a
+volatile scratchpad to `/mxfs/evidence/incident474/*.klog.gz`. Built 0.11.475/476: a
 self-latching `ailstuck_probe` that arms at stall==2 so `P129-CLSKIP` names the frozen
 item's skip reason in-incident. Measured baseline: pre-arming the probe fleet-wide is
 counterproductive — healthy laps fire all four P129-CLSKIP reasons ~100+/lap/node, burning

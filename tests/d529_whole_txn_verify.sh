@@ -25,13 +25,13 @@
 #     The knob is cleared afterwards.
 #
 # Usage: tests/d529_whole_txn_verify.sh [A|B|AB] [victim] [peer] [nodes]
-# Env:   D529_OUT (evidence dir root, default tests/evidence/<ts>_d529)
+# Env:   D529_OUT (evidence dir root, default /mxfs/evidence/<ts>_d529)
 set -u
 ARMS=${1:-AB}; VICTIM=${2:-test20}; PEER=${3:-test1}; NODES=${4:-32}
 cd "$(dirname "$0")/.." || exit 2
 SSH=tools/mxfs_sshpass.sh
 TS=$(date -u +%Y%m%dT%H%M%SZ); T0=$(date +%s)
-ROOT=${D529_OUT:-tests/evidence/${TS}_d529}
+ROOT=${D529_OUT:-/mxfs/evidence/${TS}_d529}
 mkdir -p "$ROOT"
 CLASS_RE='P227-FR-ENFORCE-ADMIT\|P227-FR-ATOMIC-SKIP\|P227-FR-SBCOUNTER-CLEANSKIP\|P227-SNLOCAL-ACCEPT\|P-DBG-FR-TAINT-INJECT'
 

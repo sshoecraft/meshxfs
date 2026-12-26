@@ -18,7 +18,7 @@ The last rule is applied only in a file whose every run.sh invocation is at 2 no
 has none): the harnesses that carry it are 2-node, and one at another size is left for a person.
 
 Kernel-facing transport names are NOT touched: `prep_node.sh tcp|caw` and force_transport take
-what the module takes. History is not touched: docs/history, docs/rulings, tests/evidence and
+what the module takes. History is not touched: docs/history, docs/rulings, /mxfs/evidence and
 .ccmemory are skipped, and so are the tools that define or migrate the codes.
 """
 from __future__ import annotations
@@ -32,7 +32,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import configuration  # noqa: E402
 
-SKIP_DIRS = ("docs/history", "docs/rulings", "tests/evidence", ".ccmemory", ".git", "dist",
+SKIP_DIRS = ("docs/history", "docs/rulings", "/mxfs/evidence", ".ccmemory", ".git", "dist",
              "node_modules")
 SKIP_FILES = ("tools/configuration.py", "tools/criteria.py", "tools/defects.py",
               "scripts/rekey_invocations.py", "scripts/migrate_configuration_keys.py")

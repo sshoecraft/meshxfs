@@ -68,7 +68,7 @@ while [ $# -gt 0 ]; do
     shift
 done
 cd "$(dirname "$0")/.." || exit 2
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_capture_gate_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_capture_gate_$LABEL
 mkdir -p "$OUT"
 [ -r "$MANIFEST" ] || { echo "ABORT: gate manifest $MANIFEST is not readable"; exit 2; }
 echo "=== capture_fault_gate label=$LABEL manifest=$MANIFEST healthy=$HEALTHY out=$OUT $(date -u +%FT%TZ) ==="

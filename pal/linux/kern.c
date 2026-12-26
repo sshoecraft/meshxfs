@@ -51,6 +51,9 @@
 #include <linux/fs.h>
 #include <linux/kthread.h>
 #include <linux/completion.h>
+#include <linux/refcount.h>
+#include <linux/workqueue.h>
+#include <linux/mempool.h>		/* the abandoned-write fence's held completions */
 #include <linux/kmod.h>
 #include <linux/mutex.h>
 #include <linux/rwsem.h>
@@ -59,6 +62,7 @@
 #include <linux/delay.h>
 #include <linux/ktime.h>
 #include <linux/sched.h>
+#include <linux/ioprio.h>	/* set_task_ioprio for mxfs_pal_io_prio_raise */
 #include <linux/hashtable.h>
 #include <linux/sched/debug.h>	/* sched_show_task for mxfs_pal_dump_task_stack */
 #include <linux/sched/signal.h>	/* 0.75.29: signal_pending for the condition waits */
@@ -392,10 +396,64 @@ static struct bio *build_bio(struct block_device *bdev, uint64_t abs_offset,
 	return bio;
 }
 
+/* the abandoned-write fence's wait for a synchronous write (defined with the
+ * fence, below) */
+static int mxfs_mpf_sync_wait(struct block_device *bdev);
+
+/*
+ * A caller's buffer that does not start on a 512-byte boundary (a record on the
+ * stack, a member of a structure) is copied through one that does.  A device
+ * whose queue asks for sector-aligned memory (dma_alignment 511, the block
+ * layer's default and the lab's iSCSI LUNs') may refuse the bio with -EINVAL:
+ * from 6.18 when the buffer straddles two pages, on 7.3 always (measured: the
+ * first mount of a new volume on 7.3.9-1-pve, P-SLIFE-REFUSED rc=-22, whose
+ * 512-byte lifecycle record is on the stack).
+ */
+static atomic_t mxfs_bdev_bounced_n = ATOMIC_INIT(0);
+module_param_named(bdev_bounced_n, mxfs_bdev_bounced_n.counter, int, 0444);
+MODULE_PARM_DESC(bdev_bounced_n,
+	"read-only: device reads and writes copied through an aligned buffer because the caller's was not on a 512-byte boundary");
+
+static inline bool io_misaligned(const void *buf)
+{
+	return ((unsigned long)buf & (SECTOR_SIZE - 1)) != 0;
+}
+
+/* an aligned stand-in for @buf, holding its bytes for a write; NULL: no memory */
+static void *io_bounce(const void *buf, uint32_t len, bool wr)
+{
+	void *b = kvmalloc(roundup_pow_of_two(max_t(uint32_t, len, SECTOR_SIZE)),
+			   GFP_NOIO);
+
+	if (!b)
+		return NULL;
+	atomic_inc(&mxfs_bdev_bounced_n);
+	if (wr)
+		memcpy(b, buf, len);
+	return b;
+}
+
+static int io_unbounce(void *buf, void *b, uint32_t len, bool wr, int ret)
+{
+	if (!wr && !ret)
+		memcpy(buf, b, len);
+	kvfree(b);
+	return ret;
+}
+
 static int bdev_sync_io(struct mxfs_bdev *dev, uint64_t offset,
 			void *buf, uint32_t len, unsigned int op)
 {
 	unsigned int done = 0;
+
+	if (unlikely(io_misaligned(buf))) {
+		bool wr = op_is_write(op & REQ_OP_MASK);
+		void *b = io_bounce(buf, len, wr);
+
+		if (!b)
+			return -ENOMEM;
+		return io_unbounce(buf, b, len, wr, bdev_sync_io(dev, offset, b, len, op));
+	}
 
 	while (done < len) {
 		struct bio *bio;
@@ -410,6 +468,16 @@ static int bdev_sync_io(struct mxfs_bdev *dev, uint64_t offset,
 
 		ret = submit_bio_wait(bio);
 		bio_put(bio);
+		/* a write that may still have a copy in flight on a failed
+		 * multipath path is not done until that copy can no longer
+		 * execute (mp_abandoned_fence) */
+		if (op_is_write(op)) {
+			/* failed too: its caller may retry or fall back (F7) */
+			int fw = mxfs_mpf_sync_wait(dev->bdev);
+
+			if (!ret)
+				ret = fw;
+		}
 
 		if (ret)
 			return ret;
@@ -674,6 +742,15 @@ static int mxfs_pal_bio_sync_bdev(struct block_device *bdev, uint64_t lba_512,
 		}
 		return bdev_read_widened(bdev, lba_512, buf, len, bio_read_sync_raw);
 	}
+	if (unlikely(io_misaligned(buf))) {
+		bool wr = op_is_write(op & REQ_OP_MASK);
+		void *b = io_bounce(buf, len, wr);
+
+		if (!b)
+			return -ENOMEM;
+		return io_unbounce(buf, b, len, wr,
+				   mxfs_pal_bio_sync_bdev(bdev, lba_512, b, len, op));
+	}
 	while (done < len) {
 		struct bio *bio;
 		unsigned int batch_len;
@@ -685,6 +762,13 @@ static int mxfs_pal_bio_sync_bdev(struct block_device *bdev, uint64_t lba_512,
 			return -ENOMEM;
 		ret = submit_bio_wait(bio);
 		bio_put(bio);
+		/* (mp_abandoned_fence: as bdev_sync_io) */
+		if (op_is_write(op & REQ_OP_MASK)) {
+			int fw = mxfs_mpf_sync_wait(bdev);	/* (failed too, F7) */
+
+			if (!ret)
+				ret = fw;
+		}
 		if (ret)
 			return ret;
 		if (batch_len == 0 || (batch_len & 511) != 0)
@@ -888,6 +972,15 @@ static int bdev_pipelined_read(struct mxfs_bdev *dev, uint64_t offset,
 	unsigned int done = 0;
 	int ret = 0;
 
+	if (unlikely(io_misaligned(buf))) {
+		void *b = io_bounce(buf, len, false);
+
+		if (!b)
+			return -ENOMEM;
+		return io_unbounce(buf, b, len, false,
+				   bdev_pipelined_read(dev, offset, b, len));
+	}
+
 	slots = kmalloc_array(MXFS_MAX_INFLIGHT_BIOS,
 			      sizeof(struct mxfs_inflight), GFP_KERNEL);
 	if (!slots)
@@ -984,6 +1077,10 @@ int mxfs_pal_scsi_read_fua_bdev(struct block_device *bdev, uint64_t lba_512,
 void mxfs_pal_scsi_fenced_path_reset_bdev(struct block_device *bdev);
 /* fenced-path resets queued and not yet finished: the unload waits for them */
 static atomic_t mxfs_fpr_pending = ATOMIC_INIT(0);
+/* the bounded FUA read's workers (A LOCK-SLOT READ ON A PATH THAT STOPPED
+ * ANSWERING); NULL until module init made it, and every read then waits on
+ * its caller */
+static struct workqueue_struct *mxfs_fua_rd_wq;
 
 /*
  * sess-tcp (PROVEN BY INSTRUMENT): the LIO/tcm_loop test backstore REJECTS the
@@ -1066,6 +1163,8 @@ struct mxfs_sdev_cache_ent {
 	dev_t			devt;
 	struct scsi_device	*sdev;		/* cache's own reference */
 	unsigned long		retry_at;	/* negative entry: no rescan before */
+	pid_t			mover;		/* path_move_keep_entry: the task moving
+						 * off the kept passed-over sdev; 0 = none */
 };
 
 static struct mxfs_sdev_cache_ent mxfs_sdev_cache[MXFS_SDEV_CACHE_SIZE];
@@ -1079,7 +1178,7 @@ static DEFINE_SPINLOCK(mxfs_sdev_cache_lock);
  * that time waits or fails, while the map's other path answers at once.  The
  * cache below kept such a path because it was online.  Measured on
  * 8/disk/caw/mpath path_fence_degraded with a 20 s death window
- * (tests/evidence/board_20261023T090913Z-g8_path_fence_degraded,
+ * (/mxfs/evidence/board_20261023T090913Z-g8_path_fence_degraded,
  * kmsg_test8_fromnode.gz): the heartbeat's identity read waited its whole 8 s
  * bound on the dead path, the beat after it failed there when the session's
  * error was finally detected, the path went offline 15 s after the death, and
@@ -1102,6 +1201,7 @@ struct mxfs_sdev_avoid_ent {
 	unsigned int	host, channel, id;
 	u64		lun;
 	unsigned long	until;		/* jiffies; 0 = unused */
+	bool		move_held;	/* dbg_mpath_move_hold_ms has held a move off it */
 };
 
 static struct mxfs_sdev_avoid_ent mxfs_sdev_avoid_tab[MXFS_SDEV_AVOID_MAX];
@@ -1114,6 +1214,58 @@ MODULE_PARM_DESC(path_avoid,
 		 "transport while another path of the logical unit is online, for "
 		 "30 s: 1 (default); 0 keeps a path until its transport takes it "
 		 "offline (same-build control)");
+
+/*
+ * TEST ONLY.  Hold the first move off a newly passed-over cached path this
+ * long (ms) before its sibling scan; every later move off the same path, until
+ * it is passed over afresh, runs as before.  While a move runs,
+ * mxfs_bdev_to_sdev has already emptied the device's cache entry, so a
+ * passthrough that asks in that time finds no entry and resolves by content,
+ * reading the identity sector through the map, which may still route it to the
+ * dead path.  Caught once with the window a millisecond wide (lapq_pvb4 row
+ * f3: a heartbeat read queued in the same millisecond as the move waited
+ * 14.6 s), in none of lapq_pvb5's 36 fix-arm windows; the hold makes that race
+ * happen on purpose, once per path loss, so what follows it can be read
+ * (H-BEAT2, D-BEAT-WAITS-ON-CTX-LOCK-ACROSS-DEAD-PATH-LIVE-NODE-SHUTS-DOWN).
+ * Holding every move would also stall whichever thread moves, the heartbeat's
+ * own among them, which is not the race.  0 = off: no hold.
+ */
+static unsigned int mxfs_dbg_mpath_move_hold_ms;
+module_param_named(dbg_mpath_move_hold_ms, mxfs_dbg_mpath_move_hold_ms, uint, 0644);
+MODULE_PARM_DESC(dbg_mpath_move_hold_ms,
+		 "TEST: hold the first move off a newly passed-over cached "
+		 "multipath path this long (ms) before its sibling scan, the "
+		 "device's cache entry empty meanwhile unless path_move_keep_entry "
+		 "keeps the path in it (0 = off)");
+
+/*
+ * KEEP THE PASSED-OVER PATH CACHED WHILE A MOVE RUNS.  The move off a
+ * passed-over cached path (mxfs_bdev_to_sdev) empties the device's cache entry
+ * before its sibling scan and fills it after, so a passthrough that asks in
+ * between finds no entry and resolves by content, reading the identity sector
+ * through the map, which may still route it to the dead path (A PATH THAT IS
+ * DEAD BUT STILL ONLINE).  Caught with the window a millisecond wide (lapq_pvb4
+ * row f3, pve9-7: a heartbeat read queued in the same millisecond as a read
+ * bound's move waited 14.6 s on the dead path, no beat landed within the lease,
+ * and the node shut down with its other path up): hypothesis H-BEAT2 of
+ * D-BEAT-WAITS-ON-CTX-LOCK-ACROSS-DEAD-PATH-LIVE-NODE-SHUTS-DOWN.
+ *
+ * 1: the entry keeps the passed-over path, and the cache's reference to it,
+ * until the move installs its sibling.  A passthrough that asks meanwhile finds
+ * the path passed over and runs its own sibling scan, which sends no command
+ * (P-MPATH-KEEP-MEET names it and the task moving); the first move to finish
+ * installs its sibling and the others keep it.  A move that finds no sibling
+ * empties the entry and resolves by content, as with 0.  0 (default): the move
+ * empties the entry first, as before (the same-build control).
+ */
+static int mxfs_path_move_keep_entry;
+module_param_named(path_move_keep_entry, mxfs_path_move_keep_entry, int, 0644);
+MODULE_PARM_DESC(path_move_keep_entry,
+		 "keep a passed-over multipath path in the device's cache entry "
+		 "while a passthrough moves off it, so one that asks meanwhile "
+		 "moves itself instead of resolving by content through the map: "
+		 "1; 0 (default) empties the entry for the move (same-build "
+		 "control)");
 
 static bool mxfs_sdev_avoid_match(const struct mxfs_sdev_avoid_ent *a,
 				  const struct scsi_device *sdev)
@@ -1175,6 +1327,10 @@ static void mxfs_sdev_avoid(struct scsi_device *sdev, const char *why)
 				slot = i;
 	}
 	a = &mxfs_sdev_avoid_tab[slot];
+	/* a path newly passed over may have one move held off it; a refresh of
+	 * an entry still in force keeps what it had */
+	if (!mxfs_sdev_avoid_match(a, sdev) || time_after_eq(jiffies, a->until))
+		a->move_held = false;
 	a->host = sdev->host->host_no;
 	a->channel = sdev->channel;
 	a->id = sdev->id;
@@ -1186,6 +1342,29 @@ static void mxfs_sdev_avoid(struct scsi_device *sdev, const char *why)
 			   sdev->host->host_no, sdev->channel, sdev->id,
 			   (unsigned long long)sdev->lun, why,
 			   jiffies_to_msecs(MXFS_SDEV_AVOID));
+}
+
+/* dbg_mpath_move_hold_ms: true once for each time `sdev` is newly passed over,
+ * for the first move off it; false for every later move, and for a path that is
+ * not passed over (an offline one). */
+static bool mxfs_sdev_move_hold_take(struct scsi_device *sdev)
+{
+	bool take = false;
+	int i;
+
+	spin_lock(&mxfs_sdev_avoid_lock);
+	for (i = 0; i < MXFS_SDEV_AVOID_MAX; i++) {
+		struct mxfs_sdev_avoid_ent *a = &mxfs_sdev_avoid_tab[i];
+
+		if (mxfs_sdev_avoid_match(a, sdev) &&
+		    time_before(jiffies, a->until) && !a->move_held) {
+			a->move_held = true;
+			take = true;
+			break;
+		}
+	}
+	spin_unlock(&mxfs_sdev_avoid_lock);
+	return take;
 }
 
 /* The only path left: being passed over buys nothing, and a cached path still
@@ -1223,6 +1402,9 @@ static struct scsi_device *mxfs_sdev_resolve_sibling(struct block_device *bdev,
  * reservation key (defined with the per-path reservation commands). */
 static bool mxfs_pr_path_refused(dev_t devt, struct scsi_device *sdev);
 static void mxfs_pr_maps_release(void);
+static void mxfs_mpf_release(void);
+struct mxfs_pr_paths;
+static void mxfs_mpf_refresh(dev_t devt, u64 key, const struct mxfs_pr_paths *all);
 static void mxfs_sra_release(void);
 
 /* Read the first 512 bytes of the block at absolute LBA `lba` (the device's own
@@ -1232,6 +1414,84 @@ static void mxfs_sra_release(void);
  * reports UA (e.g. 0x29 power-on/reset). */
 static int mxfs_sdev_read_lba_block(struct scsi_device *sdev, u64 lba, void *buf,
 				    unsigned int blen);
+
+/*
+ * What the SCSI passthrough commands this module issues cost, by kind, since
+ * load (passthru_stats, read only).  A passthrough request is not counted in
+ * the block layer's disk statistics (blk_account_io_start skips it unless the
+ * queue's iostats_passthrough is set, and 6.8 has no such switch), so
+ * /sys/class/block/<dev>/stat shows none of the CAW lock traffic, the FUA
+ * coherency reads or the PR commands: a lap that judged whether its rounds
+ * waited on the device from that file saw only the bio half
+ * (D-FOURKN-MERGE-LAP-REMOUNT-HUNG-68S-AND-WORKERS-RAN-3-OF-20-ROUNDS-UNEXPLAINED,
+ * lapq_mwl1).  Each kind: commands completed (any outcome), their summed and
+ * largest wall in microseconds, and how many were in flight at the most.
+ * caw is caw_manual_bio (every COMPARE AND WRITE), rd the READ(16) and data-in
+ * passthroughs (mxfs_sdev_read_lba_block, mxfs_scsi_exec_in: the FUA coherency
+ * reads), wr the FUA write passthrough.  Persistent-reservation commands are
+ * not counted.  Counting only: nothing reads these but the parameter.
+ */
+enum { MXFS_PT_CAW, MXFS_PT_RD, MXFS_PT_WR, MXFS_PT_KINDS };
+static atomic64_t mxfs_pt_n[MXFS_PT_KINDS];
+static atomic64_t mxfs_pt_us[MXFS_PT_KINDS];
+static atomic64_t mxfs_pt_max_us[MXFS_PT_KINDS];
+static atomic_t mxfs_pt_inflight[MXFS_PT_KINDS];
+static atomic_t mxfs_pt_inflight_max[MXFS_PT_KINDS];
+
+static u64 mxfs_pt_begin(int kind)
+{
+	int cur = atomic_inc_return(&mxfs_pt_inflight[kind]);
+	int old = atomic_read(&mxfs_pt_inflight_max[kind]);
+
+	while (cur > old) {
+		int seen = atomic_cmpxchg(&mxfs_pt_inflight_max[kind], old, cur);
+
+		if (seen == old)
+			break;
+		old = seen;
+	}
+	return ktime_get_ns();
+}
+
+static void mxfs_pt_end(int kind, u64 t0)
+{
+	s64 us = (s64)((ktime_get_ns() - t0) / 1000);
+	s64 old = atomic64_read(&mxfs_pt_max_us[kind]);
+
+	atomic_dec(&mxfs_pt_inflight[kind]);
+	atomic64_inc(&mxfs_pt_n[kind]);
+	atomic64_add(us, &mxfs_pt_us[kind]);
+	while (us > old) {
+		s64 seen = atomic64_cmpxchg(&mxfs_pt_max_us[kind], old, us);
+
+		if (seen == old)
+			break;
+		old = seen;
+	}
+}
+
+static int mxfs_passthru_stats_get(char *buf, const struct kernel_param *kp)
+{
+	static const char *const name[MXFS_PT_KINDS] = { "caw", "rd", "wr" };
+	int k, len = 0;
+
+	for (k = 0; k < MXFS_PT_KINDS; k++)
+		len += scnprintf(buf + len, PAGE_SIZE - len,
+				 "%spt_%s_n=%lld pt_%s_us=%lld pt_%s_max_us=%lld pt_%s_inflight_max=%d",
+				 k ? " " : "",
+				 name[k], (long long)atomic64_read(&mxfs_pt_n[k]),
+				 name[k], (long long)atomic64_read(&mxfs_pt_us[k]),
+				 name[k], (long long)atomic64_read(&mxfs_pt_max_us[k]),
+				 name[k], atomic_read(&mxfs_pt_inflight_max[k]));
+	len += scnprintf(buf + len, PAGE_SIZE - len, "\n");
+	return len;
+}
+static const struct kernel_param_ops mxfs_passthru_stats_ops = {
+	.get = mxfs_passthru_stats_get,
+};
+module_param_cb(passthru_stats, &mxfs_passthru_stats_ops, NULL, 0444);
+MODULE_PARM_DESC(passthru_stats,
+		 "read-only: SCSI passthrough commands since load by kind (caw = COMPARE AND WRITE, rd = data-in reads incl. FUA coherency reads, wr = FUA writes; PR not counted): count, summed and largest wall in us, most in flight at once; the disk statistics in /sys/class/block count none of them");
 
 static int mxfs_sdev_read_lba(struct scsi_device *sdev, u64 lba, void *buf)
 {
@@ -1275,13 +1535,20 @@ static int mxfs_sdev_read_lba_block(struct scsi_device *sdev, u64 lba, void *buf
 #if MXFS_EFFECTIVE_VERSION >= KERNEL_VERSION(6, 3, 0)
 		{
 			struct scsi_exec_args args = { .sshdr = &sshdr };
+			u64 pt0 = mxfs_pt_begin(MXFS_PT_RD);
 
 			ret = scsi_execute_cmd(sdev, cdb, REQ_OP_DRV_IN,
 					       buf, blen, 10 * HZ, 1, &args);
+			mxfs_pt_end(MXFS_PT_RD, pt0);
 		}
 #else
-		ret = scsi_execute(sdev, cdb, DMA_FROM_DEVICE, buf, blen,
-				   NULL, &sshdr, 10 * HZ, 1, 0, 0, NULL);
+		{
+			u64 pt0 = mxfs_pt_begin(MXFS_PT_RD);
+
+			ret = scsi_execute(sdev, cdb, DMA_FROM_DEVICE, buf, blen,
+					   NULL, &sshdr, 10 * HZ, 1, 0, 0, NULL);
+			mxfs_pt_end(MXFS_PT_RD, pt0);
+		}
 #endif
 		if (ret == 0)
 			return 0;
@@ -1332,25 +1599,39 @@ static bool mxfs_sdev_is_slave_of(struct gendisk *holder,
  * Returns a referenced scsi_device (caller puts), or NULL.  The first pass
  * skips a passed-over path before reading it, since a dead one holds the scan
  * for the read's timeout; the second, only when the first found nothing,
- * takes one. */
-static struct scsi_device *mxfs_sdev_resolve_by_content(struct block_device *bdev)
+ * takes one.  `why` says why the cache did not answer (P-MPATH-BY-CONTENT).
+ *
+ * The identity sector is read THROUGH THE MAP, which may still route it to a
+ * dead path until that path's transport fails it (A PATH THAT IS DEAD BUT
+ * STILL ONLINE), and nothing bounds the read.  P-MPATH-BY-CONTENT names how
+ * long it took, why the scan ran, what the scan found and who asked; a read
+ * of a second or more also dumps the asker's stack.  Log-only: the
+ * resolution is unchanged.  It is the instrument of hypothesis H-BEAT2 in
+ * D-BEAT-WAITS-ON-CTX-LOCK-ACROSS-DEAD-PATH-LIVE-NODE-SHUTS-DOWN: a heartbeat
+ * command waiting here, on the dead path, for a path to send itself down. */
+static struct scsi_device *mxfs_sdev_resolve_by_content(struct block_device *bdev,
+							 const char *why)
 {
+	static atomic_t p_n = ATOMIC_INIT(0);
 	struct scsi_device *found = NULL;
 	unsigned char *ident, *probe;
 	char name[32];
 	unsigned int hostno;
 	bool zero = true;
-	int i, pass;
+	int i, pass = 0, irc;
+	ktime_t t0;
+	s64 ims;
 
 	ident = kmalloc(1024, GFP_KERNEL);
 	if (!ident)
 		return NULL;
 	probe = ident + 512;
 
-	if (mxfs_pal_bdev_read_plain_bdev(bdev, 0, ident, 512)) {
-		kfree(ident);
-		return NULL;
-	}
+	t0 = ktime_get();
+	irc = mxfs_pal_bdev_read_plain_bdev(bdev, 0, ident, 512);
+	ims = ktime_ms_delta(ktime_get(), t0);
+	if (irc)
+		goto out;
 	for (i = 0; i < 512; i++)
 		if (ident[i]) {
 			zero = false;
@@ -1359,8 +1640,7 @@ static struct scsi_device *mxfs_sdev_resolve_by_content(struct block_device *bde
 	if (zero) {
 		/* An all-zero sector identifies nothing (device not
 		 * mkfs'd yet, or a mis-offset stack) — refuse to guess. */
-		kfree(ident);
-		return NULL;
+		goto out;
 	}
 
 	for (pass = 0; pass < 2 && !found; pass++)
@@ -1403,8 +1683,95 @@ static struct scsi_device *mxfs_sdev_resolve_by_content(struct block_device *bde
 	if (found && pass == 2)
 		mxfs_sdev_avoid_clear(found);
 
+out:
+	if (atomic_inc_return(&p_n) <= 400) {
+		if (found)
+			mxfs_probe("mxfs: P-MPATH-BY-CONTENT %u:%u why=%s ident_rc=%d ident_ms=%lld found=%d:%d:%d:%llu scan=%s comm=%s pid=%d -- the identity sector was read through the map, then the paths were scanned\n",
+				   MAJOR(bdev->bd_dev), MINOR(bdev->bd_dev), why,
+				   irc, (long long)ims, found->host->host_no,
+				   found->channel, found->id,
+				   (unsigned long long)found->lun,
+				   pass == 2 ? "second" : "first",
+				   current->comm, current->pid);
+		else
+			mxfs_probe("mxfs: P-MPATH-BY-CONTENT %u:%u why=%s ident_rc=%d ident_ms=%lld found=none zero=%d comm=%s pid=%d -- the identity sector was read through the map, then the paths were scanned\n",
+				   MAJOR(bdev->bd_dev), MINOR(bdev->bd_dev), why,
+				   irc, (long long)ims, (!irc && zero) ? 1 : 0,
+				   current->comm, current->pid);
+	}
+	if (ims >= 1000 && mxfs_probe_named_on("P-MPATH-BY-CONTENT"))
+		dump_stack();
 	kfree(ident);
 	return found;
+}
+
+/*
+ * path_move_keep_entry: this passthrough found `bdev`'s cached path `sdev`
+ * passed over while task `mover` moves off it, the entry kept meanwhile, and
+ * runs its own sibling scan; with the switch off it would have found the entry
+ * empty and resolved by content through the map.  The dynamic-debug site of the
+ * same name dumps the asker's stack, which tells a heartbeat command
+ * (hb_io_worker_fn) from the rest.
+ */
+static void mxfs_sdev_keep_meet(struct block_device *bdev,
+				struct scsi_device *sdev, pid_t mover)
+{
+	static atomic_t p_n = ATOMIC_INIT(0);
+
+	if (atomic_inc_return(&p_n) > 200)
+		return;
+	mxfs_probe("mxfs: P-MPATH-KEEP-MEET %u:%u finds %d:%d:%d:%llu (passed over) kept while mover=%d moves off it comm=%s pid=%d -- it moves itself (path_move_keep_entry)\n",
+		   MAJOR(bdev->bd_dev), MINOR(bdev->bd_dev),
+		   sdev->host->host_no, sdev->channel, sdev->id,
+		   (unsigned long long)sdev->lun, (int)mover,
+		   current->comm, current->pid);
+	if (mxfs_probe_named_on("P-MPATH-KEEP-MEET"))
+		dump_stack();
+}
+
+/*
+ * path_move_keep_entry: the move off `was`, a passed-over path that `bdev`'s
+ * cache entry kept meanwhile, is over.  With a sibling `to` (the caller's
+ * reference) the entry moves from `was` to `to` if it still holds `was`; a
+ * concurrent passthrough that moved first has installed its own, which stands.
+ * With no sibling the entry is emptied, as the move empties it with the switch
+ * off, and the caller resolves by content.  Returns true if this call installed
+ * `to`, the cache then holding its own reference to it.
+ */
+static bool mxfs_sdev_cache_unkeep(struct block_device *bdev,
+				   struct scsi_device *was,
+				   struct scsi_device *to)
+{
+	struct scsi_device *drop = NULL, *ref = NULL;
+	bool done = false;
+	int i;
+
+	if (to && scsi_device_get(to) == 0)
+		ref = to;		/* the cache's reference, if installed */
+	spin_lock(&mxfs_sdev_cache_lock);
+	for (i = 0; i < MXFS_SDEV_CACHE_SIZE; i++) {
+		struct mxfs_sdev_cache_ent *e = &mxfs_sdev_cache[i];
+
+		if (e->devt != bdev->bd_dev)
+			continue;
+		if (e->mover == current->pid)
+			e->mover = 0;
+		if (e->sdev != was)
+			continue;
+		drop = was;		/* the cache's reference to the old path */
+		e->sdev = ref;		/* NULL: no sibling, the entry emptied */
+		e->retry_at = 0;
+		e->mover = 0;
+		done = ref != NULL;
+		ref = NULL;
+		break;
+	}
+	spin_unlock(&mxfs_sdev_cache_lock);
+	if (ref)
+		scsi_device_put(ref);
+	if (drop)
+		scsi_device_put(drop);
+	return done;
 }
 
 /*
@@ -1416,7 +1783,10 @@ static struct scsi_device *mxfs_bdev_to_sdev(struct block_device *bdev)
 {
 	struct scsi_device *sdev = NULL, *stale = NULL, *spare = NULL;
 	struct scsi_device *was = NULL;
+	const char *why = "not cached";		/* P-MPATH-BY-CONTENT */
 	struct device *parent;
+	bool kept = false;		/* path_move_keep_entry: `was` stays cached */
+	bool installed = false;		/* the kept entry now holds this call's sibling */
 	char name[32];
 	int i, slot;
 
@@ -1475,6 +1845,8 @@ static struct scsi_device *mxfs_bdev_to_sdev(struct block_device *bdev)
 			stale = e->sdev;
 			e->sdev = NULL;
 			e->retry_at = 0;
+			e->mover = 0;
+			why = "cached path offline";
 			break;
 		}
 		/* Negative entry: don't rescan until the window expires. */
@@ -1483,6 +1855,7 @@ static struct scsi_device *mxfs_bdev_to_sdev(struct block_device *bdev)
 			return NULL;
 		}
 		e->retry_at = 0;
+		why = "negative entry expired";
 		break;
 	}
 	spin_unlock(&mxfs_sdev_cache_lock);
@@ -1497,6 +1870,8 @@ static struct scsi_device *mxfs_bdev_to_sdev(struct block_device *bdev)
 	if (sdev) {
 		bool slave = mxfs_sdev_is_slave_of(bdev->bd_disk, sdev, name);
 		bool passed = slave && mxfs_sdev_avoided(sdev);
+		bool keep = passed && READ_ONCE(mxfs_path_move_keep_entry);
+		pid_t mover = 0;
 
 		if (slave && !passed && !mxfs_pr_path_refused(bdev->bd_dev, sdev))
 			return sdev;
@@ -1505,17 +1880,32 @@ static struct scsi_device *mxfs_bdev_to_sdev(struct block_device *bdev)
 			struct mxfs_sdev_cache_ent *e = &mxfs_sdev_cache[i];
 
 			if (e->devt == bdev->bd_dev && e->sdev == sdev) {
+				if (keep) {
+					/* the entry keeps the path, and the
+					 * cache's reference to it, through the
+					 * move (mxfs_sdev_cache_unkeep) */
+					kept = true;
+					mover = e->mover;
+					if (!mover)
+						e->mover = current->pid;
+					break;
+				}
 				stale = e->sdev;	/* the cache's reference */
 				e->sdev = NULL;
 				e->retry_at = 0;
+				e->mover = 0;
 				break;
 			}
 		}
 		spin_unlock(&mxfs_sdev_cache_lock);
+		if (kept && mover && mover != current->pid)
+			mxfs_sdev_keep_meet(bdev, sdev, mover);
 		if (passed) {
 			/* the reference taken above stays for the sibling scan */
 			was = sdev;
+			why = "cached path passed over";
 		} else {
+			why = "cached path not a slave or refused";
 			mxfs_probe("mxfs: P-MPATH-RESOLVE cached disk %s for %u:%u (%s) is not one of its slaves -- re-resolving\n",
 				name[0] ? name : "?", MAJOR(bdev->bd_dev),
 				MINOR(bdev->bd_dev), bdev->bd_disk->disk_name);
@@ -1538,7 +1928,23 @@ static struct scsi_device *mxfs_bdev_to_sdev(struct block_device *bdev)
 	 * route to the dead one (see A PATH THAT IS DEAD BUT STILL ONLINE) */
 	if (was) {
 		static atomic_t p_sib_n = ATOMIC_INIT(0);
+		static atomic_t p_hold_n = ATOMIC_INIT(0);
+		unsigned int hold = READ_ONCE(mxfs_dbg_mpath_move_hold_ms);
 
+		if (hold && mxfs_sdev_move_hold_take(was)) {
+			/* the knob's own line, always printed (capped), so a batch
+			 * can show the hold ran where it says it did, and with
+			 * which entry */
+			if (atomic_inc_return(&p_hold_n) <= 200)
+				pr_warn("mxfs: P-MPATH-MOVE-HOLD %u:%u from %d:%d:%d:%llu (%s) ms=%u entry=%s comm=%s pid=%d -- the move waits this long before its sibling scan (dbg_mpath_move_hold_ms); entry=empty: the device's cache entry is empty meanwhile, entry=kept: it keeps the passed-over path (path_move_keep_entry)\n",
+					MAJOR(bdev->bd_dev), MINOR(bdev->bd_dev),
+					was->host->host_no, was->channel, was->id,
+					(unsigned long long)was->lun,
+					scsi_device_online(was) ? "passed over" : "offline",
+					hold, kept ? "kept" : "empty",
+					current->comm, current->pid);
+			msleep(hold);
+		}
 		if (READ_ONCE(mxfs_path_avoid)) {
 			sdev = mxfs_sdev_resolve_sibling(bdev, was);	/* caller's reference */
 			if (atomic_inc_return(&p_sib_n) <= 400 && sdev)
@@ -1556,11 +1962,13 @@ static struct scsi_device *mxfs_bdev_to_sdev(struct block_device *bdev)
 					(unsigned long long)was->lun,
 					scsi_device_online(was) ? "passed over" : "offline");
 		}
+		if (kept)
+			installed = mxfs_sdev_cache_unkeep(bdev, was, sdev);
 		scsi_device_put(was);
 	}
 	if (!sdev)
-		sdev = mxfs_sdev_resolve_by_content(bdev);	/* caller's reference */
-	if (sdev && scsi_device_get(sdev) == 0)
+		sdev = mxfs_sdev_resolve_by_content(bdev, why);	/* caller's reference */
+	if (sdev && !installed && scsi_device_get(sdev) == 0)
 		spare = sdev;				/* the cache's reference */
 
 	spin_lock(&mxfs_sdev_cache_lock);
@@ -1584,10 +1992,12 @@ static struct scsi_device *mxfs_bdev_to_sdev(struct block_device *bdev)
 			e->devt = bdev->bd_dev;
 			e->sdev = spare;
 			e->retry_at = 0;
+			e->mover = 0;
 			spare = NULL;
 		} else if (!sdev) {
 			e->devt = bdev->bd_dev;
 			e->sdev = NULL;
+			e->mover = 0;
 			e->retry_at = jiffies + MXFS_SDEV_NEG_RETRY;
 			if (!e->retry_at)
 				e->retry_at = 1;
@@ -1618,19 +2028,100 @@ void mxfs_pal_sdev_cache_release(void)
 		mxfs_sdev_cache[i].sdev = NULL;
 		mxfs_sdev_cache[i].devt = 0;
 		mxfs_sdev_cache[i].retry_at = 0;
+		mxfs_sdev_cache[i].mover = 0;
 	}
 	spin_unlock(&mxfs_sdev_cache_lock);
 	while (n--)
 		scsi_device_put(drop[n]);
+	mxfs_mpf_release();
 	mxfs_pr_maps_release();
 	mxfs_sra_release();
 }
 EXPORT_SYMBOL_GPL(mxfs_pal_sdev_cache_release);
 
-int mxfs_pal_bdev_path_unanswered(mxfs_bdev_t *dev)
+/* The midlayer's state of a path, as a word (scsi_device_state_name() is not
+ * exported).  A dead path's session is first "running" with its commands
+ * unanswered, then "blocked" while the transport recovers, then
+ * "transport-offline"; a live one stays "running". */
+static const char *mxfs_sdev_state_word(const struct scsi_device *sdev)
 {
+	switch (READ_ONCE(sdev->sdev_state)) {
+	case SDEV_RUNNING:		return "running";
+	case SDEV_BLOCK:		return "blocked";
+	case SDEV_CREATED_BLOCK:	return "created-blocked";
+	case SDEV_TRANSPORT_OFFLINE:	return "transport-offline";
+	case SDEV_OFFLINE:		return "offline";
+	case SDEV_QUIESCE:		return "quiesce";
+	case SDEV_CANCEL:		return "cancel";
+	case SDEV_DEL:			return "deleted";
+	case SDEV_CREATED:		return "created";
+	}
+	return "?";
+}
+
+/*
+ * SPARE AN IDLE CACHED PATH (D-BEAT-WAITS-ON-CTX-LOCK-ACROSS-DEAD-PATH-LIVE-NODE-SHUTS-DOWN, H-BEAT2's
+ * remaining half).  lapq_pvd3 line 5 (3/disk/caw/mpath@pve9, path_move_keep_entry=1, path a cut), pve9-6:
+ * a load read's bound passed over the dead 4:0:0:0 and the cache moved to the live 5:0:0:0 (sdb); the
+ * heartbeat's read_prio, issued before that move and so down the dead path, was abandoned 0.8 s later, and
+ * this function passed over the path cached THEN: 'P-PATH-UNANSWERED ... 5:0:0:0 (sdb) state=running
+ * outstanding=0'.  With both paths passed over, the next passthrough resolved by content through the map,
+ * which still routed to the dead path; no beat landed for 12 s and the node self-fenced with sdb up (dm
+ * failed sda 5.5 s after the shutdown).  A path with no command outstanding is not holding the unanswered
+ * one: a dead path keeps every command sent down it until the transport fails it.  1: such a cached path is
+ * spared (P-PATH-UNANSWERED-SPARED, counted in path_unanswered_spared) and stays in use; a cached path with
+ * commands outstanding is passed over as before.  0 (default): every unanswered heartbeat command passes
+ * over the cached path, as before (the same-build control).
+ */
+static int mxfs_path_unanswered_idle_spare;
+module_param_named(path_unanswered_idle_spare, mxfs_path_unanswered_idle_spare, int, 0644);
+MODULE_PARM_DESC(path_unanswered_idle_spare,
+		 "an unanswered heartbeat command does not pass over a cached "
+		 "multipath path with no command outstanding, which cannot be the "
+		 "path holding it (1); 0 (default) passes over the cached path "
+		 "always (same-build control)");
+static atomic_t mxfs_path_unanswered_spared = ATOMIC_INIT(0);
+module_param_named(path_unanswered_spared, mxfs_path_unanswered_spared.counter, int, 0444);
+MODULE_PARM_DESC(path_unanswered_spared,
+		 "unanswered heartbeat commands whose cached path was idle and was "
+		 "therefore not passed over (path_unanswered_idle_spare=1; read-only)");
+
+/*
+ * SPARE A CACHED PATH THE COMMAND DID NOT GO DOWN (same record, fix C).  lapq_pvb12 s4
+ * (path_unanswered_idle_spare=1), pve9-5: the read bound moved the cache to the live 5:0:0:0 (sdb), and the
+ * abandoned heartbeat read, sent down the dead path before the move, then passed over sdb anyway:
+ * 'P-PATH-UNANSWERED 252:5 passes over its cached path 5:0:0:0 (sdb) state=running outstanding=1'.  A live
+ * path under load holds commands, so idleness cannot tell it from the dead one; the command's own issue path
+ * can.  The heartbeat records the cached path when a worker sends each command (dlm/disklock.c
+ * hb_io_worker_fn) and hands it here as `issued`.  1: a cached path that is not `issued` is kept
+ * (P-PATH-UNANSWERED-MOVED-SPARED, counted in path_unanswered_issue_spared); the issue path was already
+ * passed over by the bound that moved the cache.  `issued` 0 (not known: the command was never sent, or
+ * the cache held no path then) and a cached path that IS the issue path are passed over as before.
+ * 0: as before (the same-build control).  Checked before path_unanswered_idle_spare.
+ *
+ * Default 1: forced on pve9 (lapq_pvb14: exposed controls c1, c2 fenced; every exposed spare row held and
+ * kept the standing path) and unforced on the local pool (lapq_bwk2b f2-f4) and on pve9 (lapq_pvb15 bs3,
+ * bs4, bs6), every spare keeping the path the fault left standing, state=running, none passed over later.
+ */
+static int mxfs_path_unanswered_issue_spare = 1;
+module_param_named(path_unanswered_issue_spare, mxfs_path_unanswered_issue_spare, int, 0644);
+MODULE_PARM_DESC(path_unanswered_issue_spare,
+		 "an unanswered heartbeat command does not pass over a cached "
+		 "multipath path other than the one it was sent down (1, default); "
+		 "0 passes over the cached path as before (same-build control)");
+static atomic_t mxfs_path_unanswered_issue_spared = ATOMIC_INIT(0);
+module_param_named(path_unanswered_issue_spared, mxfs_path_unanswered_issue_spared.counter, int, 0444);
+MODULE_PARM_DESC(path_unanswered_issue_spared,
+		 "unanswered heartbeat commands whose cached path was not the one "
+		 "they were sent down and was therefore not passed over "
+		 "(path_unanswered_issue_spare=1; read-only)");
+
+int mxfs_pal_bdev_path_unanswered(mxfs_bdev_t *dev, unsigned long issued)
+{
+	static atomic_t p_n = ATOMIC_INIT(0);
 	struct scsi_device *sdev = NULL;
-	int i;
+	char name[32];
+	int i, outstanding;
 
 	if (!dev || !dev->bdev || !READ_ONCE(mxfs_path_avoid))
 		return 0;
@@ -1647,11 +2138,94 @@ int mxfs_pal_bdev_path_unanswered(mxfs_bdev_t *dev)
 	spin_unlock(&mxfs_sdev_cache_lock);
 	if (!sdev)
 		return 0;
+	/*
+	 * The path passed over is the one the cache holds NOW, which need not be
+	 * the one the unanswered command went down: a read's bound may have moved
+	 * the cache to another path meanwhile.  The path's own count of commands
+	 * sent and not yet completed tells them apart (a dead path holds every
+	 * command sent down it since it died, a live one few or none).  Log-only:
+	 * H-BEAT2's instrument, beside P-MPATH-BY-CONTENT.
+	 */
+	outstanding = atomic_read(&sdev->iorequest_cnt) -
+		      atomic_read(&sdev->iodone_cnt);
+	if (READ_ONCE(mxfs_path_unanswered_issue_spare) && issued &&
+	    issued != (unsigned long)sdev) {
+		static atomic_t m_n = ATOMIC_INIT(0);
+
+		atomic_inc(&mxfs_path_unanswered_issue_spared);
+		if (atomic_inc_return(&m_n) <= 400) {
+			name[0] = '\0';
+			device_for_each_child(&sdev->sdev_gendev, name, mxfs_sdev_disk_child);
+			pr_warn("mxfs: P-PATH-UNANSWERED-MOVED-SPARED %u:%u keeps its cached path %d:%d:%d:%llu (%s) state=%s outstanding=%d ioerr=%d comm=%s pid=%d -- a heartbeat command went unanswered, but it was sent down another path; the cache has moved off it since (path_unanswered_issue_spare)\n",
+				MAJOR(dev->bdev->bd_dev), MINOR(dev->bdev->bd_dev),
+				sdev->host->host_no, sdev->channel, sdev->id,
+				(unsigned long long)sdev->lun, name[0] ? name : "no disk",
+				mxfs_sdev_state_word(sdev), outstanding,
+				atomic_read(&sdev->ioerr_cnt),
+				current->comm, current->pid);
+		}
+		scsi_device_put(sdev);
+		return 0;
+	}
+	if (READ_ONCE(mxfs_path_unanswered_idle_spare) && outstanding <= 0) {
+		static atomic_t s_n = ATOMIC_INIT(0);
+
+		atomic_inc(&mxfs_path_unanswered_spared);
+		if (atomic_inc_return(&s_n) <= 400) {
+			name[0] = '\0';
+			device_for_each_child(&sdev->sdev_gendev, name, mxfs_sdev_disk_child);
+			pr_warn("mxfs: P-PATH-UNANSWERED-SPARED %u:%u keeps its cached path %d:%d:%d:%llu (%s) state=%s outstanding=%d ioerr=%d comm=%s pid=%d -- a heartbeat command went unanswered, but this path holds no command, so it is not the one it went down (path_unanswered_idle_spare)\n",
+				MAJOR(dev->bdev->bd_dev), MINOR(dev->bdev->bd_dev),
+				sdev->host->host_no, sdev->channel, sdev->id,
+				(unsigned long long)sdev->lun, name[0] ? name : "no disk",
+				mxfs_sdev_state_word(sdev), outstanding,
+				atomic_read(&sdev->ioerr_cnt),
+				current->comm, current->pid);
+		}
+		scsi_device_put(sdev);
+		return 0;
+	}
+	if (atomic_inc_return(&p_n) <= 400) {
+		name[0] = '\0';
+		device_for_each_child(&sdev->sdev_gendev, name, mxfs_sdev_disk_child);
+		mxfs_probe("mxfs: P-PATH-UNANSWERED %u:%u passes over its cached path %d:%d:%d:%llu (%s) state=%s outstanding=%d ioerr=%d issue=%s comm=%s pid=%d -- a heartbeat command went unanswered; this is the path cached now, not necessarily the one it went down\n",
+			   MAJOR(dev->bdev->bd_dev), MINOR(dev->bdev->bd_dev),
+			   sdev->host->host_no, sdev->channel, sdev->id,
+			   (unsigned long long)sdev->lun, name[0] ? name : "no disk",
+			   mxfs_sdev_state_word(sdev), outstanding,
+			   atomic_read(&sdev->ioerr_cnt),
+			   !issued ? "unknown" :
+			   issued == (unsigned long)sdev ? "same" : "moved",
+			   current->comm, current->pid);
+	}
 	mxfs_sdev_avoid(sdev, "unanswered");
 	scsi_device_put(sdev);
 	return 1;
 }
 EXPORT_SYMBOL_GPL(mxfs_pal_bdev_path_unanswered);
+
+/* the cache entry's path as an opaque identity (its scsi_device address), 0
+ * when the entry is empty or absent; reads the cache only */
+unsigned long mxfs_pal_bdev_cached_path(mxfs_bdev_t *dev)
+{
+	unsigned long id = 0;
+	int i;
+
+	if (!dev || !dev->bdev)
+		return 0;
+	spin_lock(&mxfs_sdev_cache_lock);
+	for (i = 0; i < MXFS_SDEV_CACHE_SIZE; i++) {
+		struct mxfs_sdev_cache_ent *e = &mxfs_sdev_cache[i];
+
+		if (e->devt == dev->bdev->bd_dev) {
+			id = (unsigned long)e->sdev;
+			break;
+		}
+	}
+	spin_unlock(&mxfs_sdev_cache_lock);
+	return id;
+}
+EXPORT_SYMBOL_GPL(mxfs_pal_bdev_cached_path);
 
 /*
  * Writing a device path to /proc/fs/mxfs/sdev_resolve_probe runs that
@@ -1738,11 +2312,21 @@ void mxfs_pal_sdev_probe_init(void)
 {
 	mxfs_sdev_probe_pde = proc_create("fs/mxfs/sdev_resolve_probe", 0200,
 					  NULL, &mxfs_sdev_probe_ops);
+	/* reclaim-safe: a lock read may be what a writeback waits on */
+	mxfs_fua_rd_wq = alloc_workqueue("mxfs-fua-rd",
+					 WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
+	if (!mxfs_fua_rd_wq)
+		pr_warn("mxfs: P-FUA-READ-BOUND no workqueue -- every FUA read waits on the one path it was sent down\n");
 }
 
 void mxfs_pal_sdev_probe_exit(void)
 {
 	wait_var_event(&mxfs_fpr_pending, !atomic_read(&mxfs_fpr_pending));
+	/* drains: an abandoned read's worker waits its command out in our text */
+	if (mxfs_fua_rd_wq) {
+		destroy_workqueue(mxfs_fua_rd_wq);
+		mxfs_fua_rd_wq = NULL;
+	}
 	if (mxfs_sdev_probe_pde) {
 		proc_remove(mxfs_sdev_probe_pde);
 		mxfs_sdev_probe_pde = NULL;
@@ -1869,6 +2453,11 @@ static long mxfs_pal_io_budget_remaining_ms(void)
 static int mxfs_pal_scsi_read_fua_bdev_body(struct block_device *bdev,
 					     uint64_t lba_512, void *buf,
 					     uint32_t len);
+static int mxfs_pal_scsi_read_forced_fua_body(struct block_device *bdev,
+					      uint64_t lba_512, void *buf,
+					      uint32_t len);
+int mxfs_pal_scsi_read_coherent_bdev(struct block_device *bdev, uint64_t lba_512,
+				     void *buf, uint32_t len);
 
 /*
  * TEST ONLY.  The next N attempts of the FUA-read retry loop made by a task
@@ -1907,6 +2496,22 @@ static bool mxfs_dbg_fua_read_fail_take(void)
  */
 atomic64_t mxfs_fua_read_calls = ATOMIC64_INIT(0);
 atomic64_t mxfs_fua_read_ns = ATOMIC64_INIT(0);
+
+/*
+ * A read one side of a mark-then-look decides from (the post-claim recheck of
+ * the offline-run exclusion, pal/linux/xfs_super.c): READ(16) with FUA whatever
+ * fua_disable declares, plain only where the target refuses the bit
+ * (mxfs_coherent_read_plain counts those).  D-RESIZE-RUN-EXCLUSION-ASSUMES-
+ * COHERENT-READS-WHERE-FUA-IS-DECLARED-OFF.
+ */
+int mxfs_pal_scsi_read_coherent_bdev(struct block_device *bdev, uint64_t lba_512,
+				     void *buf, uint32_t len)
+{
+	if (bdev && buf && bdev_unaligned(bdev, lba_512, len))
+		return bdev_read_widened(bdev, lba_512, buf, len,
+					 mxfs_pal_scsi_read_forced_fua_body);
+	return mxfs_pal_scsi_read_forced_fua_body(bdev, lba_512, buf, len);
+}
 
 int mxfs_pal_scsi_read_fua_bdev(struct block_device *bdev, uint64_t lba_512,
 				 void *buf, uint32_t len)
@@ -1947,23 +2552,392 @@ static int mxfs_scsi_exec_in(struct scsi_device *sdev, const unsigned char *cdb,
 			     int retries, struct scsi_sense_hdr *sshdr,
 			     int *resid)
 {
+	u64 pt0 = mxfs_pt_begin(MXFS_PT_RD);
+	int ret;
 #if MXFS_EFFECTIVE_VERSION >= KERNEL_VERSION(6, 3, 0)
 	struct scsi_exec_args args = {
 		.sshdr = sshdr,
 		.resid = resid,
 	};
 
-	return scsi_execute_cmd(sdev, cdb, REQ_OP_DRV_IN, buf, len, timeout,
-				retries, &args);
+	ret = scsi_execute_cmd(sdev, cdb, REQ_OP_DRV_IN, buf, len, timeout,
+			       retries, &args);
 #else
-	return scsi_execute(sdev, cdb, DMA_FROM_DEVICE, buf, len, NULL, sshdr,
-			    timeout, retries, 0, 0, resid);
+	ret = scsi_execute(sdev, cdb, DMA_FROM_DEVICE, buf, len, NULL, sshdr,
+			   timeout, retries, 0, 0, resid);
 #endif
+	mxfs_pt_end(MXFS_PT_RD, pt0);
+	return ret;
 }
+
+/*
+ * A LOCK-SLOT READ ON A PATH THAT STOPPED ANSWERING.
+ *
+ * A passthrough read sent down one path of a multipath map waits for that
+ * path's answer, and on a path whose session died but is still online that is
+ * until the transport fails the session.  A lock holder whose path died read
+ * its lock slots for 4.3-6.0 s that way (P-FUA-READ-SLOW online=0, test32 of
+ * 16/disk/caw/mpath path_fenced_return run 20261024T134201Z-g16b), every peer
+ * queued on its lock waited with it, and with the holder's death after that a
+ * survivor's operation went over the stall limit
+ * (D-SILENT-PEER-DEATH-TAKES-35S-TO-DETECT-SO-SURVIVORS-STALL-OVER-30S).
+ *
+ * So on a multipath map each read runs on a worker and its caller waits at
+ * most fua_read_bound_ms for it.  Past that the path is passed over, as the
+ * heartbeat passes over a path it waited on in vain, and the same read goes
+ * down another path of the logical unit; the first clean answer from any path
+ * is the read's.  A READ is idempotent, and whichever path answers, the result
+ * is the blocks' content at an instant inside the call.  Each attempt reads
+ * into a buffer of its own, kept until its command returns, so a late answer
+ * from a dead path lands in nothing the caller still holds.  Writes are not
+ * bounded: a COMPARE AND WRITE's caller reasons from whether it landed.
+ *
+ * A plain SCSI disk, a read over MXFS_FUA_RD_MAX_LEN, MXFS_FUA_RD_MAX_OUT
+ * attempts already in flight, or no memory: the read runs on its caller, as
+ * before.  fua_read_bound_ms=0 does that for every read (same-build control).
+ */
+#define MXFS_FUA_RD_PATHS	4		/* attempts per read, each on its own path */
+#define MXFS_FUA_RD_MAX_LEN	(64 * 1024)
+#define MXFS_FUA_RD_MAX_OUT	256		/* attempts in flight, node-wide */
+/*
+ * Of MXFS_FUA_RD_MAX_OUT, the attempts only a HEDGE (a read's second or later
+ * path) may take: a first attempt is refused once MAX_OUT - RESERVE are in
+ * flight.  Reads stuck on a dying path hold their attempts until the transport
+ * fails them; with one shared pool, enough of them refused every hedge and the
+ * bounded read waited on the dead path after all (the consult's condition (d)
+ * for buf_read_bounded, D-SILENT-PEER-DEATH-TAKES-35S-TO-DETECT-SO-SURVIVORS-
+ * STALL-OVER-30S).  A refused first attempt runs on its caller as before and is
+ * counted (fua_rd_refused_first); the reserve keeps the way off a dead path open.
+ */
+#define MXFS_FUA_RD_HEDGE_RESERVE 32
+
+static unsigned int mxfs_fua_read_bound_ms = 1000;
+module_param_named(fua_read_bound_ms, mxfs_fua_read_bound_ms, uint, 0644);
+MODULE_PARM_DESC(fua_read_bound_ms,
+		 "on a multipath map, how long a FUA read waits on the path it "
+		 "was sent down before the same read goes down another path of "
+		 "the logical unit: 1000 (default); 0 = every read waits on its "
+		 "one path (same-build control)");
+
+static atomic_t mxfs_fua_rd_out = ATOMIC_INIT(0);
+
+/*
+ * A bounded read that could not put an attempt on the wire: the cap
+ * (MXFS_FUA_RD_MAX_OUT, shared with the CAW slot reads), no memory, or no
+ * device reference.  A refused FIRST attempt runs the read unbounded on its
+ * caller (sync); a refused HEDGE leaves the read waiting on the paths it
+ * already went down.  Both used to be silent (switch_review_1113c R8), so a
+ * lap could not tell a bounded read from one that silently was not.
+ */
+static atomic_t mxfs_fua_rd_refused_first = ATOMIC_INIT(0);
+module_param_named(fua_rd_refused_first, mxfs_fua_rd_refused_first.counter, int, 0444);
+MODULE_PARM_DESC(fua_rd_refused_first,
+		 "bounded reads whose first attempt was refused (cap, memory, device) and ran unbounded on the caller, since load (read-only)");
+static atomic_t mxfs_fua_rd_refused_hedge = ATOMIC_INIT(0);
+module_param_named(fua_rd_refused_hedge, mxfs_fua_rd_refused_hedge.counter, int, 0444);
+MODULE_PARM_DESC(fua_rd_refused_hedge,
+		 "bounded reads whose next path's attempt was refused (cap, memory) after the bound, since load (read-only)");
+
+static void mxfs_fua_rd_refused(const char *stage, int rc, uint64_t lba_512,
+				unsigned int len)
+{
+	static atomic_t p_n = ATOMIC_INIT(0);
+
+	atomic_inc(stage[0] == 'f' ? &mxfs_fua_rd_refused_first :
+				     &mxfs_fua_rd_refused_hedge);
+	if (atomic_inc_return(&p_n) <= 400)
+		mxfs_probe("mxfs: P-FUA-READ-REFUSED stage=%s rc=%d lba=%llu len=%u out=%d comm=%s pid=%d -- %s\n",
+			   stage, rc, (unsigned long long)lba_512, len,
+			   atomic_read(&mxfs_fua_rd_out), current->comm,
+			   current->pid,
+			   stage[0] == 'f' ?
+			   "the bounded read's first attempt was refused; the read runs unbounded on its caller" :
+			   "the next path's attempt was refused; the read waits on the paths it already went down");
+}
+
+struct mxfs_fua_rd;
+
+struct mxfs_fua_rd_att {
+	struct work_struct	work;
+	struct mxfs_fua_rd	*rd;
+	struct scsi_device	*sdev;		/* referenced until the read is freed */
+	void			*buf;
+	struct scsi_sense_hdr	sshdr;
+	int			ret, resid;
+	unsigned long		issued;		/* jiffies */
+};
+
+struct mxfs_fua_rd {
+	refcount_t		ref;		/* the caller, and each attempt in flight */
+	spinlock_t		lock;
+	wait_queue_head_t	wq;
+	unsigned char		cdb[16];
+	uint64_t		lba;		/* 512-byte units, for the log */
+	uint32_t		len;
+	int			timeout, retries;
+	int			n;		/* attempts issued */
+	int			live;		/* of those, not yet returned */
+	struct mxfs_fua_rd_att	*won;		/* the first clean answer */
+	struct mxfs_fua_rd_att	*last;		/* the last unclean one, while none is clean */
+	bool			taken;		/* the caller has its answer and is gone */
+	struct mxfs_fua_rd_att	att[MXFS_FUA_RD_PATHS];
+};
+
+static void mxfs_fua_rd_put(struct mxfs_fua_rd *rd)
+{
+	int i;
+
+	if (!refcount_dec_and_test(&rd->ref))
+		return;
+	for (i = 0; i < rd->n; i++) {
+		kfree(rd->att[i].buf);
+		scsi_device_put(rd->att[i].sdev);
+	}
+	kfree(rd);
+}
+
+static void mxfs_fua_rd_work_fn(struct work_struct *work)
+{
+	struct mxfs_fua_rd_att *a = container_of(work, struct mxfs_fua_rd_att, work);
+	struct mxfs_fua_rd *rd = a->rd;
+	int resid = (int)rd->len;
+	bool clean, unused, taken;
+	int ret;
+
+	ret = mxfs_scsi_exec_in(a->sdev, rd->cdb, a->buf, rd->len, rd->timeout,
+				rd->retries, &a->sshdr, &resid);
+	clean = ret == 0 && resid == 0;
+	spin_lock(&rd->lock);
+	a->ret = ret;
+	a->resid = resid;
+	rd->live--;
+	if (clean && !rd->won)
+		rd->won = a;
+	else if (!clean && !rd->won)
+		rd->last = a;
+	taken = rd->taken;
+	unused = taken || (rd->won && rd->won != a);
+	spin_unlock(&rd->lock);
+	wake_up_all(&rd->wq);
+
+	if (unused) {
+		static atomic_t p_n = ATOMIC_INIT(0);
+
+		/* no caller sees this answer: what it says about the path is
+		 * noted here or nowhere */
+		mxfs_sdev_note_result(a->sdev, ret, "read");
+		if (taken && atomic_inc_return(&p_n) <= 400)
+			mxfs_probe("mxfs: P-FUA-READ-LATE lba=%llu len=%u ret=0x%x resid=%d host=%d online=%d held_ms=%u -- a read its caller stopped waiting for has returned\n",
+				   (unsigned long long)rd->lba, rd->len, ret,
+				   resid, a->sdev->host->host_no,
+				   scsi_device_online(a->sdev) ? 1 : 0,
+				   jiffies_to_msecs(jiffies - a->issued));
+	}
+	atomic_dec(&mxfs_fua_rd_out);
+	mxfs_fua_rd_put(rd);
+}
+
+/* Send the read down `sdev`, whose reference passes to the attempt on success. */
+static int mxfs_fua_rd_issue(struct mxfs_fua_rd *rd, struct scsi_device *sdev)
+{
+	struct mxfs_fua_rd_att *a;
+	void *b;
+
+	if (rd->n >= MXFS_FUA_RD_PATHS)
+		return -ENOSPC;
+	if (atomic_inc_return(&mxfs_fua_rd_out) >
+	    (rd->n ? MXFS_FUA_RD_MAX_OUT
+		   : MXFS_FUA_RD_MAX_OUT - MXFS_FUA_RD_HEDGE_RESERVE)) {
+		atomic_dec(&mxfs_fua_rd_out);
+		return -EBUSY;
+	}
+	b = kmalloc(rd->len, GFP_NOIO);
+	if (!b) {
+		atomic_dec(&mxfs_fua_rd_out);
+		return -ENOMEM;
+	}
+	a = &rd->att[rd->n];
+	a->rd = rd;
+	a->sdev = sdev;
+	a->buf = b;
+	a->issued = jiffies;
+	INIT_WORK(&a->work, mxfs_fua_rd_work_fn);
+	refcount_inc(&rd->ref);
+	spin_lock(&rd->lock);
+	rd->n++;
+	rd->live++;
+	spin_unlock(&rd->lock);
+	queue_work(mxfs_fua_rd_wq, &a->work);
+	return 0;
+}
+
+static bool mxfs_fua_rd_settled(struct mxfs_fua_rd *rd)
+{
+	bool s;
+
+	spin_lock(&rd->lock);
+	s = rd->won || !rd->live;
+	spin_unlock(&rd->lock);
+	return s;
+}
+
+static bool mxfs_fua_rd_used(struct mxfs_fua_rd *rd, struct scsi_device *sdev)
+{
+	int i;
+
+	for (i = 0; i < rd->n; i++)
+		if (rd->att[i].sdev == sdev)
+			return true;
+	return false;
+}
+
+/*
+ * mxfs_scsi_exec_in for a FUA read of `bdev` through *sdevp, bounded as above.
+ * When another path's answer is the one returned, *sdevp becomes that path.
+ * *attempts is how many paths the read went down.
+ */
+static int mxfs_fua_rd_exec(struct block_device *bdev,
+			    struct scsi_device **sdevp, const unsigned char *cdb,
+			    uint64_t lba_512, void *buf, unsigned int len,
+			    int timeout, int retries,
+			    struct scsi_sense_hdr *sshdr, int *resid,
+			    int *attempts)
+{
+	unsigned int bound = READ_ONCE(mxfs_fua_read_bound_ms);
+	struct scsi_device *sdev = *sdevp, *nsdev;
+	struct mxfs_fua_rd_att *a;
+	struct mxfs_fua_rd *rd;
+	int ret;
+
+	*attempts = 1;
+	if (!bound || !READ_ONCE(mxfs_fua_rd_wq) || len > MXFS_FUA_RD_MAX_LEN ||
+	    strncmp(bdev->bd_disk->disk_name, "dm-", 3))
+		goto sync;
+	rd = kzalloc(sizeof(*rd), GFP_NOIO);
+	if (!rd) {
+		mxfs_fua_rd_refused("first", -ENOMEM, lba_512, len);
+		goto sync;
+	}
+	refcount_set(&rd->ref, 1);
+	spin_lock_init(&rd->lock);
+	init_waitqueue_head(&rd->wq);
+	memcpy(rd->cdb, cdb, sizeof(rd->cdb));
+	rd->lba = lba_512;
+	rd->len = len;
+	rd->timeout = timeout;
+	rd->retries = retries;
+	if (scsi_device_get(sdev)) {
+		kfree(rd);
+		mxfs_fua_rd_refused("first", -ENODEV, lba_512, len);
+		goto sync;
+	}
+	ret = mxfs_fua_rd_issue(rd, sdev);
+	if (ret) {
+		scsi_device_put(sdev);
+		kfree(rd);
+		mxfs_fua_rd_refused("first", ret, lba_512, len);
+		goto sync;
+	}
+
+	while (!wait_event_timeout(rd->wq, mxfs_fua_rd_settled(rd),
+				   msecs_to_jiffies(bound))) {
+		struct scsi_device *was = rd->att[rd->n - 1].sdev;
+		static atomic_t p_n = ATOMIC_INIT(0);
+		int try = rd->n, to_host, irc;
+
+		/* no answer in time: pass the path over, then the same read
+		 * down another; with none left, wait for whichever answers */
+		mxfs_sdev_avoid(was, "read-unanswered");
+		nsdev = rd->n < MXFS_FUA_RD_PATHS ? mxfs_bdev_to_sdev(bdev) : NULL;
+		if (nsdev && mxfs_fua_rd_used(rd, nsdev)) {
+			scsi_device_put(nsdev);
+			nsdev = NULL;
+		}
+		/* issue first, then log what actually happened: the line used to
+		 * say "goes down another path" before an issue that the cap or
+		 * memory could refuse (switch_review_1113c R8) */
+		to_host = nsdev ? (int)nsdev->host->host_no : -1;
+		irc = nsdev ? mxfs_fua_rd_issue(rd, nsdev) : -ENODEV;
+		if (atomic_inc_return(&p_n) <= 400)
+			mxfs_probe("mxfs: P-FUA-READ-BOUND lba=%llu len=%u bound_ms=%u try=%d from_host=%d to_host=%d issue_rc=%d comm=%s pid=%d -- no answer in time; %s\n",
+				   (unsigned long long)lba_512, len, bound,
+				   try, was->host->host_no, to_host,
+				   nsdev ? irc : 0,
+				   current->comm, current->pid,
+				   !nsdev ? "no other path: waiting for an answer" :
+				   !irc ? "the read also goes down another path" :
+					  "the other path's attempt was refused: waiting for an answer");
+		if (irc) {
+			if (nsdev) {
+				scsi_device_put(nsdev);
+				mxfs_fua_rd_refused("hedge", irc, lba_512, len);
+			}
+			wait_event(rd->wq, mxfs_fua_rd_settled(rd));
+			break;
+		}
+	}
+
+	spin_lock(&rd->lock);
+	a = rd->won ? rd->won : rd->last;
+	rd->taken = true;
+	spin_unlock(&rd->lock);
+	/* `a` has returned and the reference held keeps its buffer */
+	ret = a->ret;
+	*resid = a->resid;
+	*sshdr = a->sshdr;
+	if (ret == 0 && a->resid == 0)
+		memcpy(buf, a->buf, len);
+	if (a->sdev != sdev && scsi_device_get(a->sdev) == 0) {
+		scsi_device_put(sdev);
+		*sdevp = a->sdev;
+	}
+	*attempts = rd->n;
+	mxfs_fua_rd_put(rd);
+	return ret;
+
+sync:
+	return mxfs_scsi_exec_in(sdev, cdb, buf, len, timeout, retries, sshdr,
+				 resid);
+}
+
+/*
+ * force: the FUA bit whatever fua_disable declares (mxfs_pal_scsi_read_coherent_bdev).
+ * fua_disable declares the durability domain, not whether a read may be served
+ * from a cache that missed another initiator's write; a read that one side of a
+ * mark-then-look decides from must reach the medium on any target that honours
+ * the bit.  A target that refuses it (ILLEGAL REQUEST) gets a plain read for this
+ * call, not a latch over every other read.
+ */
+static int mxfs_pal_scsi_read_fua_bdev_body_ex(struct block_device *bdev,
+					       uint64_t lba_512, void *buf,
+					       uint32_t len, bool force);
 
 static int mxfs_pal_scsi_read_fua_bdev_body(struct block_device *bdev,
 					     uint64_t lba_512, void *buf,
 					     uint32_t len)
+{
+	return mxfs_pal_scsi_read_fua_bdev_body_ex(bdev, lba_512, buf, len, false);
+}
+
+static int mxfs_pal_scsi_read_forced_fua_body(struct block_device *bdev,
+					      uint64_t lba_512, void *buf,
+					      uint32_t len)
+{
+	return mxfs_pal_scsi_read_fua_bdev_body_ex(bdev, lba_512, buf, len, true);
+}
+
+/* forced reads that went out as READ(16) with FUA, and those that did not (the
+ * target refused the bit, no SCSI device under the bdev): the recheck's log reads
+ * both (pal/linux/xfs_super.c P-MOUNT-SB-RECHECK-READ) */
+atomic64_t mxfs_coherent_read_fua = ATOMIC64_INIT(0);
+atomic64_t mxfs_coherent_read_plain = ATOMIC64_INIT(0);
+/* the target refused READ(16) carrying the FUA bit (mxfs_fua_read_unsupported can
+ * also be set by a refusal of a read without the bit, under fua_disable=1) */
+static int mxfs_fua_bit_refused;
+
+static int mxfs_pal_scsi_read_fua_bdev_body_ex(struct block_device *bdev,
+					       uint64_t lba_512, void *buf,
+					       uint32_t len, bool force)
 {
 	struct scsi_device *sdev;
 	struct scsi_sense_hdr sshdr;
@@ -1974,12 +2948,19 @@ static int mxfs_pal_scsi_read_fua_bdev_body(struct block_device *bdev,
 	if (!bdev || !buf || (len & 511) != 0 || len == 0)
 		return -EINVAL;
 
-	/* Already proven this target can't do FUA passthrough -> plain read. */
-	if (READ_ONCE(mxfs_fua_read_unsupported))
+	/* Already proven this target can't do FUA passthrough -> plain read.  A
+	 * forced read trusts only a refusal of the bit itself. */
+	if (READ_ONCE(mxfs_fua_read_unsupported) &&
+	    (!force || READ_ONCE(mxfs_fua_bit_refused))) {
+		if (force)
+			atomic64_inc(&mxfs_coherent_read_plain);
 		return mxfs_pal_bdev_read_plain_bdev(bdev, lba_512, buf, len);
+	}
 
 	sdev = mxfs_bdev_to_sdev(bdev);
 	if (!sdev) {
+		if (force)
+			atomic64_inc(&mxfs_coherent_read_plain);
 		/* Not SCSI-backed (e.g. virtio-blk) or an unresolvable
 		 * stack: no passthrough exists.  A plain bio read is a
 		 * coherent option.  Negative resolves are CACHED (5s), not
@@ -2006,7 +2987,8 @@ static int mxfs_pal_scsi_read_fua_bdev_body(struct block_device *bdev,
 		cdb[9]  = (u8)(dlba);
 	}
 	cdb[0]  = 0x88;                     /* READ(16) opcode */
-	cdb[1]  = mxfs_pal_cdb_fua();       /* FUA per the durability declaration */
+	/* FUA per the durability declaration, or always when forced */
+	cdb[1]  = force ? 0x08 : mxfs_pal_cdb_fua();
 	cdb[10] = (u8)(blocks >> 24);
 	cdb[11] = (u8)(blocks >> 16);
 	cdb[12] = (u8)(blocks >> 8);
@@ -2080,10 +3062,12 @@ static int mxfs_pal_scsi_read_fua_bdev_body(struct block_device *bdev,
 			} else {
 				unsigned long t0 = jiffies;
 				unsigned int took_ms;
+				int attempts;
 
-				ret = mxfs_scsi_exec_in(sdev, cdb, buf, len,
-							cmd_j, cmd_retries,
-							&sshdr, &resid);
+				ret = mxfs_fua_rd_exec(bdev, &sdev, cdb, lba_512,
+						       buf, len, cmd_j,
+						       cmd_retries, &sshdr,
+						       &resid, &attempts);
 				/*
 				 * A read outstanding on a path that stopped
 				 * answering waits until the transport fails the
@@ -2098,14 +3082,14 @@ static int mxfs_pal_scsi_read_fua_bdev_body(struct block_device *bdev,
 					static atomic_t p_fuaslow_n = ATOMIC_INIT(0);
 
 					if (atomic_inc_return(&p_fuaslow_n) <= 200)
-						mxfs_probe("mxfs: P-FUA-READ-SLOW lba=%llu len=%u ms=%u ret=0x%x resid=%d try=%d host=%d online=%d budget_ms=%ld comm=%s pid=%d\n",
+						mxfs_probe("mxfs: P-FUA-READ-SLOW lba=%llu len=%u ms=%u ret=0x%x resid=%d try=%d host=%d online=%d budget_ms=%ld comm=%s pid=%d paths=%d\n",
 							(unsigned long long)lba_512,
 							len, took_ms, ret, resid,
 							fua_try + 1,
 							sdev->host->host_no,
 							scsi_device_online(sdev) ? 1 : 0,
 							budget_ms, current->comm,
-							current->pid);
+							current->pid, attempts);
 				}
 			}
 			/*
@@ -2156,9 +3140,12 @@ static int mxfs_pal_scsi_read_fua_bdev_body(struct block_device *bdev,
 							current->comm, current->pid,
 							nsdev ? "another path" : "the map (no path resolves)");
 				}
-				if (!nsdev)
+				if (!nsdev) {
+					if (force)
+						atomic64_inc(&mxfs_coherent_read_plain);
 					return mxfs_pal_bdev_read_plain_bdev(bdev,
 							lba_512, buf, len);
+				}
 				sdev = nsdev;	/* retried below, after the backoff */
 			}
 			if (fua_try >= 20) {
@@ -2209,7 +3196,21 @@ static int mxfs_pal_scsi_read_fua_bdev_body(struct block_device *bdev,
 		 * this and all future FUA reads as coherent plain bio reads.
 		 * A real media error (any other sense) is propagated. */
 		if (scsi_sense_valid(&sshdr) &&
+		    sshdr.sense_key == ILLEGAL_REQUEST && (cdb[1] & 0x08))
+			WRITE_ONCE(mxfs_fua_bit_refused, 1);
+		if (scsi_sense_valid(&sshdr) &&
+		    sshdr.sense_key == ILLEGAL_REQUEST && force &&
+		    !mxfs_pal_cdb_fua()) {
+			/* the forced bit refused where the declaration has none:
+			 * this read only, plain; the declared reads are unaffected */
+			atomic64_inc(&mxfs_coherent_read_plain);
+			return mxfs_pal_bdev_read_plain_bdev(bdev, lba_512,
+							     buf, len);
+		}
+		if (scsi_sense_valid(&sshdr) &&
 		    sshdr.sense_key == ILLEGAL_REQUEST) {
+			if (force)
+				atomic64_inc(&mxfs_coherent_read_plain);
 			WRITE_ONCE(mxfs_fua_read_unsupported, 1);
 			pr_warn_once("mxfs: SCSI READ(16)+FUA rejected by target "
 				"(ILLEGAL REQUEST asc=0x%x) -- falling back to plain "
@@ -2220,6 +3221,8 @@ static int mxfs_pal_scsi_read_fua_bdev_body(struct block_device *bdev,
 		}
 		return (ret < 0) ? ret : -EIO;
 	}
+	if (force)
+		atomic64_inc(&mxfs_coherent_read_fua);
 	return 0;
 }
 
@@ -2227,9 +3230,12 @@ static int mxfs_pal_scsi_read_fua_bdev_body(struct block_device *bdev,
  * instrumentation helper: COHERENT plain-bio read of an
  * absolute 512-byte LBA, given only a struct block_device *.  Mirrors the
  * absolute-LBA contract of mxfs_pal_scsi_read_fua_bdev (lba_512 already
- * includes bt_sector_offset) but issues a plain REQ_OP_READ — which under
- * fua_disable=1 hits the peer-visible SCST write-back cache, NOT the stale
- * platter the FUA passthrough reads.  Used to detect/close the divergence
+ * includes bt_sector_offset) but issues a plain REQ_OP_READ.  (An earlier
+ * note here said a FUA passthrough read returns a stale platter under
+ * fua_disable=1 where a plain read sees the target's write-back cache; on the
+ * SCST pool as configured since, a FUA read after another initiator's plain
+ * WRITE(16) returned the new data in 60 of 60 reads, tests/xinit_read_
+ * coherence_lap.sh WRITER=plain, 2026-11-24.)  Used to detect/close the divergence
  * between the inactivation guard's FUA disk read and the coherent cluster
  * view (xfs/xfs_mxfs_dlm.c mxfs_dbg_disk_di_mode).
  */
@@ -2246,6 +3252,14 @@ int mxfs_pal_bdev_read_plain_bdev(struct block_device *bdev, uint64_t lba_512,
 	if (bdev_unaligned(bdev, lba_512, len))
 		return bdev_read_widened(bdev, lba_512, buf, len,
 					 mxfs_pal_bdev_read_plain_bdev);
+	if (unlikely(io_misaligned(buf))) {
+		void *b = io_bounce(buf, len, false);
+
+		if (!b)
+			return -ENOMEM;
+		return io_unbounce(buf, b, len, false,
+				   mxfs_pal_bdev_read_plain_bdev(bdev, lba_512, b, len));
+	}
 
 	while (done < len) {
 		char *p = (char *)buf + done;
@@ -2332,6 +3346,76 @@ static int mxfs_scsi_read16_fua(mxfs_bdev_t *dev, uint64_t offset,
 int mxfs_pal_scsi_write_fua_bdev(struct block_device *bdev, uint64_t lba_512,
 				   const void *buf, uint32_t len);
 
+/*
+ * A passthrough write that failed, with the abandoned-write fence's verdict on
+ * its path.  Every caller then fails or falls back to an ordinary bio (a newer
+ * copy of the same block), so a lap has to be able to count these and see each
+ * one wait out the fence before its fallback
+ * (D-MPATH-PASSTHROUGH-WRITE-FALLS-BACK-TO-A-BIO-WHILE-ITS-COPY-MAY-STILL-EXECUTE).
+ * fence_wait: 0 = the round showed the failed path's late commands refused, or
+ * there was nothing to wait for (fence off, one path, no failure counted);
+ * non-zero = the round proved nothing.  site names the caller.
+ */
+static atomic_t mxfs_pt_wr_failed = ATOMIC_INIT(0);
+static atomic_t mxfs_pt_wr_unproven = ATOMIC_INIT(0);
+module_param_named(pt_write_failed, mxfs_pt_wr_failed.counter, int, 0444);
+MODULE_PARM_DESC(pt_write_failed,
+	"passthrough WRITE(16)s that failed, since load (read-only)");
+module_param_named(pt_write_unproven, mxfs_pt_wr_unproven.counter, int, 0444);
+MODULE_PARM_DESC(pt_write_unproven,
+	"of those, the ones whose abandoned-write fence round proved nothing, since load (read-only)");
+
+static void mxfs_pt_write_failed_note(uint64_t lba_512, uint32_t len, int ret,
+				      const struct scsi_sense_hdr *sshdr,
+				      int fence_wait, unsigned long site)
+{
+	int n = atomic_inc_return(&mxfs_pt_wr_failed);
+	int u = fence_wait ? atomic_inc_return(&mxfs_pt_wr_unproven) :
+			     atomic_read(&mxfs_pt_wr_unproven);
+
+	if (n <= 2000 || fence_wait)
+		pr_warn("mxfs: P-PT-WRITE-FAILED lba=%llu len=%u ret=%d(0x%x) sense=%x/%02x/%02x fence_wait=%d site=%pS total=%d unproven=%d realns=%llu -- a passthrough write failed; its caller fails or falls back to a bio only after this wait\n",
+			(unsigned long long)lba_512, len, ret, (unsigned int)ret,
+			scsi_sense_valid(sshdr) ? sshdr->sense_key : 0,
+			scsi_sense_valid(sshdr) ? sshdr->asc : 0,
+			scsi_sense_valid(sshdr) ? sshdr->ascq : 0,
+			fence_wait, (void *)site, n, u,
+			(unsigned long long)ktime_get_real_ns());
+}
+
+/*
+ * A passthrough WRITE(16) is never given the caller's memory (D-BMBT-LEAF-IMAGE-
+ * ZEROED-IN-MEMORY-THEN-WRITTEN-BY-PASSTHROUGH-FALLBACK).  scsi_execute_cmd
+ * zeroes the last resid_len bytes of the buffer it was handed whatever the data
+ * direction (drivers/scsi/scsi_lib.c, "prevent security leaks by zeroing out the
+ * excess data"), and libiscsi reports resid = the whole length for a command it
+ * fails on a lost connection or never queued (libiscsi.c fail_scsi_task,
+ * iscsi_queuecommand).  Handed an xfs_buf's b_addr, a write that failed that way
+ * returned with the buffer's metadata image all zero, and the caller's fallback
+ * bio wrote the zeros to the platter: four bmbt leaves and an inode chunk in
+ * lapq_ptf2/lapq_bzi2, each a corrupt directory and a shutdown.  Each attempt
+ * (an UNIT ATTENTION reissue included) sends a private copy made just before it,
+ * so a zeroed copy is never sent again and the caller's image is never touched.
+ * pt_write_bounce=0 hands the caller's buffer down, as before (the same-build
+ * control).  pt_write_bounce_zeroed counts the copies the kernel zeroed.
+ */
+/* xfs_ialloc_inode_init's synchronous init: a passthrough that failed is written
+ * again as a FUA bio down the map instead of failing the carve (1, default;
+ * D-MPATH-INODE-INIT-WRITE-FAILURE-SHUTS-DOWN-THE-CREATOR) */
+int mxfs_ichunk_init_bio_fallback = 1;
+module_param_named(ichunk_init_bio_fallback, mxfs_ichunk_init_bio_fallback, int, 0644);
+MODULE_PARM_DESC(ichunk_init_bio_fallback,
+	"an inode chunk's synchronous init whose passthrough write failed is written as a FUA bio down the map (1, default); 0 = the carve fails and the create is cancelled, as before (the control)");
+
+static int mxfs_pt_write_bounce = 1;
+module_param_named(pt_write_bounce, mxfs_pt_write_bounce, int, 0644);
+MODULE_PARM_DESC(pt_write_bounce,
+	"a passthrough WRITE(16) sends a private copy of its source, never the caller's memory, which the SCSI layer zeroes on a failed transfer (1, default); 0 = hand the caller's buffer down, as before (the control)");
+static atomic_t mxfs_pt_write_bounce_zeroed = ATOMIC_INIT(0);
+module_param_named(pt_write_bounce_zeroed, mxfs_pt_write_bounce_zeroed.counter, int, 0444);
+MODULE_PARM_DESC(pt_write_bounce_zeroed,
+	"passthrough writes whose private copy came back changed (the SCSI layer's residual zeroing) while the caller's image stayed intact, since load (read-only)");
+
 int mxfs_pal_scsi_write_fua_bdev(struct block_device *bdev, uint64_t lba_512,
 				   const void *buf, uint32_t len)
 {
@@ -2341,9 +3425,22 @@ int mxfs_pal_scsi_write_fua_bdev(struct block_device *bdev, uint64_t lba_512,
 	uint32_t blocks;
 	int ua_try = 0;
 	int ret;
+	void *bounce = NULL;	/* what scsi_execute_cmd is handed when pt_write_bounce */
+	const void *xfer;
+	/*
+	 * INSTRUMENT, log only (D-BMBT-LEAF-IMAGE-ZEROED-IN-MEMORY-THEN-WRITTEN-
+	 * BY-PASSTHROUGH-FALLBACK): in each of three laps a bmbt write that failed
+	 * here was found all zero when it returned.  The source buffer's checksum
+	 * at entry, after the command, and after the fence wait names the step that
+	 * changed it (P-PT-WRITE-SRC-CHANGED), with the page's reference count.
+	 */
+	uint32_t src_crc0, src_crc1 = 0;
+	u64 src_t0, src_t1 = 0;
 
 	if (!bdev || !buf || (len & 511) != 0 || len == 0)
 		return -EINVAL;
+	src_crc0 = crc32c(0, buf, len);
+	src_t0 = ktime_get_ns();
 
 	{
 		/* the CDB counts the device's own blocks; part of one is refused */
@@ -2364,9 +3461,19 @@ int mxfs_pal_scsi_write_fua_bdev(struct block_device *bdev, uint64_t lba_512,
 		cdb[9]  = (u8)(dlba);
 	}
 
+	if (READ_ONCE(mxfs_pt_write_bounce)) {
+		/* failing here sends nothing: every caller then writes by bio */
+		bounce = kmalloc(len, GFP_NOIO | __GFP_NOWARN);
+		if (!bounce)
+			return -ENOMEM;
+	}
+	xfer = bounce ? bounce : buf;
+
 	sdev = mxfs_bdev_to_sdev(bdev);
-	if (!sdev)
+	if (!sdev) {
+		kfree(bounce);
 		return -EOPNOTSUPP;
+	}
 
 	cdb[0]  = 0x8A;                     /* WRITE(16) opcode */
 	cdb[1]  = mxfs_pal_cdb_fua();       /* FUA per the durability declaration */
@@ -2377,22 +3484,40 @@ int mxfs_pal_scsi_write_fua_bdev(struct block_device *bdev, uint64_t lba_512,
 
 wfua_submit:
 	memset(&sshdr, 0, sizeof(sshdr));
+	/* a fresh copy for every attempt: a failed one may have zeroed it */
+	if (bounce)
+		memcpy(bounce, buf, len);
 	{
 		int resid = (int)len;
+		u64 pt0;
 #if MXFS_EFFECTIVE_VERSION >= KERNEL_VERSION(6, 3, 0)
 		struct scsi_exec_args args = {
 			.sshdr = &sshdr,
 			.resid = &resid,
 		};
 
+		pt0 = mxfs_pt_begin(MXFS_PT_WR);
 		ret = scsi_execute_cmd(sdev, cdb, REQ_OP_DRV_OUT,
-				       (void *)buf, len, 30 * HZ, 1, &args);
+				       (void *)xfer, len, 30 * HZ, 1, &args);
 #else
+		pt0 = mxfs_pt_begin(MXFS_PT_WR);
 		ret = scsi_execute(sdev, cdb, DMA_TO_DEVICE,
-				   (void *)buf, len, NULL, &sshdr,
+				   (void *)xfer, len, NULL, &sshdr,
 				   30 * HZ, 1, 0, 0, &resid);
 #endif
+		mxfs_pt_end(MXFS_PT_WR, pt0);
 		mxfs_sdev_note_result(sdev, ret, "write");
+		if (bounce && memcmp(bounce, buf, len)) {
+			static atomic_t p_bz = ATOMIC_INIT(0);
+
+			atomic_inc(&mxfs_pt_write_bounce_zeroed);
+			if (atomic_inc_return(&p_bz) <= 400)
+				pr_warn("mxfs: P-PT-WRITE-BOUNCE-ZEROED lba=%llu len=%u ret=%d(0x%x) resid=%d first_word=%#x site=%pS -- the SCSI layer changed the private copy of a passthrough write; the caller's image is intact\n",
+					(unsigned long long)lba_512, len, ret,
+					(unsigned int)ret, resid,
+					*(const uint32_t *)bounce,
+					(void *)_RET_IP_);
+		}
 		/* a write that returns GOOD having transferred less than len
 		 * did not write what the caller asked */
 		if (ret == 0 && resid != 0) {
@@ -2404,6 +3529,7 @@ wfua_submit:
 				once = 1;
 			}
 			scsi_device_put(sdev);
+			kfree(bounce);
 			return -EIO;
 		}
 	}
@@ -2422,6 +3548,38 @@ wfua_submit:
 	}
 
 	scsi_device_put(sdev);
+	src_crc1 = crc32c(0, buf, len);
+	src_t1 = ktime_get_ns();
+
+	/* a passthrough write that failed may still execute at the target on
+	 * its path, and every caller falls back to an ordinary bio (a newer copy
+	 * of the same block): it returns only once the failed path can execute
+	 * nothing more (mp_abandoned_fence; D-MPATH-PASSTHROUGH-WRITE-FALLS-BACK-
+	 * TO-A-BIO-WHILE-ITS-COPY-MAY-STILL-EXECUTE).  A passthrough command's
+	 * failure counts on its scsi_device like any other (scsi_complete), so
+	 * the wait runs a round exactly when a path command failed. */
+	if (ret != 0)
+		mxfs_pt_write_failed_note(lba_512, len, ret, &sshdr,
+					  mxfs_mpf_sync_wait(bdev), _RET_IP_);
+	{
+		uint32_t src_crc2 = crc32c(0, buf, len);
+
+		if (src_crc1 != src_crc0 || src_crc2 != src_crc0) {
+			static atomic_t p_src = ATOMIC_INIT(0);
+			struct page *pg = is_vmalloc_addr(buf) ? vmalloc_to_page(buf) :
+							       virt_to_page(buf);
+
+			if (atomic_inc_return(&p_src) <= 200)
+				pr_warn("mxfs: P-PT-WRITE-SRC-CHANGED lba=%llu len=%u ret=%d crc_entry=%#x crc_after_cmd=%#x crc_after_fence=%#x cmd_ms=%llu fence_ms=%llu first_word=%#x page_ref=%d vmalloc=%d site=%pS -- the source buffer of a passthrough write changed inside the write\n",
+					(unsigned long long)lba_512, len, ret, src_crc0,
+					src_crc1, src_crc2,
+					(unsigned long long)((src_t1 - src_t0) / 1000000),
+					(unsigned long long)((ktime_get_ns() - src_t1) / 1000000),
+					*(const uint32_t *)buf, pg ? page_ref_count(pg) : -1,
+					is_vmalloc_addr(buf) ? 1 : 0, (void *)_RET_IP_);
+		}
+	}
+	kfree(bounce);
 
 	if (ret < 0)
 		return ret;
@@ -2543,6 +3701,15 @@ static int bdev_pipelined_write(struct mxfs_bdev *dev, uint64_t offset,
 	unsigned int done = 0;
 	int ret = 0;
 
+	if (unlikely(io_misaligned(buf))) {
+		void *b = io_bounce(buf, len, true);
+
+		if (!b)
+			return -ENOMEM;
+		return io_unbounce(NULL, b, len, true,
+				   bdev_pipelined_write(dev, offset, b, len));
+	}
+
 	slots = kmalloc_array(MXFS_MAX_INFLIGHT_BIOS,
 			      sizeof(struct mxfs_inflight), GFP_KERNEL);
 	if (!slots)
@@ -2619,6 +3786,38 @@ int mxfs_pal_bdev_write_async(mxfs_bdev_t *dev, uint64_t offset,
 	return bdev_pipelined_write(dev, offset, buf, len);
 }
 
+static int bdev_write_scatter(mxfs_bdev_t *dev, const uint64_t *offsets,
+			      void * const *bufs, const uint32_t *lens,
+			      int count, unsigned int op);
+
+/* bdev_write_scatter for buffers not on a 512-byte boundary (io_bounce says
+ * why): each image's copy starts on one, in a single allocation */
+static int bdev_scatter_bounced(mxfs_bdev_t *dev, const uint64_t *offsets,
+				void * const *bufs, const uint32_t *lens,
+				int count, unsigned int op)
+{
+	void **p = kmalloc_array(count, sizeof(*p), GFP_NOIO);
+	size_t total = 0;
+	uint8_t *b = NULL;
+	int i, ret = -ENOMEM;
+
+	for (i = 0; i < count; i++)
+		total += round_up(lens[i], SECTOR_SIZE);
+	if (p)
+		b = kvmalloc(roundup_pow_of_two(total), GFP_NOIO);
+	if (b) {
+		for (total = 0, i = 0; i < count; i++) {
+			p[i] = memcpy(b + total, bufs[i], lens[i]);
+			total += round_up(lens[i], SECTOR_SIZE);
+		}
+		atomic_inc(&mxfs_bdev_bounced_n);
+		ret = bdev_write_scatter(dev, offsets, p, lens, count, op);
+	}
+	kvfree(b);
+	kfree(p);
+	return ret;
+}
+
 /*
  * Scatter write: submit multiple non-contiguous (offset, buf, len) writes
  * as concurrent BIOs, then wait for all completions.  This allows the
@@ -2653,6 +3852,11 @@ static int bdev_write_scatter(mxfs_bdev_t *dev, const uint64_t *offsets,
 		}
 		return ret;
 	}
+
+	/* an image inside a larger object: all of them through one aligned copy */
+	for (i = 0; i < count; i++)
+		if (unlikely(io_misaligned(bufs[i])))
+			return bdev_scatter_bounced(dev, offsets, bufs, lens, count, op);
 
 	slots = kmalloc_array(MXFS_MAX_INFLIGHT_BIOS,
 			      sizeof(struct mxfs_inflight), GFP_KERNEL);
@@ -2724,6 +3928,15 @@ static int bdev_write_scatter(mxfs_bdev_t *dev, const uint64_t *offsets,
 	dev->stat_write_ns += ktime_get_ns() - t0;
 
 	kfree(slots);
+	/* these bios complete through mxfs_bio_end_io, not a gated end_io: the
+	 * writer waits as bdev_sync_io's do (mp_abandoned_fence, review F6; the
+	 * TCP authority ledger's page bodies come through here) */
+	if (op_is_write(op)) {
+		int fw = mxfs_mpf_sync_wait(dev->bdev);
+
+		if (!ret)
+			ret = fw;
+	}
 	return ret;
 }
 
@@ -2897,6 +4110,13 @@ int mxfs_pal_bdev_write_gather(mxfs_bdev_t *dev, uint64_t offset,
 	ret = submit_bio_wait(bio);
 	dev->stat_write_ns += ktime_get_ns() - t0;
 	bio_put(bio);
+	/* (mp_abandoned_fence: as bdev_sync_io, failed too) */
+	{
+		int fw = mxfs_mpf_sync_wait(dev->bdev);
+
+		if (!ret)
+			ret = fw;
+	}
 
 	return ret;
 	}
@@ -2991,6 +4211,13 @@ int mxfs_pal_bdev_write_gather_fua(mxfs_bdev_t *dev, uint64_t offset,
 	ret = submit_bio_wait(bio);
 	dev->stat_write_fua_ns += ktime_get_ns() - t0;
 	bio_put(bio);
+	/* (mp_abandoned_fence: as bdev_sync_io, failed too) */
+	{
+		int fw = mxfs_mpf_sync_wait(dev->bdev);
+
+		if (!ret)
+			ret = fw;
+	}
 
 	return ret;
 	}
@@ -3305,6 +4532,26 @@ mxfs_thread_t *mxfs_pal_thread_create_rt(void (*fn)(void *), void *arg)
 	return t;
 }
 
+/*
+ * The token is the io_context priority the thread had (IOPRIO_CLASS_NONE, 0,
+ * when it had none: its nice value decides then, as before), or -1 when the
+ * raise failed and there is nothing to put back.
+ */
+int mxfs_pal_io_prio_raise(void)
+{
+	int prev = current->io_context ? current->io_context->ioprio : 0;
+
+	if (set_task_ioprio(current, IOPRIO_PRIO_VALUE(IOPRIO_CLASS_RT, 0)))
+		return -1;
+	return prev;
+}
+
+void mxfs_pal_io_prio_restore(int token)
+{
+	if (token >= 0)
+		set_task_ioprio(current, token);
+}
+
 void mxfs_pal_thread_join(mxfs_thread_t *t)
 {
 	if (!t)
@@ -3345,6 +4592,18 @@ int mxfs_pal_thread_pid(mxfs_thread_t *t)
 	if (!t || !t->task)
 		return 0;
 	return t->task->pid;
+}
+
+void mxfs_pal_thread_wake(mxfs_thread_t *t)
+{
+	if (!t || !t->task)
+		return;
+	/* the task is there until the join's kthread_stop: kthread_fn_wrapper
+	 * waits for it after the function returns.  schedule_timeout_interruptible
+	 * returns early on this wake; a thread in any other wait re-tests its
+	 * condition and sleeps again, as every kernel wait does on a spurious
+	 * wakeup. */
+	wake_up_process(t->task);
 }
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -3718,6 +4977,12 @@ struct mxfs_sock {
 	long rcvtimeo;			/* jiffies; 0 waits for ever */
 	bool shut;
 	uint8_t key[MXFS_PORT_KEY_MAX];
+	/* mxfs_pal_tcp_inject_partial: bytes the next send puts in the socket
+	 * before it takes a full socket's send timeouts (0 = off) */
+	uint32_t inject_partial;
+	/* mxfs_pal_tcp_inject_partial_hard: after those bytes the send meets one
+	 * hard error (-EINTR, a signal pending on the sending task) instead */
+	bool inject_hard;
 };
 
 struct mxfs_udp_dgram {
@@ -3839,10 +5104,37 @@ static int parse_ipv4(const char *host, uint16_t port,
 	return 0;
 }
 
+/*
+ * A connect to a peer is bounded.  kernel_connect() on a socket with no send
+ * timeout waits for TCP itself to give up on an unanswered SYN, about 127 s at
+ * the default tcp_syn_retries, and its callers connect from threads something
+ * else has to stop: discovery's receiver connects inline to each peer it hears
+ * announce, so a peer whose announcements arrive while its lock port drops
+ * SYNs held that thread, mxfs_discovery_stop() waited for it, and a mount
+ * refused at its root-lookup deadline hung in its unwind in D state until the
+ * links came back (D-MOUNT-PARKED-ON-UNGRANTABLE-ROOT-LOCK-WAITS-INDEFINITELY).
+ * The connect's wait is the socket's send timeout (__inet_stream_connect()
+ * takes sock_sndtimeo()), so that is set before the connect; once it succeeds
+ * mxfs_pal_tcp_set_opts() replaces it.  A connect that times out returns
+ * -EINPROGRESS, and releasing its socket abandons the SYN; the caller reports
+ * the failure and connects again at the peer's next announcement.  2000 ms
+ * covers one lost SYN (TCP sends it again after 1 s).
+ * tcp_connect_timeout_ms=0 waits for TCP, as before (same-build control).
+ */
+static unsigned int mxfs_tcp_connect_timeout_ms = 2000;
+module_param_named(tcp_connect_timeout_ms, mxfs_tcp_connect_timeout_ms, uint, 0644);
+MODULE_PARM_DESC(tcp_connect_timeout_ms,
+		 "how long a connect to a peer's lock port waits for an answer "
+		 "before it gives up and is tried again at the peer's next "
+		 "announcement: 2000 (default); 0 = until TCP gives up on the "
+		 "SYN (same-build control)");
+
 mxfs_sock_t *mxfs_pal_tcp_connect(const char *host, uint16_t port)
 {
 	struct mxfs_sock *s;
 	struct sockaddr_in addr;
+	unsigned int tmo_ms = READ_ONCE(mxfs_tcp_connect_timeout_ms);
+	unsigned long t0;
 	int ret;
 
 	if (!host)
@@ -3864,10 +5156,23 @@ mxfs_sock_t *mxfs_pal_tcp_connect(const char *host, uint16_t port)
 		return NULL;
 	}
 
+	if (tmo_ms) {
+		lock_sock(s->sk->sk);
+		s->sk->sk->sk_sndtimeo = msecs_to_jiffies(tmo_ms);
+		release_sock(s->sk->sk);
+	}
+
 	/* void *: kernel_connect/kernel_bind take struct sockaddr_unsized *
 	 * from 7.0 and struct sockaddr * before; void * converts to either. */
+	t0 = jiffies;
 	ret = kernel_connect(s->sk, (void *)&addr, sizeof(addr), 0);
 	if (ret) {
+		if (ret == -EINPROGRESS && tmo_ms)
+			mxfs_pal_log(MXFS_LOG_WARN,
+				     "P-TCP-CONNECT-TIMEOUT %s:%u ms=%u bound_ms=%u -- "
+				     "no answer to the SYN; the connect is abandoned "
+				     "and tried again later", host, port,
+				     jiffies_to_msecs(jiffies - t0), tmo_ms);
 		sock_release(s->sk);
 		kfree(s);
 		return NULL;
@@ -4135,6 +5440,59 @@ mxfs_sock_t *mxfs_pal_tcp_accept(mxfs_sock_t *listener)
 	return s;
 }
 
+/*
+ * D-TCP-SEND-RETURNS-MID-MESSAGE-SO-THE-RETRY-MISFRAMES-THE-LOCK-STREAM.
+ * The loop below returned from the middle of a message: -ETIMEDOUT after its
+ * seventh send timeout even with part of the message in the socket (despite
+ * its own comment), and any other error -- a signal pending on the sending
+ * task while it waits for buffer space -- as is.  The peer layer then sent the
+ * whole message again behind the fragment (dlm/peer.c mxfs_peer_send retries
+ * any failed send, and keeps the connection on -ETIMEDOUT), and the receiver
+ * read the fragment as the start of a message.  1 = once part of the message
+ * is in the socket, a send timeout keeps the send going (TCP's own user
+ * timeout and keepalive end a dead peer's connection with a hard error), and
+ * any other error returns -EPROTO, which TCP's own sendmsg never returns: a
+ * broken stream, which the peer layer tears down without resending, so the
+ * reconnect starts the framing again.  1 is the default; 0 = the control.  A
+ * send that has put nothing in the socket returns as before either way (the
+ * callers that retry on a timeout depend on that).
+ * Same-build A/B, lapq_tsr1 (2/net/mesh/direct, build D90E5589F5AB0287B0B9D98,
+ * one send cut after 8 bytes under a 40 s load).  Cut by send timeouts: at 0,
+ * 3 of 3 laps returned mid-message and the receiver refused a frame; at 1, 3
+ * of 3 kept the send going and no frame was refused.  Cut by a hard error (a
+ * signal pending on the sender): at 0, 3 of 3 the same misframe; at 1, 3 of 3
+ * ended as a broken stream, the live peer reconnected, neither node was
+ * declared dead and the slowest operation took 1.5-2.7 s.
+ */
+static int mxfs_tcp_send_whole_msg = 1;
+module_param_named(tcp_send_whole_msg, mxfs_tcp_send_whole_msg, int, 0644);
+MODULE_PARM_DESC(tcp_send_whole_msg,
+	"once part of a message is in the socket, keep a timed-out send going and report any other error as a broken stream (-EPROTO): 1 (default) = on; 0 = return from the middle of the message, as before (the control)");
+static atomic_t mxfs_tcp_send_midmsg_returns_n = ATOMIC_INIT(0);
+module_param_named(tcp_send_midmsg_returns_n, mxfs_tcp_send_midmsg_returns_n.counter, int, 0444);
+MODULE_PARM_DESC(tcp_send_midmsg_returns_n,
+	"TCP sends that returned an error with part of their message already in the socket");
+static atomic_t mxfs_tcp_send_kept_going_n = ATOMIC_INIT(0);
+module_param_named(tcp_send_kept_going_n, mxfs_tcp_send_kept_going_n.counter, int, 0444);
+MODULE_PARM_DESC(tcp_send_kept_going_n,
+	"TCP sends tcp_send_whole_msg kept going past a send timeout with part of their message in the socket (once per send)");
+
+void mxfs_pal_tcp_inject_partial(mxfs_sock_t *s, uint32_t bytes)
+{
+	if (s) {
+		WRITE_ONCE(s->inject_hard, false);
+		WRITE_ONCE(s->inject_partial, bytes);
+	}
+}
+
+void mxfs_pal_tcp_inject_partial_hard(mxfs_sock_t *s, uint32_t bytes)
+{
+	if (s) {
+		WRITE_ONCE(s->inject_hard, true);
+		WRITE_ONCE(s->inject_partial, bytes);
+	}
+}
+
 int mxfs_pal_tcp_send(mxfs_sock_t *s, const void *buf, uint32_t len)
 {
 	struct msghdr msg = {};
@@ -4142,9 +5500,27 @@ int mxfs_pal_tcp_send(mxfs_sock_t *s, const void *buf, uint32_t len)
 	size_t done = 0;
 	int ret;
 	int eagain_retries = 0;
+	uint32_t cut;
+	int injected_eagain = 0;
+	bool kept = false;
+	bool hard = false;
 
 	if (!s || !s->sk || !buf)
 		return -EINVAL;
+
+	/* the injector (mxfs_pal_tcp_inject_partial): the first call sends
+	 * `cut` bytes for real, then seven send timeouts are taken with nothing
+	 * sent, as a full socket would give; the hard form
+	 * (mxfs_pal_tcp_inject_partial_hard) instead meets one -EINTR, as
+	 * kernel_sendmsg returns with a signal pending on the sending task */
+	cut = READ_ONCE(s->inject_partial);
+	if (cut) {
+		hard = READ_ONCE(s->inject_hard);
+		WRITE_ONCE(s->inject_partial, 0);
+		WRITE_ONCE(s->inject_hard, false);
+		if (cut >= len)
+			cut = 0;
+	}
 
 	/*
 	 * 0.75.67: a send that takes EPIPE (the peer closed its side) makes
@@ -4153,7 +5529,7 @@ int mxfs_pal_tcp_send(mxfs_sock_t *s, const void *buf, uint32_t len)
 	 * send runs on whatever task is inside the DLM at the time — the
 	 * unmount process broadcasting its goodbye after the peer's socket
 	 * closed first (measured: umount exited 141 after the unmount had
-	 * completed, tests/evidence/unload_laps_s552base.log lap 2), or any
+	 * completed, /mxfs/evidence/unload_laps_s552base.log lap 2), or any
 	 * user process whose file operation sends a lock message as a peer
 	 * resets.  The error return is the whole report; the caller handles
 	 * it.  The user-mode PAL has always sent with MSG_NOSIGNAL.
@@ -4163,8 +5539,28 @@ int mxfs_pal_tcp_send(mxfs_sock_t *s, const void *buf, uint32_t len)
 	while (done < len) {
 		iov.iov_base = (void *)((char *)buf + done);
 		iov.iov_len = len - done;
+		if (cut && done == 0)
+			iov.iov_len = cut;
 
-		ret = kernel_sendmsg(s->sk, &msg, &iov, 1, iov.iov_len);
+		if (cut && done > 0 && hard) {
+			/* one shot: either arm returns on it just below */
+			ret = -EINTR;
+		} else if (cut && done > 0 && injected_eagain < 7) {
+			injected_eagain++;
+			ret = -EAGAIN;
+		} else {
+			ret = kernel_sendmsg(s->sk, &msg, &iov, 1, iov.iov_len);
+		}
+		if ((ret == -EAGAIN || ret == -EWOULDBLOCK) && done > 0 &&
+		    READ_ONCE(mxfs_tcp_send_whole_msg) > 0) {
+			/* part of the message is in the socket: returning now
+			 * would leave the peer a fragment to read as a message */
+			if (!kept) {
+				kept = true;
+				atomic_inc(&mxfs_tcp_send_kept_going_n);
+			}
+			continue;
+		}
 		if (ret == -EAGAIN || ret == -EWOULDBLOCK) {
 			/* Bug 83: sk_sndtimeo fired — socket buffer full or
 			 * receiver is slow.  Retry up to 6 times (sndtimeo each)
@@ -4179,9 +5575,17 @@ int mxfs_pal_tcp_send(mxfs_sock_t *s, const void *buf, uint32_t len)
 			 * -> hang.  The flap-prevention lives ENTIRELY in
 			 * dlm/peer.c (which treats -ETIMEDOUT as keep-socket);
 			 * pal must keep returning -ETIMEDOUT uniformly. */
-			if (++eagain_retries > 6)
+			if (++eagain_retries > 6) {
+				if (done > 0)
+					atomic_inc(&mxfs_tcp_send_midmsg_returns_n);
 				return -ETIMEDOUT;
+			}
 			continue;
+		}
+		if (ret <= 0 && done > 0) {
+			if (READ_ONCE(mxfs_tcp_send_whole_msg) > 0)
+				return -EPROTO;
+			atomic_inc(&mxfs_tcp_send_midmsg_returns_n);
 		}
 		if (ret < 0)
 			return ret;
@@ -4220,7 +5624,186 @@ int mxfs_pal_tcp_recv(mxfs_sock_t *s, void *buf, uint32_t len)
 	return 0;
 }
 
-void mxfs_pal_tcp_set_opts(mxfs_sock_t *s)
+/*
+ * The same three numbers TCP_INFO reports as tcpi_unacked, tcpi_retransmits and
+ * tcpi_last_ack_recv, read as tcp_get_info's lock-free reads are, so a caller
+ * holding its own send lock never waits on the socket's: a racy sample, which
+ * is all its one use needs.  The caller keeps the socket alive across the call.
+ */
+int mxfs_pal_tcp_ack_state(mxfs_sock_t *s, uint32_t *unacked,
+			   uint32_t *retransmits, uint32_t *last_ack_ms,
+			   uint32_t *probes)
+{
+	struct sock *sk;
+	const struct tcp_sock *tp;
+
+	if (!s || s->is_udp || !s->sk || !s->sk->sk || !unacked ||
+	    !retransmits || !last_ack_ms || !probes)
+		return -EINVAL;
+	sk = s->sk->sk;
+	if (sk->sk_type != SOCK_STREAM || sk->sk_protocol != IPPROTO_TCP)
+		return -EINVAL;
+	tp = tcp_sk(sk);
+	*unacked = READ_ONCE(tp->packets_out);
+	*retransmits = READ_ONCE(inet_csk(sk)->icsk_retransmits);
+	*last_ack_ms = jiffies_to_msecs(tcp_jiffies32 - READ_ONCE(tp->rcv_tstamp));
+	*probes = READ_ONCE(inet_csk(sk)->icsk_probes_out);
+	return 0;
+}
+
+/*
+ * How long a lock-network peer may go silent before its connection is given up:
+ * the TCP keepalive (idle, then probes) for a quiet connection, TCP_USER_TIMEOUT
+ * for one with data unacknowledged.  Giving the connection up is the TCP lock
+ * manager's only notice of a lost peer; its death is declared tcp_death_grace_ms
+ * later (dlm/v5_mount.c).  On a two-node lock-network partition with both disk
+ * heartbeats live, this notice and the grace were most of the time from the cut
+ * to a survivor's next operation: 88.0-88.9 s with the wider values below
+ * (lapq_tpn1's control arm, 2026-11-06: notice +30.9 s, death +71.3 s) and
+ * 22.6-25.3 s with the two-node values (its S arm: notice +3.9 s, death +6.0 s),
+ * whose whole 2/net/mesh/direct board then passed with no live node evicted
+ * (lapq_tpb1) (D-SILENT-PEER-DEATH-TAKES-35S-TO-DETECT-SO-SURVIVORS-STALL-OVER-30S).
+ * At two nodes no correctness condition rests on these numbers
+ * (docs/tcp-partition-grace-audit.md).  At three or more none does either: a
+ * TCP death there is deferred (no fence) and the victim's grants stay frozen
+ * until a certified fence and replay.  There the notice feeds the minority
+ * withdrawal (dlm/v5_mount.c tcp_minority_suspect): a node that loses its link
+ * to a strict majority of peers whose heartbeats still land withdraws 6 s after
+ * this notice, while the 40 s grace before a peer is retired stays as it was.
+ * With the old wider notice (10/3/25 s) a cut node at four nodes withdrew at cut
+ * +67 s and the survivors stalled 75 s (lapq_s2m4); with 3/1/6 s it withdrew at
+ * +12-13 s and they stalled 20-22 s (lapq_spf1)
+ * (D-SILENT-PEER-DEATH-SURVIVOR-STALL-NET-MESH-DIRECT-3-PLUS-NODES).
+ *
+ * Each timer but the probe count defaults to -1, automatic: its two-node value
+ * while the mount's cluster registers exactly two identities, this node and one
+ * peer (dlm/v5_mount.c v5_tcp_profile_tick), its wider value otherwise, a node
+ * alone included.  A connection takes the profile when it is set up and is set
+ * again when the profile changes.  Any value >= 0 applies at every cluster size,
+ * as before; an arm sets it at module load.
+ */
+#define MXFS_TCP_KEEPIDLE_S_TWO_NODE		2
+#define MXFS_TCP_KEEPIDLE_S_WIDER		3
+#define MXFS_TCP_KEEPINTVL_S_TWO_NODE		1
+#define MXFS_TCP_KEEPINTVL_S_WIDER		1
+#define MXFS_TCP_USER_TIMEOUT_MS_TWO_NODE	5000
+#define MXFS_TCP_USER_TIMEOUT_MS_WIDER		6000
+
+static int mxfs_tcp_keepidle_s = -1;
+module_param_named(tcp_keepidle_s, mxfs_tcp_keepidle_s, int, 0644);
+MODULE_PARM_DESC(tcp_keepidle_s,
+		 "seconds a lock-network connection may be idle before its first "
+		 "keepalive probe: -1 (default) = 2 in a two-node cluster, 3 with "
+		 "more members or none; any other value at every size");
+static int mxfs_tcp_keepintvl_s = -1;
+module_param_named(tcp_keepintvl_s, mxfs_tcp_keepintvl_s, int, 0644);
+MODULE_PARM_DESC(tcp_keepintvl_s,
+		 "seconds between a lock-network connection's keepalive probes: -1 "
+		 "(default) = 1 at every size; any other value at every size");
+static int mxfs_tcp_keepcnt = 3;
+module_param_named(tcp_keepcnt, mxfs_tcp_keepcnt, int, 0644);
+MODULE_PARM_DESC(tcp_keepcnt,
+		 "unanswered keepalive probes before a lock-network connection is "
+		 "given up: 3 (default)");
+static int mxfs_tcp_user_timeout_ms = -1;
+module_param_named(tcp_user_timeout_ms, mxfs_tcp_user_timeout_ms, int, 0644);
+MODULE_PARM_DESC(tcp_user_timeout_ms,
+		 "how long a lock-network connection may leave data or a keepalive "
+		 "probe unacknowledged before it is given up (TCP_USER_TIMEOUT): -1 "
+		 "(default) = 5000 in a two-node cluster, 6000 with more members or "
+		 "none; any other value at every size, values under 1000 taken as 1000");
+
+/* the parameter, kept inside what the socket option accepts */
+static int mxfs_tcp_opt_clamp(int v, int lo, int hi)
+{
+	return v < lo ? lo : (v > hi ? hi : v);
+}
+
+/* a timer's value: the parameter when it is set (>= 0), else the profile's */
+static int mxfs_tcp_auto(int param, bool two_node, int two_node_value, int wider_value)
+{
+	return param >= 0 ? param : (two_node ? two_node_value : wider_value);
+}
+
+void mxfs_pal_tcp_liveness_values(bool two_node, int *keepidle_s, int *keepintvl_s,
+				  int *keepcnt, int *user_timeout_ms)
+{
+	*keepidle_s = mxfs_tcp_opt_clamp(
+		mxfs_tcp_auto(READ_ONCE(mxfs_tcp_keepidle_s), two_node,
+			      MXFS_TCP_KEEPIDLE_S_TWO_NODE, MXFS_TCP_KEEPIDLE_S_WIDER),
+		1, 32767);
+	*keepintvl_s = mxfs_tcp_opt_clamp(
+		mxfs_tcp_auto(READ_ONCE(mxfs_tcp_keepintvl_s), two_node,
+			      MXFS_TCP_KEEPINTVL_S_TWO_NODE, MXFS_TCP_KEEPINTVL_S_WIDER),
+		1, 32767);
+	*keepcnt = mxfs_tcp_opt_clamp(READ_ONCE(mxfs_tcp_keepcnt), 1, 127);
+	*user_timeout_ms = mxfs_tcp_opt_clamp(
+		mxfs_tcp_auto(READ_ONCE(mxfs_tcp_user_timeout_ms), two_node,
+			      MXFS_TCP_USER_TIMEOUT_MS_TWO_NODE,
+			      MXFS_TCP_USER_TIMEOUT_MS_WIDER),
+		1000, INT_MAX);
+}
+
+/*
+ * Keepalive: a quiet connection to a dead peer is given up after keepidle +
+ * keepcnt x keepintvl seconds (6 s with the wider values, 5 s with the
+ * two-node ones), which must come before MXFS_LOCK_WAIT_TIMEOUT_MS (30 s) so a
+ * dead peer triggers disconnect -> membership change -> retry before the DLM
+ * lock request times out (Bug 105).
+ *
+ * TCP_USER_TIMEOUT: abort the connection after prolonged unacknowledged data or
+ * failed keepalive probes.  Without it keepalive alone is NOT sufficient when a
+ * node is hard-powered-off (no RST, no FIN): the retransmit timer may keep the
+ * connection alive indefinitely after every probe failed, while
+ * tcp_keepalive_timer checks icsk_user_timeout and aborts once the time since
+ * the last ACK exceeds it.  It too must be under the DLM lock wait timeout (30
+ * s) so TCP aborts the connection before the DLM gives up; the disconnect
+ * triggers the membership change that wakes the pending DLM waiters with RETRY
+ * (Bug 105).  inet_csk(sk)->icsk_user_timeout exists since 2.6.37; pre-5.7
+ * kernels set it through kernel_setsockopt.
+ *
+ * Setting the keepalive idle time on a live connection re-arms its keepalive
+ * timer from the time already idle (tcp_sock_set_keepidle), so a connection set
+ * again mid-life is probed on the new schedule, not a fresh one.
+ */
+void mxfs_pal_tcp_set_liveness(mxfs_sock_t *s, bool two_node)
+{
+	struct sock *sk;
+	int keepidle, keepintvl, keepcnt, user_timeout;
+
+	if (!s || !s->sk)
+		return;
+	mxfs_pal_tcp_liveness_values(two_node, &keepidle, &keepintvl, &keepcnt,
+				     &user_timeout);
+	sk = s->sk->sk;
+#if MXFS_EFFECTIVE_VERSION >= KERNEL_VERSION(5, 7, 0)
+	tcp_sock_set_keepidle(sk, keepidle);
+	tcp_sock_set_keepintvl(sk, keepintvl);
+	tcp_sock_set_keepcnt(sk, keepcnt);
+	lock_sock(sk);
+	inet_csk(sk)->icsk_user_timeout = user_timeout;
+	release_sock(sk);
+#else
+	{
+		int opt;
+		unsigned int timeout = user_timeout;
+
+		opt = keepidle;
+		kernel_setsockopt(s->sk, IPPROTO_TCP, TCP_KEEPIDLE,
+				  (char *)&opt, sizeof(opt));
+		opt = keepintvl;
+		kernel_setsockopt(s->sk, IPPROTO_TCP, TCP_KEEPINTVL,
+				  (char *)&opt, sizeof(opt));
+		opt = keepcnt;
+		kernel_setsockopt(s->sk, IPPROTO_TCP, TCP_KEEPCNT,
+				  (char *)&opt, sizeof(opt));
+		kernel_setsockopt(s->sk, IPPROTO_TCP, TCP_USER_TIMEOUT,
+				  (char *)&timeout, sizeof(timeout));
+	}
+#endif
+}
+
+void mxfs_pal_tcp_set_opts(mxfs_sock_t *s, bool two_node)
 {
 	struct sock *sk;
 
@@ -4255,14 +5838,6 @@ void mxfs_pal_tcp_set_opts(mxfs_sock_t *s)
 #if MXFS_EFFECTIVE_VERSION >= KERNEL_VERSION(5, 7, 0)
 	tcp_sock_set_nodelay(sk);
 	sock_set_keepalive(sk);
-	/* Keepalive: detect dead peers in ~19 seconds
-	 * (10s idle + 3 probes * 3s interval).  Must be faster
-	 * than MXFS_LOCK_WAIT_TIMEOUT_MS (30s) so that a dead
-	 * peer triggers disconnect -> membership change -> retry
-	 * before the DLM lock request times out.  Bug 105. */
-	tcp_sock_set_keepidle(sk, 10);
-	tcp_sock_set_keepintvl(sk, 3);
-	tcp_sock_set_keepcnt(sk, 3);
 #else
 	{
 		int opt = 1;
@@ -4270,53 +5845,10 @@ void mxfs_pal_tcp_set_opts(mxfs_sock_t *s)
 				  (char *)&opt, sizeof(opt));
 		kernel_setsockopt(s->sk, SOL_SOCKET, SO_KEEPALIVE,
 				  (char *)&opt, sizeof(opt));
-		opt = 10;
-		kernel_setsockopt(s->sk, IPPROTO_TCP, TCP_KEEPIDLE,
-				  (char *)&opt, sizeof(opt));
-		opt = 3;
-		kernel_setsockopt(s->sk, IPPROTO_TCP, TCP_KEEPINTVL,
-				  (char *)&opt, sizeof(opt));
-		opt = 3;
-		kernel_setsockopt(s->sk, IPPROTO_TCP, TCP_KEEPCNT,
-				  (char *)&opt, sizeof(opt));
 	}
 #endif
-
-	/*
-	 * TCP_USER_TIMEOUT: abort the connection after prolonged
-	 * unacknowledged data or failed keepalive probes.
-	 *
-	 * Without this, TCP keepalive alone is NOT sufficient for
-	 * reliable dead-peer detection when a node is hard-powered-off
-	 * (no RST, no FIN — the node just disappears from the network).
-	 *
-	 * The kernel's tcp_keepalive_timer checks icsk_user_timeout and
-	 * will abort the connection immediately once the elapsed time
-	 * since the last ACK exceeds this value.  Without it, the
-	 * retransmit timer may keep the connection alive indefinitely
-	 * even after all keepalive probes have failed.
-	 *
-	 * Set to 25000ms (25 seconds).  Must be under the DLM lock
-	 * wait timeout (30s) so TCP aborts the connection before the
-	 * DLM gives up.  The disconnect triggers membership change
-	 * which wakes all pending DLM waiters with RETRY.  Bug 105.
-	 *
-	 * inet_csk(sk)->icsk_user_timeout is available since 2.6.37
-	 * and covers all target kernels (5.10+).  No version ifdef
-	 * needed.  For pre-5.7 kernels the same field is set via
-	 * kernel_setsockopt above — add it there too.
-	 */
-#if MXFS_EFFECTIVE_VERSION >= KERNEL_VERSION(5, 7, 0)
-	lock_sock(sk);
-	inet_csk(sk)->icsk_user_timeout = 25000;
-	release_sock(sk);
-#else
-	{
-		unsigned int timeout = 25000;
-		kernel_setsockopt(s->sk, IPPROTO_TCP, TCP_USER_TIMEOUT,
-				  (char *)&timeout, sizeof(timeout));
-	}
-#endif
+	/* the keepalive schedule and TCP_USER_TIMEOUT, for this profile */
+	mxfs_pal_tcp_set_liveness(s, two_node);
 }
 
 void mxfs_pal_tcp_shutdown(mxfs_sock_t *s)
@@ -4362,6 +5894,34 @@ static void mxfs_tcp_handle_close(struct mxfs_sock *h)
 		kfree(c);
 	}
 	kfree(h);
+}
+
+int mxfs_pal_tcp_queued(mxfs_sock_t *s, uint32_t *inq, uint32_t *outq, uint32_t *unsent)
+{
+	struct sock *sk;
+	struct tcp_sock *tp;
+	u32 wseq;
+
+	*inq = *outq = *unsent = 0;
+	if (!s || s->tport || s->is_udp || !s->sk || !s->sk->sk)
+		return -EINVAL;
+	sk = s->sk->sk;
+	if (sk->sk_protocol != IPPROTO_TCP)
+		return -EINVAL;
+	/* the sequence numbers SIOCINQ, SIOCOUTQ and SIOCOUTQNSD answer from */
+	tp = tcp_sk(sk);
+	wseq = READ_ONCE(tp->write_seq);
+	*inq = READ_ONCE(tp->rcv_nxt) - READ_ONCE(tp->copied_seq);
+	/* as SIOCINQ does (tcp_inq): a received FIN takes a sequence number no
+	 * read returns, so it is not a byte left unread.  Without this every
+	 * teardown after the peer's close read inq=1 (lapq_hrb1: the survivor's
+	 * send_teardown showed inq=1 in the laps that lost releases and in the
+	 * baseline laps that lost nothing alike). */
+	if (*inq && sock_flag(sk, SOCK_DONE))
+		(*inq)--;
+	*outq = wseq - READ_ONCE(tp->snd_una);
+	*unsent = wseq - READ_ONCE(tp->snd_nxt);
+	return 0;
 }
 
 void mxfs_pal_tcp_close(mxfs_sock_t *s)
@@ -4778,6 +6338,11 @@ uint64_t mxfs_pal_time_ms(void)
 	return (uint64_t)(ktime_get_boottime_ns() / 1000000LL);
 }
 
+uint64_t mxfs_pal_time_us(void)
+{
+	return (uint64_t)(ktime_get_boottime_ns() / 1000LL);
+}
+
 uint64_t mxfs_pal_time_real_sec(void)
 {
 	return (uint64_t)ktime_get_real_seconds();
@@ -4792,6 +6357,15 @@ void mxfs_pal_sleep_ms(uint32_t ms)
 {
 	msleep(ms);
 }
+
+void mxfs_pal_sleep_us(uint32_t us)
+{
+	if (us < 20000)
+		usleep_range(us, us + us / 8 + 20);
+	else
+		msleep(DIV_ROUND_UP(us, 1000));
+}
+EXPORT_SYMBOL_GPL(mxfs_pal_sleep_us);
 
 void mxfs_pal_sleep_ms_interruptible(uint32_t ms)
 {
@@ -5521,10 +7095,12 @@ EXPORT_SYMBOL_GPL(mxfs_pal_dbg_cas_nocaw);
  * The commands below go to each path's scsi_device instead:
  *
  *   mount     REGISTER on every path that answers; one is enough.
- *   later     a path that was absent then is registered when it appears
- *             (mxfs_pal_scsi_pr_fill_paths), under the check described
- *             there, because that is a registration made at a time when a
- *             peer may already have fenced this node.
+ *   later     a path that was absent then holds no registration when it
+ *             appears, and is registered by the fill under its bound, hold
+ *             and quarantine, or taken offline for the rest of the mount
+ *             with pr_fill_register=0 (mxfs_pal_scsi_pr_fill_paths): a
+ *             registration made then is made at a time when a peer may
+ *             already have fenced this node.
  *   unmount   a path that cannot be reached is retired from one that can:
  *             PREEMPT naming our own key removes it from every other nexus.
  *
@@ -5543,12 +7119,47 @@ EXPORT_SYMBOL_GPL(mxfs_pal_dbg_cas_nocaw);
 #define MXFS_PR_IDENT_MAX	256
 #define MXFS_PR_PATH_KEYS	256
 #define MXFS_PR_PATH_TIMEOUT	(5 * HZ)
+/* PREEMPT AND ABORT is answered only when the commands it aborts are done at
+ * the target's backend (SCST defers the PR command's done to the last internal
+ * abort's end), so it is given longer than a service action that changes
+ * registrations only.  A timeout that fires while the target still works on it
+ * sends the SCSI error handler up its ladder on the path the command went
+ * down, which for the abandoned-write fence's round is the one good path. */
+#define MXFS_PR_ABORT_TIMEOUT	(60 * HZ)
 
 struct mxfs_pr_map {
 	dev_t			devt;		/* 0: free */
 	u64			key;
 	struct scsi_device	*known[MXFS_PR_MAX_PATHS]; /* referenced */
+	/* late paths this mount took offline (P-PR-PATH-LATE-OFFLINE);
+	 * referenced, set running again when the map is forgotten */
+	struct scsi_device	*offlined[MXFS_PR_MAX_PATHS];
+	/* paths whose registration the abandoned-write fence's collapse removed
+	 * (mxfs_pr_lost_gate): out of service until the fill registers them again */
+	struct {
+		struct scsi_device	*sdev;		/* referenced; NULL: free */
+		bool			gated;		/* one blk_set_pm_only of ours stands */
+		bool			busy;		/* the fill or the gate's work has it */
+		bool			said;		/* P-PR-LOST-GATE-PAUSED printed */
+		bool			registered;	/* the fill's REGISTER was answered GOOD
+							 * and the path does not prove it yet */
+		unsigned long		reg_at;		/* jiffies: when */
+		unsigned long		gate_at;	/* jiffies: when the gate pauses, or
+							 * stands again */
+		unsigned long		next_try;	/* jiffies */
+	}			lost[MXFS_PR_MAX_PATHS];
+	int			collapsing;	/* collapses removing the key from every nexus
+						 * but one now: the fill starts nothing */
+	unsigned int		coll_gen;	/* collapses begun */
 	bool			unverified;	/* a REGISTER of ours may still land */
+	/* the H:C:T:L of every path this mount quarantined
+	 * (mxfs_pr_path_quarantine): a device that comes back at one of them,
+	 * rescanned or set running, is quarantined again, never adopted */
+	struct {
+		bool		used;
+		unsigned int	host, channel, id;
+		u64		lun;
+	}			quar[MXFS_PR_MAX_PATHS];
 };
 
 struct mxfs_pr_paths {
@@ -5559,6 +7170,10 @@ struct mxfs_pr_paths {
 
 static struct mxfs_pr_map mxfs_pr_maps[MXFS_PR_MAPS];
 static DEFINE_SPINLOCK(mxfs_pr_map_lock);
+/* quarantined paths whose removal is queued and not yet done; module exit
+ * waits for none (mxfs_pr_path_quarantine_remove) */
+static atomic_t mxfs_pr_quar_removing = ATOMIC_INIT(0);
+static DECLARE_WAIT_QUEUE_HEAD(mxfs_pr_quar_removed_wq);
 
 static int mxfs_dbg_pr_fill_pause_ms;
 module_param_named(dbg_pr_fill_pause_ms, mxfs_dbg_pr_fill_pause_ms, int, 0644);
@@ -5575,6 +7190,32 @@ static int mxfs_pr_fill_hold = 1;
 module_param_named(pr_fill_hold, mxfs_pr_fill_hold, int, 0644);
 MODULE_PARM_DESC(pr_fill_hold,
 	"late-path registration: 1 holds the path to the fill's own commands from before its REGISTER until the outcome is known, so no request of this node is queued on that nexus behind a REGISTER that may execute after a fence (default); 0 = no hold (same-build control)");
+
+/*
+ * A path that holds no registration of the node's key after mount (down at
+ * mount, or its registration dropped by the abandoned-write fence's collapse)
+ * is registered by the fill (mxfs_pal_scsi_pr_fill_paths) under three guards:
+ * the REGISTER is issued only if its timeout ends before the earliest time a
+ * peer may fence this node (pr_fill_bounded), the path is held to the fill's
+ * own commands from before the REGISTER until its outcome is known, so nothing
+ * of this node is queued on that nexus behind it (pr_fill_hold), and a path
+ * whose REGISTER has no known outcome is quarantined and its device removed
+ * (pr_quarantine_durable).  A REGISTER that executes at the target after a
+ * peer's PREEMPT AND ABORT then puts the fenced key back only on a nexus this
+ * node sends nothing through again.  Where the hold cannot be built (a kernel
+ * before 5.11) the path is taken offline instead, as with 0.
+ *
+ * 0 takes such a path offline for the rest of the mount
+ * (P-PR-PATH-LATE-OFFLINE): no registration is created after mount, and the
+ * node runs on the paths it registered at mount, so one transient path
+ * failure costs it that path's redundancy until it remounts
+ * (D-MPATH-ABANDONED-WRITE-FENCE-LEAVES-THE-FAILED-PATH-OFFLINE-FOR-THE-MOUNT):
+ * the same-build control.
+ */
+static int mxfs_pr_fill_register = 1;
+module_param_named(pr_fill_register, mxfs_pr_fill_register, int, 0644);
+MODULE_PARM_DESC(pr_fill_register,
+	"late-path registration: 1 registers a path that holds no registration of the node's key after mount, bounded before the earliest fence, held to the REGISTER and quarantined on an unknown outcome (default; offline instead where the hold cannot be built); 0 takes such a path offline for the rest of the mount (same-build control)");
 
 static int mxfs_dbg_pr_fill_outstanding_ms;
 module_param_named(dbg_pr_fill_outstanding_ms, mxfs_dbg_pr_fill_outstanding_ms, int, 0644);
@@ -6516,6 +8157,7 @@ static int mxfs_prout_path(struct scsi_device *sdev, u8 sa, u8 type,
 	struct scsi_sense_hdr sshdr;
 	unsigned char cdb[16];
 	unsigned char data[24];
+	unsigned long tmo = sa == 0x05 ? MXFS_PR_ABORT_TIMEOUT : MXFS_PR_PATH_TIMEOUT;
 	int ret, ua_try;
 
 	if (!scsi_device_online(sdev))
@@ -6546,12 +8188,11 @@ static int mxfs_prout_path(struct scsi_device *sdev, u8 sa, u8 type,
 			};
 
 			ret = scsi_execute_cmd(sdev, cdb, REQ_OP_DRV_OUT, data,
-					       sizeof(data), MXFS_PR_PATH_TIMEOUT,
-					       0, &args);
+					       sizeof(data), tmo, 0, &args);
 		}
 #else
 		ret = scsi_execute(sdev, cdb, DMA_TO_DEVICE, data, sizeof(data),
-				   NULL, &sshdr, MXFS_PR_PATH_TIMEOUT, 0, 0,
+				   NULL, &sshdr, tmo, 0, 0,
 				   mxfs_pr_path_held_here(sdev) ? RQF_PM : 0,
 				   NULL);
 #endif
@@ -6778,13 +8419,394 @@ static struct mxfs_pr_map *mxfs_pr_map_find(dev_t devt)
 	return NULL;
 }
 
+/* Put a late path this mount took offline back in service: its mount's key
+ * is retired, so a registration the next mount makes on it is a mount's. */
+static void mxfs_pr_path_running(struct scsi_device *p, const char *why)
+{
+	int rc = 0;
+
+#if MXFS_EFFECTIVE_VERSION >= KERNEL_VERSION(5, 0, 0)
+	mutex_lock(&p->state_mutex);
+#endif
+	/* taken offline while its transport had it blocked, and still so: the
+	 * queue is stopped, and the transport's unblock starts it only from
+	 * BLOCK or OFFLINE -- set running now it would stay stopped for good.
+	 * BLOCK is the state it had, and the unblock sets it running */
+	if (p->sdev_state == SDEV_OFFLINE)
+		rc = scsi_device_set_state(p,
+				blk_queue_quiesced(p->request_queue) ?
+				SDEV_BLOCK : SDEV_RUNNING);
+#if MXFS_EFFECTIVE_VERSION >= KERNEL_VERSION(5, 0, 0)
+	mutex_unlock(&p->state_mutex);
+#endif
+	pr_info("mxfs: P-PR-PATH-LATE-RUNNING path %d:%d:%d:%llu rc=%d -- %s; the path taken offline as a late path is set running again\n",
+		p->host->host_no, p->channel, p->id,
+		(unsigned long long)p->lun, rc, why);
+}
+
+/*
+ * THE PATHS A COLLAPSE TAKES THE KEY FROM
+ * (D-MPATH-LINK-BLIP-COLLAPSE-LEAVES-KEYLESS-PATH-IN-SERVICE).  The
+ * abandoned-write fence's round ends a lost path by keeping the node's key on
+ * one nexus and removing it from every other.  The lost path was left as it
+ * was: usually blocked by its transport, and still active in dm-multipath,
+ * which hears nothing while a device is blocked.  When the session came back
+ * before its replacement timeout, the path ran again without the key and
+ * multipath sent the next writes down it: RESERVATION CONFLICT, which
+ * multipath does not fail over on, a failed log write and a filesystem shut
+ * down (path_flap on three Proxmox hosts: collapse at 826.02, path back at
+ * 827.00, the log write refused at 827.01).  The fill registers a late path at
+ * its next 500 ms beat, and only once nothing is in flight on it.
+ *
+ * mp_collapse_gate_lost=1 (default): before the PREEMPT every path it takes the
+ * key from is gated and taken offline.
+ *
+ *   gate     blk_set_pm_only on the path's queue.  Multipath allocates its
+ *            clone with NOWAIT, is refused, and requeues the request to another
+ *            path: no error, no wait.  Nothing new enters the path whatever
+ *            state the transport or iscsid gives the device: OFFLINE alone is
+ *            undone by iscsid, which writes "running" to every device of a
+ *            session it reopened, and by a second session failure
+ *            (OFFLINE -> BLOCK -> RUNNING).
+ *   offline  for what was already queued in the path: the unblock finds the
+ *            device offline and rejects it, multipath fails the path and sends
+ *            the request down another.
+ *
+ * The fill brings it back: it holds the path (mxfs_pr_path_hold, whose PR
+ * commands pass the gate), registers and verifies the key on it as on any late
+ * path, counts it, and only then ends the hold and the gate with the device
+ * running.  On any other outcome the path goes offline again before the hold
+ * ends, and a later beat tries once more.  The fill decides from the path's own
+ * answer, so a PREEMPT whose outcome is unknown needs no other handling: the
+ * path is no longer counted as registered from the moment it is gated, and one
+ * that kept its key answers the fill with it.
+ *
+ * The gate makes a caller that does not use NOWAIT wait in the block layer: a
+ * scan of the node's disks, or iscsid's rescan of the device, and iscsid also
+ * recovers the other paths.  So every MXFS_PR_GATE_MS it pauses for
+ * MXFS_PR_GATE_PAUSE_MS with the device offline, and what waited is rejected.
+ * While the path is lost its failed commands are the fill's own, so they do not
+ * count for the fence's gate (mxfs_mpf_mute).  0 is the control: the lost path
+ * is left as its transport has it.
+ */
+#define MXFS_PR_GATE_MS		3000
+#define MXFS_PR_GATE_PAUSE_MS	100
+#define MXFS_PR_LOST_RETRY_MS	2000
+#define MXFS_PR_PROVE_RETRY_MS	400
+#define MXFS_PR_PROVE_MS	5000
+static int mxfs_mp_collapse_gate_lost = 1;
+module_param_named(mp_collapse_gate_lost, mxfs_mp_collapse_gate_lost, int, 0644);
+MODULE_PARM_DESC(mp_collapse_gate_lost,
+	"1 (default): a path whose registration the abandoned-write fence's collapse removes carries no request until the late-path fill has registered it again. 0: it is left as its transport has it, and can carry writes the reservation refuses (the control).");
+
+static unsigned long mxfs_pr_lost_gated, mxfs_pr_lost_returned, mxfs_pr_lost_gate_pauses;
+module_param_named(mpf_lost_gated, mxfs_pr_lost_gated, ulong, 0444);
+module_param_named(mpf_lost_returned, mxfs_pr_lost_returned, ulong, 0444);
+module_param_named(mpf_lost_gate_pauses, mxfs_pr_lost_gate_pauses, ulong, 0444);
+
+static int mxfs_pr_path_offline(struct scsi_device *p);
+
+static bool mxfs_pr_lost_on(void)
+{
+	return MXFS_PR_FILL_CAN_HOLD && READ_ONCE(mxfs_mp_collapse_gate_lost) &&
+	       READ_ONCE(mxfs_pr_fill_register) && READ_ONCE(mxfs_pr_fill_hold);
+}
+
+static void mxfs_pr_path_ungate(struct scsi_device *p)
+{
+#if MXFS_PR_FILL_CAN_HOLD
+	blk_clear_pm_only(p->request_queue);
+#endif
+}
+
+/* The entry of a lost path, with mxfs_pr_map_lock held: the slot, or -1. */
+static int mxfs_pr_lost_slot(struct mxfs_pr_map *m, struct scsi_device *p)
+{
+	int j;
+
+	for (j = 0; j < MXFS_PR_MAX_PATHS; j++)
+		if (m->lost[j].sdev == p)
+			return j;
+	return -1;
+}
+
+/*
+ * The gates' work: end a gate that has stood MXFS_PR_GATE_MS, with the path
+ * offline first so that what waited is rejected instead of sent, and put it back
+ * MXFS_PR_GATE_PAUSE_MS later.  One the fill is working on is left to it (the
+ * fill's own hold keeps the path until it decides), and one whose device is
+ * being removed is ungated for good: the removal waits for what waits on the
+ * gate.  Runs while any path is lost.
+ */
+static void mxfs_pr_gate_work_fn(struct work_struct *w)
+{
+	struct scsi_device *p;
+	struct mxfs_pr_map *m;
+	unsigned long now, next;
+	bool more, removed, say, gone, wait;
+	int i, j;
+
+again:
+	p = NULL;
+	more = false;
+	removed = false;
+	say = false;
+	now = jiffies;
+	next = now + msecs_to_jiffies(MXFS_PR_GATE_MS);
+	spin_lock(&mxfs_pr_map_lock);
+	for (i = 0; i < MXFS_PR_MAPS && !p; i++) {
+		m = &mxfs_pr_maps[i];
+		for (j = 0; j < MXFS_PR_MAX_PATHS; j++) {
+			struct scsi_device *q = m->lost[j].sdev;
+
+			if (!q)
+				continue;
+			removed = q->sdev_state == SDEV_CANCEL ||
+				  q->sdev_state == SDEV_DEL;
+			if (removed && !m->lost[j].gated)
+				continue;
+			more = true;
+			/* a stopped queue (the transport has the path blocked)
+			 * rejects nothing: a pause would only let more in to
+			 * wait there */
+			wait = m->lost[j].busy || (m->lost[j].gated &&
+				blk_queue_quiesced(q->request_queue));
+			if (!removed && (wait ||
+					 time_before(now, m->lost[j].gate_at))) {
+				unsigned long at = now +
+					msecs_to_jiffies(MXFS_PR_GATE_PAUSE_MS);
+
+				if (time_before(at, m->lost[j].gate_at))
+					at = m->lost[j].gate_at;
+
+				if (time_before(at, next))
+					next = at;
+				continue;
+			}
+			if (!m->lost[j].gated) {
+				m->lost[j].gated = true;
+				m->lost[j].gate_at = now +
+						     msecs_to_jiffies(MXFS_PR_GATE_MS);
+				blk_set_pm_only(q->request_queue);
+				continue;
+			}
+			/* the entry's reference keeps it alive until here; this
+			 * one keeps it once the entry may go.  Not
+			 * scsi_device_get, which refuses a device being deleted */
+			get_device(&q->sdev_gendev);
+			m->lost[j].gated = false;
+			m->lost[j].busy = true;
+			say = !m->lost[j].said;
+			m->lost[j].said = true;
+			p = q;
+			break;
+		}
+	}
+	spin_unlock(&mxfs_pr_map_lock);
+	if (p) {
+		int rc = removed ? 0 : mxfs_pr_path_offline(p);
+
+		mxfs_pr_path_ungate(p);
+		mxfs_pr_lost_gate_pauses++;
+		gone = true;
+		spin_lock(&mxfs_pr_map_lock);
+		for (i = 0; i < MXFS_PR_MAPS; i++) {
+			m = &mxfs_pr_maps[i];
+			j = mxfs_pr_lost_slot(m, p);
+			if (j < 0)
+				continue;
+			gone = false;
+			m->lost[j].busy = false;
+			m->lost[j].gate_at = jiffies +
+					     msecs_to_jiffies(MXFS_PR_GATE_PAUSE_MS);
+		}
+		spin_unlock(&mxfs_pr_map_lock);
+		if (say)
+			pr_warn("mxfs: P-PR-LOST-GATE-PAUSED path %d:%d:%d:%llu offline_rc=%d state=%d removed=%d -- a path a collapse took the key from was not registered again within %d ms; it stays out of service, and its gate opens every %d ms so that nothing waits on it longer (said once)\n",
+				p->host->host_no, p->channel, p->id,
+				(unsigned long long)p->lun, rc, p->sdev_state,
+				removed ? 1 : 0, MXFS_PR_GATE_MS, MXFS_PR_GATE_MS);
+		/* the map was forgotten meanwhile, and its paths set running */
+		if (gone && !removed)
+			mxfs_pr_path_running(p, "its map was forgotten while its gate paused");
+		put_device(&p->sdev_gendev);
+		goto again;
+	}
+	if (more)
+		schedule_delayed_work(to_delayed_work(w),
+				      time_after(next, jiffies) ? next - jiffies : 1);
+}
+static DECLARE_DELAYED_WORK(mxfs_pr_gate_work, mxfs_pr_gate_work_fn);
+
+/*
+ * Gate `p`, whose registration the collapse about to run removes, and stop
+ * counting it as registered.  true: gated now, and the caller takes it offline
+ * after one synchronize_rcu for all its gates.  false: out of service already,
+ * or no map or slot for it.
+ */
+static bool mxfs_pr_lost_gate(dev_t devt, u64 key, struct scsi_device *p)
+{
+	bool done = false, mine = false, unknown = false;
+#if MXFS_PR_FILL_CAN_HOLD
+	struct mxfs_pr_map *m;
+	int j, slot;
+
+	if (scsi_device_get(p))
+		return false;
+	spin_lock(&mxfs_pr_map_lock);
+	m = mxfs_pr_map_find(devt);
+	if (m && m->key == key) {
+		for (j = 0; j < MXFS_PR_MAX_PATHS; j++)
+			if (m->known[j] == p) {
+				m->known[j] = NULL;
+				unknown = true;		/* its reference goes below */
+			}
+		slot = mxfs_pr_lost_slot(m, p);
+		if (slot < 0) {
+			slot = mxfs_pr_lost_slot(m, NULL);
+			if (slot >= 0) {
+				memset(&m->lost[slot], 0, sizeof(m->lost[slot]));
+				m->lost[slot].sdev = p;	/* the reference is the map's */
+				mine = true;
+			}
+		}
+		if (slot >= 0)
+			m->lost[slot].registered = false;
+		/* one gated and offline, and left alone by the fill, is out of
+		 * service already */
+		if (slot >= 0 &&
+		    (mine || !m->lost[slot].gated || m->lost[slot].busy ||
+		     p->sdev_state != SDEV_OFFLINE)) {
+			if (!m->lost[slot].gated) {
+				m->lost[slot].gated = true;
+				blk_set_pm_only(p->request_queue);
+			}
+			m->lost[slot].gate_at = jiffies +
+						msecs_to_jiffies(MXFS_PR_GATE_MS);
+			m->lost[slot].next_try = jiffies;
+			mxfs_pr_lost_gated++;
+			done = true;
+		}
+	}
+	spin_unlock(&mxfs_pr_map_lock);
+	if (unknown)
+		scsi_device_put(p);
+	if (!mine)
+		scsi_device_put(p);
+	/* never later than it is due for another path */
+	if (done)
+		schedule_delayed_work(&mxfs_pr_gate_work,
+				      msecs_to_jiffies(MXFS_PR_GATE_MS));
+#endif
+	return done;
+}
+
+/* A collapse of the map begins or has ended.  Between the two a registration the
+ * fill makes or finds may be the one the PREEMPT is about to remove, so the fill
+ * starts no path and counts none. */
+static void mxfs_pr_collapse_mark(dev_t devt, u64 key, bool on)
+{
+	struct mxfs_pr_map *m;
+
+	spin_lock(&mxfs_pr_map_lock);
+	m = mxfs_pr_map_find(devt);
+	if (m && m->key == key) {
+		if (on) {
+			m->collapsing++;
+			m->coll_gen++;
+		} else if (m->collapsing > 0) {
+			m->collapsing--;
+		}
+	}
+	spin_unlock(&mxfs_pr_map_lock);
+}
+
+/* Is `p` a path a collapse took the key from? */
+static bool mxfs_pr_path_lost(dev_t devt, u64 key, struct scsi_device *p)
+{
+	struct mxfs_pr_map *m;
+	bool lost = false;
+	int j;
+
+	spin_lock(&mxfs_pr_map_lock);
+	m = mxfs_pr_map_find(devt);
+	if (m && m->key == key)
+		for (j = 0; j < MXFS_PR_MAX_PATHS; j++)
+			if (m->lost[j].sdev == p)
+				lost = true;
+	spin_unlock(&mxfs_pr_map_lock);
+	return lost;
+}
+
+/* The fill starts (`on`) or ends its work on a lost path.  false: not lost, in
+ * use by a collapse or the gate's work, or the next try is not due. */
+static bool mxfs_pr_lost_claim(dev_t devt, u64 key, struct scsi_device *p, bool on)
+{
+	struct mxfs_pr_map *m;
+	bool ok = false;
+	int j;
+
+	spin_lock(&mxfs_pr_map_lock);
+	m = mxfs_pr_map_find(devt);
+	if (m && m->key == key)
+		for (j = 0; j < MXFS_PR_MAX_PATHS; j++) {
+			if (m->lost[j].sdev != p)
+				continue;
+			/* set running by iscsid: the path is back, whatever the
+			 * last try said */
+			if (on && (m->collapsing || m->lost[j].busy ||
+				   (p->sdev_state != SDEV_RUNNING &&
+				    time_before(jiffies, m->lost[j].next_try))))
+				continue;
+			m->lost[j].busy = on;
+			if (!on)
+				m->lost[j].next_try = jiffies + msecs_to_jiffies(
+					m->lost[j].registered ? MXFS_PR_PROVE_RETRY_MS :
+								MXFS_PR_LOST_RETRY_MS);
+			ok = true;
+		}
+	spin_unlock(&mxfs_pr_map_lock);
+	return ok;
+}
+
+/* Has the fill registered the lost path `p` within MXFS_PR_PROVE_MS, without the
+ * path proving it yet?  set >= 0: say so (1) or take it back (0).  Bounded: the
+ * registration may be removed without a word here, and is then made again. */
+static bool mxfs_pr_lost_registered(dev_t devt, u64 key, struct scsi_device *p, int set)
+{
+	struct mxfs_pr_map *m;
+	bool was = false;
+	int j;
+
+	spin_lock(&mxfs_pr_map_lock);
+	m = mxfs_pr_map_find(devt);
+	if (m && m->key == key) {
+		j = mxfs_pr_lost_slot(m, p);
+		if (j >= 0) {
+			was = m->lost[j].registered &&
+			      time_before(jiffies, m->lost[j].reg_at +
+					  msecs_to_jiffies(MXFS_PR_PROVE_MS));
+			if (set >= 0) {
+				m->lost[j].registered = set;
+				m->lost[j].reg_at = jiffies;
+			}
+		}
+	}
+	spin_unlock(&mxfs_pr_map_lock);
+	return was;
+}
+
 /* Forget what is known about the map (key == 0), or start over with `key`
- * held on the paths of `t` whose result is 0. */
+ * held on the paths of `t` whose result is 0.  The late paths taken offline
+ * stay offline while the map keeps its key (a collapse to one nexus inside
+ * the mount), and are set running when it is forgotten or takes another. */
 static void mxfs_pr_map_set(dev_t devt, u64 key, struct mxfs_pr_paths *t)
 {
 	struct scsi_device *drop[MXFS_PR_MAX_PATHS];
+	struct scsi_device *back[2 * MXFS_PR_MAX_PATHS];
+	bool gated[2 * MXFS_PR_MAX_PATHS] = { false };
 	struct mxfs_pr_map *m;
-	int i, nd = 0, k = 0;
+	int i, nd = 0, nb = 0, k = 0;
 
 	if (t)
 		for (i = 0; i < t->n; i++)
@@ -6800,6 +8822,19 @@ static void mxfs_pr_map_set(dev_t devt, u64 key, struct mxfs_pr_paths *t)
 				drop[nd++] = m->known[i];
 			m->known[i] = NULL;
 		}
+		if (!key || m->key != key)
+			for (i = 0; i < MXFS_PR_MAX_PATHS; i++) {
+				if (m->offlined[i])
+					back[nb++] = m->offlined[i];
+				m->offlined[i] = NULL;
+				m->quar[i].used = false;
+				if (m->lost[i].sdev) {
+					gated[nb] = m->lost[i].gated;
+					back[nb++] = m->lost[i].sdev;
+				}
+				memset(&m->lost[i], 0, sizeof(m->lost[i]));
+				m->collapsing = 0;
+			}
 		m->unverified = false;
 		m->key = key;
 		m->devt = key ? devt : 0;
@@ -6818,30 +8853,67 @@ static void mxfs_pr_map_set(dev_t devt, u64 key, struct mxfs_pr_paths *t)
 			else if (t->r[i] == 1)
 				t->r[i] = 0;
 		}
+	/* the abandoned-write fence's view of the map follows it (before the
+	 * dropped paths' references go: its own are taken in the refresh); `t`
+	 * is every path the caller found, registered or not */
+	mxfs_mpf_refresh(devt, key, t);
 	for (i = 0; i < nd; i++)
 		scsi_device_put(drop[i]);
+	for (i = 0; i < nb; i++) {
+		mxfs_pr_path_running(back[i], key ? "the map took another key" :
+				     "the mount's key was retired");
+		if (gated[i])
+			mxfs_pr_path_ungate(back[i]);
+		scsi_device_put(back[i]);
+	}
 }
 
 /* Drop every path reference the maps hold (module exit): a mount that was
  * refused after registering never reached the unregister that clears its map. */
 static void mxfs_pr_maps_release(void)
 {
-	struct scsi_device *drop[MXFS_PR_MAPS * MXFS_PR_MAX_PATHS];
-	int i, j, n = 0;
+	struct scsi_device *drop[MXFS_PR_MAX_PATHS];
+	struct scsi_device *back[2 * MXFS_PR_MAX_PATHS];
+	bool gated[2 * MXFS_PR_MAX_PATHS];
+	int i, j, n, nb;
 
-	spin_lock(&mxfs_pr_map_lock);
+	cancel_delayed_work_sync(&mxfs_pr_gate_work);
+	/* one map at a time, so the stack holds one map's paths, not all of them */
 	for (i = 0; i < MXFS_PR_MAPS; i++) {
+		n = 0;
+		nb = 0;
+		spin_lock(&mxfs_pr_map_lock);
 		for (j = 0; j < MXFS_PR_MAX_PATHS; j++) {
 			if (mxfs_pr_maps[i].known[j])
 				drop[n++] = mxfs_pr_maps[i].known[j];
 			mxfs_pr_maps[i].known[j] = NULL;
+			if (mxfs_pr_maps[i].offlined[j]) {
+				gated[nb] = false;
+				back[nb++] = mxfs_pr_maps[i].offlined[j];
+			}
+			mxfs_pr_maps[i].offlined[j] = NULL;
+			mxfs_pr_maps[i].quar[j].used = false;
+			if (mxfs_pr_maps[i].lost[j].sdev) {
+				gated[nb] = mxfs_pr_maps[i].lost[j].gated;
+				back[nb++] = mxfs_pr_maps[i].lost[j].sdev;
+			}
+			memset(&mxfs_pr_maps[i].lost[j], 0,
+			       sizeof(mxfs_pr_maps[i].lost[j]));
 		}
 		mxfs_pr_maps[i].devt = 0;
 		mxfs_pr_maps[i].key = 0;
+		spin_unlock(&mxfs_pr_map_lock);
+		while (n--)
+			scsi_device_put(drop[n]);
+		while (nb--) {
+			mxfs_pr_path_running(back[nb], "the module is unloading");
+			if (gated[nb])
+				mxfs_pr_path_ungate(back[nb]);
+			scsi_device_put(back[nb]);
+		}
 	}
-	spin_unlock(&mxfs_pr_map_lock);
-	while (n--)
-		scsi_device_put(drop[n]);
+	/* a queued removal runs this module's code */
+	wait_event(mxfs_pr_quar_removed_wq, !atomic_read(&mxfs_pr_quar_removing));
 }
 
 /* Is `sdev` a path this node must not send a passthrough command down: the
@@ -6864,16 +8936,61 @@ static bool mxfs_pr_path_refused(dev_t devt, struct scsi_device *sdev)
 	return refused;
 }
 
+/* a PR OUT whose execution at the target is unknown: neither answered nor
+ * refused, nor never sent (-ENOLINK, an offline path) */
+#define MXFS_PR_OUTCOME_UNKNOWN(r) \
+	((r) != 0 && (r) != SAM_STAT_RESERVATION_CONFLICT && (r) != -ENOLINK)
+
+static void mxfs_pr_path_quarantine(struct scsi_device *p, dev_t devt,
+				    const char *disk, u64 key, int register_rc,
+				    int unregister_rc);
+static void mxfs_pr_path_quarantine_remove(struct scsi_device *p);
+
+/*
+ * (D-REGISTER-OF-UNKNOWN-OUTCOME-CAN-LAND-AFTER-THE-NODES-FENCE-AND-IS-TRUSTED,
+ * part (d)) A mount-time REGISTER that did not answer can still execute at the
+ * target, after a peer's PREEMPT AND ABORT of this node's key: measured on the
+ * lab's SCST target (lapq_prlate3, 3 of 3), where the initiator abandoned a
+ * delayed REGISTER at ~2.7 s, reported it failed, and the target executed it
+ * after the fence, leaving the fenced key on that nexus.  The mount went on with
+ * the other paths and left that one in service and unknown: multipath kept
+ * sending down it, and the late-path fill later probed it with REGISTER
+ * rk=key sark=key, which answers GOOD on exactly that late registration and
+ * adopted the path as known.  pr_mount_quarantine=1 takes such a path offline
+ * when the mount proceeds without it, as the fill already does with a late
+ * REGISTER of its own (mxfs_pr_path_quarantine): nothing of this node is sent
+ * down it again until an operator sets it running.  0 is the control (the path
+ * left in service, as before).  The mount's register is also the surrender's
+ * (dlm/scsipr.c mxfs_scsipr_surrender), so both are covered.
+ */
+static int mxfs_pr_mount_quarantine = 1;
+module_param_named(pr_mount_quarantine, mxfs_pr_mount_quarantine, int, 0644);
+MODULE_PARM_DESC(pr_mount_quarantine,
+	"1 (default): a multipath path whose mount-time PR REGISTER had no known outcome is taken offline when the mount proceeds on the others (a late REGISTER may execute after a fence). 0: left in service (the control).");
+
+static int mxfs_dbg_pr_mount_register_pause_ms;
+module_param_named(dbg_pr_mount_register_pause_ms, mxfs_dbg_pr_mount_register_pause_ms, int, 0644);
+MODULE_PARM_DESC(dbg_pr_mount_register_pause_ms,
+	"DEBUG one-shot: the mount's per-path PR REGISTER waits this many ms before its first command (a lap arms a path fault inside the window, tests/pr_mount_quarantine_lap.sh). Never enable in production.");
+
 /* Mount: REGISTER on every path that answers.  1: not a multipath map. */
 static int mxfs_pr_mp_register(struct block_device *bdev, u64 key)
 {
 	bool added[MXFS_PR_MAX_PATHS] = { false };
+	bool quarantine = READ_ONCE(mxfs_pr_mount_quarantine);
 	struct mxfs_pr_paths t;
-	int i, ok = 0, foreign = 0, err = 0;
+	int i, ok = 0, foreign = 0, err = 0, unknown = 0;
 
 	mxfs_pr_paths_get(bdev, &t);
 	if (!t.n)
 		return 1;
+	if (unlikely(mxfs_dbg_pr_mount_register_pause_ms > 0)) {
+		int ms = xchg(&mxfs_dbg_pr_mount_register_pause_ms, 0);
+
+		pr_warn("mxfs: P-DBG-PR-MOUNT-REGISTER-PAUSE %s key=0x%llx paths=%d ms=%d -- TEST: holding before the mount's per-path REGISTERs\n",
+			bdev->bd_disk->disk_name, (unsigned long long)key, t.n, ms);
+		msleep(ms);
+	}
 	for (i = 0; i < t.n; i++) {
 		int r = mxfs_prout_path(t.p[i], 0x00, 0, 0, key);
 
@@ -6910,9 +9027,32 @@ static int mxfs_pr_mp_register(struct block_device *bdev, u64 key)
 		return err ? err : -EIO;
 	}
 	mxfs_pr_map_set(bdev->bd_dev, key, &t);
-	pr_info("mxfs: P-PR-PATHS-REGISTERED %s key=0x%llx paths=%d registered=%d unreachable=%d\n",
+	/* after the map is set: a map taking a new key sets running the paths
+	 * the old key's mount took offline, and this one must stay offline */
+	for (i = 0; i < t.n; i++) {
+		int u;
+
+		if (!MXFS_PR_OUTCOME_UNKNOWN(t.r[i]))
+			continue;
+		unknown++;
+		if (!quarantine) {
+			pr_warn("mxfs: P-PR-MOUNT-REGISTER-UNKNOWN %s path %d:%d:%d:%llu key=0x%llx register_rc=%d quarantine=0 -- this path's REGISTER has no known outcome and the path is left in service (pr_mount_quarantine=0, the control)\n",
+				bdev->bd_disk->disk_name, t.p[i]->host->host_no,
+				t.p[i]->channel, t.p[i]->id,
+				(unsigned long long)t.p[i]->lun,
+				(unsigned long long)key, t.r[i]);
+			continue;
+		}
+		/* undo it if it executed; it may still execute after this, so
+		 * the path goes offline whatever the unregister answers */
+		u = mxfs_prout_path(t.p[i], 0x00, 0, key, 0);
+		mxfs_pr_path_quarantine(t.p[i], bdev->bd_dev,
+					bdev->bd_disk->disk_name, key, t.r[i], u);
+		mxfs_pr_path_quarantine_remove(t.p[i]);
+	}
+	pr_info("mxfs: P-PR-PATHS-REGISTERED %s key=0x%llx paths=%d registered=%d unreachable=%d outcome_unknown=%d quarantined=%d\n",
 		bdev->bd_disk->disk_name, (unsigned long long)key, t.n, ok,
-		t.n - ok);
+		t.n - ok, unknown, quarantine ? unknown : 0);
 	mxfs_pr_paths_put(&t);
 	return 0;
 }
@@ -6941,7 +9081,7 @@ static int mxfs_pr_mp_swap(struct block_device *bdev, u64 old_key, u64 new_key)
 	}
 	if (ok) {
 		/* a path that did not hold old_key is left as it is, and is
-		 * registered as a late path once the mount is admitted */
+		 * taken offline as a late path once the mount is admitted */
 		mxfs_pr_map_set(bdev->bd_dev, new_key, &t);
 		mxfs_pr_paths_put(&t);
 		return 0;
@@ -7040,12 +9180,172 @@ int mxfs_pal_scsi_pr_own_nexuses(mxfs_bdev_t *dev, uint64_t key, uint32_t type,
 EXPORT_SYMBOL_GPL(mxfs_pal_scsi_pr_own_nexuses);
 
 /*
+ * (D-REGISTER-OF-UNKNOWN-OUTCOME-CAN-LAND-AFTER-THE-NODES-FENCE-AND-IS-TRUSTED,
+ * part (b)) Ask every path the map knows as registered with `key` whether its
+ * own nexus still holds the registration, as the abandoned-write fence's round
+ * asks: with a reservation in force a matching RESERVE, else REGISTER rk=key
+ * sark=key.  Each changes nothing on a nexus registered with `key` (GOOD) and
+ * is refused on one that is not (RESERVATION CONFLICT); neither creates a
+ * registration, so a copy that executes late cannot register a fenced node
+ * either.  READ FULL
+ * STATUS and READ KEYS match the key's VALUE on any nexus, so a REGISTER that
+ * landed on another nexus after the fence reads as "still registered"; a known
+ * path refused here is a nexus a peer preempted, whatever those say.  The
+ * known paths are those registered at mount or verified by the fill, and this
+ * node removes a registration from one only by changing the map first, so the
+ * answer counts only if the map is unchanged after the questions.
+ * Returns 0 with *known (paths asked), *preempted (answered RESERVATION
+ * CONFLICT) and *unanswered; 1 when the map holds no per-path registration of
+ * `key` (not a multipath map, or nothing known); -EAGAIN when the map changed
+ * while asking.
+ */
+static int mxfs_mpf_resv_type(struct scsi_device *sdev);
+
+/*
+ * A KNOWN PATH'S REFUSAL IS A FENCE ONLY IF NO KNOWN PATH HOLDS THE KEY AFTER IT.
+ * A RESERVATION CONFLICT from a path this node registered was read as "a peer
+ * preempted it", and the node unregistered its other paths and stopped.  A
+ * target can refuse a nexus whose registration it still holds: SCST links a new
+ * registration to the first per-session record of the nexus it finds, and while
+ * the session the path had before its relogin is still being torn down that is
+ * the old one's, so the new session is refused until the old one is freed (up to
+ * ~1 s; lapq_mbl2 lap 2: registered at 1438.41, refused at 1438.71, the node
+ * fenced itself with no peer involved, and its remount was refused for minutes).
+ * A peer's PREEMPT removes the key from every nexus, and nothing registers a
+ * known path again, so a known path that answers with the key after the refusal
+ * shows that no fence came before it.  The refused path is then one that cannot
+ * be used now, as a lost one is.  Counting the key in READ KEYS would not show
+ * it: a REGISTER of ours that landed after the fence is listed too.
+ * mp_fence_conflict_ask=0 is the control (any refusal is a fence).
+ */
+static int mxfs_mp_fence_conflict_ask = 1;
+module_param_named(mp_fence_conflict_ask, mxfs_mp_fence_conflict_ask, int, 0644);
+MODULE_PARM_DESC(mp_fence_conflict_ask,
+	"1 (default): a registered path's RESERVATION CONFLICT is read as a peer's fence only if no other registered path answers with the node's key after it. 0: any such refusal is a fence (the control).");
+
+/* Ask one path whether its nexus holds `key`: 0 it does, RESERVATION CONFLICT it
+ * does not.  With a reservation of `type` in force a matching RESERVE, which
+ * changes nothing; with none (type 0) REGISTER key -> key. */
+static int mxfs_pr_path_ask(struct scsi_device *p, u8 type, u64 key)
+{
+	return type ? mxfs_prout_path(p, 0x01, type, key, 0) :
+		      mxfs_prout_path(p, 0x00, 0, key, key);
+}
+
+static void mxfs_pr_unrecognised_say(struct scsi_device *p, struct scsi_device *by, u64 key)
+{
+	pr_warn("mxfs: P-PR-KNOWN-PATH-UNRECOGNISED path %d:%d:%d:%llu key=0x%llx holder=%d:%d:%d:%llu -- a registered path refuses the key and another registered path answered with it afterwards: no peer preempted the key, and the target does not recognise the refusing path's session yet\n",
+		p->host->host_no, p->channel, p->id, (unsigned long long)p->lun,
+		(unsigned long long)key, by->host->host_no, by->channel, by->id,
+		(unsigned long long)by->lun);
+}
+
+static int mxfs_pr_known_ask(struct block_device *bdev, u64 key, int *known,
+			     int *preempted, int *unanswered)
+{
+	struct scsi_device *p[MXFS_PR_MAX_PATHS];
+	int rc[MXFS_PR_MAX_PATHS];
+	struct mxfs_pr_map *m;
+	bool same = true;
+	dev_t devt = bdev->bd_dev;
+	int i, j, n = 0, c = 0, e = 0, type;
+
+	*known = *preempted = *unanswered = 0;
+	spin_lock(&mxfs_pr_map_lock);
+	m = mxfs_pr_map_find(devt);
+	if (m && m->key == key)
+		for (i = 0; i < MXFS_PR_MAX_PATHS; i++)
+			if (m->known[i] && !scsi_device_get(m->known[i]))
+				p[n++] = m->known[i];
+	spin_unlock(&mxfs_pr_map_lock);
+	if (!n)
+		return 1;
+	/* the question asked as the abandoned-write fence's round asks it: with
+	 * a reservation in force a matching RESERVE, which changes nothing and
+	 * leaves the PR generation where it was (a GOOD REGISTER moves it, and a
+	 * peer's fence proof bracket reads that as a PROUT landing); REGISTER
+	 * key -> key only when none is held, where a RESERVE would create one */
+	type = mxfs_mpf_resv_type(p[0]);
+	for (i = 0; i < n; i++) {
+		if (type < 0)
+			rc[i] = -EIO;
+		else if (type > 0)
+			rc[i] = mxfs_prout_path(p[i], 0x01, (u8)type, key, 0);
+		else
+			rc[i] = mxfs_prout_path(p[i], 0x00, 0, key, key);
+		if (rc[i] == SAM_STAT_RESERVATION_CONFLICT)
+			c++;
+		else if (rc[i] != 0)
+			e++;
+	}
+	if (c && READ_ONCE(mxfs_mp_fence_conflict_ask)) {
+		for (i = 0; i < n; i++)
+			if (rc[i] == 0 &&
+			    mxfs_pr_path_ask(p[i], (u8)type, key) == 0)
+				break;
+		if (i < n) {
+			for (j = 0; j < n; j++)
+				if (rc[j] == SAM_STAT_RESERVATION_CONFLICT) {
+					mxfs_pr_unrecognised_say(p[j], p[i], key);
+					rc[j] = -EAGAIN;
+				}
+			e += c;
+			c = 0;
+		}
+	}
+	spin_lock(&mxfs_pr_map_lock);
+	m = mxfs_pr_map_find(devt);
+	if (!m || m->key != key) {
+		same = false;
+	} else {
+		for (i = 0; i < n && same; i++) {
+			bool still = false;
+
+			for (j = 0; j < MXFS_PR_MAX_PATHS; j++)
+				if (m->known[j] == p[i])
+					still = true;
+			same = still;
+		}
+	}
+	spin_unlock(&mxfs_pr_map_lock);
+	for (i = 0; i < n; i++) {
+		if (rc[i] == SAM_STAT_RESERVATION_CONFLICT)
+			pr_err("mxfs: P-PR-KNOWN-PATH-PREEMPTED %s path %d:%d:%d:%llu key=0x%llx map_unchanged=%d -- a path registered with the key at mount refuses REGISTER rk=key: its nexus no longer holds the registration\n",
+			       bdev->bd_disk->disk_name, p[i]->host->host_no,
+			       p[i]->channel, p[i]->id,
+			       (unsigned long long)p[i]->lun,
+			       (unsigned long long)key, same ? 1 : 0);
+		scsi_device_put(p[i]);
+	}
+	pr_info("mxfs: P-PR-KNOWN-PATHS-ASKED %s key=0x%llx known=%d preempted=%d unanswered=%d map_unchanged=%d\n",
+		bdev->bd_disk->disk_name, (unsigned long long)key, n, c, e,
+		same ? 1 : 0);
+	if (!same)
+		return -EAGAIN;
+	*known = n;
+	*preempted = c;
+	*unanswered = e;
+	return 0;
+}
+
+int mxfs_pal_scsi_pr_known_paths_preempted(mxfs_bdev_t *dev, uint64_t key,
+					   int *known, int *preempted,
+					   int *unanswered)
+{
+	*known = *preempted = *unanswered = 0;
+	if (!dev || !dev->bdev || !key)
+		return -EINVAL;
+	return mxfs_pr_known_ask(dev->bdev, key, known, preempted, unanswered);
+}
+EXPORT_SYMBOL_GPL(mxfs_pal_scsi_pr_known_paths_preempted);
+
+/*
  * Leave `key` registered on exactly one nexus: the one path of the map that
  * proves it holds the key (as above).  PREEMPT naming our own key removes it
  * from every other nexus and keeps the issuing one; the paths dropped are
- * forgotten, so no passthrough command is sent down them, and each is
- * registered again as a late path when it answers
- * (mxfs_pal_scsi_pr_fill_paths).  This is for a node whose other paths are
+ * forgotten, so no passthrough command is sent down them, and each is taken
+ * offline as a late path when it answers (mxfs_pal_scsi_pr_fill_paths).
+ * This is for a node whose other paths are
  * down: with a second path that answers, removing its registration would
  * refuse the I/O multipath sends down it, so anything but exactly one
  * proving path returns -ENOTUNIQ and changes nothing.  1: not a multipath
@@ -7056,6 +9356,7 @@ int mxfs_pal_scsi_pr_collapse_to_one_nexus(mxfs_bdev_t *dev, uint64_t key,
 {
 	struct mxfs_pr_paths t;
 	int i, n = 0, one = -1, r;
+	bool any = false;
 
 	if (!dev || !dev->bdev || !key)
 		return -EINVAL;
@@ -7073,6 +9374,21 @@ int mxfs_pal_scsi_pr_collapse_to_one_nexus(mxfs_bdev_t *dev, uint64_t key,
 		mxfs_pr_paths_put(&t);
 		return -ENOTUNIQ;
 	}
+	/* the others are out of service until the fill has registered them again
+	 * (THE PATHS A COLLAPSE TAKES THE KEY FROM) */
+	mxfs_pr_collapse_mark(dev->bdev->bd_dev, key, true);
+	if (mxfs_pr_lost_on()) {
+		for (i = 0; i < t.n; i++)
+			if (i != one && mxfs_pr_lost_gate(dev->bdev->bd_dev, key, t.p[i])) {
+				mxfs_pr_path_offline(t.p[i]);
+				any = true;
+			}
+		if (any)
+			synchronize_rcu();
+		for (i = 0; i < t.n; i++)
+			if (i != one && mxfs_pr_path_lost(dev->bdev->bd_dev, key, t.p[i]))
+				mxfs_pr_path_offline(t.p[i]);
+	}
 	r = mxfs_prout_path(t.p[one], 0x04, (u8)type, key, key);
 	pr_warn("mxfs: P-PR-COLLAPSED-TO-ONE-NEXUS %s key=0x%llx paths=%d path %d:%d:%d:%llu preempt_rc=%d -- our key removed from every nexus but this one; the others are registered again when they answer\n",
 		dev->bdev->bd_disk->disk_name, (unsigned long long)key, t.n,
@@ -7080,6 +9396,7 @@ int mxfs_pal_scsi_pr_collapse_to_one_nexus(mxfs_bdev_t *dev, uint64_t key,
 		(unsigned long long)t.p[one]->lun, r);
 	if (r == 0)
 		mxfs_pr_map_set(dev->bdev->bd_dev, key, &t);
+	mxfs_pr_collapse_mark(dev->bdev->bd_dev, key, false);
 	mxfs_pr_paths_put(&t);
 	if (r == SAM_STAT_RESERVATION_CONFLICT)
 		return -EBUSY;
@@ -7088,11 +9405,1222 @@ int mxfs_pal_scsi_pr_collapse_to_one_nexus(mxfs_bdev_t *dev, uint64_t key,
 EXPORT_SYMBOL_GPL(mxfs_pal_scsi_pr_collapse_to_one_nexus);
 
 /*
- * Register `key` on any path of the map that does not hold it yet: a path
- * that was down when the node mounted, or that the node logged in on since.
+ * THE ABANDONED-WRITE FENCE (D-MPATH-ABANDONED-PATH-WRITE-EXECUTES-AFTER-ITS-
+ * RETRY-AND-LOSES-ENTRIES; design /mxfs/evidence/design_mpath_abandoned_write.txt).
  *
- * This is the one registration MXFS makes after a mount, so it is the one
- * that can come after a fence.  A peer fences this node by preempting `key`,
+ * A write dm-multipath sent down a path that then stops answering is requeued
+ * when the initiator fails the path and is retried on another one, while the
+ * original command can still reach the target over the dead path and execute
+ * there AFTER newer writes of the same blocks (lapq_mzl1 z3, lapq_mzl3 z2:
+ * requeue, retry, newer writes completed, then the dead session's late
+ * executions; lapq_zlw1 z1 lost 17 directory entries that way).  The path's own
+ * registration is this node's key, so the reservation does not refuse it.
+ *
+ * Nothing newer of a block is written before the previous write of it has
+ * completed: an XFS buffer is locked for its write, a page carries
+ * PG_writeback, and a lock is released to a peer only after its writeback
+ * completes (the drain pipeline).  So a write that may have such a copy is
+ * held NOT COMPLETE until the copy can no longer execute, and both this node's
+ * next write of the block and a peer's wait for it.
+ *
+ * Which writes may have one: a failed path command increments its device's
+ * ioerr_cnt in scsi_complete before its end reaches dm-multipath, and a timed
+ * out one iotmo_cnt in the timeout handler (drivers/scsi/scsi_lib.c,
+ * scsi_error.c), both before anything of it is requeued.  So while the sum of
+ * those counters over the map's paths is above the sum the last round saw,
+ * every write completion on the map is held (mxfs_pal_mp_gate_bio).  A request
+ * failed before it was dispatched counts neither, and was never sent.
+ *
+ * The round (mxfs_mpf_work): a matching RESERVE down each running path
+ * answers GOOD only from a nexus that holds our key (mxfs_pal_scsi_pr_own_nexuses
+ * explains why that never creates a reservation).  Two or more prove it and
+ * the target lists exactly that many registrations of our key (READ KEYS): every
+ * nexus that holds the key has just answered, so no path was lost (a transient
+ * error); release.  A device of the logical unit that does not hold the key
+ * is not counted against that.  A registration on a nexus that did not answer,
+ * or only one path proving: a PREEMPT naming our own key from a proving path
+ * (mxfs_mpf_collapse; mp_fence_abort says which form), which removes the key
+ * from every other nexus and keeps the issuing one -- both SCST and LIO check
+ * a non-registrant's write at EXECUTION, so a late command of the dead path is
+ * refused from then on; the dropped paths are forgotten and taken offline as
+ * late paths when they answer (as mxfs_pal_scsi_pr_collapse_to_one_nexus), and
+ * a path that proved the key and lost it to the PREEMPT (a map of three or
+ * more) is drained first, for a bounded time, and taken offline at once;
+ * release.  None proving: nothing can be shown; the held writes complete with
+ * an error (the filesystem shuts down and its peers fence this node).
+ * P-MPF-ROUND says which.
+ *
+ * With no reservation in force a RESERVE would create one, so the probe is
+ * REGISTER key -> key instead, and "no path was lost" is decided the same way.
+ * What cannot be done without a reservation is the collapse: nothing at the
+ * target refuses a non-registrant's write then, so a lost path's late command
+ * would execute whatever was preempted.  That case (the reservation gone AND a
+ * path lost) stays unproven until the reservation is back, and fails at the
+ * bound if it is not.
+ *
+ * mp_abandoned_fence: 1 = the above, the default; 0 = as before (the control).
+ * Same build A/B on the zombie arm (tests/dir_reuse_path_flap.sh FLAP_MODE=zombie,
+ * 4/disk/caw/mpath, lapq_mzl7 build 340D714B03029C560EBD74B): at 0 a lap's platter
+ * check found a file's bytes wrong and another showed an older block image
+ * landing after a newer one (iotrace HAZARD); at 1, 6 laps (and 10 in lapq_mzl6)
+ * had a COLLAPSED round on every node at the path failure and lost nothing.
+ * Cost: the failed path stays offline for the mount
+ * (D-MPATH-ABANDONED-WRITE-FENCE-LEAVES-THE-FAILED-PATH-OFFLINE-FOR-THE-MOUNT).
+ */
+static int mxfs_mp_abandoned_fence = 1;
+module_param_named(mp_abandoned_fence, mxfs_mp_abandoned_fence, int, 0644);
+MODULE_PARM_DESC(mp_abandoned_fence,
+	"on a multipath map, hold every write completion once a path command has failed, until a matching RESERVE shows which paths still hold our key and a PREEMPT of our own key from the one that does removes it from the failed path (1, default); 0 = no hold, as before (the control)");
+
+/*
+ * mp_fence_abort: how the round removes our key from the nexuses that did not
+ * prove it.
+ *
+ * A plain PREEMPT changes the registrations at once, and both targets refuse a
+ * non-registrant's write when it comes to EXECUTE; but a command of a dropped
+ * nexus that had passed that check before the PREEMPT and still sits in the
+ * target's backend is not waited for (SCST drops the reservation read lock
+ * before the command executes, scst_pres.c scst_pr_is_cmd_allowed; LIO checks
+ * in __target_execute_cmd and has no wait at all).  It can execute after the
+ * PREEMPT answered, and after a newer write of its blocks issued once the held
+ * completions were released.  It reached the target before its path died, so
+ * it has been there for at least the path-failure detection time: a backend
+ * slower than that (a saturated drive) is what it takes.
+ *
+ * PREEMPT AND ABORT closes that at the target: SCST aborts every command of
+ * each preempted nexus (earlier sessions of the nexus included) and answers
+ * the PR command only after those that were executing are done
+ * (scst_pr_abort_reg, scst_abort_cmd: cmd_done_wait_count, the PR command's
+ * done deferred to the last internal abort's end).  SCST also runs that abort
+ * over the ISSUER's own session when the service action key is the issuer's
+ * (as it is here), and an aborted command of the issuing session gets no
+ * response.  So the proving path is drained and held to this round's own
+ * command first (mxfs_mpf_path_hold; the PR command goes as a power-management
+ * request): nothing of this node is in flight on it when the abort runs.  The
+ * command waits for the target's backend, so it is given
+ * MXFS_PR_ABORT_TIMEOUT, the bound the peers' fence gives the same service
+ * action; the path is held for that long at most.
+ *
+ * 1 = PREEMPT AND ABORT from a held path; 0 (default until the same-build A/B
+ * has run with 1) = the plain PREEMPT, as before.  A kernel without the hold
+ * (before 5.11) uses the plain PREEMPT whatever this says.
+ *
+ * Not closed with 1 yet, and why it is not the default: a command of this node
+ * still pending on a DROPPED path whose transport is up is aborted with no
+ * response and returns only with the initiator's command timeouts (the cost
+ * mxfs_fenced_path_reset_helper exists to cut for a fenced node; the round
+ * starts no such reset).  And the abort's wait is inside one attempt: the
+ * command may take MXFS_PR_ABORT_TIMEOUT (60 s) on a slow backend, with the
+ * proving path held to it, every write completion of the map held and every
+ * synchronous writer waiting, and MXFS_MPF_UNPROVEN_MS is looked at only
+ * between attempts.  A wait that long outlasts the peers' death window (this
+ * node's heartbeat is among the held writes) and the 30 s a file operation may
+ * stall, so a slow backend -- the case the abort exists for -- ends with this
+ * node fenced.  Making 1 the default needs the abort's wait taken off the path
+ * the heartbeat is held on first.
+ */
+static int mxfs_mp_fence_abort;
+module_param_named(mp_fence_abort, mxfs_mp_fence_abort, int, 0644);
+MODULE_PARM_DESC(mp_fence_abort,
+	"the abandoned-write fence's round: 1 = drain and hold the proving path, then PREEMPT AND ABORT our own key from it, so a command of a dropped path already executing at the target is finished before the held writes complete; 0 (default) = plain PREEMPT, as before");
+
+static unsigned long mxfs_mpf_rounds, mxfs_mpf_held_total, mxfs_mpf_collapsed,
+		     mxfs_mpf_failed, mxfs_mpf_nomem, mxfs_mpf_reruns;
+module_param_named(mpf_rounds, mxfs_mpf_rounds, ulong, 0444);
+module_param_named(mpf_held_total, mxfs_mpf_held_total, ulong, 0444);
+module_param_named(mpf_collapsed, mxfs_mpf_collapsed, ulong, 0444);
+module_param_named(mpf_failed, mxfs_mpf_failed, ulong, 0444);
+module_param_named(mpf_nomem, mxfs_mpf_nomem, ulong, 0444);
+module_param_named(mpf_reruns, mxfs_mpf_reruns, ulong, 0444);
+
+/*
+ * A round that cannot prove anything (no path proves our key; a path is lost
+ * while no reservation is in force; a proving path did not drain in time; or
+ * the PREEMPT did not answer GOOD) keeps its writes held and tries again every
+ * MXFS_MPF_RETRY_MS.  Past
+ * MXFS_MPF_UNPROVEN_MS they complete with an error: by then this node's held
+ * heartbeat has let its peers declare it dead (the 12 s death window) and fence
+ * it, PREEMPT AND ABORT of its key from every nexus, so no copy of its can
+ * still execute, and its own authority lease (8 s) has closed.  15 s = the
+ * death window + the fence's own commands (~2 s) + a 1 s margin.  The bound is
+ * looked at between attempts, and one attempt lasts as long as its commands:
+ * a probe per running path (5 s each when one does not answer), the collapse's
+ * drain (MXFS_MPF_DRAIN_MS for all its holds together) and its PREEMPT (5 s;
+ * with mp_fence_abort=1 up to MXFS_PR_ABORT_TIMEOUT, see there).
+ */
+#define MXFS_MPF_RETRY_MS	1000
+#define MXFS_MPF_UNPROVEN_MS	15000
+/* READ KEYS failures a round may meet (with two or more paths proving the key)
+ * before it stops looking and keeps the key on one nexus instead: a collapse
+ * is always safe, and costs the map its other paths for the mount.  Counted on
+ * their own, not as attempts: a round whose first attempts were unproven for
+ * another reason must not give healthy paths up on its first failed read */
+#define MXFS_MPF_KEYS_TRIES	3
+
+/*
+ * (D-REGISTER-OF-UNKNOWN-OUTCOME-CAN-LAND-AFTER-THE-NODES-FENCE-AND-IS-TRUSTED,
+ * part (b)) A round read a path that refused its probe as a lost path and kept
+ * the key on the path that proved it (COLLAPSED).  When the refusing path is
+ * one the map knows as registered and its answer is RESERVATION CONFLICT, its
+ * nexus did not fail: a peer preempted the key, and the path that "proves" it
+ * holds a registration made after that fence (a late REGISTER).  lapq_prkp1
+ * line 5 measured it: V's key left on nexus a only, a write on path b met
+ * RESERVATION CONFLICT, P-MPF-ROUND proving=1 verdict=COLLAPSED, path b taken
+ * offline, and V ran on nexus a with nothing conflicting again.
+ * mp_fence_known_conflict=1 (default): such a round sends no PREEMPT and ends
+ * FENCED at once.  It unregisters the key on every path that still proves it
+ * (the registration made after the fence), so the target refuses the node's
+ * writes on every nexus; its held writes complete with a reservation-conflict
+ * status and a synchronous writer waiting on it gets -EBADE, so the node's
+ * conflict accounting runs the PR IN inspection.  0 is the control (collapse,
+ * as before).
+ */
+static int mxfs_mp_fence_known_conflict = 1;
+module_param_named(mp_fence_known_conflict, mxfs_mp_fence_known_conflict, int, 0644);
+MODULE_PARM_DESC(mp_fence_known_conflict,
+	"1 (default): an abandoned-write fence round in which a path registered at mount answers RESERVATION CONFLICT ends FENCED: no PREEMPT, the key is unregistered on the paths that still prove it, held writes fail with a reservation conflict. 0: the round collapses to the path that proves the key (the control).");
+
+/*
+ * WHICH PATHS THE GATE WATCHES (fresh-context review of the round fixes,
+ * /mxfs/evidence/review_mpf_round_fixes_1127.txt Q3-1, second half).  The gate
+ * summed the failure counters of the paths registered with our key and no
+ * other.  A slave of the map that holds no registration and is running carries
+ * dm-multipath's writes too: from the time multipathd adds it until the fill's
+ * beat registers it or takes it offline, and for as long as the fill cannot
+ * (its probe failing; busy, deferred or foreign with pr_fill_register=1).  With
+ * a reservation in force the target refuses that nexus's writes, but with none
+ * it runs no check on them, so a write that path failed was requeued and
+ * completed with no round started, while its original could still execute at
+ * the target after a newer write of the same blocks -- the lost-entries case
+ * this fence exists for.
+ *
+ * mp_fence_every_path=1 (default): the gate counts every path the PAL finds for
+ * the map (mxfs_pr_paths_get: its slaves, and any other disk of the same
+ * logical unit), registered or not; the fill's beat refreshes the view when
+ * that set changes; and a path new to a view the map already had counts every
+ * failure since its device was made, so a failure between its arrival and the
+ * refresh that adds it still starts a round.  The round is unchanged: it finds
+ * the paths again and decides from their answers, allowing for its own failed
+ * commands.  0 = the registered paths only, as before (the control).
+ */
+static int mxfs_mp_fence_every_path = 1;
+module_param_named(mp_fence_every_path, mxfs_mp_fence_every_path, int, 0644);
+MODULE_PARM_DESC(mp_fence_every_path,
+	"1 (default): the abandoned-write fence's gate counts the failures of every path of a multipath map, registered with the node's key or not, so a write failed on an unregistered running slave starts a round; 0: only the paths registered with the key (the control).");
+
+#if MXFS_EFFECTIVE_VERSION >= KERNEL_VERSION(6, 5, 0)
+#define MXFS_BLK_STS_RESV	BLK_STS_RESV_CONFLICT
+#else
+#define MXFS_BLK_STS_RESV	BLK_STS_NEXUS
+#endif
+
+/* Is `sdev` a path the map for `devt` knows as registered with `key`? */
+static bool mxfs_pr_path_known(dev_t devt, u64 key, struct scsi_device *sdev)
+{
+	struct mxfs_pr_map *m;
+	bool known = false;
+	int i;
+
+	spin_lock(&mxfs_pr_map_lock);
+	m = mxfs_pr_map_find(devt);
+	if (m && m->key == key)
+		for (i = 0; i < MXFS_PR_MAX_PATHS; i++)
+			if (m->known[i] == sdev)
+				known = true;
+	spin_unlock(&mxfs_pr_map_lock);
+	return known;
+}
+
+struct mxfs_mpf {
+	dev_t			devt;		/* 0: free */
+	u64			key;
+	struct scsi_device	*paths[MXFS_PR_MAX_PATHS];	/* referenced */
+	int			npaths;
+	/* a path a collapse took the key from: no write is on it, and what fails
+	 * on it is the fill's, so its count stands still at muted_at */
+	bool			mute[MXFS_PR_MAX_PATHS];
+	u64			muted_at[MXFS_PR_MAX_PATHS];
+	u64			fenced_sum;
+	bool			armed;		/* a trigger a map refresh carried over */
+	bool			round;		/* queued or running */
+	struct task_struct	*releaser;	/* the round releasing its held bios */
+	struct block_device	*bdev;		/* the map, from a held bio or a writer */
+	struct bio_list		held;		/* chained by bi_next; completed by bi_end_io */
+	struct work_struct	work;
+	wait_queue_head_t	wq;		/* synchronous writers waiting on a round */
+	u64			round_gen;	/* rounds released */
+	bool			last_failed;
+	bool			last_fenced;	/* the last round found a known path preempted */
+	bool			inited;
+};
+
+static struct mxfs_mpf mxfs_mpfs[MXFS_PR_MAPS];
+static DEFINE_SPINLOCK(mxfs_mpf_lock);
+/* slots with 2+ paths: zero lets every completion skip the lock */
+static atomic_t mxfs_mpf_maps_active = ATOMIC_INIT(0);
+
+static u64 mxfs_mpf_errs(struct scsi_device *p)
+{
+	return (u64)atomic_read(&p->ioerr_cnt) + (u64)atomic_read(&p->iotmo_cnt);
+}
+
+static u64 mxfs_mpf_path_sum_locked(struct mxfs_mpf *f, int i)
+{
+	return f->mute[i] ? f->muted_at[i] : mxfs_mpf_errs(f->paths[i]);
+}
+
+static u64 mxfs_mpf_sum_locked(struct mxfs_mpf *f)
+{
+	u64 s = 0;
+	int i;
+
+	for (i = 0; i < f->npaths; i++)
+		s += mxfs_mpf_path_sum_locked(f, i);
+	return s;
+}
+
+/* Stop (`on`) or resume counting the failures of one path.  Those between the
+ * two never start a round and never hide one: the sum and its baseline move
+ * together when the count resumes. */
+static void mxfs_mpf_mute(dev_t devt, struct scsi_device *p, bool on)
+{
+	unsigned long fl;
+	int i, j;
+
+	spin_lock_irqsave(&mxfs_mpf_lock, fl);
+	for (i = 0; i < MXFS_PR_MAPS; i++) {
+		struct mxfs_mpf *f = &mxfs_mpfs[i];
+
+		if (f->devt != devt)
+			continue;
+		for (j = 0; j < f->npaths; j++) {
+			if (f->paths[j] != p || f->mute[j] == on)
+				continue;
+			if (on)
+				f->muted_at[j] = mxfs_mpf_errs(p);
+			else
+				f->fenced_sum += mxfs_mpf_errs(p) - f->muted_at[j];
+			f->mute[j] = on;
+		}
+	}
+	spin_unlock_irqrestore(&mxfs_mpf_lock, fl);
+}
+
+static void mxfs_mpf_work(struct work_struct *w);
+
+/* The map's paths as the fence sees them: called after every map change
+ * (mxfs_pr_map_set) and from the fill's beat, in process context, with no lock
+ * held.  `all` is every path the caller found for the map (mxfs_pr_paths_get),
+ * or NULL; with mp_fence_every_path the view is those paths, registered or
+ * not, else the paths registered with `key` (WHICH PATHS THE GATE WATCHES). */
+static void mxfs_mpf_refresh(dev_t devt, u64 key, const struct mxfs_pr_paths *all)
+{
+	struct scsi_device *newp[MXFS_PR_MAX_PATHS], *old[MXFS_PR_MAX_PATHS];
+	struct scsi_device *lost[MXFS_PR_MAX_PATHS] = { NULL };	/* compared only */
+	bool oldmute[MXFS_PR_MAX_PATHS];
+	u64 oldat[MXFS_PR_MAX_PATHS];
+	struct mxfs_pr_map *m;
+	struct mxfs_mpf *f = NULL;
+	unsigned long fl;
+	bool every = all && READ_ONCE(mxfs_mp_fence_every_path), registered = false;
+	int i, j, n = 0, no = 0, nknown = 0, nnew = 0;
+
+	if (key) {
+		spin_lock(&mxfs_pr_map_lock);
+		m = mxfs_pr_map_find(devt);
+		if (m) {
+			registered = true;
+			for (i = 0; i < MXFS_PR_MAX_PATHS; i++) {
+				if (m->key == key)
+					lost[i] = m->lost[i].sdev;
+				if (!m->known[i])
+					continue;
+				nknown++;
+				if (!every && !scsi_device_get(m->known[i]))
+					newp[n++] = m->known[i];
+			}
+		}
+		spin_unlock(&mxfs_pr_map_lock);
+		/* only a map this node registered per path has a fence, as before */
+		if (registered && every)
+			for (i = 0; i < all->n && n < MXFS_PR_MAX_PATHS; i++)
+				if (!scsi_device_get(all->p[i]))
+					newp[n++] = all->p[i];
+	}
+	spin_lock_irqsave(&mxfs_mpf_lock, fl);
+	for (i = 0; i < MXFS_PR_MAPS; i++)
+		if (mxfs_mpfs[i].devt == devt) {
+			f = &mxfs_mpfs[i];
+			break;
+		}
+	if (!f && key && n)
+		for (i = 0; i < MXFS_PR_MAPS; i++)
+			if (!mxfs_mpfs[i].devt && !mxfs_mpfs[i].round &&
+			    bio_list_empty(&mxfs_mpfs[i].held)) {
+				f = &mxfs_mpfs[i];
+				if (!f->inited) {
+					bio_list_init(&f->held);
+					INIT_WORK(&f->work, mxfs_mpf_work);
+					init_waitqueue_head(&f->wq);
+					f->inited = true;
+				}
+				break;
+			}
+	if (f) {
+		bool pending = f->round || f->armed ||
+			       (f->npaths && mxfs_mpf_sum_locked(f) > f->fenced_sum);
+		bool was_active = f->npaths >= 2;
+		bool had_view = f->devt == devt && f->npaths > 0;
+		u64 base = 0;
+
+		for (i = 0; i < f->npaths; i++) {
+			oldmute[no] = f->mute[i];
+			oldat[no] = f->muted_at[i];
+			old[no++] = f->paths[i];
+		}
+		f->npaths = 0;
+		if (key && n) {
+			for (i = 0; i < n; i++)
+				f->paths[i] = newp[i];
+			f->npaths = n;
+			n = 0;		/* the references are the fence's now */
+			f->devt = devt;
+			f->key = key;
+			/* the new view's counters are its baseline, but a trigger
+			 * the old view had not answered yet is carried over: a
+			 * map change never cancels a pending round (review F5).
+			 * A path new to a view this map already had starts from
+			 * zero instead: a write it failed before this refresh
+			 * was never watched, and its device's counters began at
+			 * zero when the device was made (scsi_complete counts
+			 * every command that did not end GOOD; one extra round
+			 * at most, which releases at once on a healthy map) */
+			for (i = 0; i < f->npaths; i++) {
+				bool seen = !had_view;
+
+				/* a path a collapse took the key from is muted
+				 * whether the old view had it or not (one
+				 * multipathd dropped from the map leaves the
+				 * view and comes back to it), and no other is */
+				f->mute[i] = false;
+				for (j = 0; j < MXFS_PR_MAX_PATHS; j++)
+					if (lost[j] == f->paths[i])
+						f->mute[i] = true;
+				if (f->mute[i]) {
+					f->muted_at[i] = mxfs_mpf_errs(f->paths[i]);
+					seen = true;
+				}
+				for (j = 0; j < no; j++)
+					if (old[j] == f->paths[i]) {
+						seen = true;
+						if (f->mute[i] && oldmute[j])
+							f->muted_at[i] = oldat[j];
+					}
+				if (seen)
+					base += mxfs_mpf_path_sum_locked(f, i);
+				else
+					nnew++;
+			}
+			f->fenced_sum = base;
+			f->armed = pending;
+		} else if (!f->round && bio_list_empty(&f->held)) {
+			f->devt = 0;
+			f->key = 0;
+			f->armed = false;
+		}
+		if (was_active != (f->npaths >= 2))
+			atomic_add(f->npaths >= 2 ? 1 : -1, &mxfs_mpf_maps_active);
+	}
+	j = f ? f->npaths : -1;		/* the view's size, for the line below */
+	spin_unlock_irqrestore(&mxfs_mpf_lock, fl);
+	while (n--)
+		scsi_device_put(newp[n]);
+	while (no--)
+		scsi_device_put(old[no]);
+	/* a view that holds a path not registered with the key, or a path new to
+	 * it: the case the gate's widening is for, named so a lap can find it */
+	if (every && j >= 0 && (j != nknown || nnew))
+		mxfs_probe_ratelimited("mxfs: P-MPF-VIEW %u:%u paths=%d registered=%d new=%d -- the abandoned-write fence's gate counts every path of the map, registered or not (mp_fence_every_path)\n",
+				       MAJOR(devt), MINOR(devt), j, nknown, nnew);
+}
+
+/* Does the fence's view of map `devt` hold a different set of paths than
+ * `all`?  The fill's beat asks, so a path multipathd added after the last map
+ * change joins the gate's view at the next beat (WHICH PATHS THE GATE
+ * WATCHES). */
+static bool mxfs_mpf_view_differs(dev_t devt, const struct mxfs_pr_paths *all)
+{
+	struct mxfs_mpf *f = NULL;
+	unsigned long fl;
+	bool differs = false;
+	int i, j;
+
+	spin_lock_irqsave(&mxfs_mpf_lock, fl);
+	for (i = 0; i < MXFS_PR_MAPS; i++)
+		if (mxfs_mpfs[i].devt == devt) {
+			f = &mxfs_mpfs[i];
+			break;
+		}
+	if (!f) {
+		differs = all->n > 0;
+	} else if (f->npaths != all->n) {
+		differs = true;
+	} else {
+		for (i = 0; i < all->n && !differs; i++) {
+			bool in = false;
+
+			for (j = 0; j < f->npaths; j++)
+				if (f->paths[j] == all->p[i])
+					in = true;
+			differs = !in;
+		}
+	}
+	spin_unlock_irqrestore(&mxfs_mpf_lock, fl);
+	return differs;
+}
+
+/*
+ * Called first by each write end_io of the filesystem's device.  true: the bio
+ * is held and `end_io` will be called for it when the round ends (from the
+ * round's worker, which passes through here again and is let by).
+ */
+bool mxfs_pal_mp_gate_bio(struct bio *bio, void (*end_io)(struct bio *))
+{
+	struct mxfs_mpf *f = NULL;
+	unsigned long fl;
+	u64 sum;
+	int i;
+
+	if (!READ_ONCE(mxfs_mp_abandoned_fence) || !bio->bi_bdev ||
+	    !op_is_write(bio_op(bio)) || !atomic_read(&mxfs_mpf_maps_active))
+		return false;
+	/* every site passes its own end_io, which is the bio's: the release
+	 * calls bio->bi_end_io, so holding needs no memory (review F9) */
+	if (WARN_ON_ONCE(end_io != bio->bi_end_io))
+		return false;
+	spin_lock_irqsave(&mxfs_mpf_lock, fl);
+	for (i = 0; i < MXFS_PR_MAPS; i++)
+		if (mxfs_mpfs[i].devt && mxfs_mpfs[i].devt == bio->bi_bdev->bd_dev) {
+			f = &mxfs_mpfs[i];
+			break;
+		}
+	/* the releasing round's own calls pass; an interrupt that happens to
+	 * run on its CPU is not the round (review F4) */
+	if (!f || f->npaths < 2 || (f->releaser == current && in_task())) {
+		spin_unlock_irqrestore(&mxfs_mpf_lock, fl);
+		return false;
+	}
+	sum = mxfs_mpf_sum_locked(f);
+	if (!f->round && !f->armed && sum <= f->fenced_sum) {
+		spin_unlock_irqrestore(&mxfs_mpf_lock, fl);
+		return false;
+	}
+	bio_list_add(&f->held, bio);
+	mxfs_mpf_held_total++;
+	f->bdev = bio->bi_bdev;
+	if (!f->round) {
+		f->round = true;
+		queue_work(system_unbound_wq, &f->work);
+	}
+	spin_unlock_irqrestore(&mxfs_mpf_lock, fl);
+	return true;
+}
+EXPORT_SYMBOL_GPL(mxfs_pal_mp_gate_bio);
+
+/* The type of the reservation in force read down this path: > 0 the type,
+ * 0 none is held, < 0 the read failed.  Never a default type: a RESERVE of a
+ * guessed type where none is held would create one (review F10). */
+static int mxfs_mpf_resv_type(struct scsi_device *sdev)
+{
+	u8 *buf = kzalloc(24, GFP_NOIO);
+	int rc;
+
+	if (!buf)
+		return -ENOMEM;
+	if (mxfs_prin_path(sdev, 0x01, buf, 24) != 0)
+		rc = -EIO;
+	else if ((((u32)buf[4] << 24) | ((u32)buf[5] << 16) | ((u32)buf[6] << 8) |
+		  buf[7]) < 16 || !(buf[21] & 0x0f))
+		rc = 0;
+	else
+		rc = buf[21] & 0x0f;
+	kfree(buf);
+	return rc;
+}
+
+static u64 mxfs_mpf_sum_paths(struct mxfs_pr_paths *t, const bool *skip)
+{
+	u64 s = 0;
+	int i;
+
+	for (i = 0; i < t->n; i++)
+		if (!skip[i])
+			s += mxfs_mpf_errs(t->p[i]);
+	return s;
+}
+
+static void mxfs_pr_path_release(struct scsi_device *p);
+
+/* the queue freeze this round started itself (blk_freeze_queue_start), ended.
+ * Which call ends it is probed, not read from the version: the one-argument
+ * blk_mq_unfreeze_queue became blk_mq_unfreeze_queue_nomemrestore in 6.14 and
+ * a distribution kernel may carry either under an older number.  Only a kernel
+ * with the hold calls it. */
+#if MXFS_PR_FILL_CAN_HOLD
+static void mxfs_mpf_unfreeze(struct request_queue *q)
+{
+#ifdef MXFS_HAVE_BLK_MQ_UNFREEZE_NOMEMRESTORE
+	blk_mq_unfreeze_queue_nomemrestore(q);
+#else
+	blk_mq_unfreeze_queue(q);
+#endif
+}
+#endif
+
+/*
+ * Drain a path and hold it to this thread's own commands.  Unlike the fill's
+ * hold (mxfs_pr_path_hold) this one waits for what is in flight, because the
+ * round runs with every write completion held and the path has just proved the
+ * key -- but for no longer than MXFS_MPF_DRAIN_MS.  scsi_device_quiesce's own
+ * drain has no bound: a request that stalls after the path proved (a slow
+ * backend, the session blocking, a peer's fence aborting this node's commands
+ * unanswered) would keep the round, every held write and every synchronous
+ * writer waiting for the initiator's whole timeout ladder, and the round's
+ * MXFS_MPF_UNPROVEN_MS is looked at only between attempts.  So the queue is
+ * frozen here first, with a deadline; scsi_device_quiesce is called only once
+ * nothing is left on it and nothing can enter (its own freeze then returns at
+ * once; it allows for a queue already frozen), and this freeze is dropped when
+ * the path is in SDEV_QUIESCE.  0: held.  -EBUSY: not drained in time, held by
+ * someone else, or not running (a path the error handler or an operator took
+ * offline since the probe must not be set running by this round's resume: the
+ * state is read again once the queue is frozen, because the drain can take
+ * the whole bound and the quiesce moves an offline device too);
+ * the round's next attempt looks again.  `end` is the jiffy the caller's drain
+ * ends at: one collapse holds several paths and MXFS_MPF_DRAIN_MS bounds them
+ * all together, not each.
+ */
+#define MXFS_MPF_DRAIN_MS	2000
+static int mxfs_mpf_path_hold(struct scsi_device *p, unsigned long end)
+{
+#if MXFS_PR_FILL_CAN_HOLD
+	struct request_queue *q = p->request_queue;
+	long left = (long)(end - jiffies);
+	int rc;
+
+	if (READ_ONCE(p->quiesced_by) || p->sdev_state != SDEV_RUNNING || left <= 0)
+		return -EBUSY;
+	blk_freeze_queue_start(q);
+	if (blk_mq_freeze_queue_wait_timeout(q, left) <= 0 ||
+	    p->sdev_state != SDEV_RUNNING) {
+		mxfs_mpf_unfreeze(q);
+		return -EBUSY;
+	}
+	rc = scsi_device_quiesce(p) ? -EBUSY : 0;
+	mxfs_mpf_unfreeze(q);
+	return rc;
+#else
+	return -EOPNOTSUPP;
+#endif
+}
+
+/* A path that proved the key and has just lost it to the round's PREEMPT from
+ * another: out of service (multipath does not fail over on a RESERVATION
+ * CONFLICT) and remembered, so it is set running when the mount's key goes. */
+static void mxfs_mpf_offline_other(dev_t devt, u64 key, struct scsi_device *p)
+{
+	struct mxfs_pr_map *m;
+	bool kept = false;
+	int j, h;
+
+	h = mxfs_pr_path_offline(p);
+	if (!scsi_device_get(p)) {
+		spin_lock(&mxfs_pr_map_lock);
+		m = mxfs_pr_map_find(devt);
+		if (m && m->key == key)
+			for (j = 0; j < MXFS_PR_MAX_PATHS; j++)
+				if (!m->offlined[j]) {
+					m->offlined[j] = p;
+					kept = true;
+					break;
+				}
+		spin_unlock(&mxfs_pr_map_lock);
+		if (!kept)
+			scsi_device_put(p);
+	}
+	pr_warn("mxfs: P-MPF-PATH-OFFLINE path %d:%d:%d:%llu key=0x%llx offline_rc=%d tracked=%d -- this path still held the node's key when another path of the map was lost; the round removed the key from every nexus but one, this one included, so it is taken offline for the rest of this mount\n",
+		p->host->host_no, p->channel, p->id, (unsigned long long)p->lun,
+		(unsigned long long)key, h, kept ? 1 : 0);
+}
+
+/*
+ * Remove our key from every nexus but path `one`'s (t->r[] is 0 for each path
+ * that proved the key).  The other proving paths lose it too, so each is
+ * drained and held before the PREEMPT (a request of ours in flight on one
+ * would meet RESERVATION CONFLICT, or, with the abort, be aborted with no
+ * response) and taken offline after it.  0: done.  *aborted: the PREEMPT was a
+ * PREEMPT AND ABORT.  *others: proving paths taken offline.  A hold that is
+ * refused (-EBUSY: the path did not drain in MXFS_MPF_DRAIN_MS) sends nothing
+ * and the round tries again.  A kernel without the hold (before 5.11, none of
+ * the released platforms) cannot give up a proving path safely: the round
+ * stays unproven and ends FAILED there, as it did before maps of three or
+ * more paths were handled.
+ *
+ * The paths that did not prove the key lose it too, and are gated and taken
+ * offline before the PREEMPT (THE PATHS A COLLAPSE TAKES THE KEY FROM), whatever
+ * it then answers: the fill finds out from each path whether it kept the key.
+ */
+static int mxfs_mpf_collapse(dev_t devt, struct mxfs_pr_paths *t, int one,
+			     u8 type, u64 key, bool *aborted, int *others)
+{
+	bool abort = READ_ONCE(mxfs_mp_fence_abort) && MXFS_PR_FILL_CAN_HOLD;
+	bool held[MXFS_PR_MAX_PATHS] = { false };
+	unsigned long end = jiffies + msecs_to_jiffies(MXFS_MPF_DRAIN_MS);
+	bool gated[MXFS_PR_MAX_PATHS] = { false }, back[MXFS_PR_MAX_PATHS] = { false };
+	bool gate = mxfs_pr_lost_on(), any = false;
+	int i, r = 0, nother = 0;
+
+	*aborted = false;
+	*others = 0;
+	for (i = 0; i < t->n; i++)
+		if (i != one && t->r[i] == 0)
+			nother++;
+	if (nother && !MXFS_PR_FILL_CAN_HOLD)
+		return -EOPNOTSUPP;
+	for (i = 0; i < t->n && r == 0; i++) {
+		if (t->r[i] != 0 || i == one)
+			continue;
+		r = mxfs_mpf_path_hold(t->p[i], end);
+		held[i] = r == 0;
+	}
+	if (r == 0 && abort) {
+		r = mxfs_mpf_path_hold(t->p[one], end);
+		held[one] = r == 0;
+	}
+	if (r == 0 && gate) {
+		for (i = 0; i < t->n; i++)
+			if (i != one && t->r[i] != 0) {
+				/* blocked when the round probed it, running now */
+				back[i] = t->r[i] == -ENOLINK &&
+					  t->p[i]->sdev_state == SDEV_RUNNING;
+				gated[i] = mxfs_pr_lost_gate(devt, key, t->p[i]);
+				if (gated[i])
+					mxfs_pr_path_offline(t->p[i]);
+				any |= gated[i];
+			}
+		/* a request that entered a gated queue before this meets the
+		 * device offline; one after it is refused (the same rule as
+		 * scsi_device_quiesce) */
+		if (any)
+			synchronize_rcu();
+		for (i = 0; i < t->n; i++) {
+			int h;
+
+			if (!gated[i])
+				continue;
+			h = mxfs_pr_path_offline(t->p[i]);
+			/* its session is up, so the writes it dispatched when it
+			 * came back are answered: the PREEMPT would overtake
+			 * them and turn them into conflicts */
+			while (back[i] && time_before(jiffies, end) &&
+			       blk_mq_queue_inflight(t->p[i]->request_queue))
+				msleep(10);
+			pr_warn("mxfs: P-MPF-LOST-PATH-GATED path %d:%d:%d:%llu key=0x%llx probe_rc=%d offline_rc=%d state=%d -- the round removes the key from this path's nexus; it carries nothing until the fill has registered it again\n",
+				t->p[i]->host->host_no, t->p[i]->channel,
+				t->p[i]->id, (unsigned long long)t->p[i]->lun,
+				(unsigned long long)key, t->r[i], h,
+				t->p[i]->sdev_state);
+			/* the map was forgotten meanwhile, and its paths set
+			 * running */
+			if (!mxfs_pr_path_lost(devt, key, t->p[i]))
+				mxfs_pr_path_running(t->p[i],
+					"its map was forgotten during a collapse");
+		}
+	}
+	if (r == 0)
+		r = mxfs_prout_path(t->p[one], abort ? 0x05 : 0x04, type, key, key);
+	if (r == 0) {
+		*aborted = abort;
+		for (i = 0; i < t->n; i++)
+			if (i != one && t->r[i] == 0) {
+				mxfs_mpf_offline_other(devt, key, t->p[i]);
+				(*others)++;
+			}
+	}
+	/* a write that fails on a lost path from now on is refused at the target */
+	if (r == 0 && gate)
+		for (i = 0; i < t->n; i++)
+			if (i != one && t->r[i] != 0 &&
+			    mxfs_pr_path_lost(devt, key, t->p[i]))
+				mxfs_mpf_mute(devt, t->p[i], true);
+	for (i = 0; i < t->n; i++)
+		if (held[i])
+			mxfs_pr_path_release(t->p[i]);
+	return r;
+}
+
+static void mxfs_mpf_work(struct work_struct *w)
+{
+	struct mxfs_mpf *f = container_of(w, struct mxfs_mpf, work);
+	struct block_device *bdev;
+	struct mxfs_pr_paths t;
+	struct bio_list rel;
+	struct bio *bio;
+	unsigned long fl, t_start = jiffies;
+	int i, good, one, r, nheld = 0, skipped, npaths_seen, own_fail, rt, attempts = 0;
+	int others, keys, keys_fail = 0, unproving, known_conflict, refused = 0;
+	u64 key, sum0, sum1, sumf_ref;
+	u8 type;
+	bool proven, collapsed, noresv, give_up, aborted, marked, returned, lostonly, fenced = false;
+	bool waslost[MXFS_PR_MAX_PATHS];
+	const char *verdict;
+
+again:
+	attempts++;
+	known_conflict = 0;
+	good = 0;
+	one = -1;
+	r = -ENODATA;	/* no PREEMPT sent in this attempt */
+	skipped = 0;
+	own_fail = 0;
+	unproving = 0;
+	type = 0;
+	proven = false;
+	collapsed = false;
+	noresv = false;
+	aborted = false;
+	marked = false;
+	returned = false;
+	others = 0;
+	keys = -1;
+	spin_lock_irqsave(&mxfs_mpf_lock, fl);
+	key = f->key;
+	bdev = f->bdev;
+	spin_unlock_irqrestore(&mxfs_mpf_lock, fl);
+	mxfs_mpf_rounds++;
+
+	t.n = 0;
+	if (bdev && key)
+		mxfs_pr_paths_get(bdev, &t);
+	/* a path lost to an earlier collapse carries no write: what fails on it is
+	 * the fill's */
+	for (i = 0; i < t.n; i++)
+		waslost[i] = mxfs_pr_path_lost(bdev->bd_dev, key, t.p[i]);
+	sum0 = mxfs_mpf_sum_paths(&t, waslost);
+	for (i = 0; i < t.n; i++) {
+		/* a path its device already gave up on can only time out, and one
+		 * lost to an earlier collapse holds no key until the fill is done
+		 * with it: its probe would wait on the gate, and its failure would
+		 * be allowed for in a sum that leaves the path out */
+		if (waslost[i] || !scsi_device_online(t.p[i]) ||
+		    t.p[i]->sdev_state != SDEV_RUNNING) {
+			t.r[i] = -ENOLINK;
+			skipped++;
+			continue;
+		}
+		if (!type && !noresv) {
+			rt = mxfs_mpf_resv_type(t.p[i]);
+			if (rt < 0) {
+				own_fail++;
+				unproving++;
+				t.r[i] = -EIO;
+				continue;
+			}
+			if (rt == 0)
+				noresv = true;
+			else
+				type = (u8)rt;
+		}
+		/* GOOD only from a nexus that holds our key.  With a reservation
+		 * in force: a matching RESERVE.  With none a RESERVE would create
+		 * one, so REGISTER key -> key: a nexus holding the key answers
+		 * GOOD and keeps its registration as it was, any other nexus
+		 * answers RESERVATION CONFLICT and none is created (the
+		 * late-path fill's probe).  It is not free at the target: each
+		 * GOOD one moves the PR generation and rewrites the persistence
+		 * record, which the fence's proof bracket (dlm/scsipr.c) reads as
+		 * "a PROUT landed"; with no reservation held there is no proof
+		 * for it to lose, and a round sends one per proving path per
+		 * attempt, a second apart */
+		t.r[i] = noresv ? mxfs_prout_path(t.p[i], 0x00, 0, key, key) :
+				  mxfs_prout_path(t.p[i], 0x01, type, key, 0);
+		if (t.r[i] == 0) {
+			good++;
+			one = i;
+		} else {
+			own_fail++;
+			unproving++;
+			if (t.r[i] == SAM_STAT_RESERVATION_CONFLICT &&
+			    mxfs_pr_path_known(bdev->bd_dev, key, t.p[i])) {
+				known_conflict++;
+				refused = i;
+			}
+		}
+	}
+	/* a known path that holds the key after the refusal: no fence, and the
+	 * refused path is one to give up like any that did not prove it */
+	if (known_conflict && READ_ONCE(mxfs_mp_fence_conflict_ask))
+		for (i = 0; i < t.n; i++)
+			if (t.r[i] == 0 &&
+			    mxfs_pr_path_known(bdev->bd_dev, key, t.p[i]) &&
+			    mxfs_pr_path_ask(t.p[i], noresv ? 0 : type, key) == 0) {
+				mxfs_pr_unrecognised_say(t.p[refused], t.p[i], key);
+				known_conflict = 0;
+				break;
+			}
+	if (known_conflict)
+		pr_err("mxfs: P-MPF-KNOWN-PATH-PREEMPTED path %d:%d:%d:%llu key=0x%llx noresv=%d -- a path registered with the key at mount refuses the round's probe with RESERVATION CONFLICT: its nexus was preempted, not lost\n",
+		       t.p[refused]->host->host_no, t.p[refused]->channel,
+		       t.p[refused]->id, (unsigned long long)t.p[refused]->lun,
+		       (unsigned long long)key, noresv ? 1 : 0);
+	if (known_conflict && READ_ONCE(mxfs_mp_fence_known_conflict)) {
+		fenced = true;
+		/* the key a path still proves is a registration made after the
+		 * fence: undo it on that nexus, so the target refuses this node's
+		 * writes on every path, as the peers that fenced it believe.
+		 * Failing the held completions alone did not: lapq_prkp2 line 6
+		 * ran 117 FENCED rounds in 30 s while the writes down the late
+		 * nexus kept executing, and nothing counted a conflict. */
+		for (i = 0; i < t.n; i++) {
+			int u;
+
+			if (t.r[i] != 0)
+				continue;
+			u = mxfs_prout_path(t.p[i], 0x00, 0, key, 0);
+			pr_err("mxfs: P-MPF-LATE-REGISTRATION-UNDONE path %d:%d:%d:%llu key=0x%llx unregister_rc=%d -- this nexus held the key after a path registered at mount was preempted; the registration is removed\n",
+			       t.p[i]->host->host_no, t.p[i]->channel,
+			       t.p[i]->id, (unsigned long long)t.p[i]->lun,
+			       (unsigned long long)key, u);
+		}
+	}
+	lostonly = one >= 0;
+	for (i = 0; i < t.n; i++)
+		if (i != one && !waslost[i])
+			lostonly = false;
+	/* how many nexuses hold our key at the target, against how many have
+	 * just answered with it */
+	if (fenced) {
+		/* no PREEMPT: removing the key from the other nexuses would keep
+		 * a registration made after a fence on the one that proved it */
+	} else if (good >= 2 || (good == 1 && lostonly)) {
+		keys = mxfs_prin_key_count(t.p[one], key);
+		if (keys < 0) {
+			own_fail++;
+			keys_fail++;
+		}
+	}
+	if (fenced) {
+		/* FENCED: not proven, and no later attempt can prove it */
+	} else if (good >= 1 && keys == good && !(noresv && unproving)) {
+		/* every registration of our key sits on a nexus that has just
+		 * answered: no path was lost, and there is nothing a PREEMPT
+		 * could remove.  With a reservation in force a device of the
+		 * logical unit that does not hold the key (a late path the fill
+		 * has not registered, or one it left alone) is not a lost path:
+		 * the reservation refuses its writes.  With none in force the
+		 * same holds only when every running path has answered with the
+		 * key (unproving == 0): a reservation released under the cluster
+		 * (its unit attention fails one command on every registrant's
+		 * path and so starts a round on every node at once) ends here,
+		 * not in an error.  One path proving is enough when every other is
+		 * lost to an earlier collapse: the key was removed from them then
+		 * and they have carried nothing since, so a failed command on the
+		 * path in use (a miscompared COMPARE AND WRITE counts as one) sends
+		 * no PREEMPT, which would undo a registration the fill is making */
+		proven = true;
+	} else if (noresv) {
+		/* no reservation is in force, and either a nexus that holds our
+		 * key did not answer (or only one did, or the keys could not be
+		 * read), or a running path of the map did not prove the key: an
+		 * unregistered slave carries the map's writes until the fill
+		 * takes it offline, and with no reservation the target runs no
+		 * check on them.  Nothing at the target refuses such a nexus's
+		 * late write, whatever a PREEMPT removes.  Not proven.  The node
+		 * that maintains the reservation puts it back
+		 * (P305-RESV-REPAIRED) and a later attempt then releases or
+		 * collapses; if none does within the bound the held writes
+		 * fail */
+	} else if (good >= 2 && keys < 0 && keys_fail < MXFS_MPF_KEYS_TRIES) {
+		/* the registered keys could not be read: look again before
+		 * healthy paths are given up for it */
+	} else if (good >= 1) {
+		/* a registration of our key sits on a nexus that did not answer
+		 * (a failed path; a session that logged in again under a new
+		 * nexus and left the old one registered), or only one path proves
+		 * it: the key stays on one nexus */
+		mxfs_pr_collapse_mark(bdev->bd_dev, key, true);
+		marked = true;
+		r = mxfs_mpf_collapse(bdev->bd_dev, &t, one, type, key, &aborted,
+				      &others);
+		if (r == 0) {
+			collapsed = true;
+			proven = true;
+		} else {
+			own_fail++;
+		}
+	}
+	/* good == 0: not proven */
+	sum1 = mxfs_mpf_sum_paths(&t, waslost);
+	/* one the fill returned meanwhile may have failed a write since, which
+	 * the sums leave out: look again */
+	for (i = 0; i < t.n; i++)
+		if (waslost[i] && !mxfs_pr_path_lost(bdev->bd_dev, key, t.p[i]))
+			returned = true;
+	spin_lock_irqsave(&mxfs_mpf_lock, fl);
+	sumf_ref = mxfs_mpf_sum_locked(f);
+	spin_unlock_irqrestore(&mxfs_mpf_lock, fl);
+	if (collapsed) {
+		for (i = 0; i < t.n; i++)
+			if (i != one)
+				t.r[i] = -ENOLINK;
+		mxfs_pr_map_set(bdev->bd_dev, key, &t);
+		mxfs_mpf_collapsed++;
+	}
+	if (marked)
+		mxfs_pr_collapse_mark(bdev->bd_dev, key, false);
+	npaths_seen = t.n;	/* for P-MPF-ROUND: the put below empties t */
+	if (t.n)
+		mxfs_pr_paths_put(&t);
+
+	/* a path command other than this round's own failed while it ran: the
+	 * copy of that write is not covered yet (review F3); the round's own
+	 * failed commands are allowed for (review F11) */
+	if (proven && (returned || sum1 - sum0 > (u64)own_fail)) {
+		mxfs_mpf_reruns++;
+		if (jiffies_to_msecs(jiffies - t_start) < MXFS_MPF_UNPROVEN_MS)
+			goto again;
+		proven = false;
+	}
+	if (!proven && !fenced &&
+	    jiffies_to_msecs(jiffies - t_start) < MXFS_MPF_UNPROVEN_MS) {
+		msleep(MXFS_MPF_RETRY_MS);
+		goto again;
+	}
+	give_up = !proven;
+	if (give_up)
+		mxfs_mpf_failed++;
+
+	spin_lock_irqsave(&mxfs_mpf_lock, fl);
+	if (proven && !collapsed && mxfs_mpf_sum_locked(f) != sumf_ref) {
+		/* a failure landed between the check and now */
+		spin_unlock_irqrestore(&mxfs_mpf_lock, fl);
+		mxfs_mpf_reruns++;
+		goto again;
+	}
+	if (proven) {
+		f->fenced_sum = mxfs_mpf_sum_locked(f);
+		f->armed = false;
+	}
+	rel = f->held;
+	bio_list_init(&f->held);
+	f->releaser = current;
+	f->round = false;
+	spin_unlock_irqrestore(&mxfs_mpf_lock, fl);
+
+	while ((bio = bio_list_pop(&rel))) {
+		/* fenced: even a write the late nexus accepted is reported
+		 * failed, as a reservation conflict, so the node's conflict
+		 * accounting sees what happened */
+		if (fenced && bio->bi_status != BLK_STS_IOERR)
+			bio->bi_status = MXFS_BLK_STS_RESV;
+		else if (give_up && !bio->bi_status)
+			bio->bi_status = BLK_STS_IOERR;
+		bio->bi_end_io(bio);
+		nheld++;
+	}
+
+	spin_lock_irqsave(&mxfs_mpf_lock, fl);
+	f->releaser = NULL;
+	f->last_failed = give_up;
+	f->last_fenced = fenced;
+	f->round_gen++;
+	/* a map forgotten while the round ran: its slot is free again now
+	 * (review F13) */
+	if (!f->key && !f->round && bio_list_empty(&f->held))
+		f->devt = 0;
+	spin_unlock_irqrestore(&mxfs_mpf_lock, fl);
+	wake_up_all(&f->wq);
+
+	verdict = fenced ? "FENCED" : give_up ? "FAILED" :
+		  collapsed ? "COLLAPSED" : "NO-PATH-LOST";
+	if (fenced)
+		pr_err("mxfs: P-MPF-ROUND key=0x%llx paths=%d proving=%d known_preempted=%d skipped=%d held=%d attempts=%d ms=%u verdict=FENCED -- a path registered with the key at mount answered RESERVATION CONFLICT: a peer preempted this node's key, and a path that still proves it holds a registration made after that; no PREEMPT is sent, and the held writes complete as reservation conflicts\n",
+		       (unsigned long long)key, npaths_seen, good, known_conflict,
+		       skipped, nheld, attempts,
+		       jiffies_to_msecs(jiffies - t_start));
+	else if (collapsed || give_up)
+		pr_warn("mxfs: P-MPF-ROUND key=0x%llx paths=%d proving=%d skipped=%d preempt_rc=%d held=%d attempts=%d ms=%u verdict=%s abort=%d offlined=%d noresv=%d keys=%d -- %s\n",
+			(unsigned long long)key, npaths_seen, good, skipped, r, nheld,
+			attempts, jiffies_to_msecs(jiffies - t_start), verdict,
+			aborted ? 1 : 0, others, noresv ? 1 : 0, keys,
+			give_up && noresv && good >= 1 ? "a path that holds our key did not answer, or a running path did not prove it, and no reservation was in force within the peers' fence bound, so its late write could not be refused: the held writes complete with an error" :
+			give_up ? "nothing could be proven within the peers' fence bound: the held writes complete with an error (peers have fenced this node by now)" :
+			aborted ? "our key removed from every nexus but the one that proved it, and the target finished or aborted every command of those nexuses before it answered; the held writes complete now, and no late command of the dropped paths can execute after them" :
+			"our key removed from every nexus but the one that proved it; the held writes complete now, and a late command of the dropped paths is refused when it comes to execute");
+	else
+		pr_info_ratelimited("mxfs: P-MPF-ROUND key=0x%llx paths=%d proving=%d skipped=%d held=%d attempts=%d verdict=%s noresv=%d keys=%d -- every nexus that holds our key answered with it: a transient error, no path was lost; the held writes complete\n",
+			(unsigned long long)key, npaths_seen, good, skipped, nheld, attempts, verdict,
+			noresv ? 1 : 0, keys);
+}
+
+/*
+ * The synchronous writes (bdev_sync_io and the other submit_bio_wait sites:
+ * heartbeat, ledger, raw sectors) whose end_io the module does not own: after
+ * the write returned, the same rule as the gate, waiting instead of holding.
+ * 0: nothing to wait for, or the round showed the failed path's late commands
+ * refused; -EIO: the round could prove nothing (the write may have a copy
+ * that can still land, so it is not reported as done).
+ */
+static int mxfs_mpf_sync_wait(struct block_device *bdev)
+{
+	struct mxfs_mpf *f;
+	unsigned long fl;
+	u64 gen0;
+	int i;
+
+	if (!READ_ONCE(mxfs_mp_abandoned_fence) || !bdev ||
+	    !atomic_read(&mxfs_mpf_maps_active))
+		return 0;
+	/* until a round that began after this write's failure (if any) has
+	 * released: a wake-up is a reason to look again, not an answer
+	 * (review F3) */
+	for (;;) {
+		f = NULL;
+		spin_lock_irqsave(&mxfs_mpf_lock, fl);
+		for (i = 0; i < MXFS_PR_MAPS; i++)
+			if (mxfs_mpfs[i].devt && mxfs_mpfs[i].devt == bdev->bd_dev) {
+				f = &mxfs_mpfs[i];
+				break;
+			}
+		if (!f || f->npaths < 2 || f->releaser == current ||
+		    (!f->round && !f->armed && mxfs_mpf_sum_locked(f) <= f->fenced_sum)) {
+			spin_unlock_irqrestore(&mxfs_mpf_lock, fl);
+			return 0;
+		}
+		gen0 = f->round_gen;
+		f->bdev = bdev;
+		if (!f->round) {
+			f->round = true;
+			queue_work(system_unbound_wq, &f->work);
+		}
+		spin_unlock_irqrestore(&mxfs_mpf_lock, fl);
+		wait_event(f->wq, READ_ONCE(f->round_gen) != gen0);
+		if (READ_ONCE(f->last_fenced))
+			return -EBADE;
+		if (READ_ONCE(f->last_failed))
+			return -EIO;
+	}
+}
+
+/* the synchronous wait for callers outside this file: the passthrough write
+ * paths call it before they fall back to an ordinary bio after a transport
+ * failure, so the fallback (a newer copy) is not written while the failed
+ * passthrough command may still execute
+ * (D-MPATH-PASSTHROUGH-WRITE-FALLS-BACK-TO-A-BIO-WHILE-ITS-COPY-MAY-STILL-EXECUTE) */
+int mxfs_pal_mp_sync_wait(struct block_device *bdev)
+{
+	return mxfs_mpf_sync_wait(bdev);
+}
+EXPORT_SYMBOL_GPL(mxfs_pal_mp_sync_wait);
+
+/*
+ * Write bios whose end_io belongs to someone else (direct I/O: iomap's; discard:
+ * the block layer's chain): at submission the original end_io and private
+ * pointer are kept aside and the bio completes through the gate first.  A
+ * DISCARD is a write here (op_is_write): one that executes late, after the
+ * extent was allocated and written again, unmaps newer data.  No memory: the
+ * bio goes unwrapped (counted in mpf_nomem, printed).
+ */
+struct mxfs_mpf_wrap {
+	bio_end_io_t		*end_io;
+	void			*private;
+};
+
+static void mxfs_mpf_wrap_end_io(struct bio *bio)
+{
+	struct mxfs_mpf_wrap *w = bio->bi_private;
+
+	if (mxfs_pal_mp_gate_bio(bio, mxfs_mpf_wrap_end_io))
+		return;
+	bio->bi_end_io = w->end_io;
+	bio->bi_private = w->private;
+	kfree(w);
+	bio->bi_end_io(bio);
+}
+
+void mxfs_pal_mp_wrap_bio(struct bio *bio)
+{
+	struct mxfs_mpf_wrap *w;
+	unsigned long fl;
+	bool want = false;
+	int i;
+
+	if (!READ_ONCE(mxfs_mp_abandoned_fence) || !bio->bi_bdev ||
+	    !op_is_write(bio_op(bio)) || !bio->bi_end_io)
+		return;
+	spin_lock_irqsave(&mxfs_mpf_lock, fl);
+	for (i = 0; i < MXFS_PR_MAPS; i++)
+		if (mxfs_mpfs[i].devt && mxfs_mpfs[i].devt == bio->bi_bdev->bd_dev &&
+		    mxfs_mpfs[i].npaths >= 2)
+			want = true;
+	spin_unlock_irqrestore(&mxfs_mpf_lock, fl);
+	if (!want)
+		return;
+	w = kmalloc(sizeof(*w), GFP_NOIO);
+	if (!w) {
+		mxfs_mpf_nomem++;
+		pr_err_ratelimited("mxfs: P-MPF-NOMEM -- a direct or discard write on a multipath map could not be wrapped for the abandoned-write fence (no memory); it completes unfenced\n");
+		return;
+	}
+	w->end_io = bio->bi_end_io;
+	w->private = bio->bi_private;
+	bio->bi_private = w;
+	bio->bi_end_io = mxfs_mpf_wrap_end_io;
+}
+EXPORT_SYMBOL_GPL(mxfs_pal_mp_wrap_bio);
+
+/* module exit: give back the fence's path references (no round can run: the
+ * mounts are gone) */
+static void mxfs_mpf_release(void)
+{
+	struct scsi_device *old[MXFS_PR_MAX_PATHS];
+	unsigned long fl;
+	int i, j, n;
+
+	for (i = 0; i < MXFS_PR_MAPS; i++) {
+		if (mxfs_mpfs[i].work.func)
+			cancel_work_sync(&mxfs_mpfs[i].work);
+		n = 0;
+		spin_lock_irqsave(&mxfs_mpf_lock, fl);
+		for (j = 0; j < mxfs_mpfs[i].npaths; j++)
+			old[n++] = mxfs_mpfs[i].paths[j];
+		if (mxfs_mpfs[i].npaths >= 2)
+			atomic_dec(&mxfs_mpf_maps_active);
+		mxfs_mpfs[i].npaths = 0;
+		mxfs_mpfs[i].devt = 0;
+		spin_unlock_irqrestore(&mxfs_mpf_lock, fl);
+		while (n--)
+			scsi_device_put(old[n]);
+	}
+}
+
+/*
+ * Look at every path of the map that is not known to hold `key`: a path that
+ * was down when the node mounted, that the node logged in on since, or whose
+ * registration the abandoned-write fence's collapse removed.  A path whose
+ * registration outlived its session is verified and counted.  A path that
+ * holds none is registered as below (pr_fill_register=1, the default), or
+ * taken offline for the rest of the mount (P-PR-PATH-LATE-OFFLINE) with 0,
+ * the same-build control, or where the hold cannot be built.  A REGISTER that
+ * executes after a peer's PREEMPT AND ABORT puts the fenced key back on its
+ * nexus, where no READ KEYS can tell it from a registration that preceded the
+ * fence (docs/rulings/silent-peer-death-under-the-stall-limit.md, 'The late
+ * REGISTER is a fencing problem of its own'); the bound, the hold and the
+ * quarantine below confine such a registration to a nexus this node sends
+ * nothing through again.
+ *
+ * Registering is the one registration MXFS makes after a mount besides a
+ * closed incarnation's surrender, so it is the one that can come after a
+ * fence.  A peer fences this node by preempting `key`,
  * which removes it from every nexus at once, and SPC has no command that
  * registers one nexus only if another still holds the key.  So:
  *
@@ -7132,36 +10660,223 @@ EXPORT_SYMBOL_GPL(mxfs_pal_scsi_pr_collapse_to_one_nexus);
  * verified, undone, or the path quarantined.  A REGISTER that executes late
  * then registers a nexus the fenced node sends nothing more through.
  *
- * Returns 0 when there was nothing to do or every late path was registered
- * and verified; -ESTALE when `key` was found registered nowhere, or was
+ * Returns 0 when there was nothing to do or every late path was verified,
+ * taken offline, or (pr_fill_register=1) registered and verified; -ESTALE when `key` was found registered nowhere, or was
  * found alone on the late path after registering it (the caller treats
  * that as a fence); -EAGAIN when something could not be decided and a later
  * call should try again.  *added: paths registered by this call.
  */
 #define MXFS_PR_PATH_TIMEOUT_MS	5000	/* MXFS_PR_PATH_TIMEOUT */
 #define MXFS_PR_FILL_MARGIN_MS	1000	/* dispatch, error handling, clocks */
-/* a PR OUT whose execution at the target is unknown: neither answered nor
- * refused, nor never sent (-ENOLINK, an offline path) */
-#define MXFS_PR_OUTCOME_UNKNOWN(r) \
-	((r) != 0 && (r) != SAM_STAT_RESERVATION_CONFLICT && (r) != -ENOLINK)
 
-static void mxfs_pr_path_quarantine(struct scsi_device *p, const char *disk,
-				    u64 key, int register_rc, int unregister_rc)
+/*
+ * (D-REGISTER-OF-UNKNOWN-OUTCOME-CAN-LAND-AFTER-THE-NODES-FENCE-AND-IS-TRUSTED)
+ * A path whose session has failed past its replacement timeout is in
+ * SDEV_TRANSPORT_OFFLINE, and the midlayer refuses OFFLINE from there
+ * (scsi_device_set_state: -EINVAL).  That is exactly the state of a path whose
+ * REGISTER went unanswered by the time the unregister after it gave up:
+ * lapq_prmq2 line 3 measured P-PR-PATH-QUARANTINED offline_rc=-22, the session
+ * recovered, the transport set the path RUNNING again, and once the late
+ * REGISTER had landed the fill adopted it (P-PR-PATH-ADOPTED).  QUIESCE is
+ * legal from TRANSPORT_OFFLINE and OFFLINE from QUIESCE, so the offline steps
+ * through QUIESCE under the same state_mutex.  An OFFLINE device is left alone
+ * by an unblock alone, but not by the block before it or by iscsid: it is not
+ * a durable quarantine on its own (pr_quarantine_durable, below).
+ * pr_offline_via_quiesce=0 is the control (one step, as before).
+ */
+static int mxfs_pr_offline_via_quiesce = 1;
+module_param_named(pr_offline_via_quiesce, mxfs_pr_offline_via_quiesce, int, 0644);
+MODULE_PARM_DESC(pr_offline_via_quiesce,
+	"1 (default): taking a path out of service from SDEV_TRANSPORT_OFFLINE steps through QUIESCE to OFFLINE, which then survives the session's recovery. 0: one step, refused from TRANSPORT_OFFLINE (the control).");
+
+/* take a path out of service: multipath fails it on its next request and
+ * its checker keeps it failed, and nothing of this node is sent down it */
+static int mxfs_pr_path_offline(struct scsi_device *p)
 {
 	int rc;
 
 #if MXFS_EFFECTIVE_VERSION >= KERNEL_VERSION(5, 0, 0)
 	mutex_lock(&p->state_mutex);
-	rc = scsi_device_set_state(p, SDEV_OFFLINE);
-	mutex_unlock(&p->state_mutex);
-#else
-	rc = scsi_device_set_state(p, SDEV_OFFLINE);
 #endif
-	pr_err("mxfs: P-PR-PATH-QUARANTINED %s path %d:%d:%d:%llu key=0x%llx register_rc=%d unregister_rc=%d offline_rc=%d -- a late REGISTER of this node's key has no known outcome and may still execute after a fence, so the path is taken offline and never used or counted again by this mount; echo running > /sys/class/scsi_device/%d:%d:%d:%llu/device/state returns it\n",
+	rc = scsi_device_set_state(p, SDEV_OFFLINE);
+	if (rc == -EINVAL && p->sdev_state == SDEV_TRANSPORT_OFFLINE &&
+	    READ_ONCE(mxfs_pr_offline_via_quiesce)) {
+		rc = scsi_device_set_state(p, SDEV_QUIESCE);
+		if (!rc)
+			rc = scsi_device_set_state(p, SDEV_OFFLINE);
+		pr_warn("mxfs: P-PR-PATH-OFFLINE-VIA-QUIESCE path %d:%d:%d:%llu rc=%d state=%d -- the path was transport-offline, from which OFFLINE is refused; stepped through QUIESCE so the offline survives the session's recovery\n",
+			p->host->host_no, p->channel, p->id,
+			(unsigned long long)p->lun, rc, p->sdev_state);
+	}
+#if MXFS_EFFECTIVE_VERSION >= KERNEL_VERSION(5, 0, 0)
+	mutex_unlock(&p->state_mutex);
+#endif
+	return rc;
+}
+
+/*
+ * (D-REGISTER-OF-UNKNOWN-OUTCOME-CAN-LAND-AFTER-THE-NODES-FENCE-AND-IS-TRUSTED)
+ * OFFLINE does not keep a quarantined path out of service.  The transport
+ * blocks an OFFLINE device when its session fails (__scsi_internal_device_
+ * block_nowait: OFFLINE -> BLOCK is legal) and the unblock after it sets it
+ * RUNNING; and iscsid writes "running" to a session's devices when it reopens
+ * the session.  lapq_prnm1 line 2 measured it: P-PR-PATH-QUARANTINED
+ * offline_rc=0, the device read offline after the fault lifted, the session
+ * logged in again (UA at V 11363.46), the device was running and the fill
+ * adopted it 190 ms later (P-PR-PATH-ADOPTED).  QUIESCE is no better (QUIESCE
+ * -> BLOCK is legal too).  Only a removed device stays out: nothing but a rescan
+ * brings the path back, as a new device, and the map remembers the
+ * quarantined H:C:T:L so the fill quarantines such a device again instead of
+ * probing it.  pr_quarantine_durable=1 (default) removes a quarantined device
+ * (after taking it offline, which gates its I/O at once) and has the fill
+ * refuse a quarantined address; 0 is the control (offline only, as before).
+ */
+/*
+ * (D-REGISTER-OF-UNKNOWN-OUTCOME-CAN-LAND-AFTER-THE-NODES-FENCE-AND-IS-TRUSTED,
+ * part (a)) The fill counted a path it did not know as soon as REGISTER
+ * rk=key sark=key answered GOOD on it.  That answer cannot tell a
+ * registration that outlived its session from one a late REGISTER made after
+ * a peer's fence.  pr_adopt_proof=1 (default) counts it only when a path the
+ * map already knows answers, after it, that its own nexus still holds the key
+ * (mxfs_pr_known_ask); a known path refused means fenced: the late
+ * registration is undone (P-PR-PATH-ADOPT-REFUSED, -ESTALE).  No proof either
+ * way leaves the path uncounted until a later beat (P-PR-PATH-ADOPT-UNPROVEN).
+ * 0 is the control (GOOD adopts, as before).
+ */
+/*
+ * (chain (3) of the same record) A late path that refuses this node's key may
+ * hold another registration (a predecessor key of this host put back by a late
+ * REGISTER after that incarnation was fenced): the target accepts this node's
+ * writes down it, and the fill only took it offline, which the transport and
+ * iscsid undo.  pr_foreign_quarantine=1 (default, with pr_quarantine_durable)
+ * asks REGISTER rk=0 sark=0 (no change either way) and quarantines such a path
+ * durably (P-PR-PATH-FOREIGN-REGISTRATION); 0 is the control (offline only).
+ */
+static int mxfs_pr_foreign_quarantine = 1;
+module_param_named(pr_foreign_quarantine, mxfs_pr_foreign_quarantine, int, 0644);
+MODULE_PARM_DESC(pr_foreign_quarantine,
+	"1 (default): a late path whose nexus holds a registration other than this node's key is quarantined durably (removed). 0: taken offline only (the control).");
+
+/* the fill counts a path it registered only once the path itself answers with
+ * the key (P-PR-PATH-FILL-UNPROVEN otherwise); needs mp_collapse_gate_lost, whose
+ * gate keeps the path out of service meanwhile */
+static int mxfs_pr_fill_prove = 1;
+module_param_named(pr_fill_prove, mxfs_pr_fill_prove, int, 0644);
+MODULE_PARM_DESC(pr_fill_prove,
+	"1 (default): a path the late-path fill registered is counted and put in service only once the path itself answers with the key. 0: as soon as READ KEYS lists the registration (the control).");
+
+static int mxfs_pr_adopt_proof = 1;
+module_param_named(pr_adopt_proof, mxfs_pr_adopt_proof, int, 0644);
+MODULE_PARM_DESC(pr_adopt_proof,
+	"1 (default): the late-path fill counts a path that already holds the key only after a path registered at mount proves its own registration still stands; a refusal there means fenced and the late registration is undone. 0: GOOD on the path adopts it (the control).");
+
+static int mxfs_pr_quarantine_durable = 1;
+module_param_named(pr_quarantine_durable, mxfs_pr_quarantine_durable, int, 0644);
+MODULE_PARM_DESC(pr_quarantine_durable,
+	"1 (default): a quarantined path's SCSI device is removed after it is taken offline, and a device that comes back at a quarantined address is quarantined again, never adopted. 0: offline only, which the transport and iscsid undo (the control).");
+
+static void mxfs_pr_path_quarantine(struct scsi_device *p, dev_t devt,
+				    const char *disk, u64 key, int register_rc,
+				    int unregister_rc)
+{
+	struct mxfs_pr_map *m;
+	int rc = mxfs_pr_path_offline(p);
+	int i, slot = -1;
+	bool seen = false;
+
+	spin_lock(&mxfs_pr_map_lock);
+	m = mxfs_pr_map_find(devt);
+	if (m && m->key == key) {
+		for (i = 0; i < MXFS_PR_MAX_PATHS; i++) {
+			if (m->quar[i].used && m->quar[i].host == p->host->host_no &&
+			    m->quar[i].channel == p->channel &&
+			    m->quar[i].id == p->id && m->quar[i].lun == p->lun)
+				seen = true;
+			else if (!m->quar[i].used && slot < 0)
+				slot = i;
+		}
+		if (!seen && slot >= 0) {
+			m->quar[slot].used = true;
+			m->quar[slot].host = p->host->host_no;
+			m->quar[slot].channel = p->channel;
+			m->quar[slot].id = p->id;
+			m->quar[slot].lun = p->lun;
+			seen = true;
+		}
+	}
+	spin_unlock(&mxfs_pr_map_lock);
+	pr_err("mxfs: P-PR-PATH-QUARANTINED %s path %d:%d:%d:%llu key=0x%llx register_rc=%d unregister_rc=%d offline_rc=%d remembered=%d durable=%d -- a late REGISTER of this node's key has no known outcome and may still execute after a fence, so the path is taken offline%s and never used or counted again by this mount; %s\n",
 	       disk, p->host->host_no, p->channel, p->id,
 	       (unsigned long long)p->lun, (unsigned long long)key,
-	       register_rc, unregister_rc, rc, p->host->host_no, p->channel,
-	       p->id, (unsigned long long)p->lun);
+	       register_rc, unregister_rc, rc, seen ? 1 : 0,
+	       READ_ONCE(mxfs_pr_quarantine_durable) ? 1 : 0,
+	       READ_ONCE(mxfs_pr_quarantine_durable) ? " and removed" : "",
+	       READ_ONCE(mxfs_pr_quarantine_durable) ?
+	       "a rescan of the session after this mount ends returns it" :
+	       "echo running > the device's state returns it");
+}
+
+/* Is `p` at an address this mount quarantined? */
+static bool mxfs_pr_path_quarantined(dev_t devt, u64 key, struct scsi_device *p)
+{
+	struct mxfs_pr_map *m;
+	bool hit = false;
+	int i;
+
+	spin_lock(&mxfs_pr_map_lock);
+	m = mxfs_pr_map_find(devt);
+	if (m && m->key == key)
+		for (i = 0; i < MXFS_PR_MAX_PATHS; i++)
+			if (m->quar[i].used && m->quar[i].host == p->host->host_no &&
+			    m->quar[i].channel == p->channel &&
+			    m->quar[i].id == p->id && m->quar[i].lun == p->lun)
+				hit = true;
+	spin_unlock(&mxfs_pr_map_lock);
+	return hit;
+}
+
+struct mxfs_pr_quar_rm {
+	struct work_struct	work;
+	struct scsi_device	*sdev;		/* referenced */
+};
+
+static void mxfs_pr_quar_rm_fn(struct work_struct *w)
+{
+	struct mxfs_pr_quar_rm *r = container_of(w, struct mxfs_pr_quar_rm, work);
+	struct scsi_device *p = r->sdev;
+	unsigned long t0 = jiffies;
+
+	scsi_remove_device(p);
+	pr_warn("mxfs: P-PR-PATH-QUARANTINE-REMOVED path %d:%d:%d:%llu ms=%u -- the quarantined path's SCSI device is removed, so neither the transport's recovery nor iscsid can return it to service\n",
+		p->host->host_no, p->channel, p->id, (unsigned long long)p->lun,
+		jiffies_to_msecs(jiffies - t0));
+	scsi_device_put(p);
+	kfree(r);
+	if (atomic_dec_and_test(&mxfs_pr_quar_removing))
+		wake_up_all(&mxfs_pr_quar_removed_wq);
+}
+
+/* Queue the removal of a quarantined path's device (pr_quarantine_durable).
+ * Called with no lock held, and after any hold on the path has ended: the
+ * removal waits for the device's queue, which a hold keeps quiesced. */
+static void mxfs_pr_path_quarantine_remove(struct scsi_device *p)
+{
+	struct mxfs_pr_quar_rm *r;
+
+	if (!READ_ONCE(mxfs_pr_quarantine_durable))
+		return;
+	r = kzalloc(sizeof(*r), GFP_NOIO);
+	if (!r || scsi_device_get(p)) {
+		pr_err("mxfs: P-PR-PATH-QUARANTINE-REMOVE-FAILED path %d:%d:%d:%llu nomem=%d -- the quarantined path stays offline only; the fill quarantines it again if it returns\n",
+		       p->host->host_no, p->channel, p->id,
+		       (unsigned long long)p->lun, r ? 0 : 1);
+		kfree(r);
+		return;
+	}
+	r->sdev = p;
+	INIT_WORK(&r->work, mxfs_pr_quar_rm_fn);
+	atomic_inc(&mxfs_pr_quar_removing);
+	queue_work(system_unbound_wq, &r->work);
 }
 
 /*
@@ -7216,14 +10931,27 @@ static long mxfs_pr_path_writes(struct scsi_device *p)
 #endif
 }
 
+/* End the fill's hold on a path it did not register.  One a collapse took the
+ * key from goes offline first, so it carries nothing. */
+static void mxfs_pr_fill_unhold(struct scsi_device *p, bool lost, bool *held)
+{
+	if (!*held)
+		return;
+	if (lost)
+		mxfs_pr_path_offline(p);
+	mxfs_pr_path_release(p);
+	*held = false;
+}
+
 int mxfs_pal_scsi_pr_fill_paths(mxfs_bdev_t *dev, uint64_t key,
 				uint64_t fence_ms, int *added)
 {
-	struct scsi_device *drop[MXFS_PR_MAX_PATHS];
+	struct scsi_device *drop[2 * MXFS_PR_MAX_PATHS];
+	bool gatedrop[2 * MXFS_PR_MAX_PATHS] = { false };
 	struct mxfs_pr_paths t;
 	struct mxfs_pr_map *m;
 	bool unverified = false;
-	int i, j, nd = 0, ret = 0;
+	int i, j, nd = 0, nknown_gone, ret = 0;
 	dev_t devt;
 
 	if (added)
@@ -7265,18 +10993,111 @@ int mxfs_pal_scsi_pr_fill_paths(mxfs_bdev_t *dev, uint64_t key,
 			m->known[j] = NULL;
 		}
 	}
+	nknown_gone = nd;
+	for (j = 0; j < MXFS_PR_MAX_PATHS; j++) {
+		struct scsi_device *q = m->lost[j].sdev;
+		bool present = false;
+
+		if (!q)
+			continue;
+		if (q->sdev_state == SDEV_CANCEL || q->sdev_state == SDEV_DEL) {
+			gatedrop[nd] = m->lost[j].gated;
+			drop[nd++] = q;		/* its device is being removed */
+			memset(&m->lost[j], 0, sizeof(m->lost[j]));
+			continue;
+		}
+		/* an offline path multipathd dropped from the map is not among
+		 * the paths found, and is still this function's to return */
+		for (i = 0; i < t.n; i++)
+			if (t.p[i] == q)
+				present = true;
+		if (!present && t.n < MXFS_PR_MAX_PATHS && !scsi_device_get(q)) {
+			t.r[t.n] = -ENOLINK;
+			t.p[t.n++] = q;
+		}
+	}
 	spin_unlock(&mxfs_pr_map_lock);
-	for (j = 0; j < nd; j++)
+	/* the abandoned-write fence follows the map (review F5), and with
+	 * mp_fence_every_path every path of it, a path multipathd added since the
+	 * last map change included (WHICH PATHS THE GATE WATCHES) */
+	if (nknown_gone || (READ_ONCE(mxfs_mp_fence_every_path) &&
+		   mxfs_mpf_view_differs(devt, &t)))
+		mxfs_mpf_refresh(devt, key, &t);
+	for (j = 0; j < nd; j++) {
+		if (gatedrop[j])
+			mxfs_pr_path_ungate(drop[j]);
 		scsi_device_put(drop[j]);
+	}
 
 	for (i = 0; i < t.n; i++) {
 		struct scsi_device *p = t.p[i];
 		uint64_t issued_ms = 0, register_ms = 0;
-		bool held;
+		bool held = false, lost, counted = false, ungate = false;
+		unsigned int gen = 0;
+		bool collapsing = false;
 		int r, c, u, h;
 
-		if (t.r[i] == 0 || !scsi_device_online(p))
+		/* fenced, as one path has shown: register nothing more */
+		if (ret == -ESTALE)
+			break;
+		if (t.r[i] == 0)
 			continue;
+		lost = mxfs_pr_lost_on() && mxfs_pr_path_lost(devt, key, p);
+		if (!lost && !scsi_device_online(p))
+			continue;
+		spin_lock(&mxfs_pr_map_lock);
+		m = mxfs_pr_map_find(devt);
+		if (m && m->key == key) {
+			gen = m->coll_gen;
+			collapsing = m->collapsing > 0;
+		}
+		spin_unlock(&mxfs_pr_map_lock);
+		if (collapsing) {
+			if (!ret)
+				ret = -EAGAIN;
+			continue;
+		}
+		if (READ_ONCE(mxfs_pr_quarantine_durable) &&
+		    mxfs_pr_path_quarantined(devt, key, p)) {
+			if (!scsi_device_online(p))
+				continue;	/* out of service: leave it so */
+			/* back at an address this mount quarantined: whatever
+			 * it holds may be a REGISTER that landed after a fence.
+			 * Undo our key on its nexus, never probe or count it. */
+			u = mxfs_prout_path(p, 0x00, 0, key, 0);
+			pr_warn("mxfs: P-PR-PATH-QUARANTINE-RETURNED %s path %d:%d:%d:%llu key=0x%llx unregister_rc=%d -- a path this mount quarantined is in service again (rescanned or set running); it is quarantined again, not adopted\n",
+				dev->bdev->bd_disk->disk_name, p->host->host_no,
+				p->channel, p->id, (unsigned long long)p->lun,
+				(unsigned long long)key, u);
+			mxfs_pr_path_quarantine(p, devt,
+						dev->bdev->bd_disk->disk_name,
+						key, 0, u);
+			mxfs_pr_path_quarantine_remove(p);
+			continue;
+		}
+		if (lost) {
+			/* blocked again: the unblock would set it running, and
+			 * leaves an offline device offline */
+			if (p->sdev_state == SDEV_BLOCK)
+				mxfs_pr_path_offline(p);
+			/* a command sent now would wait in a stopped queue, with
+			 * no timeout running, until the transport gives up */
+			if ((p->sdev_state != SDEV_OFFLINE &&
+			     p->sdev_state != SDEV_RUNNING) ||
+			    blk_queue_quiesced(p->request_queue) ||
+			    !mxfs_pr_lost_claim(devt, key, p, true))
+				continue;
+			if (mxfs_pr_path_hold(p)) {
+				/* what is in flight on it is refused or, with the
+				 * device offline, rejected: it drains */
+				mxfs_pr_path_offline(p);
+				mxfs_pr_lost_claim(devt, key, p, false);
+				if (!ret)
+					ret = -EAGAIN;
+				continue;
+			}
+			held = true;
+		}
 		r = mxfs_prout_path(p, 0x00, 0, key, key);
 		if (r == 0) {
 			/* it holds the key already.  That is a path whose
@@ -7290,20 +11111,55 @@ int mxfs_pal_scsi_pr_fill_paths(mxfs_bdev_t *dev, uint64_t key,
 					(unsigned long long)p->lun,
 					(unsigned long long)key, r);
 				ret = -ESTALE;
-				continue;
+				goto next_path;
 			}
+			/* (part (a)) the path's registration counts only if a
+			 * path the map already knows proves, AFTER that answer,
+			 * that its own nexus still holds the key: a fence removes
+			 * the key from every nexus and nothing registers a known
+			 * path again, so a known path holding it now means no
+			 * fence came before this path's registration was seen */
+			if (READ_ONCE(mxfs_pr_adopt_proof)) {
+				int kn, pre, un, k;
+
+				k = mxfs_pr_known_ask(dev->bdev, key, &kn, &pre, &un);
+				if (k == 0 && pre) {
+					r = mxfs_prout_path(p, 0x00, 0, key, 0);
+					pr_err("mxfs: P-PR-PATH-ADOPT-REFUSED %s path %d:%d:%d:%llu key=0x%llx known=%d preempted=%d unregister_rc=%d -- the path holds the key but a path registered at mount does not: its registration came after a fence, so it is undone and the node is fenced\n",
+					       dev->bdev->bd_disk->disk_name,
+					       p->host->host_no, p->channel, p->id,
+					       (unsigned long long)p->lun,
+					       (unsigned long long)key, kn, pre, r);
+					ret = -ESTALE;
+					goto next_path;
+				}
+				if (k != 0 || !kn || un) {
+					pr_warn_ratelimited("mxfs: P-PR-PATH-ADOPT-UNPROVEN %s path %d:%d:%d:%llu key=0x%llx ask_rc=%d known=%d unanswered=%d -- the path holds the key and no path registered at mount could prove the registration still stands; it is not counted, and a later beat asks again\n",
+						dev->bdev->bd_disk->disk_name,
+						p->host->host_no, p->channel,
+						p->id, (unsigned long long)p->lun,
+						(unsigned long long)key, k, kn, un);
+					if (!ret)
+						ret = -EAGAIN;
+					goto next_path;
+				}
+			}
+			pr_warn("mxfs: P-PR-PATH-ADOPTED %s path %d:%d:%d:%llu key=0x%llx unverified=%d -- REGISTER rk=key sark=key answered GOOD on a path the map did not know: it already held the key, so it is counted as one of this node's registered paths from now\n",
+				dev->bdev->bd_disk->disk_name, p->host->host_no,
+				p->channel, p->id, (unsigned long long)p->lun,
+				(unsigned long long)key, unverified ? 1 : 0);
 			goto known;
 		}
 		if (r != SAM_STAT_RESERVATION_CONFLICT) {
 			if (!ret)
 				ret = -EAGAIN;
-			continue;
+			goto next_path;
 		}
 		c = mxfs_prin_key_count(p, key);
 		if (c < 0) {
 			if (!ret)
 				ret = -EAGAIN;
-			continue;
+			goto next_path;
 		}
 		if (c == 0) {
 			pr_warn("mxfs: P-PR-PATH-FILL-KEY-GONE %s path %d:%d:%d:%llu key=0x%llx -- the key is registered nowhere, so this path is not registered either\n",
@@ -7311,7 +11167,77 @@ int mxfs_pal_scsi_pr_fill_paths(mxfs_bdev_t *dev, uint64_t key,
 				p->channel, p->id, (unsigned long long)p->lun,
 				(unsigned long long)key);
 			ret = -ESTALE;
-			continue;
+			goto next_path;
+		}
+		/* registered by an earlier beat, and the target does not recognise
+		 * the registration on this session yet: nothing to add */
+		if (lost && mxfs_pr_lost_registered(devt, key, p, -1)) {
+			if (c >= 2) {
+				if (!ret)
+					ret = -EAGAIN;
+				goto next_path;
+			}
+			mxfs_pr_lost_registered(devt, key, p, 0);
+		}
+		/* (part of D-REGISTER-OF-UNKNOWN-OUTCOME-CAN-LAND-AFTER-THE-NODES-
+		 * FENCE-AND-IS-TRUSTED, its chain (3)) the path refused our key,
+		 * but it may hold ANOTHER registration: a predecessor key of this
+		 * host that a late REGISTER put back after that incarnation's
+		 * fence.  Under a registrants-only reservation the target accepts
+		 * this node's writes down such a nexus, and a fence of this node's
+		 * key neither removes nor aborts it; offline alone is undone by
+		 * the transport and by iscsid.  REGISTER rk=0 sark=0 tells the two
+		 * apart and changes nothing: GOOD from a nexus that holds no
+		 * registration, RESERVATION CONFLICT from one that holds some. */
+		if (READ_ONCE(mxfs_pr_foreign_quarantine) &&
+		    READ_ONCE(mxfs_pr_quarantine_durable)) {
+			int f = mxfs_prout_path(p, 0x00, 0, 0, 0);
+
+			if (f == SAM_STAT_RESERVATION_CONFLICT) {
+				pr_err("mxfs: P-PR-PATH-FOREIGN-REGISTRATION %s path %d:%d:%d:%llu key=0x%llx -- the path's nexus holds a registration that is not this node's key: the target would accept this node's writes down it and no fence of this key removes it, so the path is quarantined\n",
+				       dev->bdev->bd_disk->disk_name,
+				       p->host->host_no, p->channel, p->id,
+				       (unsigned long long)p->lun,
+				       (unsigned long long)key);
+				mxfs_pr_path_quarantine(p, devt,
+							dev->bdev->bd_disk->disk_name,
+							key, f, 0);
+				mxfs_pr_fill_unhold(p, lost, &held);
+				mxfs_pr_path_quarantine_remove(p);
+				goto next_path;
+			}
+		}
+		/* the path holds no registration and the key is still on
+		 * another nexus: registering it now is a registration made
+		 * while a peer may fence this node, which is made only under
+		 * the bound, the hold and the quarantine below; a kernel that
+		 * cannot hold the path to its REGISTER takes it offline */
+		if (!READ_ONCE(mxfs_pr_fill_register) ||
+		    (!MXFS_PR_FILL_CAN_HOLD && READ_ONCE(mxfs_pr_fill_hold))) {
+			bool kept = false;
+
+			h = mxfs_pr_path_offline(p);
+			if (!scsi_device_get(p)) {
+				spin_lock(&mxfs_pr_map_lock);
+				m = mxfs_pr_map_find(devt);
+				if (m && m->key == key)
+					for (j = 0; j < MXFS_PR_MAX_PATHS; j++)
+						if (!m->offlined[j]) {
+							m->offlined[j] = p;
+							kept = true;
+							break;
+						}
+				spin_unlock(&mxfs_pr_map_lock);
+				if (!kept)
+					scsi_device_put(p);
+			}
+			pr_warn("mxfs: P-PR-PATH-LATE-OFFLINE %s path %d:%d:%d:%llu key=0x%llx registrations_of_key=%d offline_rc=%d tracked=%d fill_register=%d can_hold=%d -- this path holds no registration of the node's key, and one made now could execute at the target after a fence, so the path is taken offline for the rest of this mount; the node runs on the paths it registered at mount\n",
+				dev->bdev->bd_disk->disk_name, p->host->host_no,
+				p->channel, p->id, (unsigned long long)p->lun,
+				(unsigned long long)key, c, h, kept ? 1 : 0,
+				READ_ONCE(mxfs_pr_fill_register),
+				MXFS_PR_FILL_CAN_HOLD);
+			goto next_path;
 		}
 		if (unlikely(mxfs_dbg_pr_fill_pause_ms > 0)) {
 			int ms = xchg(&mxfs_dbg_pr_fill_pause_ms, 0);
@@ -7325,8 +11251,7 @@ int mxfs_pal_scsi_pr_fill_paths(mxfs_bdev_t *dev, uint64_t key,
 		 * down it but the fill's own commands until the REGISTER's
 		 * outcome is known; held before the admission check below, so
 		 * the drain's time counts against the bound */
-		held = false;
-		if (fence_ms && READ_ONCE(mxfs_pr_fill_hold)) {
+		if (!held && fence_ms && READ_ONCE(mxfs_pr_fill_hold)) {
 			h = mxfs_pr_path_hold(p);
 			if (h == -EBUSY) {
 				pr_info_ratelimited("mxfs: P-PR-PATH-FILL-BUSY %s path %d:%d:%d:%llu key=0x%llx -- requests are in flight on the late path, so it cannot be held to the REGISTER alone; it waits for a later beat\n",
@@ -7336,7 +11261,7 @@ int mxfs_pal_scsi_pr_fill_paths(mxfs_bdev_t *dev, uint64_t key,
 					(unsigned long long)key);
 				if (!ret)
 					ret = -EAGAIN;
-				continue;
+				goto next_path;
 			}
 			held = h == 0;
 		}
@@ -7353,11 +11278,10 @@ int mxfs_pal_scsi_pr_fill_paths(mxfs_bdev_t *dev, uint64_t key,
 					(unsigned long long)p->lun,
 					(unsigned long long)key,
 					(long long)(fence_ms - now));
-				if (held)
-					mxfs_pr_path_release(p);
+				mxfs_pr_fill_unhold(p, lost, &held);
 				if (!ret)
 					ret = -EAGAIN;
-				continue;
+				goto next_path;
 			}
 		}
 		issued_ms = mxfs_pal_time_ms();
@@ -7387,13 +11311,14 @@ int mxfs_pal_scsi_pr_fill_paths(mxfs_bdev_t *dev, uint64_t key,
 			/* it may still execute at the target, after a fence:
 			 * nothing may use or count this path again */
 			u = mxfs_prout_path(p, 0x00, 0, key, 0);
-			mxfs_pr_path_quarantine(p, dev->bdev->bd_disk->disk_name,
+			mxfs_pr_path_quarantine(p, devt,
+						dev->bdev->bd_disk->disk_name,
 						key, r, u);
-			if (held)
-				mxfs_pr_path_release(p);
+			mxfs_pr_fill_unhold(p, lost, &held);
+			mxfs_pr_path_quarantine_remove(p);
 			if (!ret)
 				ret = -EAGAIN;
-			continue;
+			goto next_path;
 		}
 		if (fence_ms && mxfs_pal_time_ms() + MXFS_PR_FILL_MARGIN_MS >= fence_ms)
 			pr_warn("mxfs: P-PR-PATH-FILL-LATE %s path %d:%d:%d:%llu key=0x%llx register_rc=%d -- the REGISTER answered only after a peer may fence this node; the key count below decides it\n",
@@ -7405,22 +11330,24 @@ int mxfs_pal_scsi_pr_fill_paths(mxfs_bdev_t *dev, uint64_t key,
 				dev->bdev->bd_disk->disk_name, p->host->host_no,
 				p->channel, p->id, (unsigned long long)p->lun,
 				(unsigned long long)key);
-			if (held)
-				mxfs_pr_path_release(p);
+			mxfs_pr_fill_unhold(p, lost, &held);
 			if (!ret)
 				ret = -EAGAIN;
-			continue;
+			goto next_path;
 		}
 		c = r ? -EIO : mxfs_prin_key_count(p, key);
 		if (r || c < 2) {
 			u = mxfs_prout_path(p, 0x00, 0, key, 0);
 
 			if (fence_ms && MXFS_PR_OUTCOME_UNKNOWN(u))
-				mxfs_pr_path_quarantine(p,
+				mxfs_pr_path_quarantine(p, devt,
 					dev->bdev->bd_disk->disk_name, key, r, u);
-			if (held)
-				mxfs_pr_path_release(p);
-			if (u && u != SAM_STAT_RESERVATION_CONFLICT) {
+			mxfs_pr_fill_unhold(p, lost, &held);
+			if (fence_ms && MXFS_PR_OUTCOME_UNKNOWN(u))
+				mxfs_pr_path_quarantine_remove(p);
+			/* refused although the REGISTER was answered GOOD: a target
+			 * that does not recognise the session yet still holds it */
+			if (u && (u != SAM_STAT_RESERVATION_CONFLICT || !r)) {
 				spin_lock(&mxfs_pr_map_lock);
 				m = mxfs_pr_map_find(devt);
 				if (m && m->key == key)
@@ -7439,7 +11366,56 @@ int mxfs_pal_scsi_pr_fill_paths(mxfs_bdev_t *dev, uint64_t key,
 				ret = -ESTALE;
 			else if (!ret)
 				ret = -EAGAIN;
-			continue;
+			goto next_path;
+		}
+		/* the key is listed; does THIS path hold it?  (A KNOWN PATH'S
+		 * REFUSAL IS A FENCE ONLY IF NO KNOWN PATH HOLDS THE KEY AFTER IT: a
+		 * target can list a registration and refuse the session that made it.)
+		 * Counted and put in service then, its first write would meet
+		 * RESERVATION CONFLICT */
+		if (READ_ONCE(mxfs_pr_fill_prove) && mxfs_pr_lost_on()) {
+			int pv = mxfs_prout_path(p, 0x00, 0, key, key);
+			int kn = 0, pre = 0, un = 0;
+
+			if (pv) {
+				if (!lost) {
+					mxfs_pr_lost_gate(devt, key, p);
+					lost = mxfs_pr_path_lost(devt, key, p);
+					if (lost)
+						mxfs_mpf_mute(devt, p, true);
+				}
+				mxfs_pr_lost_registered(devt, key, p, 1);
+				pr_warn("mxfs: P-PR-PATH-FILL-UNPROVEN %s path %d:%d:%d:%llu key=0x%llx registrations_of_key=%d prove_rc=%d parked=%d -- the REGISTER was answered GOOD and the key is listed, but this path does not answer with it yet; it stays out of service until it does\n",
+					dev->bdev->bd_disk->disk_name, p->host->host_no,
+					p->channel, p->id, (unsigned long long)p->lun,
+					(unsigned long long)key, c, pv, lost ? 1 : 0);
+				if (!ret)
+					ret = -EAGAIN;
+				goto next_path;
+			}
+			/* as for an adopted path: the count may hold a late
+			 * REGISTER of ours on another path that landed after a
+			 * fence.  A path known before this one that still holds
+			 * the key now shows that no fence came before this
+			 * registration, and a later one removes it */
+			pv = mxfs_pr_known_ask(dev->bdev, key, &kn, &pre, &un);
+			if (pv != 0 || !kn || pre || un) {
+				u = mxfs_prout_path(p, 0x00, 0, key, 0);
+				if (u)
+					mxfs_pr_lost_registered(devt, key, p, 1);
+				pr_warn("mxfs: P-PR-PATH-FILL-UNDONE %s path %d:%d:%d:%llu key=0x%llx ask_rc=%d known=%d preempted=%d unanswered=%d unregister_rc=%d -- %s\n",
+					dev->bdev->bd_disk->disk_name, p->host->host_no,
+					p->channel, p->id, (unsigned long long)p->lun,
+					(unsigned long long)key, pv, kn, pre, un, u,
+					pv == 0 && pre ?
+					"a path registered before this one no longer holds the key: the node was fenced before the registration" :
+					"no path registered before this one could prove that the node was not fenced before the registration");
+				if (pv == 0 && pre)
+					ret = -ESTALE;
+				else if (!ret)
+					ret = -EAGAIN;
+				goto next_path;
+			}
 		}
 		pr_info("mxfs: P-PR-PATH-FILLED %s path %d:%d:%d:%llu key=0x%llx registrations_of_key=%d register_ms=%llu ms_to_fence_at_issue=%lld -- a path that held no registration now does, verified against the key's other registrations\n",
 			dev->bdev->bd_disk->disk_name, p->host->host_no,
@@ -7447,26 +11423,70 @@ int mxfs_pal_scsi_pr_fill_paths(mxfs_bdev_t *dev, uint64_t key,
 			(unsigned long long)key, c,
 			(unsigned long long)register_ms,
 			fence_ms ? (long long)(fence_ms - issued_ms) : -1LL);
-		if (held)
+		if (!lost && held) {
 			mxfs_pr_path_release(p);
+			held = false;
+		}
 		if (added)
 			(*added)++;
 known:
 		if (scsi_device_get(p))
-			continue;
+			goto next_path;
 		spin_lock(&mxfs_pr_map_lock);
 		m = mxfs_pr_map_find(devt);
 		r = -ENOSPC;
-		if (m && m->key == key)
+		/* a collapse began since this path was looked at: its PREEMPT may
+		 * have removed the registration, so a later beat looks again */
+		if (m && m->key == key && (m->collapsing || m->coll_gen != gen))
+			r = -EAGAIN;
+		else if (m && m->key == key)
 			for (j = 0; j < MXFS_PR_MAX_PATHS; j++)
 				if (!m->known[j]) {
 					m->known[j] = p;
 					r = 0;
 					break;
 				}
+		if (!r && lost)
+			for (j = 0; j < MXFS_PR_MAX_PATHS; j++)
+				if (m->lost[j].sdev == p) {
+					ungate = m->lost[j].gated;
+					counted = true;
+					memset(&m->lost[j], 0, sizeof(m->lost[j]));
+				}
 		spin_unlock(&mxfs_pr_map_lock);
-		if (r)
+		if (r) {
 			scsi_device_put(p);
+			if (r == -EAGAIN && !ret)
+				ret = r;
+		}
+		/* before the refresh, which carries a trigger not yet answered,
+		 * and while the path is still held */
+		if (counted)
+			mxfs_mpf_mute(devt, p, false);
+		if (!r)
+			mxfs_mpf_refresh(devt, key, &t);	/* (review F5) */
+next_path:
+		if (!lost) {
+			if (held)
+				mxfs_pr_path_release(p);
+			continue;
+		}
+		if (counted) {
+			/* registered and counted: in service from here */
+			mxfs_pr_path_release(p);
+			if (ungate)
+				mxfs_pr_path_ungate(p);
+			mxfs_pr_lost_returned++;
+			pr_warn("mxfs: P-PR-LOST-PATH-RETURNED %s path %d:%d:%d:%llu key=0x%llx gated=%d state=%d -- the path a collapse took the key from holds it again and is back in service\n",
+				dev->bdev->bd_disk->disk_name, p->host->host_no,
+				p->channel, p->id, (unsigned long long)p->lun,
+				(unsigned long long)key, ungate ? 1 : 0,
+				p->sdev_state);
+			scsi_device_put(p);	/* the lost entry's reference */
+			continue;
+		}
+		mxfs_pr_fill_unhold(p, lost, &held);
+		mxfs_pr_lost_claim(devt, key, p, false);
 	}
 	mxfs_pr_paths_put(&t);
 	return ret;
@@ -7624,6 +11644,76 @@ int mxfs_pal_scsi_pr_register_swap(mxfs_bdev_t *dev, uint64_t old_key,
 			     (unsigned long long)new_key);
 		return -ENOKEY;
 	}
+	return ret;
+}
+
+/*
+ * After a self-succession swapped this host's previous key for `key` on the paths
+ * that held it, register `key` on the map's other paths, as a plain mount does
+ * (mxfs_pr_mp_register: a path already holding `key` answers the probe, an
+ * unregistered one is registered, and the map is set to every path that holds
+ * it).  0 when not a multipath map: the swap covered its one nexus.
+ */
+int mxfs_pal_scsi_pr_register_rest(mxfs_bdev_t *dev, uint64_t key)
+{
+	int ret;
+
+	if (!dev || !key)
+		return -EINVAL;
+	if (!get_pr_ops(dev))
+		return -EOPNOTSUPP;
+	ret = mxfs_pr_mp_register(dev->bdev, key);
+	return ret == 1 ? 0 : ret;
+}
+
+/*
+ * Take `key` off this host's own nexuses: REGISTER rk=key sark=0 down every path
+ * that answers.  A nexus holding another key, or none, answers RESERVATION
+ * CONFLICT and nothing changes there.  The path map is not touched: the caller
+ * holds no registration yet.  0: at least one nexus held the key and gave it up;
+ * -ENOKEY: no path that answered held it.
+ */
+int mxfs_pal_scsi_pr_unregister_key(mxfs_bdev_t *dev, uint64_t key)
+{
+	const struct pr_ops *ops;
+	struct mxfs_pr_paths t;
+	int i, ok = 0, nokey = 0, err = 0, ret = 0, ua_try;
+
+	if (!dev || !key)
+		return -EINVAL;
+	ops = get_pr_ops(dev);
+	if (!ops || !ops->pr_register)
+		return -EOPNOTSUPP;
+	mxfs_pr_paths_get(dev->bdev, &t);
+	if (t.n) {
+		for (i = 0; i < t.n; i++) {
+			int r = mxfs_prout_path(t.p[i], 0x00, 0, key, 0);
+
+			if (r == 0)
+				ok++;
+			else if (r == SAM_STAT_RESERVATION_CONFLICT)
+				nokey++;
+			else if (!err)
+				err = r;
+		}
+		pr_info("mxfs: P-PR-PATHS-KEY-UNREGISTERED %s key=0x%llx paths=%d gave_up=%d not_held=%d err=%d\n",
+			dev->bdev->bd_disk->disk_name, (unsigned long long)key,
+			t.n, ok, nokey, err);
+		mxfs_pr_paths_put(&t);
+		if (ok)
+			return 0;
+		if (nokey)
+			return -ENOKEY;
+		return err ? err : -EIO;
+	}
+	for (ua_try = 0; ua_try < MXFS_PR_UA_RETRIES; ua_try++) {
+		ret = mxfs_pr_result(ops->pr_register(dev->bdev, key, 0, 0));
+		if (ret != SAM_STAT_CHECK_CONDITION)
+			break;
+		msleep(2 << ua_try);
+	}
+	if (ret == PR_STS_RESERVATION_CONFLICT)
+		return -ENOKEY;
 	return ret;
 }
 
@@ -7844,11 +11934,12 @@ prout_submit:
 		};
 
 		ret = scsi_execute_cmd(sdev, cdb, REQ_OP_DRV_OUT,
-				       data, sizeof(data), 60 * HZ, 0, &args);
+				       data, sizeof(data), MXFS_PR_ABORT_TIMEOUT,
+				       0, &args);
 	}
 #else
 	ret = scsi_execute(sdev, cdb, DMA_TO_DEVICE, data, sizeof(data),
-			   NULL, &sshdr, 60 * HZ, 0, 0, 0, NULL);
+			   NULL, &sshdr, MXFS_PR_ABORT_TIMEOUT, 0, 0, 0, NULL);
 #endif
 
 	/*
@@ -8106,6 +12197,232 @@ int mxfs_pal_scsi_target_id(mxfs_bdev_t *dev, struct mxfs_pal_target_id *out)
 	return 0;
 }
 EXPORT_SYMBOL_GPL(mxfs_pal_scsi_target_id);
+
+/*
+ * 0.90.138 — THE TARGET'S RETIREMENT CLASS, ON EVERY PATH (pal.h).
+ *
+ * LIO evidence on one path: the T10 vendor it ships with, the product names its
+ * backstores report by default, or a logical-unit NAA designator (NAA 5 or 6,
+ * whose IEEE company identifier follows the NAA nibble) carrying LIO's OUI
+ * 00-14-05.  Each is configurable, so finding one refuses and finding none proves
+ * nothing by itself: the PR emulation's compiled-in answer is the evidence a
+ * renamed unit still carries (pal.h), and CTL's identity and answer are read
+ * beside it.
+ */
+static bool mxfs_retire_lio_evidence(struct scsi_device *sdev, const u8 *ident,
+				     int ilen)
+{
+	char v[9], m[17];
+	int off;
+
+	mxfs_pal_inquiry_field(v, sizeof(v), sdev->vendor, 8);
+	mxfs_pal_inquiry_field(m, sizeof(m), sdev->model, 16);
+	if (!strcmp(v, "LIO-ORG") || !strcmp(m, "IBLOCK") ||
+	    !strcmp(m, "FILEIO") || !strncmp(m, "RAMDISK", 7))
+		return true;
+	for (off = 0; off + 4 <= ilen; ) {
+		const u8 *d = ident + off;
+		int dl = d[3] + 4;
+
+		if (off + dl > ilen)
+			break;
+		if ((d[1] & 0x0f) == 3 && d[3] >= 4 &&
+		    ((d[4] >> 4) == 5 || (d[4] >> 4) == 6)) {
+			u32 oui = ((u32)(d[4] & 0x0f) << 20) | ((u32)d[5] << 12) |
+				  ((u32)d[6] << 4) | (d[7] >> 4);
+
+			if (oui == 0x001405)
+				return true;
+		}
+		off += dl;
+	}
+	return false;
+}
+
+/*
+ * DEBUG (dbg_retire_page_absent=1): a path whose target served the page reports
+ * it absent, as a target without the page answers, so a fence on the lab's SCST
+ * takes the route of a target that states nothing (kind 35's clause, or kind 34
+ * under retire_class_std_pa=0) against a PREEMPT AND ABORT that does retire.
+ * The read is still issued, and a path it could not read stays unread.
+ */
+static int mxfs_dbg_retire_page_absent;
+module_param_named(dbg_retire_page_absent, mxfs_dbg_retire_page_absent, int, 0644);
+MODULE_PARM_DESC(dbg_retire_page_absent,
+	"DEBUG: report the retirement page (0xC9) as absent on every path that served it, as a target without the page answers. Never enable in production.");
+
+/* the page on one path: 0 read (and *page holds MXFS_RETIRE_VPD_LEN bytes),
+ * -EOPNOTSUPP the target has no such page (ILLEGAL REQUEST, or a page that is
+ * not ours), other negative errno: not read */
+static int mxfs_retire_vpd_read(struct scsi_device *sdev, unsigned int timeout_ms,
+				u8 *page)
+{
+	unsigned char cdb[6] = { INQUIRY, 0x01, MXFS_RETIRE_VPD_PAGE, 0,
+				 MXFS_RETIRE_VPD_LEN, 0 };
+	struct scsi_sense_hdr sshdr;
+	int resid = 0, ret;
+
+	memset(page, 0, MXFS_RETIRE_VPD_LEN);
+	memset(&sshdr, 0, sizeof(sshdr));
+	if (!scsi_device_online(sdev))
+		return -ENOLINK;
+	ret = mxfs_scsi_exec_in(sdev, cdb, page, MXFS_RETIRE_VPD_LEN,
+				msecs_to_jiffies(timeout_ms ? timeout_ms : 3000), 0,
+				&sshdr, &resid);
+	if (ret > 0 && scsi_sense_valid(&sshdr) &&
+	    sshdr.sense_key == ILLEGAL_REQUEST)
+		return -EOPNOTSUPP;
+	if (ret)
+		return ret < 0 ? ret : -EIO;
+	if (resid < 0 || resid > MXFS_RETIRE_VPD_LEN ||
+	    MXFS_RETIRE_VPD_LEN - resid < 21 || page[1] != MXFS_RETIRE_VPD_PAGE ||
+	    get_unaligned_be16(&page[2]) < 17 ||
+	    memcmp(&page[4], MXFS_RETIRE_VPD_TOKEN, sizeof(MXFS_RETIRE_VPD_TOKEN)))
+		return -EOPNOTSUPP;
+	if (READ_ONCE(mxfs_dbg_retire_page_absent)) {
+		mxfs_pal_log(MXFS_LOG_WARN,
+			     "mxfs: P-RETIRE-PAGE-ABSENT-DBG %s: the target served the "
+			     "retirement page (bits 0x%x) and it is read as absent "
+			     "(dbg_retire_page_absent)",
+			     dev_name(&sdev->sdev_gendev), page[20]);
+		memset(page, 0, MXFS_RETIRE_VPD_LEN);
+		return -EOPNOTSUPP;
+	}
+	return 0;
+}
+
+/* PERSISTENT RESERVE IN / REPORT CAPABILITIES on one path, bytes 0-5 into
+ * b[]: 0 read, -EOPNOTSUPP the target does not support it (ILLEGAL REQUEST),
+ * -ENOLINK the path is offline, other negative errno: not read.  One command
+ * bounded by timeout_ms with no retry, as the page read. */
+static int mxfs_retire_prcap_read(struct scsi_device *sdev, unsigned int timeout_ms,
+				  u8 *b)
+{
+	unsigned char cdb[10] = { PERSISTENT_RESERVE_IN, 0x02, 0, 0, 0, 0, 0, 0,
+				  MXFS_RETIRE_LIO_PRCAP_LEN, 0 };
+	u8 buf[MXFS_RETIRE_LIO_PRCAP_LEN];
+	struct scsi_sense_hdr sshdr;
+	int resid = 0, ret;
+
+	memset(b, 0, 6);
+	memset(buf, 0, sizeof(buf));
+	memset(&sshdr, 0, sizeof(sshdr));
+	if (!scsi_device_online(sdev))
+		return -ENOLINK;
+	ret = mxfs_scsi_exec_in(sdev, cdb, buf, sizeof(buf),
+				msecs_to_jiffies(timeout_ms ? timeout_ms : 3000), 0,
+				&sshdr, &resid);
+	if (ret > 0 && scsi_sense_valid(&sshdr) &&
+	    sshdr.sense_key == ILLEGAL_REQUEST)
+		return -EOPNOTSUPP;
+	if (ret)
+		return ret < 0 ? ret : -EIO;
+	if (resid < 0 || resid > (int)sizeof(buf) - 6)
+		return -EIO;            /* short of the six bytes the test reads */
+	memcpy(b, buf, 6);
+	return 0;
+}
+
+int mxfs_pal_scsi_retire_class(mxfs_bdev_t *dev, unsigned int timeout_ms,
+			       struct mxfs_pal_retire_class *out)
+{
+	struct mxfs_pr_paths t;
+	struct scsi_device *one = NULL;
+	u8 *ident0, *ident, *page0, *page;
+	int i, n, ilen0 = 0, nread = 0;
+
+	if (!out)
+		return -EINVAL;
+	memset(out, 0, sizeof(*out));
+	if (!dev || !dev->bdev)
+		return -EINVAL;
+	ident0 = kmalloc(2 * MXFS_PR_IDENT_MAX + 2 * MXFS_RETIRE_VPD_LEN, GFP_KERNEL);
+	if (!ident0)
+		return -ENOMEM;
+	ident = ident0 + MXFS_PR_IDENT_MAX;
+	page0 = ident + MXFS_PR_IDENT_MAX;
+	page = page0 + MXFS_RETIRE_VPD_LEN;
+
+	mxfs_pr_paths_get(dev->bdev, &t);
+	if (t.n == 0) {
+		one = mxfs_bdev_to_sdev(dev->bdev);
+		if (!one) {
+			kfree(ident0);
+			return -EOPNOTSUPP;
+		}
+	}
+	n = t.n ? t.n : 1;
+	/* paths past the last slot go unread, so they cannot have stated a class */
+	if (n > MXFS_RETIRE_MAX_PATHS) {
+		n = MXFS_RETIRE_MAX_PATHS;
+		out->unread = true;
+	}
+	out->npaths = n;
+	out->caps = MXFS_RETIRE_CAP_PA_NEXUS | MXFS_RETIRE_CAP_LUR_ALL;
+	for (i = 0; i < n; i++) {
+		struct scsi_device *sdev = t.n ? t.p[i] : one;
+		struct mxfs_pal_retire_path *pp = &out->p[i];
+		int ilen = mxfs_sdev_lu_ident(sdev, ident, MXFS_PR_IDENT_MAX);
+
+		snprintf(pp->name, sizeof(pp->name), "%s", dev_name(&sdev->sdev_gendev));
+		mxfs_pal_inquiry_field(pp->vendor, sizeof(pp->vendor), sdev->vendor, 8);
+		mxfs_pal_inquiry_field(pp->model, sizeof(pp->model), sdev->model, 16);
+		pp->lio = mxfs_retire_lio_evidence(sdev, ident, ilen > 0 ? ilen : 0);
+		pp->ctl = mxfs_retire_ident_is_ctl(pp->vendor, pp->model);
+		if (i == 0) {
+			ilen0 = ilen > 0 ? ilen : 0;
+			memcpy(ident0, ident, ilen0);
+		}
+		pp->same_lu = ilen > 0 && ilen == ilen0 && !memcmp(ident, ident0, ilen);
+		if (!pp->same_lu)
+			out->mismatch = true;
+		/* LIO's and CTL's PR emulations by their compiled-in answers
+		 * (pal.h): evidence that no configuration attribute can rename */
+		pp->caps_rc = mxfs_retire_prcap_read(sdev, timeout_ms, pp->prcap);
+		if (pp->caps_rc == 0 && mxfs_retire_prcap_is_lio(pp->prcap)) {
+			pp->lio_pr = true;
+			pp->lio = true;
+		} else if (pp->caps_rc == 0 && mxfs_retire_prcap_is_ctl(pp->prcap)) {
+			pp->ctl_pr = true;
+			pp->ctl = true;
+		} else if (pp->caps_rc != 0 && pp->caps_rc != -EOPNOTSUPP &&
+			   pp->caps_rc != -ENOLINK) {
+			out->caps_unread = true;
+		}
+		if (pp->lio)
+			out->lio = true;
+		if (pp->ctl)
+			out->ctl = true;
+		pp->page_rc = mxfs_retire_vpd_read(sdev, timeout_ms, page);
+		/* an offline path carries none of this node's commands and answers
+		 * nothing: its identity above still counts, its page does not (a
+		 * survivor down to one path must still be able to read the class) */
+		if (pp->page_rc == -ENOLINK)
+			continue;
+		if (pp->page_rc == 0) {
+			pp->caps = page[20];
+			memcpy(pp->build, &page[21], sizeof(pp->build) - 1);
+			pp->build[sizeof(pp->build) - 1] = '\0';
+			if (nread == 0)
+				memcpy(page0, page, MXFS_RETIRE_VPD_LEN);
+			else if (memcmp(page, page0, MXFS_RETIRE_VPD_LEN))
+				out->mismatch = true;
+			nread++;
+		} else if (pp->page_rc != -EOPNOTSUPP) {
+			out->unread = true;
+		}
+		out->caps &= pp->caps;
+	}
+	if (t.n)
+		mxfs_pr_paths_put(&t);
+	else
+		scsi_device_put(one);
+	if (nread == 0 || out->lio || out->ctl || out->unread || out->mismatch)
+		out->caps = 0;
+	kfree(ident0);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mxfs_pal_scsi_retire_class);
 
 int mxfs_pal_scsi_pr_preempt(mxfs_bdev_t *dev, uint64_t my_key,
 			     uint64_t victim_key, bool abort, uint32_t type)
@@ -9110,6 +13427,75 @@ static atomic64_t mxfs_caw_verify_ok;
 static atomic64_t mxfs_caw_verify_mismatch;
 
 /*
+ * A GOOD ANSWER WITH A RESIDUAL (D-SCSI-CAW-GOOD-WITH-A-RESIDUAL-IS-TAKEN-AS-A-
+ * COMPLETE-SWAP).  A COMPARE AND WRITE carries the compare image then the
+ * write image, nsect blocks each.  A target that took a different transfer
+ * length than that answers with a residual (libiscsi copies the SCSI
+ * Response's underflow or overflow count into resid_len), and may still say
+ * GOOD: it then compared and wrote some other split of the payload than the
+ * one this module built.  A payload fault on this path (its history: D-WHOLE-
+ * PAGE-CAW-PAYLOAD-PANICS-NODE-IN-SCSI-ALLOC-SGTABLES) or a target's multi-
+ * block swap bug looks exactly like that.  Both swap paths took it as a landed
+ * swap; only the tauth ledger reads its page back, and the disklock slots, CAW
+ * lock words and the PR ledger read nothing.
+ *
+ * caw_resid_check=1 (default): GOOD with a non-zero residual returns -EIO, the
+ * outcome unknown that every caller already takes as a lost answer (re-read
+ * and reconcile), with P-CAW-RESID and caw_resid_seen.  0 = success as before
+ * (the control).  dbg_caw_resid_inject=N: TEST ONLY, the next N swaps that the
+ * target answered GOOD with no residual are reported as if it had answered a
+ * residual of one block, so a lap can drive every caller's handling of the
+ * case; the count left reads back.  Never enable it in production.
+ */
+static int mxfs_caw_resid_check = 1;
+module_param_named(caw_resid_check, mxfs_caw_resid_check, int, 0644);
+MODULE_PARM_DESC(caw_resid_check,
+		 "1 (default): a COMPARE AND WRITE answered GOOD with a non-zero residual is outcome unknown (-EIO), never a landed swap; 0: taken as success, as before (the control)");
+static atomic_t mxfs_dbg_caw_resid_inject = ATOMIC_INIT(0);
+module_param_named(dbg_caw_resid_inject, mxfs_dbg_caw_resid_inject.counter, int, 0644);
+MODULE_PARM_DESC(dbg_caw_resid_inject,
+		 "TEST ONLY: the next N COMPARE AND WRITEs answered GOOD with no residual are reported as if a residual of one block came back; reads back the count left. Never enable in production.");
+static atomic_t mxfs_caw_resid_seen = ATOMIC_INIT(0);
+module_param_named(caw_resid_seen, mxfs_caw_resid_seen.counter, int, 0444);
+MODULE_PARM_DESC(caw_resid_seen,
+		 "COMPARE AND WRITEs answered GOOD with a residual (injected ones included), since load");
+
+/*
+ * GOOD from caw_manual_bio (ret 0, not MISCOMPARE): 0 when the swap is complete
+ * as built, -EIO when the target's answer carried a residual (or one is
+ * injected) and the check is on.  `what` names the path for the line.
+ */
+static int caw_good_resid(const char *what, u64 lba, unsigned int nsect,
+			  unsigned int bsize, int resid, unsigned long caller)
+{
+	int injected = 0;
+
+	if (!resid && unlikely(atomic_read(&mxfs_dbg_caw_resid_inject) > 0) &&
+	    atomic_dec_if_positive(&mxfs_dbg_caw_resid_inject) >= 0) {
+		injected = 1;
+		resid = (int)bsize;
+	}
+	if (!resid)
+		return 0;
+	atomic_inc(&mxfs_caw_resid_seen);
+	/* a residual the target really answered is a transport or target fault
+	 * an operator must see (every swap it hits is an outcome unknown); one the
+	 * test switch made up is a probe */
+#define CAW_RESID_FMT "mxfs: P-CAW-RESID path=%s lba=%llu nsect=%u bsize=%u resid=%d injected=%d check=%d site=%pS -- COMPARE AND WRITE answered GOOD with a residual: the target took another transfer length than the payload; %s\n"
+#define CAW_RESID_ARGS what, (unsigned long long)lba, nsect, bsize, resid, injected, \
+		READ_ONCE(mxfs_caw_resid_check), (void *)caller, \
+		READ_ONCE(mxfs_caw_resid_check) ? "outcome unknown (-EIO)" : \
+		"taken as success (caw_resid_check=0, the control)"
+	if (injected)
+		mxfs_probe_ratelimited(CAW_RESID_FMT, CAW_RESID_ARGS);
+	else
+		pr_warn_ratelimited(CAW_RESID_FMT, CAW_RESID_ARGS);
+#undef CAW_RESID_ARGS
+#undef CAW_RESID_FMT
+	return READ_ONCE(mxfs_caw_resid_check) ? -EIO : 0;
+}
+
+/*
  * path A: build the SCSI request manually, mirroring the data path
  * that drivers/scsi/sg.c uses for SG_IO.  Specifically:
  *   - allocate a fresh page for the 1024-byte data payload (compare+write)
@@ -9290,7 +13676,12 @@ static int caw_manual_bio(struct scsi_device *sdev, u64 lba, unsigned int nsect,
 #endif
 	req->timeout = 30 * HZ;
 
-	(void)blk_execute_rq(req, true);
+	{
+		u64 pt0 = mxfs_pt_begin(MXFS_PT_CAW);
+
+		(void)blk_execute_rq(req, true);
+		mxfs_pt_end(MXFS_PT_CAW, pt0);
+	}
 
 #ifdef MXFS_HAVE_SCSI_CMND_SENSE_LEN
 	if (sshdr_out)
@@ -9505,7 +13896,11 @@ caw_submit:
 		goto done;
 	}
 
-	/* CAS reported success.  ret == 0. */
+	/* CAS reported success.  ret == 0.  Complete only if the target took
+	 * the whole payload (A GOOD ANSWER WITH A RESIDUAL) */
+	ret = caw_good_resid("sector", lba, 1, lbs, caw_resid, _RET_IP_);
+	if (ret)
+		goto done;
 
 	/*
 	 * Force device cache flush before returning success.  Closes the
@@ -9784,7 +14179,9 @@ again:
 		}
 		return -EIO;
 	}
-	return 0;
+	/* complete only if the target took the whole payload (A GOOD ANSWER
+	 * WITH A RESIDUAL); the ledger's readback stays behind it */
+	return caw_good_resid("span", lba, nsect, lbs, resid, _RET_IP_);
 }
 
 int mxfs_pal_bdev_compare_and_write_span(mxfs_bdev_t *dev, uint64_t offset,
@@ -10008,6 +14405,9 @@ EXPORT_SYMBOL_GPL(mxfs_pal_tcp_accept);
 EXPORT_SYMBOL_GPL(mxfs_pal_tcp_send);
 EXPORT_SYMBOL_GPL(mxfs_pal_tcp_recv);
 EXPORT_SYMBOL_GPL(mxfs_pal_tcp_set_opts);
+EXPORT_SYMBOL_GPL(mxfs_pal_tcp_set_liveness);
+EXPORT_SYMBOL_GPL(mxfs_pal_tcp_liveness_values);
+EXPORT_SYMBOL_GPL(mxfs_pal_tcp_ack_state);
 EXPORT_SYMBOL_GPL(mxfs_pal_tcp_shutdown);
 EXPORT_SYMBOL_GPL(mxfs_pal_tcp_close);
 EXPORT_SYMBOL_GPL(mxfs_pal_tcp_getpeername);

@@ -34,7 +34,7 @@
 # Env:   PVE_PAIR "<addr> <addr>" (default "192.168.1.80 192.168.1.81";
 #        participant 0 is the lower address), RES / MNT (default mxfs,
 #        /mnt/shared), NFILES (default 300)
-# Evidence: tests/evidence/pve_chk_unreplayed/<UTC stamp>-<participant 0>/.
+# Evidence: /mxfs/evidence/pve_chk_unreplayed/<UTC stamp>-<participant 0>/.
 #
 # Refuses to start while anything holds the mount on either host (a guest
 # whose disk is on it above all): the units stop.  Guests on other storage
@@ -77,7 +77,7 @@ if python3 -I -c 'import ipaddress, sys; sys.exit(0 if ipaddress.ip_address(sys.
 else
     P0=${PAIR[1]}; P1=${PAIR[0]}
 fi
-EVID="$REPO/tests/evidence/pve_chk_unreplayed/$STAMP-$P0"
+EVID="/mxfs/evidence/pve_chk_unreplayed/$STAMP-$P0"
 mkdir -p "$EVID" || exit 1
 STATE='echo "mnt=$(awk '\''$2 == "'"$MNT"'" && $3 == "mxfs" {print $2}'\'' /proc/mounts | head -1) role=$(drbdadm role '"$RES"' 2>/dev/null) cs=$(drbdadm cstate '"$RES"' 2>/dev/null) ds=$(drbdadm dstate '"$RES"' 2>/dev/null) build=$(cat /sys/module/mxfs/srcversion 2>/dev/null)"'
 FAIL=0

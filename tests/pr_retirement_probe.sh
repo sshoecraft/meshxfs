@@ -71,7 +71,7 @@ NSLOT=${NSLOT:-32}
 QUIET_S=${QUIET_S:-3}
 KW=0xfeed0a01
 KV=0xfeed0a02
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_prret_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_prret_$LABEL
 mkdir -p "$OUT"
 fails=0
 . "$(dirname "$0")/lib/rig.sh"

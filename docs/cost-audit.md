@@ -2077,7 +2077,7 @@ no rig time. It follows each record's cited evidence and scans for signatures.
 `REFUSAL_PRESENT:ABORT:` on logs that D-RECOV-ADVANCE-UNBOUNDED-RETRY and
 D-CROSSNODE-OPEN-UNLINK-DATA-LOSS cite as *superseded re-run attempts*, which
 the records label as such; the actual closure evidence is elsewhere and was
-confirmed present (`tests/evidence/20260829T045853Z_radv_takeover` contains the
+confirmed present (`/mxfs/evidence/20260829T045853Z_radv_takeover` contains the
 claimed `P238-RECOV-TAKEN slot=31`).
 
 **So: no confirmed contaminated closure.** But the coverage number is the real

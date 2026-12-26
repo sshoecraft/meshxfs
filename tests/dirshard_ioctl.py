@@ -11,6 +11,22 @@ docs/dir-sharding.md; format include/mxfs/mxfs_dirshard.h).
       hash_id/valid_mask/set_uuid/hash_key (root only) and, for [name], its
       SipHash-2-4 under the directory's key and its shard index.
 
+  dirshard_ioctl.py touch <path-in-fs> <seconds> <ino:gen> [ino:gen...]
+      open_by_handle_at(2) on a FILEID_INO32_GEN handle for each directory
+      inode in turn, round after round, for <seconds>.  The decode igets the
+      inode (pal/linux/xfs_export.c xfs_nfs_get_inode) and, a directory's
+      dentry being disconnected, the reconnect looks up its ".."
+      (xfs_fs_get_parent -> xfs_lookup), which takes the directory's
+      ILOCK_SHARED: a cluster PR request on it that goes through no directory
+      above it.  A container's reconnect then fails (its parent lists no entry
+      for it), so ESTALE is the expected outcome of each call.  For
+      D-DIRSHARD-CONTAINER-FREE-WAITS-ON-RELEASE-BLOCKED-BY-PARENT-ILOCK, a peer
+      requesting a container while its parent is removed.  (The bulkstat
+      ioctls are not a path: pal/linux/xfs_ioctl.c is not in the module, and
+      its ioctl entry, xfs/xfs_stubs.c, answers ENOTTY to them.)  Prints one
+      'TOUCH ...' summary line (calls, opened, errors by errno name, the
+      longest single call in ms).  Needs CAP_DAC_READ_SEARCH.
+
 Struct sizes are pinned by MXFS_IOC_DIRSHARD_{MKDIR,INFO}_SIZE (272 / 1352)
 and BUILD_BUG_ON'd in the kernel; a size drift fails here with ENOTTY or a
 short copy, never silently.  Exit 0 on success; the errno name on failure
@@ -125,6 +141,57 @@ def cmd_info(args):
     print(json.dumps(out, indent=1))
 
 
+# struct file_handle { __u32 handle_bytes; int handle_type; unsigned char
+# f_handle[]; } with FILEID_INO32_GEN (1): f_handle = { __u32 ino; __u32 gen; }
+FILEID_INO32_GEN = 1
+
+
+def cmd_touch(args):
+    import ctypes
+    import signal
+    import time
+    stop = []
+    # the caller stops a toucher with SIGTERM; the summary must still print
+    signal.signal(signal.SIGTERM, lambda signum, frame: stop.append(signum))
+    if len(args) < 3:
+        print(__doc__)
+        sys.exit(2)
+    path, seconds = args[0], float(args[1])
+    pairs = [tuple(int(x) for x in a.split(":")) for a in args[2:]]
+    inos = [p[0] for p in pairs]
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.open_by_handle_at.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+    handles = [ctypes.create_string_buffer(
+        struct.pack("<IiII", 8, FILEID_INO32_GEN, ino, gen), 16)
+        for ino, gen in pairs]
+    fd = os.open(path, os.O_RDONLY)
+    calls = ok = rounds = 0
+    errs = {}
+    longest = 0.0
+    end = time.monotonic() + seconds
+    try:
+        while time.monotonic() < end and not stop:
+            rounds += 1
+            for h in handles:
+                t0 = time.monotonic()
+                r = libc.open_by_handle_at(fd, h.raw, os.O_RDONLY)
+                if r >= 0:
+                    os.close(r)
+                    ok += 1
+                else:
+                    e = ctypes.get_errno()
+                    name = errno.errorcode.get(e, str(e))
+                    errs[name] = errs.get(name, 0) + 1
+                calls += 1
+                longest = max(longest, time.monotonic() - t0)
+    finally:
+        os.close(fd)
+    print("TOUCH inos=%s rounds=%d calls=%d opened=%d errors=%s longest_ms=%d stopped=%d" %
+          (",".join(str(i) for i in inos), rounds, calls, ok,
+           ",".join("%s:%d" % kv for kv in sorted(errs.items())) or "none",
+           int(longest * 1000), 1 if stop else 0), flush=True)
+
+
 def main():
     if len(sys.argv) < 2:
         print(__doc__)
@@ -134,6 +201,8 @@ def main():
         cmd_mkdir(rest)
     elif sub == "info":
         cmd_info(rest)
+    elif sub == "touch":
+        cmd_touch(rest)
     else:
         print(__doc__)
         sys.exit(2)

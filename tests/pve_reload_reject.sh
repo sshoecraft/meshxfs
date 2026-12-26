@@ -42,7 +42,7 @@ STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 D=$MNT/reload-reject/$STAMP-$LABEL
 F=$D/f
 MARK="mxfs-RELOAD-REJECT-$STAMP-$LABEL"
-EVID="$REPO/tests/evidence/pve_reload_reject/$STAMP-$LABEL"
+EVID="/mxfs/evidence/pve_reload_reject/$STAMP-$LABEL"
 P=/sys/module/mxfs/parameters
 mkdir -p "$EVID" || exit 1
 bad=0

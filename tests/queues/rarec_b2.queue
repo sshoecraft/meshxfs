@@ -1,0 +1,14 @@
+# build 9CAF63701C3F50BBD7FB2CD: D-POWERCUT-SURVIVOR-IUNLINK-REMOVE-READS-HASH-BUCKET-OF-A-SLOT-BUCKET-ORPHAN fix
+# (unl_bucket_resolve=1 default) + reserve-ahead recovery with reserves outstanding (RA=32 default).
+# Fix laps expect PASS; the control (unl_bucket_resolve=0) reproduced the shutdown 2 of 4 on 3404F0D.
+sleep 150
+export GROUP=g2d
+export CONFIG=2/net/mesh/mpath
+export MXFS_CONFIG_LOCK_WAIT_S=600
+export MODE=powercut
+tests/resv_ahead_recovery_lap.sh pcfix 6
+export MODE=partition
+tests/resv_ahead_recovery_lap.sh ptfix 3
+export MODE=powercut
+export EXTRA_MODARGS=unl_bucket_resolve=0
+tests/resv_ahead_recovery_lap.sh pcctl 3

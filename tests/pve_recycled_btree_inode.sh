@@ -46,7 +46,7 @@ BUDGET=${PHASE_BUDGET:-60}
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 D=$MNT/recycle-btree/$STAMP-$LABEL
 MARK="mxfs-RECYCLE-BTREE-$STAMP-$LABEL"
-EVID="$REPO/tests/evidence/pve_recycled_btree_inode/$STAMP-$LABEL"
+EVID="/mxfs/evidence/pve_recycled_btree_inode/$STAMP-$LABEL"
 mkdir -p "$EVID" || exit 1
 bad=0
 

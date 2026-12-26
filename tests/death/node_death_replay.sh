@@ -39,7 +39,7 @@ set -u
 N=${MXFS_NODES:?}
 RUN=${MXFS_RUN_ID:-local}
 cd /src/mxfs || { echo "RESULT: FAIL src=test | measured=setup | reason=not-on-clyde"; exit 1; }
-OUTROOT=tests/evidence/board_${RUN}_node_death_replay
+OUTROOT=/mxfs/evidence/board_${RUN}_node_death_replay
 mkdir -p "$OUTROOT"
 # sess447 (0.54.0): NO harness override — foreign_replay_token_enforce
 # defaults to 1 and the production declaration target_cache_protected=1 is

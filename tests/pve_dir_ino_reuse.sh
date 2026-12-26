@@ -27,7 +27,7 @@
 #   PAR        participant 1's parallel writers into NEW (default 8)
 #   TRIES      directories participant 0 may make looking for the reused
 #              number (default 20)
-# Evidence: tests/evidence/pve_dir_ino_reuse/<UTC stamp>-<participant 0>/
+# Evidence: /mxfs/evidence/pve_dir_ino_reuse/<UTC stamp>-<participant 0>/
 set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 SSHP="$REPO/tools/mxfs_sshpass.sh"
@@ -42,7 +42,7 @@ PAR=${PAR:-8}
 TRIES=${TRIES:-20}
 MNT=/mnt/shared
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-EVID="$REPO/tests/evidence/pve_dir_ino_reuse/$STAMP-$P0"
+EVID="/mxfs/evidence/pve_dir_ino_reuse/$STAMP-$P0"
 mkdir -p "$EVID" || exit 1
 BASE=$MNT/dirreuse/$STAMP
 say() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$EVID/log"; }

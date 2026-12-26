@@ -10,9 +10,9 @@
 # ~95 s (bound 300), takeover ~200 s (bound 300), zeroinc ~205 s (bound 300).
 cd /src/mxfs || exit 1
 LABEL=${1:-s437a}
-LOG=tests/evidence/sess437_chain12_04111_takeover_zeroinc_$LABEL.log
-EV=tests/evidence/sess437_chain12_04111_takeover_zeroinc_$LABEL
-GATE=tests/evidence/sess436_chain11_fln_churn_s436k.log
+LOG=/mxfs/evidence/sess437_chain12_04111_takeover_zeroinc_$LABEL.log
+EV=/mxfs/evidence/sess437_chain12_04111_takeover_zeroinc_$LABEL
+GATE=/mxfs/evidence/sess436_chain11_fln_churn_s436k.log
 VIRSH="sudo virsh -c qemu:///system"
 mkdir -p "$EV"
 {

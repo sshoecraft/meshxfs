@@ -28,7 +28,7 @@ say() { echo "[$(date -u +%H:%M:%SZ)] $*"; }
 
 if [ -z "${KO:-}" ]; then
     B=$(mktemp -d)
-    rsync -a --exclude .git --exclude tests/evidence --exclude '.ccloop' "$REPO/" "$B/" 2>/dev/null
+    rsync -a --exclude .git --exclude /mxfs/evidence --exclude '.ccloop' "$REPO/" "$B/" 2>/dev/null
     rc=$?
     if [ $rc -ne 0 ] && [ $rc -ne 23 ]; then say "ABORT: rsync rc=$rc"; exit 3; fi
     if ! (cd "$B" && make modules >"$B/build.log" 2>&1); then

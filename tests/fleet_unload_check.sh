@@ -2,7 +2,7 @@
 # fleet_unload_check.sh — unmount and unload mxfs on every node with the
 # kernel window of each step captured at the time it happens.  Two-node TCP.
 #
-# Why: the 0.75.62 -> 0.75.63 prep on 2026-09-08 (tests/evidence/
+# Why: the 0.75.62 -> 0.75.63 prep on 2026-09-08 (/mxfs/evidence/
 # sess544_unmount_check_test1.txt) showed a kernel WARNING from
 # kmem_cache_destroy at rmmod on test1 — a slab cache still holding objects,
 # i.e. something allocated for the mount was never freed — and both nodes
@@ -31,7 +31,7 @@ MODE=${MODE:-parallel}
 MNT=${MNT:-/mnt/shared}
 cd "$(dirname "$0")/.." || exit 2
 SSH=tools/mxfs_sshpass.sh
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_unload_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_unload_$LABEL
 mkdir -p "$OUT"
 filt() { grep -av '^Unauthorized\|^Warning:\|^If you\|^$'; }
 NOISE='P-TAUTH-PREPARED\|P-TAUTH-ACTIVATE\|PAGE-MINE\|HANDOFF\|TAKEOVER-RETIRE\|bdev_io'

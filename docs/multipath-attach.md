@@ -147,6 +147,30 @@ Still deferred, as decided above: two paths here are two portals of one target
 on one network, and nothing removes a path under load. Path failover needs the
 real two-network rig.
 
+## What a dead path's queued commands can do, and what bounds them
+
+A write that dm-multipath had sent down a path that then died can still be
+queued at the target. If dm-multipath requeued a copy onto another path, the
+original can execute after the copy, and after anything written to the same
+block in between. Two different things bound that:
+
+- **The module's writes** carry the node's own PR registration. A node declared
+  dead is fenced by PREEMPT AND ABORT before a peer is granted what it held.
+  The target then refuses whatever of the victim's is still queued
+  (RESERVATION CONFLICT, which dm-multipath neither fails over nor requeues).
+  Measured on the SCST pool target: writes queued after the fence reached the
+  target and none landed, and writes already at the target when the fence
+  landed were aborted.
+- **An offline tool's writes** are never fenced while it runs. So `resize_mxfs`
+  sends each write as a WRITE(16) passthrough, which dm-multipath sends down one
+  path and never requeues, and the SCSI midlayer never retries once it has sent
+  it. A write therefore executes at most once, read from the iSCSI initiator's
+  code (unverified for FC), and a failed one stops the run.
+  The run also reads back every unit it wrote, before its commit and while the
+  volume is still marked (`tools/resize_mxfs.md`). What a stopped run may still
+  have queued at the target is aborted by nothing yet; that is an open record.
+  `chk_mxfs` repairs and `mxfs_admin` changes still take the ordinary write.
+
 ## Starting point for the mxfs KERNEL multipath work (as written before the first mount)
 
 The infra/storage substrate is proven (above). The remaining work is making

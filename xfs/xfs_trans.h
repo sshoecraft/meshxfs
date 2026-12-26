@@ -15,6 +15,7 @@ struct xfs_buftarg;
 struct xfs_efd_log_item;
 struct xfs_efi_log_item;
 struct xfs_inode;
+struct mxfs_free_origin;
 struct xfs_item_ops;
 struct xfs_mount;
 struct xfs_perag;
@@ -153,6 +154,9 @@ typedef struct xfs_trans {
 						 * whole op after a clean-txn
 						 * cancel; enables trylock+
 						 * restart AG allocation */
+	xfs_agnumber_t		t_mxfs_ag_asked; /* the AG the operation last
+						 * restarted to wait for
+						 * (NULLAGNUMBER = none) */
 	uint8_t			t_mxfs_ag_relsafe; /* release-before-block state
 						 * for the defer-finish path:
 						 * SAFE only at a clean roll
@@ -172,6 +176,13 @@ typedef struct xfs_trans {
 						 * with all caller ILOCKs handed
 						 * off (holds a perag ref;
 						 * migrates across rolls). */
+	const struct mxfs_free_origin *t_mxfs_free_origin; /* set by
+						 * xfs_extent_free_finish_item
+						 * only across its
+						 * __xfs_free_extent call: who
+						 * queued the free, for the
+						 * P3-SKIP-DBLFREE guard line.
+						 * Never carried across a roll. */
 	struct xlog_ticket	*t_ticket;	/* log mgr ticket */
 	struct xfs_mount	*t_mountp;	/* ptr to fs mount struct */
 	struct xfs_dquot_acct   *t_dqinfo;	/* acctg info for dquots */
@@ -209,6 +220,14 @@ typedef struct xfs_trans {
 						       * post-modification disk
 						       * state (priority-3 dir-stale
 						       * + Free-inode-has-blocks). */
+	/*
+	 * create_agwait_handoff (xfs_create / xfs_dialloc): may this clean
+	 * create hand its directory back instead of waiting on a peer-held AG
+	 * under its pinned directory grant, and the AG (agno + 1; 0 = none) its
+	 * first pass found peer-held
+	 */
+	bool			t_mxfs_dialloc_handoff_ok;
+	unsigned int		t_mxfs_dialloc_handoff_ag1;
 	unsigned long		t_pflags;	/* saved process flags state */
 	/*
 	 * step 5.3 (P1 of the design-consult ruling): globally unique
@@ -229,6 +248,25 @@ typedef struct xfs_trans {
 	 * tenure it holds at that point is the one that authorizes them).
 	 */
 	uint64_t		t_mxfs_capseq;
+	/*
+	 * The operation-bound CANCEL authority of the one block an
+	 * xfs_trans_binval call is invalidating (mxfs_trans_binval_bound sets
+	 * it around that call and clears it after), or NULL.  It is never
+	 * carried across a roll: xfs_trans_dup zero-allocates the new
+	 * transaction, and the setter clears it before it returns.
+	 */
+	struct mxfs_binval_bind	*t_mxfs_bind;
+	/*
+	 * What the caller still holds once this transaction's items are
+	 * released, counted by mxfs_trans_note_held at commit/cancel/roll just
+	 * before they are: inodes joined with lock_flags 0 (their ILOCK stays
+	 * with the caller, who unlocks it after the commit returns, or rejoins
+	 * it to the rolled transaction) and buffers marked XFS_BLI_HOLD.  The
+	 * inline deferred-release drain at xfs_trans_free reads them
+	 * (D-INLINE-DRAIN-ABBA-UNDER-HELD-LOCKS).
+	 */
+	uint16_t		t_mxfs_held_ilocks;
+	uint16_t		t_mxfs_held_bufs;
 } xfs_trans_t;
 
 /*
@@ -247,6 +285,8 @@ int		xfs_trans_reserve_more(struct xfs_trans *tp,
 			unsigned int blocks, unsigned int rtextents);
 struct xfs_trans *xfs_trans_alloc_empty(struct xfs_mount *mp);
 void		xfs_trans_mod_sb(xfs_trans_t *, uint, int64_t);
+void		mxfs_trans_note_held(struct xfs_trans *tp);
+void		mxfs_trans_note_held_live(struct xfs_trans *tp);
 
 /* (MXFS): non-static so xfs_icache.c can ask "does tp already hold
  * this cluster buffer?" before taking a blocking buffer lock. */

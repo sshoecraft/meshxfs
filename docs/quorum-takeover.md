@@ -65,13 +65,23 @@ too short to prove anything, but its new boot is a fact.
 
 ## The method: `fence=quorum`
 
-On the shared attachment it is a value of the existing option, beside `manual`
-and `vcenter`, with the same requirements: the TCP transport and
-`peers=<this>/<other>`. On the DRBD pair it replaces the fixed tie-break as the
-fence authority, chosen in `/etc/mxfs/drbd-fence.conf`
-(`authority=quorum`). It is one rule or the other on a given pair, never both:
-mixing a vote with a local fallback can elect both sides (the DRBD ruling,
-decision 1), and the same holds here.
+**On the shared attachment the method is refused at mount**
+(`P-SHARED-ARM-REFUSED fence=quorum`, in `v5_shared_arm`, before anything is
+armed or attached). A guest whose hypervisor host freezes keeps writing after
+its peer has taken it over: the commands queued below it are issued when the
+host resumes, and its own lease never expires across the freeze (below, "What
+this does not cover"). Only a barrier at the storage can stop that, and a vote
+cannot certify one (`docs/rulings/quorum-on-a-shared-disk-needs-a-storage-barrier.md`,
+which also sets what a storage-barrier mode on that attachment would have to
+be). The shared attachment's arm, lease, reset and takeover described below are
+what the module implements; no mount reaches them while the method is refused
+there.
+
+On the DRBD pair the vote replaces the fixed tie-break as the fence authority,
+chosen in `/etc/mxfs/drbd-fence.conf` (`authority=quorum`), and there DRBD
+itself freezes the loser's I/O. It is one rule or the other on a given pair,
+never both: mixing a vote with a local fallback can elect both sides (the DRBD
+ruling, decision 1).
 
 ### Arm (mount)
 
@@ -289,10 +299,13 @@ appears.
   alone (`freeze guest`) gave no late write: the suspend drains the guest's
   I/O, and the guest reset on resume. So a node cannot see its own freeze before
   it writes, and commands below it are out of its reach. Only a barrier at the
-  storage closes this: a reservation preempt where the disk forwards
-  reservations per guest (a physical RDM), and nothing on a disk that has none
-  (a multi-writer VMDK). The rest of this design stands for nodes that crash,
-  power off, are cut off, or whose helper dies.
+  storage closes this, a disk with no reservations (a multi-writer VMDK) has
+  none to offer, and a preempt alone is not one: a key found absent proves
+  nothing about commands the target had already accepted, and the survivor's
+  own clean departure, as the last registrant, drops the reservation
+  (`docs/rulings/quorum-on-a-shared-disk-needs-a-storage-barrier.md`). So the
+  shared attachment refuses the method. The vote stands on the DRBD pair,
+  where DRBD freezes the loser's I/O.
 - **Both sides inquorate.** With qnetd unreachable and the pair split, neither
   node is quorate, and both reset if mounted. That is an outage, chosen over a
   rule that lets an inquorate node carry on: an inquorate node that carries on

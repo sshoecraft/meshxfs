@@ -9,7 +9,12 @@
 #   rig group (./run.sh <configuration> --group <group>, the lab file's `group`
 #   line) instead of test1..testN; when every argument names a group the boards
 #   run SIDE BY SIDE, each on its own nodes and its own pool LUN
-#   (tools/lun_pool.sh), and the chain waits for all of them.  An optional :<test> runs
+#   (tools/lun_pool.sh), and the chain waits for all of them.  @pool instead of a
+#   group name takes the board's nodes from the VM pool (./run.sh <configuration>
+#   --pool, tests/lib/vmpool.sh): each @pool board is its own lane, waiting up to
+#   MXFS_POOL_WAIT_S (default 300 s here) for VMs another run is still releasing.
+#   It runs whole boards only: a pool run holds its VMs for its own life, so a
+#   separate prep and rows would land on different nodes.  An optional :<test> runs
 #   that one row (./run.sh <configuration> <test>) instead of the whole board, for a
 #   row an earlier board left unmeasured, or a comma-separated list of rows
 #   for one lap that re-forms the cluster once and runs them together — the
@@ -33,8 +38,8 @@
 #   prep (300 s) + fio_perf (120 s), and a 4/net/mesh/direct board's rows sum to ~3530 s
 #   of budget while measured walls are far shorter (most rows take seconds).
 #
-# Logs: tests/evidence/xfs_baseline_<class-method-attach>_<label>.log,
-#       tests/evidence/board_<N-class-method-attach>[_<test>]_<label>.log (the
+# Logs: /mxfs/evidence/xfs_baseline_<class-method-attach>_<label>.log,
+#       /mxfs/evidence/board_<N-class-method-attach>[_<test>]_<label>.log (the
 #       run, then the board read back with tools/criteria.py <configuration>).
 # Exit 0 iff every board's read-back says the bar is met.
 #
@@ -49,7 +54,7 @@ shift
 [ $# -ge 1 ] || { echo "$USAGE" >&2; exit 2; }
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$HERE" || exit 1
-EV="$HERE/tests/evidence"
+EV="/mxfs/evidence"
 mkdir -p "$EV"
 # the tree as the nodes see it over NFS: the yardstick file is written by the
 # node running fio_perf and read by the node running fio_perf_vs_xfs
@@ -106,12 +111,40 @@ board_log() {
     echo "$EV/board_${cfg//\//-}${row:+_${row//,/_}}${group:+_$group}_$LABEL.log"
 }
 
+# run_sh <run.sh arguments>: run.sh, started again when the host check refused the start.
+# scripts/clyde_preflight.sh refuses one while another board's prep or fio row keeps the pool
+# disk busy for a few seconds: 0.90.138's 4/disk/caw/direct board was lost to "64 tasks already
+# in uninterruptible sleep" that were all gone 40 s later.  No row of the board has run then, so
+# it starts again once the same check passes (tests/lib/preflight_wait.sh), four starts at
+# most.  Any other rc=3 (no VMs, a held lock) stands.  Output goes to board()'s log, $L.
+refusals() { grep -ac '^=== run\.sh ABORTED: host-safety preflight failed' "$L"; }
+run_sh() {
+    local n rc before
+    before=$(refusals)
+    ./run.sh "$@"
+    rc=$?
+    for n in 2 3 4; do
+        [ "$rc" = 3 ] && [ "$(refusals)" -gt "$before" ] || break
+        before=$(refusals)
+        echo "--- $(date -u +%FT%TZ) the host check refused that start and no row ran: start $n of 4 once it passes ---"
+        tests/lib/preflight_wait.sh 600 ./run.sh "$@"
+        rc=$?
+    done
+    return "$rc"
+}
+
 # board <cfg> <rows> <group>: one board (or the rows named), its log, its
 # read-back.  0 iff the read-back says the bar is met.
 board() {
     local cfg=$1 row=$2 group=$3 rows L g rrc
     rows="${row//,/ }"
-    g=${group:+--group $group}
+    case "$group" in
+        pool[0-9]*)
+            g="--pool"
+            [ -z "$row" ] || { echo "$(date -u +%FT%TZ) $cfg: @pool runs a whole board, not rows ($row)"; return 1; }
+            ;;
+        *) g=${group:+--group $group} ;;
+    esac
     L=$(board_log "$cfg" "$row" "$group")
     echo "$(date -u +%FT%TZ) $cfg: ./run.sh $cfg $g $rows (log $L)"
     {
@@ -122,19 +155,18 @@ board() {
             # the prep row, which always re-forms the cluster
             echo "=== $(date -u +%FT%TZ) ./run.sh $cfg $g prep_cluster ==="
             # shellcheck disable=SC2086  # an empty $g must vanish
-            MXFS_FORCE_PREP=1 ./run.sh "$cfg" $g prep_cluster
+            MXFS_FORCE_PREP=1 run_sh "$cfg" $g prep_cluster
             echo "=== rc=$? run.sh $cfg $g prep_cluster ($(date -u +%FT%TZ)) ==="
         fi
         echo "=== $(date -u +%FT%TZ) ./run.sh $cfg $g $rows ==="
         # shellcheck disable=SC2086  # an empty $g or $rows must vanish, not be an argument
-        ./run.sh "$cfg" $g $rows
+        MXFS_POOL_WAIT_S="${MXFS_POOL_WAIT_S:-300}" run_sh "$cfg" $g $rows
         rrc=$?
         echo "=== rc=$rrc run.sh $cfg $g $rows ($(date -u +%FT%TZ)) ==="
-        # graded for the release candidate when the chain runs for one
-        # (tools/release_run.py exports it), else on the build just run; a
-        # run.sh that did not run is caught by its rc below, before the verdict
-        # harness-lint: ok - rrc is checked first, and graded for a candidate a board this run did not record reads NOT RUN
-        python3 tools/criteria.py "$cfg" ${MXFS_CANDIDATE:+--candidate "$MXFS_CANDIDATE"}
+        # graded on the build just run; a run.sh that did not run is caught by
+        # its rc below, before the verdict
+        # harness-lint: ok - rrc is checked first, and a row the build just run did not record reads STALE
+        python3 tools/criteria.py "$cfg"
     } > "$L" 2>&1
     grep -E '^(Total:|VERDICT:)' "$L" | tail -2 | sed "s|^|$(date -u +%FT%TZ) $cfg: |"
     # The read-back is the STANDING board, so a run.sh that refused to start
@@ -151,6 +183,8 @@ CFGS=(); ROWS=(); BGROUPS=(); grouped=0
 for arg in "$@"; do
     g=""
     case "$arg" in *@*) g=${arg##*@}; arg=${arg%@*}; grouped=$((grouped + 1)) ;; esac
+    # every @pool board is a lane of its own: the pool, not a group, picks its nodes
+    [ "$g" = pool ] && g="pool$((${#CFGS[@]} + 1))"
     cfg=${arg%%:*}
     row=""
     [ "$arg" = "$cfg" ] || row=${arg#*:}

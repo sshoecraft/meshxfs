@@ -128,6 +128,18 @@ data, and the target's writes to every LUN wait behind it. A platform with no
 `nodes` (or `pair`) line, or with fewer nodes than the release claims, cannot
 be verified here, and the harness says so and stops.
 
+### Netconsole on the rig's nodes → `lab/mxfs-netconsole.service`
+Every rig node (test1-test32) sends its kernel log to clyde's netconsole
+listener (`tools/netconsole_listen.sh`, `/mxfs/evidence/netconsole.log`), so a
+guest panic leaves text even when the harness copies no kmsg. The guests carry
+no netconsole setting on their kernel command line, in grub, modprobe.d or
+modules-load.d: a systemd unit, `/etc/systemd/system/mxfs-netconsole.service`,
+loads the module with the target at boot. osimager does not build it, so a new
+or re-imaged node gets it from `tools/test_netconsole_install.sh <node>,...`,
+which copies a working node's unit (default `--from test3`) byte for byte, or
+`--unit lab/mxfs-netconsole.service` when no node has it; then
+`tests/netconsole_reach_check.sh` confirms each node's marker reaches the log.
+
 ## `run.sh` is virsh-coupled on the VM path (gated), with an external escape hatch
 - **VMs (default):** `prep_cluster()` **directly** `virsh list`s the `test[0-9]+`
   fleet (run.sh:374) and `virsh destroy`/`start`s it (:394/:396); `power_cycle_node`
@@ -157,10 +169,14 @@ Reservations** natively — the two real FC-array primitives — which is why it
 the faithful CAW/FC emulation. The LIO/`tcm_loop` stack fakes COMPARE AND WRITE
 and is no configuration's attachment (`docs/test_infra_lio_tcm.md` is its history).
 
-The pool serves `direct` only: it exports each LUN on one portal, and the
-passthrough and multipath rigs (`scripts/rig.sh pass|mpath`) build on the
-`:shared` target over a fixed `paths image=`, which the dev host no longer
-has. Neither attachment has a LUN until one is given to it.
+The pool serves every attachment. `direct` logs each node in on one portal,
+and `mpath` (`alloc --paths 2`) on both. `pass` (`alloc --paths pass`) gives
+each node a target of its own; this host logs in to it over loopback and
+passes the disk into the node's VM as a shareable SCSI LUN at `sda`. Each
+node's I_T nexus is distinct, so PR fencing is per node. `tools/lun_pool.sh up`
+releases a `pass` allocation after a host reboot. The older `scripts/rig.sh
+pass|mpath` rigs, which build on the `:shared` target over a fixed
+`paths image=`, are for a host that still has one.
 
 ## LUN pool → `tools/lun_pool.sh`
 The dev host's test LUNs are a pool of generic, fixed-size images that a run
@@ -212,6 +228,35 @@ tools/lun_pool.sh destroy <id>               remove a free LUN and its image
 ```
 SCST objects are runtime-only, so after a host reboot `up` must run before
 anything allocates.
+
+### Sharing `/mxfs`'s disk between guest roots and LUNs → `tools/rig_sda_io.sh`
+
+The guests' root images (`/mxfs/vms/qemu`) and the pool LUNs (`/mxfs/disks/pool`)
+share one SATA SSD (sda). Both stay there. A full-LUN row such as `sustained_io`
+keeps sda's queue full of SCST's LUN writes, and a guest's own root journal write
+waits behind them. With the kernel's defaults it waits in blk-wbt, which throttles
+QEMU's flush of the guest image (never SCST's O_DIRECT) to one request at a time
+while sda's latency sits past wbt's target: guests' jbd2 threads block over 30 s
+with no MeshXFS loaded at all. **The rig's standing setting is `no-wbt`** (blk-wbt off on
+sda): it took the guests' hung tasks from every lap to none, without slowing the LUN
+or the host's own writes on `/mxfs`. The measurements are in the script's header.
+`tools/lun_pool.sh up` puts it back after a host reboot. `tools/rig_sda_io.sh` sets
+how the two share the disk:
+
+```
+tools/rig_sda_io.sh standing             the rig's standing setting (no-wbt): revert, then apply it
+tools/rig_sda_io.sh check                exit 0 when the standing setting, and nothing else, is in effect
+tools/rig_sda_io.sh status               sda's scheduler and queue, machine.slice's I/O priority class
+tools/rig_sda_io.sh apply guests-rt      guests' root I/O (QEMU, machine.slice) in mq-deadline's real-time class
+tools/rig_sda_io.sh apply no-wbt         blk-wbt off on sda (it throttles QEMU's image flushes, never SCST's O_DIRECT)
+tools/rig_sda_io.sh apply deep-queue     sda nr_requests 1024, more scheduler tags than SCST holds outstanding
+tools/rig_sda_io.sh revert               back to the kernel's defaults (every setting above)
+```
+Every apply, revert and standing is logged to `/mxfs/evidence/rig_sda_io.history`. A
+lap that compares settings ends with `standing`, not `revert`, so the rig goes back to
+its standing state. `tests/guest_root_io_lap.sh` (raw and mxfs arms, with guest-root,
+LUN and host fsync probes, and the QEMU D-state stack census) measures a setting's
+effect on the guests' root disks, the LUN and the host.
 
 ## Lab-management scripts (in `scripts/`, referenced — not moved)
 - `rig.sh <configuration>` — **front door**; owns ALL attachment

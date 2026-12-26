@@ -59,7 +59,7 @@ RANK1_SYSFS="${skip}dbg_demoter_keep_inject=200" \
     timeout "$budget" "$REPO/tests/stress_rmdir_mkdir_race.sh" "$CONFIG" "$GROUP" "$SECS" 200 mkdir
 rc=$?
 echo "=== LAP gate=$GATE rc=$rc end $(date -u +%T)Z"
-E=$(ls -dt "$REPO"/tests/evidence/stress_rmrace_*-"$GROUP"-mkdir | head -n 1)
+E=$(ls -dt /mxfs/evidence/stress_rmrace_*-"$GROUP"-mkdir | head -n 1)
 echo "evidence $E"
 
 # Per-node scoring counts, from the lines the harness followed live into

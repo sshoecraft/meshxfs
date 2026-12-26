@@ -13,10 +13,10 @@
 #   prep2
 cd /src/mxfs || exit 1
 # queued behind chain 31 — never rebuild mxfs.ko while a rig run is in flight
-while ! grep -q "^DONE" tests/evidence/sess443_chain31_0500_bootstrap_takeover_s443b.log 2>/dev/null; do sleep 30; done
+while ! grep -q "^DONE" /mxfs/evidence/sess443_chain31_0500_bootstrap_takeover_s443b.log 2>/dev/null; do sleep 30; done
 LABEL=${1:-s444a}
-LOG=tests/evidence/sess444_chain32_0510_icreate_syncinit_$LABEL.log
-EV=tests/evidence/sess444_chain32_0510_icreate_syncinit_$LABEL
+LOG=/mxfs/evidence/sess444_chain32_0510_icreate_syncinit_$LABEL.log
+EV=/mxfs/evidence/sess444_chain32_0510_icreate_syncinit_$LABEL
 mkdir -p "$EV"
 {
   echo "=== sess444 chain32 start $(date -u +%FT%TZ) ==="

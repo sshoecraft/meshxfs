@@ -84,7 +84,7 @@
 # inode space), the RELAXED fallback, and chunk deletion (reachable only on a
 # never-clustered mount, outside this gate).
 #
-# THE RECORD.  tests/evidence/alloc_witness/<run id>/rank<N>.txt per node and
+# THE RECORD.  /mxfs/evidence/alloc_witness/<run id>/rank<N>.txt per node and
 # witness.txt (rank 1: the verdict, the fsid, the end stamp, the cohort, the
 # targets and their occupants, every floor's numbers), sealed by its sha256
 # in witness.sha.  chk_clean refuses a witness whose fsid is not the
@@ -94,8 +94,9 @@
 # filesystem between this row and chk_clean; the tooling manifest places them
 # adjacently and the run id ties them.
 #
-# Budget (derived): 6 barriers ~2 s each + clock exchange 3 s + phase 1 window
-# 25 s + phase 2 ~5 s + phase 3 ~2 s + phase 4 cohort create+stat ~4 s,
+# Budget (derived): 6 barriers ~2 s each + clock exchange 3 s + phase 1 until
+# every rank has 2 carves in its own partition, at most 40 s (AW_BURST_CAP_S;
+# 25 s was the fixed window before) + phase 2 ~5 s + phase 3 ~2 s + phase 4 cohort create+stat ~4 s,
 # unlink ~3 s, empty wait <= 30 s, reuse creates ~3 s + settle 3 s + snapshots
 # and NFS writes ~5 s => ~95 s; 180 s row.
 SUITE_TEST_NAME=alloc_witness
@@ -135,7 +136,7 @@ fi
 RUN_ID=$(printf '%s' "${MXFS_COORD_PREFIX:-}" | awk -F/ '{print $3}')
 [ -n "$RUN_ID" ] || RUN_ID="${MXFS_RUN_ID:-norun}"
 TREE="$(cd "$(dirname -- "${BASH_SOURCE[0]}")/../.." 2>/dev/null && pwd)"
-WDIR="$TREE/tests/evidence/alloc_witness/$RUN_ID"
+WDIR="/mxfs/evidence/alloc_witness/$RUN_ID"
 mkdir -p "$WDIR" 2>/dev/null
 if [ ! -d "$WDIR" ] || [ ! -w "$WDIR" ]; then
     emit FAIL "witness_dir=unwritable rank=$RANK" "the witness record must live outside the audited filesystem and $WDIR is not writable from this node (is the tree mounted over NFS?)"
@@ -197,6 +198,44 @@ aw_barrier(){ # <tag>: rendezvous; 0 every rank arrived, 1 timed out, 2 a peer a
 # writes none: the switch of that fix, and the row with no marker of its own
 # that tests/census_scope_lap.sh runs out.
 ccph(){ [ "${AW_PHASE_MARKS:-1}" = 0 ] || echo "mxfs-CCph rank=$RANK PHASE=$1" > /dev/kmsg 2>/dev/null; }
+# D-2CAW-DIRECT-ALLOC-WITNESS-BOTH-NODES-HELD-IN-PHASE-4-PAST-THE-BUDGET: a phase-4
+# step that outlasted the row's budget left nothing to say what it waited on (no
+# hung task under 120 s, no wait probe, the kernel nearly silent).  So phase 4
+# marks each step (p4step: a CCph line, which run.sh's timeout census reads as
+# the rank's last phase, and a stamped P4STEP line in this rank's record) and
+# samples, every 2 s, the state and kernel stack of this shell and of each of
+# its children into $WDIR/p4stacks_rank<N>.txt, outside the audited filesystem.
+# Only /proc/<pid>/stat, comm and stack are read: a task stuck in uninterruptible
+# sleep while it holds its own mmap_lock makes any read of its cmdline hang.  The
+# sampler leaves when phase 4 ends, when this shell is gone (checked before
+# every sample, so a budget kill leaves no orphan), or after AW_P4_STACKS_MAX
+# samples (90, 180 s, past the row's budget).  AW_P4_STACKS=0 samples nothing.
+# Neither changes what the row measures or how it is graded.
+p4step(){ ccph "p4-$1"; rec "P4STEP $1 ns=$(date +%s%N)"; }
+P4S=""
+p4_stacks_start(){
+    [ "${AW_P4_STACKS:-1}" = 1 ] || return 0
+    local me=$$ out="$WDIR/p4stacks_rank$RANK.txt" max="${AW_P4_STACKS_MAX:-90}"
+    case $max in ''|*[!0-9]*) max=90 ;; esac
+    (
+        n=0
+        while [ "$n" -lt "$max" ] && kill -0 "$me" 2>/dev/null; do
+            {
+                echo "SAMPLE n=$n ns=$(date +%s%N)"
+                for p in "$me" $(cat "/proc/$me/task/$me/children" 2>/dev/null); do
+                    [ "$p" = "$BASHPID" ] && continue
+                    [ -r "/proc/$p/stat" ] || continue
+                    echo "TASK pid=$p comm=$(cat "/proc/$p/comm" 2>/dev/null) state=$(sed 's/.*) //' "/proc/$p/stat" 2>/dev/null | cut -d' ' -f1)"
+                    sed 's/^/  /' "/proc/$p/stack" 2>/dev/null
+                done
+            } >> "$out" 2>/dev/null
+            n=$((n + 1))
+            sleep 2
+        done
+    ) > /dev/null 2>&1 &
+    P4S=$!
+}
+p4_stacks_stop(){ [ -n "$P4S" ] && kill "$P4S" 2>/dev/null; P4S=""; }
 
 mountpoint -q "$MNT" || fail_out "mounted=0 rank=$RANK" "the filesystem is not mounted on this node"
 
@@ -394,13 +433,69 @@ r=$(aw_barrier aw_p1)
 case $? in 0) ;; 2) peer_out "$r" ;; *) fail_out "barrier=aw_p1 rank=$RANK" "not every node reached the burst rendezvous" ;; esac
 [ -d "$D/shared" ] || fail_out "shared_dir=missing rank=$RANK" "the shared directory rank 1 created is not visible here"
 rec "PHASE1 start_ns=$(date +%s%N)"
-t_end=$(( $(date +%s) + BURST_S )); i=0
+# The burst ends when the two coverage floors it feeds are met by
+# construction, not after a fixed BURST_S (measured 8/disk/caw/mpath, build
+# 77AF53CDA9D2951F650C9CA, run 20261025T040100Z-g8b: with 8 nodes serialised in
+# the shared directory two ranks created too few files in 25 s to carve twice,
+# and the row failed own_ag and overlap on a clean volume):
+#   own_ag   each rank has P1_CARVES carves in its own partition;
+#   overlap  the intersection of the ranks' carve spans, min(last) - max(first),
+#            is positive, which holds when every rank carves at least once AFTER
+#            every rank has made its first carve.
+# "Every rank has 2 carves" alone does not give the second: in lapq_vrc8b's
+# first run (2026-11-09) all eight ranks stopped the moment the last one had
+# its second carve, most at exactly 128 creates, and the spans missed each
+# other (overlap_ns=-1580647484).  So two retained markers per rank: aw_c1 at
+# its first carve, and aw_c2 once it has P1_CARVES carves AND a carve made after
+# it saw every rank's aw_c1.  The burst ends when every rank's aw_c2 is there.
+# The markers are counted by ONE subscription held for the burst (a poll per
+# check would add a broker connection per rank every few creates, the load
+# that filled the broker host's connection table on 2026-11-08,
+# D-32CAWMPATH-DRC-ROUND11-...).  BURST_CAP_S bounds it: what the 120 s row
+# budget leaves (tests/criteria/TIMEOUT_BUDGETS.md: measured rows 36-38 s).
+P1_CARVES="${AW_P1_CARVES:-2}"
+BURST_CAP_S="${AW_BURST_CAP_S:-40}"
+craw="/tmp/.aw_cov.$RANK.$$"; : > "$craw"; cpid=""
+if [ "$NODES" -ge 2 ] && command -v mosquitto_sub >/dev/null 2>&1 && [ -n "${COORD_B:-}" ]; then
+    timeout $(( BURST_CAP_S + 5 )) mosquitto_sub -h "$COORD_B" \
+        -t "$MXFS_COORD_PREFIX/bar/aw_c1/r/+" -t "$MXFS_COORD_PREFIX/bar/aw_c2/r/+" \
+        -v -q 1 -W $(( BURST_CAP_S + 2 )) > "$craw" 2>/dev/null &
+    cpid=$!
+fi
+covn(){ # <aw_c1|aw_c2>: distinct ranks whose marker of that kind is in
+    if [ -n "$cpid" ]; then
+        awk -v k="/bar/$1/r/" 'index($1, k) { s[$1] = 1 } END { n = 0; for (x in s) n++; print n }' "$craw" 2>/dev/null
+    else
+        echo "$NODES"   # one node, or no broker to say it through
+    fi
+}
+covpub(){ [ -n "$cpid" ] && mosquitto_pub -h "$COORD_B" -r -q 1 -t "$MXFS_COORD_PREFIX/bar/$1/r/$RANK" -m 1 2>/dev/null; }
+t_cap=$(( $(date +%s) + BURST_CAP_S )); i=0; own1=0; c1said=0; c1all=0; base_all=""; c2said=0; ranks_done=0; why=cap
 while [ "$i" -lt "$BURST_MAX" ]; do
     : > "$D/shared/r${RANK}_$i" || fail_out "phase1_create=failed i=$i rank=$RANK" "a create in the shared directory failed"
     i=$((i + 1))
-    if [ $(( i % 64 )) = 0 ] && [ "$(date +%s)" -ge "$t_end" ]; then break; fi
+    # every 8 creates until this rank's marker is out (a carve is every ~64),
+    # every 64 after: each check is a sysfs read and a fork the create rate pays
+    if [ $(( i % 64 )) = 0 ] || { [ "$c2said" = 0 ] && [ $(( i % 8 )) = 0 ]; }; then
+        own1=$(partcarves "$(cat "$WIT" 2>/dev/null)"); own1=${own1:-0}
+        if [ "$c1said" = 0 ] && [ "$own1" -ge 1 ]; then c1said=1; covpub aw_c1; fi
+        if [ "$c1said" = 1 ] && [ "$c1all" = 0 ] && [ "$(covn aw_c1)" -ge "$NODES" ]; then
+            c1all=1; base_all=$own1     # carves made before every rank had its first
+        fi
+        if [ "$c2said" = 0 ] && [ "$c1all" = 1 ] && [ "$own1" -gt "$base_all" ] && [ "$own1" -ge "$P1_CARVES" ]; then
+            c2said=1; covpub aw_c2
+        fi
+        if [ "$c2said" = 1 ]; then
+            ranks_done=$(covn aw_c2)
+            [ "$ranks_done" -ge "$NODES" ] && { why=coverage; break; }
+        fi
+        [ "$(date +%s)" -ge "$t_cap" ] && break
+    fi
 done
-rec "PHASE1 end_ns=$(date +%s%N) files=$i"
+[ "$i" -ge "$BURST_MAX" ] && why=max_files
+[ -n "$cpid" ] && { kill "$cpid" 2>/dev/null; wait "$cpid" 2>/dev/null; }
+rm -f "$craw"
+rec "PHASE1 end_ns=$(date +%s%N) files=$i own_carves=$own1 carves_before_all_first=${base_all:-?} ranks_done=$ranks_done of=$NODES why=$why cap_s=$BURST_CAP_S"
 snap S1
 r=$(aw_barrier aw_p2)
 case $? in 0) ;; 2) peer_out "$r" ;; *) fail_out "barrier=aw_p2 rank=$RANK" "not every node finished the burst" ;; esac
@@ -426,15 +521,19 @@ rec "PHASE3 end_ns=$(date +%s%N)"
 
 # ---- 4. empty-retain-reuse: a disposable cohort, its chunks, its return -----
 ccph p4
+p4_stacks_start
 mkdir -p "$D/disp_r$RANK" || fail_out "phase4_mkdir=failed rank=$RANK" "mkdir of the disposable directory failed"
 i=0
 while [ "$i" -lt 256 ]; do : > "$D/disp_r$RANK/d$i" || fail_out "phase4_create=failed i=$i rank=$RANK" "a create in the disposable directory failed"; i=$((i + 1)); done
 : > "$D/disp_r$RANK/keep"
+p4step created
 sync -f "$MNT"
+p4step synced
 # every cohort inode number, then the chunks the cohort occupies COMPLETELY
 # (all 64 numbers of a 64-aligned range are cohort members; `keep` was
 # created last, so its chunk is never complete and is never a target)
 COHORT_INOS=$(stat -c '%i' "$D/disp_r$RANK"/d[0-9]* 2>/dev/null | sort -n)
+p4step statted
 [ "$(printf '%s\n' "$COHORT_INOS" | wc -l)" = 256 ] || fail_out "phase4_stat=short rank=$RANK" "could not stat all 256 disposable files"
 TARGETS=$(printf '%s\n' "$COHORT_INOS" | awk '{c=int($1/64)*64; n[c]++} END{for(c in n) if(n[c]==64) print c}' | sort -n)
 [ -n "$TARGETS" ] || fail_out "targets=0 rank=$RANK" "no chunk is fully occupied by the disposable cohort (256 contiguous creates should fill at least three)"
@@ -448,16 +547,20 @@ for c in $TARGETS; do
     NT=$((NT + 1))
 done
 [ "$NT" -ge 1 ] || fail_out "targets_confirmed=0 rank=$RANK" "no candidate chunk was confirmed by the live query as whole, unholed and fully allocated"
+p4step queried
 snap S3
 REL3=0; for ag in $(printf '%s\n' "$S_S3" | awk '$1 ~ /^ag=/ {sub("ag=","",$1); print $1}'); do REL3=$(( REL3 + $(agval "$S_S3" "$ag" releases) )); done
 rm -f "$D/disp_r$RANK"/d[0-9]* || fail_out "phase4_rm=failed rank=$RANK" "the remove of the disposable files failed"
+p4step removed
 sync -f "$MNT"
+p4step rmsynced
 rec "PHASE4 removed=256 end_ns=$(date +%s%N) releases_before=$REL3"
 # wait, per target, for the live query to show every inode free: the free is
 # deferred inactivation, and only the inode btree says it happened
 EMPTY=0
 for c in $TARGETS; do
     grep -q "^TARGET chunk=$c rejected=1" "$REC" && continue
+    p4step "wait-$c"
     w=0; fc=""
     while [ "$w" -le "$EMPTY_WAIT_S" ]; do
         q=$(chunkq "$c"); fc=$(cqval "$q" freecount)
@@ -469,6 +572,7 @@ for c in $TARGETS; do
 done
 body=$(cat "$WIT" 2>/dev/null); RELNOW=0
 for ag in $(printf '%s\n' "$body" | awk '$1 ~ /^ag=/ {sub("ag=","",$1); print $1}'); do RELNOW=$(( RELNOW + $(agval "$body" "$ag" releases) )); done
+p4step emptied
 rec "PHASE4 targets=$NT empty=$EMPTY releases_after=$RELNOW"
 # reuse in place: bounded creates until one lands inside an emptied target;
 # every created inode is recorded, so the checker knows each target's exact
@@ -489,6 +593,8 @@ else
     rec "REUSE none creates=$i"
 fi
 rec "PHASE4 reuse_end_ns=$(date +%s%N)"
+p4step reused
+p4_stacks_stop
 
 # ---- the retained cohort: inode numbers, recorded outside the filesystem ----
 sleep 3

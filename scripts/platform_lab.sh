@@ -35,12 +35,28 @@ set=$(lab_nodes "$PLAT" | tr ' ' '\n' | awk 'NF' | head -n 2 | tr '\n' ' ') \
 [ -n "$set" ] || { echo "platform_lab: no verification set for $PLAT in $MXFS_LAB" >&2; exit 2; }
 portal=$(lab_need storage portal) || exit 2
 
-# shellcheck disable=SC2086  # one argument per node
-vmhold_take "platform_lab $PLAT" $set || { echo "platform_lab: cannot hold [$set] in the VM pool" >&2; exit 2; }
-# shellcheck disable=SC2086
-tools/vm_pool.sh up $set || { echo "platform_lab: [$set] did not come up" >&2; exit 2; }
-# shellcheck disable=SC2086
-( setsid tools/vm_pool.sh release --after $$ $set </dev/null >/dev/null 2>&1 & )
+# Inside a lap queue that took this set from the pool ('#@pool 2 <platform>',
+# MXFS_POOL_NODES), the queue holds every VM of it exclusively and has started
+# them.  A hold of this script's own is a blocking shared flock on the same
+# file, which waits on its own caller for good: lapq_wtp2's line 3 was killed
+# at its 300 s bound with nothing printed, and every lap after it found no LUN.
+held=0
+if [ -n "${MXFS_POOL_NODES:-}" ]; then
+    held=1
+    for v in $set; do
+        case ",$MXFS_POOL_NODES," in *",$v,"*) ;; *) held=0 ;; esac
+    done
+fi
+if [ "$held" = 1 ]; then
+    echo "platform_lab: [$set] held and started by the calling queue (MXFS_POOL_NODES=$MXFS_POOL_NODES)"
+else
+    # shellcheck disable=SC2086  # one argument per node
+    vmhold_take "platform_lab $PLAT" $set || { echo "platform_lab: cannot hold [$set] in the VM pool" >&2; exit 2; }
+    # shellcheck disable=SC2086
+    tools/vm_pool.sh up $set || { echo "platform_lab: [$set] did not come up" >&2; exit 2; }
+    # shellcheck disable=SC2086
+    ( setsid tools/vm_pool.sh release --after $$ $set </dev/null >/dev/null 2>&1 & )
+fi
 
 # shellcheck disable=SC2086
 line=$(tools/lun_pool.sh alloc --owner "$$" --what "platform_lab $PLAT" $set) \

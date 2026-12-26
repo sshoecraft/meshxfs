@@ -62,9 +62,9 @@
 set -u
 cd /src/mxfs || exit 1
 LABEL=${1:-s489b}
-GATE=${GATE:-tests/evidence/sess489_ailpin_census_s489a.log}
-LOG=tests/evidence/sess487_chain139_persig_ab_$LABEL.log
-O=tests/evidence/sess487_persig_ab_$LABEL
+GATE=${GATE:-/mxfs/evidence/sess489_ailpin_census_s489a.log}
+LOG=/mxfs/evidence/sess487_chain139_persig_ab_$LABEL.log
+O=/mxfs/evidence/sess487_persig_ab_$LABEL
 SSH=tools/mxfs_sshpass.sh
 ROWS=${ROWS:-crash_consistency dir_reuse_coherency dirent_durability dirent_publish_integrity dirent_type_integrity zero_silent_loss cache_coherency strong_consistency rsync_paired}
 LEGS=${LEGS:-A B}

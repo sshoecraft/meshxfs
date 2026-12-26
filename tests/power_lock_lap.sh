@@ -42,7 +42,7 @@ while [ ! -f run.sh ] && [ "$(pwd)" != / ]; do cd ..; done
 GROUP=${POWER_GROUP:-g4d}
 DELAY=${PREFLIGHT_DELAY_S:-8}
 KMSG_MAX=40
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_powerlock_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_powerlock_$LABEL
 mkdir -p "$OUT"
 echo "LAP power_lock start $(date -u +%FT%TZ) label=$LABEL group=$GROUP delay_s=$DELAY LAB_POWER_LOCK=${LAB_POWER_LOCK:-(unset)} out=$OUT"
 

@@ -19,6 +19,27 @@ THRESH="${RATIO_THRESHOLD:-105}"   # mxfs wall must be <= THRESH% of XFS (within
 
 emit() { echo "RESULT: $1 | test=$SUITE_TEST_NAME | nodes=$NODES | measured=$2 | reason=${3:-}"; [ "$1" = PASS ]; }
 
+# The prep's module arguments, read from the module the prep loaded, BEFORE this
+# test unloads it for its XFS legs: each mxfs leg reloads with exactly these.  A
+# bare 'insmod ... force_transport=1' dropped target_cache_protected=1 (and the
+# deployment's target_retire_contract), so the module correctly refused the
+# clustered RW mount (P-DOMAIN-REFUSED: fua_disable=1 with target_cache_protected=0)
+# and the 1-node row was void.  Names in MXFS_EXTRA_MODARGS are carried too.
+P=/sys/module/mxfs/parameters
+PREP_ARGS=()
+if [ -d "$P" ]; then
+    for k in force_transport target_cache_protected log_repeat_limit \
+             $(for w in ${MXFS_EXTRA_MODARGS:-}; do echo "${w%%=*}"; done); do
+        [ -r "$P/$k" ] && PREP_ARGS+=("$k=$(cat "$P/$k")")
+    done
+    if [ -r "$P/target_retire_contract" ]; then
+        rc_v=$(cat "$P/target_retire_contract")
+        # a value with a space must reach the kernel's parser quoted (lib/cmdline.c)
+        [ -n "$rc_v" ] && [ "$rc_v" != "(null)" ] && PREP_ARGS+=("target_retire_contract=\"$rc_v\"")
+    fi
+fi
+[ "${#PREP_ARGS[@]}" -gt 0 ] || { emit FAIL "setup" "mxfs is not loaded: the prep's module arguments cannot be read (run after the prep)"; exit 1; }
+
 # Ensure a LOCAL source tree (don't benchmark over NFS); seed from /src if thin.
 cnt=$(find "$SRC" -type f 2>/dev/null | wc -l)
 if [ "$cnt" -lt 1000 ]; then
@@ -57,7 +78,8 @@ xfs_leg() {   # -> echoes "<wall_ms> <filecount>"; leaves device unmounted
 mxfs_leg() {  # -> echoes "<wall_ms> <filecount>"; leaves node MOUNTED on fresh mxfs
     mountpoint -q "$MNT" && umount "$MNT"
     modprobe libcrc32c 2>/dev/null || true
-    lsmod | grep -q '^mxfs' || insmod "$MODULE" dyndbg=+p force_transport=1 || return 1
+    lsmod | grep -q '^mxfs' || insmod "$MODULE" dyndbg=+p "${PREP_ARGS[@]}" || return 1
+    [ "$(cat "$P/target_cache_protected" 2>/dev/null)" = "$(printf '%s\n' "${PREP_ARGS[@]}" | sed -n 's/^target_cache_protected=//p')" ] || return 1
     "$MKFS_MXFS" -f "$DEV" >/dev/null 2>&1 || return 1
     mount -t mxfs "$DEV" "$MNT" || return 1
     local ms; ms=$(timed_rsync m)

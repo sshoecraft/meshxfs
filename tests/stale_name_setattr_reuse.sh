@@ -159,7 +159,7 @@ NODES=$(tools/mxfs_lab.sh group "$GROUP")
 . tests/lib/runlock.sh
 vmhold_take "stale_name_setattr_reuse $LABEL" $NODES \
     || { echo "RESULT: ABORT label=$LABEL -- could not hold $NODES"; exit 2; }
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_stale_name_setattr_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_stale_name_setattr_$LABEL
 mkdir -p "$OUT"
 MARK="STALE-NAME-SETATTR-$LABEL-$$"
 P=/sys/module/mxfs/parameters

@@ -45,7 +45,7 @@ RES=mxfs; MNT=/mnt/shared
 LAPS=${LAPS:-6}
 WEDGE_BUDGET=${WEDGE_BUDGET:-400}
 MOUNT_BUDGET=${MOUNT_BUDGET:-300}
-EVID="$REPO/tests/evidence/pve_conflict_outage/$(date -u +%Y%m%dT%H%M%SZ)"
+EVID="/mxfs/evidence/pve_conflict_outage/$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$EVID" || exit 1
 
 on() {  # <host> <cmd> [timeout]

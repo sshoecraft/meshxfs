@@ -39,7 +39,7 @@ W=${2:-test1}; H2=${3:-test2}; H1=${4:-test3}; H3=${5:-test4}; H4=${6:-test5}
 cd "$(dirname "$0")/.." || exit 2
 SSH=tools/mxfs_sshpass.sh
 MNT=${MXFS_MNT:-/mnt/shared}
-OUT=${D512_OUT:-tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d512t8}
+OUT=${D512_OUT:-/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d512t8}
 mkdir -p "$OUT"
 # rs/rsx/measure/capture_require (tests/lib/rig.sh): the kernel-log captures
 # a verdict is counted from cross the boundary in the parent shell first; a

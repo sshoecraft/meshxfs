@@ -43,7 +43,7 @@
 #
 # Refuses pve9-1 and pve9-2: they are the pair this one runs beside, and every
 # phase here rewrites a host.
-# Evidence: tests/evidence/pve_nested_pair/<UTC stamp>/
+# Evidence: /mxfs/evidence/pve_nested_pair/<UTC stamp>/
 set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 . "$REPO/tools/mxfs_lab.sh"
@@ -62,7 +62,7 @@ read -r -a NAMES <<<"${NESTED_PAIR:-pve9-3 pve9-4}"
 PHASES=("$@")
 [ "${#PHASES[@]}" -gt 0 ] || PHASES=(build start prep cluster)
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-EVID="$REPO/tests/evidence/pve_nested_pair/$STAMP"
+EVID="/mxfs/evidence/pve_nested_pair/$STAMP"
 mkdir -p "$EVID" || exit 1
 
 say() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$EVID/log"; }

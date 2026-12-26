@@ -56,7 +56,7 @@ LAYOUT_BUDGET=${LAYOUT_BUDGET:-180}
 DELETE_BUDGET=${DELETE_BUDGET:-10}
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 D=$MNT/imgdel/$STAMP-$LABEL
-EVID="$REPO/tests/evidence/pve_image_delete_logs/$STAMP-$LABEL"
+EVID="/mxfs/evidence/pve_image_delete_logs/$STAMP-$LABEL"
 mkdir -p "$EVID" || exit 2
 bad=0
 

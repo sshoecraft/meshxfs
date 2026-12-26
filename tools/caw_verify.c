@@ -57,6 +57,13 @@ static uint32_t lbs;
  * gets one.  A correct SG_IO issuer retries; without this, a lone UA looks like
  * a hard CAW failure.  Off by default (single-path behaviour unchanged). */
 static int g_retry_ua = 0;
+/* --stop-on-conflict: race mode ends a racer at its first RESERVATION CONFLICT.  A racer fenced
+ * by PREEMPT AND ABORT otherwise keeps issuing CAWs that all conflict, and the lab target logs one
+ * kernel line per conflict (cawrace2: ~41k in 70 s, which halted the rig as a log flood).  One
+ * conflict is all the measurement needs: it proves the fence landed inside the race. */
+static int g_stop_conflict = 0;
+/* SCSI status of the last command do_scsi_io() issued (0x18 = RESERVATION CONFLICT) */
+static int g_last_status = 0;
 
 static int do_scsi_io(int fd, unsigned char *cdb, int cdb_len,
                       void *buf, int len, int dxfer_dir, int *miscompare)
@@ -83,8 +90,10 @@ static int do_scsi_io(int fd, unsigned char *cdb, int cdb_len,
 
         if (ioctl(fd, SG_IO, &hdr) < 0) {
             fprintf(stderr, "SG_IO ioctl failed: %s\n", strerror(errno));
+            g_last_status = -1;
             return -1;
         }
+        g_last_status = hdr.status;
         if (hdr.status != 0 || hdr.host_status != 0 || hdr.driver_status != 0) {
             /* MISCOMPARE sense key = 0x0E */
             if (hdr.sb_len_wr > 2 && (sense[2] & 0x0F) == 0x0E) {
@@ -166,17 +175,134 @@ static int scsi_compare_and_write(int fd, uint64_t lba,
     return rc;
 }
 
+/*
+ * race: is COMPARE AND WRITE one atomic step at the target across initiators and paths?
+ *
+ * Several racers (processes on different paths of one LU, or on different hosts) each loop: FUA-read
+ * the block, then CAW expecting exactly what they read and writing a record of their own.  A record
+ * is: bytes 0-7 its stamp ((racer id << 48) | counter), bytes 8-15 the stamp of the record it
+ * replaced, bytes 16.. a fill derived from the stamp.  Each success is logged as 'S <from> <to>'.
+ *
+ * If the target is atomic, the successes of all racers together form ONE chain: no two successes
+ * share a <from> (two CAWs that both matched the same image), and every block read is whole (its
+ * fill matches its stamp, so no mix of two writes).  tests/caw_race_chain.py merges the racers' logs
+ * and checks both.  A block that holds no racer record (first round) is treated as stamp 0.
+ */
+static uint64_t race_get64(const unsigned char *b)
+{
+    uint64_t v = 0;
+
+    for (int i = 7; i >= 0; i--)
+        v = (v << 8) | b[i];
+    return v;
+}
+
+static void race_put64(unsigned char *b, uint64_t v)
+{
+    for (int i = 0; i < 8; i++)
+        b[i] = (uint8_t)(v >> (8 * i));
+}
+
+static unsigned char race_fill_byte(uint64_t stamp, uint32_t i)
+{
+    uint64_t x = stamp * 0x9E3779B97F4A7C15ull + i;
+
+    x ^= x >> 29;
+    return (unsigned char)(x ^ (x >> 7));
+}
+
+/* 1 = a whole racer record, 0 = not a racer record (fresh block), -1 = torn (a mix) */
+static int race_classify(const unsigned char *b, uint64_t *stamp)
+{
+    uint64_t s = race_get64(b);
+    uint32_t bad = 0;
+
+    *stamp = s;
+    if (s == 0)
+        return 0;
+    for (uint32_t i = 16; i < lbs; i++)
+        if (b[i] != race_fill_byte(s, i))
+            bad++;
+    if (bad == 0)
+        return 1;
+    /* foreign bytes match a fill byte 1 time in 256; a mix of two racer records leaves a
+     * whole-sector run of the other record's fill, at most 7/8 of a 4K block mismatched */
+    return bad > (lbs - 16) / 16 * 15 ? 0 : -1;
+}
+
+static int race_mode(int fd, uint64_t lba, long rounds, unsigned int id, const char *logpath)
+{
+    unsigned char *cur = malloc(lbs), *want = malloc(lbs);
+    FILE *log = fopen(logpath, "w");
+    long ok = 0, mis = 0, err = 0, torn = 0, fresh = 0;
+    uint64_t counter = 0;
+
+    if (!cur || !want || !log) {
+        fprintf(stderr, "race: setup failed (%s)\n", log ? "out of memory" : strerror(errno));
+        return 1;
+    }
+    for (long r = 0; r < rounds; r++) {
+        uint64_t from, to;
+        int miscompare = 0, cls;
+
+        if (scsi_read16_fua(fd, lba, cur, 1) < 0) {
+            err++;
+            fprintf(log, "E read round=%ld\n", r);
+            continue;
+        }
+        cls = race_classify(cur, &from);
+        if (cls < 0) {
+            torn++;
+            fprintf(log, "T %llu round=%ld\n", (unsigned long long)from, r);
+        }
+        if (cls == 0) {
+            fresh++;
+            from = 0;
+        }
+        to = ((uint64_t)id << 48) | ++counter;
+        race_put64(want, to);
+        race_put64(want + 8, from);
+        for (uint32_t i = 16; i < lbs; i++)
+            want[i] = race_fill_byte(to, i);
+        if (scsi_compare_and_write(fd, lba, cur, want, &miscompare) < 0) {
+            err++;
+            fprintf(log, "E caw round=%ld to=%llu status=0x%02x\n", r, (unsigned long long)to,
+                    g_last_status & 0xff);
+            if (g_stop_conflict && g_last_status == 0x18) {
+                fprintf(log, "STOP reservation conflict round=%ld\n", r);
+                break;
+            }
+            continue;
+        }
+        if (miscompare) {
+            mis++;
+            continue;
+        }
+        ok++;
+        fprintf(log, "S %llu %llu\n", (unsigned long long)from, (unsigned long long)to);
+    }
+    fprintf(log, "RACER id=%u rounds=%ld ok=%ld miscompare=%ld err=%ld torn=%ld fresh=%ld lbs=%u\n",
+            id, rounds, ok, mis, err, torn, fresh, lbs);
+    fclose(log);
+    printf("RACER id=%u rounds=%ld ok=%ld miscompare=%ld err=%ld torn=%ld fresh=%ld lbs=%u\n",
+           id, rounds, ok, mis, err, torn, fresh, lbs);
+    return err || torn ? 1 : 0;
+}
+
 static void usage(const char *prog)
 {
     fprintf(stderr,
             "Usage:\n"
             "  %s [--retry-ua] write <device> <lba> <pattern_byte_hex>\n"
             "  %s [--retry-ua] read  <device> <lba> [expected_byte_hex]\n"
+            "  %s [--retry-ua] [--stop-on-conflict] race  <device> <lba> <rounds> <racer_id 1..65535> <logfile>\n"
             "\n"
             "  lba: a device LBA, in the device's own logical blocks\n"
             "  pattern_byte_hex / expected_byte_hex: 00..ff\n"
-            "  --retry-ua: retry on UNIT ATTENTION (needed on dm-multipath)\n",
-            prog, prog);
+            "  race: read + CAW loop; check the merged logs with tests/caw_race_chain.py\n"
+            "  --retry-ua: retry on UNIT ATTENTION (needed on dm-multipath)\n"
+            "  --stop-on-conflict: race ends at the first RESERVATION CONFLICT\n",
+            prog, prog, prog);
     exit(2);
 }
 
@@ -184,8 +310,11 @@ int main(int argc, char **argv)
 {
     /* pull the optional --retry-ua flag out of argv, keep positional parsing */
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--retry-ua") == 0) {
-            g_retry_ua = 1;
+        if (strcmp(argv[i], "--retry-ua") == 0 || strcmp(argv[i], "--stop-on-conflict") == 0) {
+            if (argv[i][2] == 'r')
+                g_retry_ua = 1;
+            else
+                g_stop_conflict = 1;
             for (int j = i; j < argc - 1; j++)
                 argv[j] = argv[j + 1];
             argc--;
@@ -267,6 +396,17 @@ int main(int argc, char **argv)
         else
             printf("[write] LOCAL DIVERGENCE: post-read != written pattern\n");
         return match ? 0 : 1;
+    }
+
+    if (strcmp(mode, "race") == 0) {
+        if (argc < 7)
+            usage(argv[0]);
+        long rounds = strtol(argv[4], NULL, 0);
+        unsigned long id = strtoul(argv[5], NULL, 0);
+
+        if (rounds <= 0 || id == 0 || id > 0xFFFF)
+            usage(argv[0]);
+        return race_mode(fd, lba, rounds, (unsigned int)id, argv[6]);
     }
 
     if (strcmp(mode, "read") == 0) {

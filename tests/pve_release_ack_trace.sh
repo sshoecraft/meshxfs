@@ -21,7 +21,7 @@
 #        e.g. tests/pve_release_ack_trace.sh tests/pve_tree_walk.sh seed both touch0
 # Env:   PVE_PAIR (default "192.168.1.80 192.168.1.81"), SETTLE_S (default 120:
 #        a ten-send window plus the slowest burst measured, ~60 s, twice)
-# Evidence: tests/evidence/pve_release_ack_trace/<UTC stamp>-<addr>/
+# Evidence: /mxfs/evidence/pve_release_ack_trace/<UTC stamp>-<addr>/
 set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 SSHP="$REPO/tools/mxfs_sshpass.sh"
@@ -30,7 +30,7 @@ read -r -a PAIR <<<"${PVE_PAIR:-192.168.1.80 192.168.1.81}"
 [ "$#" -gt 0 ] || { echo "usage: $0 <command ...>"; exit 2; }
 SETTLE_S=${SETTLE_S:-120}
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-EVID="$REPO/tests/evidence/pve_release_ack_trace/$STAMP-${PAIR[0]}"
+EVID="/mxfs/evidence/pve_release_ack_trace/$STAMP-${PAIR[0]}"
 mkdir -p "$EVID" || exit 1
 say() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$EVID/log"; }
 on() {  # <host> <cmd> [timeout]

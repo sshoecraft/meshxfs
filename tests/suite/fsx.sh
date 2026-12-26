@@ -24,7 +24,17 @@ rm -rf "$W" 2>/dev/null; mkdir -p "$W" || {
 # the mount after the row could not otherwise say why the removal failed
 # (D-FSX-ROW-WORK-DIRECTORY-LEFT-ON-THE-MXFS-MOUNT-AFTER-ITS-EXIT-TRAP-RAN-RM-RF).
 # Unset, the trap discards both, as the board runs it.
-if [ -n "${FSX_TRAP_LOG:-}" ]; then
+# FSX_TRAP_HOLD_MS=<ms> (TEST ONLY, with FSX_TRAP_LOG) runs the removal as rm
+# -rf's own two steps with that hold between them: the directory's names
+# removed, then the directory itself.  A name created in the directory between
+# the two leaves it on the mount; the hold widens that interval so a lap meets
+# it for certain
+# (D-FSX-FAIL-FILES-LAP-WRITER-RECREATES-A-TEST-FILE-AND-LEAVES-THE-WORK-DIRECTORY).
+if [ -n "${FSX_TRAP_LOG:-}" ] && [ -n "${FSX_TRAP_HOLD_MS:-}" ]; then
+    # each step's line also carries its epoch ns, so a lap can place another
+    # writer's operations inside the interval or outside it
+    trap 'rm -rfv -- "$W"/* "$W"/.[!.]* > "$FSX_TRAP_LOG" 2>&1; echo "trap_hold_ms=$FSX_TRAP_HOLD_MS from $(date +%T.%N) ns=$(date +%s%N)" >> "$FSX_TRAP_LOG"; sleep "$((FSX_TRAP_HOLD_MS / 1000)).$(printf %03d $((FSX_TRAP_HOLD_MS % 1000)))"; rmdir -v -- "$W" >> "$FSX_TRAP_LOG" 2>&1; echo "trap_rm_rc=$? at $(date +%T.%N) ns=$(date +%s%N)" >> "$FSX_TRAP_LOG"' EXIT
+elif [ -n "${FSX_TRAP_LOG:-}" ]; then
     trap 'rm -rfv "$W" > "$FSX_TRAP_LOG" 2>&1; echo "trap_rm_rc=$? at $(date +%T.%N)" >> "$FSX_TRAP_LOG"' EXIT
 else
     trap 'rm -rf "$W" 2>/dev/null' EXIT

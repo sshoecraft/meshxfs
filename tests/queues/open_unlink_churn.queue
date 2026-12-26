@@ -1,0 +1,8 @@
+# D-OPEN-OF-A-FILE-A-PEER-DELETED-RETURNS-ESTALE-NOT-ENOENT: the benchmark churn on both nodes, current build
+export GROUP=g2e
+export CONFIG=2/net/mesh/direct4k
+export MODE=churn
+export SECS=120
+tests/open_unlink_race_lap.sh ch1
+tests/open_unlink_race_lap.sh ch2
+tests/open_unlink_race_lap.sh ch3

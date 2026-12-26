@@ -7,9 +7,9 @@
 # node_death_replay row (chains 55/56 run it separately).  budget: budgets sum
 # 570 + 12 x 6 + 15 => wrapper 660 s.
 cd /src/mxfs || exit 1
-while ! grep -q "^DONE" tests/evidence/sess447_chain56_default_on_streak_s447f.log 2>/dev/null; do sleep 30; done
+while ! grep -q "^DONE" /mxfs/evidence/sess447_chain56_default_on_streak_s447f.log 2>/dev/null; do sleep 30; done
 LABEL=${1:-s447g}
-LOG=tests/evidence/sess447_chain57_pending_rows_$LABEL.log
+LOG=/mxfs/evidence/sess447_chain57_pending_rows_$LABEL.log
 {
   echo "=== sess447 chain57 start $(date -u +%FT%TZ) sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') VERSION=$(cat VERSION) ==="
   timeout 300 ./run.sh 32/disk/caw/mpath prep_cluster; prc=$?; echo "STAGE prep rc=$prc"

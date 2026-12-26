@@ -35,6 +35,8 @@
 #   7. The disk of VMID moved online to LOCAL and back to SHARED; files
 #      verified after each move.  VMID stopped; `qemu-img check` of its image
 #      on C must find no errors.
+#      The original, the restored copy and the archive are then removed: the
+#      volume does not hold them and the template together.
 #   8. A template (TVMID, a qcow2 full clone of SRC_VMID), a linked clone of
 #      it (LVMID) moved to C and booted there, a file written and verified;
 #      the template's base image must hash the same before and after, on B.
@@ -63,7 +65,7 @@
 #               run here)
 #   WRITE_MB (16)  MAXF (16)  SETTLE_S (15)  BOOT_BUDGET (130)  OVERHEAD_S (15)
 #   KEEP=1      leave the guests and archives in place
-# Evidence: tests/evidence/pve_storage_ops/<UTC stamp>/
+# Evidence: /mxfs/evidence/pve_storage_ops/<UTC stamp>/
 set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 SSHP="$REPO/tools/mxfs_sshpass.sh"
@@ -78,10 +80,10 @@ WRITE_MB=${WRITE_MB:-16}; MAXF=${MAXF:-16}; SETTLE_S=${SETTLE_S:-15}
 BOOT_BUDGET=${BOOT_BUDGET:-130}; OVERHEAD_S=${OVERHEAD_S:-15}
 CPU=${CPU:-x86-64-v2}
 TAG="mxfs storage-ops test guest (tests/pve_storage_ops.sh)"
-EVID=${EVID:-$REPO/tests/evidence/pve_storage_ops/$(date -u +%Y%m%dT%H%M%SZ)}
+EVID=${EVID:-/mxfs/evidence/pve_storage_ops/$(date -u +%Y%m%dT%H%M%SZ)}
 mkdir -p "$EVID" || exit 1
 LOG=$EVID/log
-BAD='I/O error|blocked for more than|WARNING:|BUG:|Oops|Shutting down filesystem|P-WITHDRAW|RECOVERY_BLOCKED|self-fenc|corrupt|Call Trace'
+. "$REPO/tests/lib/pve_kmsg_bad.sh"   # kmsg_bad, kmsg_stall
 bad=0
 
 on() {  # <host> <cmd> [timeout]
@@ -237,10 +239,14 @@ mv_budget() {  # <bytes> -> seconds: twice the time to read them at the LUN's ra
 src=$(node_of "$SRC_VMID")
 [ -n "$src" ] && [ -n "${ADDR[$src]:-}" ] || { fail "source VM $SRC_VMID is on no host given"; exit 1; }
 on "${ADDR[$src]}" "qm status $SRC_VMID" 20 | grep -q 'status: stopped' || { fail "source VM $SRC_VMID is not stopped"; exit 1; }
-used=$(on "${ADDR[$src]}" "du -B1 \$(pvesm path \$(qm config $SRC_VMID | sed -n 's/^virtio0: \([^,]*\).*/\1/p')) | cut -f1" 30)
-# a source whose disk is gone (the volume was formatted again under its
-# config) answers du with an error, not a number
-[[ "$used" =~ ^[0-9]+$ ]] || { fail "source VM $SRC_VMID's disk could not be sized (${used:-no answer}): rebuild it with scripts/pve_cloud_guest.sh"; exit 1; }
+# the bytes the source's disk holds: a file's allocation from du, or a thin
+# logical volume's (scripts/pve_guest_src.sh puts it on local-lvm) from its
+# size and data percent; du on a block device answers 0
+used=$(on "${ADDR[$src]}" "p=\$(pvesm path \$(qm config $SRC_VMID | sed -n 's/^virtio0: \([^,]*\).*/\1/p')) || exit 1
+    if [ -b \"\$p\" ]; then lvs --noheadings --units b --nosuffix -o lv_size,data_percent \"\$p\" | awk '{printf \"%d\\n\", \$1 * \$2 / 100}'
+    else du -B1 \"\$p\" | cut -f1; fi" 30)
+# a source whose disk is gone answers with an error, not a number
+[[ "$used" =~ ^[0-9]+$ ]] && [ "$used" -gt 0 ] || { fail "source VM $SRC_VMID's disk could not be sized (${used:-no answer}): rebuild it with scripts/pve_guest_src.sh"; exit 1; }
 say "source image allocated: $(( used / 1048576 )) MiB"
 # a clone made on another node than the source's needs --target
 TGT=; [ "$src" = "$NA" ] || TGT="--target $NA"
@@ -355,6 +361,21 @@ else
     fail "restored VM $RVMID did not boot on $NC within ${BOOT_BUDGET}s"
 fi
 
+# The original, its restored copy and the archive are done with.  With a source of
+# 4.5 GiB the three hold about 25 GiB, and the template on top filled the test
+# volume (27.7 GiB): the linked clone's writes and the container template's
+# download met ENOSPC (kernels 6.17 and 7.0, 2026-12-20; the source was 984 MiB
+# until then).  Free space is printed on both sides, so a later ENOSPC can be told
+# from a false one.
+room() { say "  $1: $(on "$A" "df -B1M --output=avail,size $MNT | tail -1 | awk '{print \$1 \" of \" \$2 \" MiB free\"}'" 30)"; }
+room "volume after step 7"
+for v in $VMID $RVMID; do
+    n=$(node_of "$v"); [ -n "$n" ] || continue
+    on "${ADDR[$n]}" "qm stop $v --skiplock 1 >/dev/null 2>&1; qm destroy $v --purge 1 --destroy-unreferenced-disks 1 >/dev/null 2>&1; echo DESTROY_RC=\$?" 300 | tail -1 | grep -q 'DESTROY_RC=0' || fail "VM $v on $n could not be destroyed"
+done
+on "$A" "rm -f $MNT/dump/vzdump-qemu-$VMID-*" 60
+room "volume after removing the finished guests and the archive"
+
 # 8. template, linked clone booted on another host than the template's:
 # C, or B when there are only two (C is then A, and a migration to the host
 # it is on is refused)
@@ -382,6 +403,8 @@ say "  base sha256 on $NB after the linked clone ran: ${b1:0:16}"
 lim=$(on "$L" "pvesm path \$(qm config $LVMID | sed -n 's/^virtio0: \([^,]*\).*/\1/p')" 30)
 timed lclone_check "$B" 120 "qemu-img check $lim" 'No errors were found'
 
+room "volume after the linked clone"
+
 # 9. a container on the datastore, restart-migrated
 if [ -z "$CT_TEMPLATE" ]; then
     CT_TEMPLATE=$(on "$A" "pveam update >/dev/null 2>&1; pveam available --section system | awk '/alpine-.*_amd64/{print \$2}' | sort -V | tail -1" 60 | tail -1)
@@ -402,8 +425,8 @@ timed ct_stop "$B" 60 "pct shutdown $CTID --timeout 40 && pct status $CTID" 'sta
 # 10. the hosts' kernel logs
 for n in "${NODES[@]}"; do
     on "${ADDR[$n]}" "journalctl -k --since @$(cat "$EVID/t0-$n") --no-pager -o short-monotonic" 60 > "$EVID/kmsg-$n.txt"
-    hbad=$(grep -aE "$BAD" "$EVID/kmsg-$n.txt")
-    say "$n kernel log: $(wc -l < "$EVID/kmsg-$n.txt") lines, mxfs $(grep -ac mxfs "$EVID/kmsg-$n.txt"), bad=$(grep -c . <<<"$hbad")"
+    hbad=$(kmsg_bad "$EVID/kmsg-$n.txt")
+    say "$n kernel log: $(wc -l < "$EVID/kmsg-$n.txt") lines, mxfs $(grep -ac mxfs "$EVID/kmsg-$n.txt"), bad=$(grep -c . <<<"$hbad") $(kmsg_stall "$EVID/kmsg-$n.txt")"
     [ -z "$hbad" ] || fail "$n logged: $(head -3 <<<"$hbad" | tr '\n' ' ' | cut -c1-400)"
     on "${ADDR[$n]}" "grep -q ' $MNT mxfs ' /proc/mounts && echo WHOLE" 20 | grep -q WHOLE || fail "$n no longer holds $MNT"
 done

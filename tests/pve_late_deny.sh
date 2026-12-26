@@ -29,6 +29,7 @@
 set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 SSHP="$REPO/tools/mxfs_sshpass.sh"
+. "$REPO/tests/lib/oops_count.sh"
 read -r -a H <<<"${PVE_PAIR:-192.168.120.137 192.168.120.192}"
 [ "${#H[@]}" = 2 ] || { echo "PVE_PAIR must name two hosts" >&2; exit 2; }
 MNT=/mnt/shared
@@ -37,7 +38,7 @@ DENIES=${DENIES:-60}
 LOAD_S=${LOAD_S:-60}
 FILES_PER=${FILES_PER:-20}
 WRITE_MB=${WRITE_MB:-4}
-EVID="$REPO/tests/evidence/pve_late_deny/$(date -u +%Y%m%dT%H%M%SZ)"
+EVID="/mxfs/evidence/pve_late_deny/$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$EVID" || exit 1
 STAMP=$(date -u +%H%M%S)
 PARAM=/sys/module/mxfs/parameters
@@ -84,7 +85,12 @@ for h in "${H[@]}"; do
     d=$(count "$h" 'P-TEST-DENY-DELAY ')
     n=$(count "$h" 'P-DENY-NOT-ASKED')
     f=$(count "$h" 'AG lock failed')
-    s=$(count "$h" 'Shutting down|P-WITHDRAW|BUG:|blocked for more')
+    s=$(count "$h" 'Shutting down|P-WITHDRAW|blocked for more')
+    # oopses per event, from any of their lines: counting 'BUG:' alone misses an
+    # oops that prints none (a general protection fault) or whose line was lost
+    on "$h" "journalctl -k -b --no-pager | sed -n '/mxfs-test: late deny $STAMP/,\$p'" 30 > "$EVID/kmsg-$h.txt"
+    case $s in ''|*[!0-9]*) s=1 ;; esac   # an unreadable journal is not a clean one
+    s=$(( s + $(oops_events "$EVID/kmsg-$h.txt") ))
     m=$(on "$h" "grep -c ' $MNT mxfs ' /proc/mounts" 15)
     say "$h held-denies=$d deny-not-asked=$n ag-lock-failed=$f shutdown/withdraw/bug=$s mounted=$m"
     on "$h" "journalctl -k -b --no-pager | sed -n '/mxfs-test: late deny $STAMP/,\$p' | grep -aE 'P-DENY-NOT-ASKED|AG lock failed|Shutting down|P-WITHDRAW|Corruption' | head -8" 20 | cut -c1-260 | tee -a "$EVID/log"

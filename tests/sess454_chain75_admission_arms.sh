@@ -12,8 +12,8 @@
 cd /src/mxfs || exit 1
 LABEL=${1:-s454b}
 EXPECT_SV=${2:-}
-GATE=tests/evidence/sess452_chain71_retire_pending_s454a.log
-LOG=tests/evidence/sess454_chain75_admission_arms_$LABEL.log
+GATE=/mxfs/evidence/sess452_chain71_retire_pending_s454a.log
+LOG=/mxfs/evidence/sess454_chain75_admission_arms_$LABEL.log
 while ! grep -q "^DONE" "$GATE" 2>/dev/null; do sleep 30; done
 lap() { # <budget_s> <label> <cmd...>
   local b="$1" l="$2"; shift 2

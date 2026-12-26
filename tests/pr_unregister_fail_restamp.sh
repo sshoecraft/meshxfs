@@ -68,7 +68,7 @@ MXFS_CONFIG=${MXFS_CONFIG:-2/disk/caw/mpath}
 TRANSPORT=$(python3 "$REPO/tools/configuration.py" get "$MXFS_CONFIG" transport) || exit 2
 [ "$VICTIM" = "$PROBE" ] && { echo "FAIL: victim == probe"; exit 1; }
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-OUT="$REPO/tests/evidence/${STAMP}_pr_restamp"
+OUT="/mxfs/evidence/${STAMP}_pr_restamp"
 mkdir -p "$OUT"
 FAILS=0
 say() { echo "[pr_restamp] $*"; }

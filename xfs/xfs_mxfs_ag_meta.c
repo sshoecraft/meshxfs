@@ -238,7 +238,7 @@ mxfs_ag_bcache_pin_census(
 	do {
 		rhashtable_walk_start(&it);
 		while ((bp = rhashtable_walk_next(&it))) {
-			struct xfs_buf_log_item *bip;
+			unsigned long	li_flags;
 
 			if (IS_ERR(bp)) {
 				if (PTR_ERR(bp) == -EAGAIN)
@@ -247,8 +247,9 @@ mxfs_ag_bcache_pin_census(
 			}
 			if (xfs_buf_ispinned(bp))
 				(*pinned)++;
-			bip = bp->b_log_item;
-			if (bip && test_bit(XFS_LI_IN_AIL, &bip->bli_item.li_flags))
+			/* lock-free under the walk's RCU (mxfs_buf_bli_peek) */
+			if (mxfs_buf_bli_peek(bp, &li_flags, NULL) &&
+			    test_bit(XFS_LI_IN_AIL, &li_flags))
 				(*inail)++;
 		}
 		rhashtable_walk_stop(&it);
@@ -519,7 +520,52 @@ mxfs_buf_has_uncheckpointed_mods(struct xfs_buf *bp)
  *                                                      SCST cache) -> false
  * No blocking I/O: payload_lsn is read straight out of the already-resident
  * b_addr.  Scoped to the AG-meta buffers the invalidation path walks.
+ *
+ * That comparison only holds while the LSN in the header is this node's own.
+ * After a cold read it is the one the last writer stamped, from ITS journal,
+ * and journals do not advance together: with the peer's ahead, a change this
+ * node commits on top of the peer's image has li_lsn < payload_lsn and reads as
+ * written although it never left memory.  A reclaim of the AG by another local
+ * task (mxfs_ag_meta_coldread_discard, fresh_peer=false) then dropped the bnobt
+ * and cntbt roots of a committed free and kept the AGF: the block was lost and
+ * agf_freeblks read one more than the trees (16 nodes on the on-disk lock
+ * manager; P121-COLDREAD-AIL-ARTIFACT undestaged=0, then
+ * P-READ-OVER-UNDESTAGED lseq=1 wseq=0).  With the peer's journal behind, a
+ * written buffer reads as unwritten and a superseded image is kept.
+ *
+ * The node-local pair b_mxfs_logged_seq / b_mxfs_written_seq has neither fault:
+ * xfs_trans_log_buf advances the first, and every AG-metadata write submit
+ * copies it to the second at the point where the header LSN is stamped
+ * (mxfs_dir_buf_is_undestaged decides on the same pair, for the same reason).
+ *
+ * agmeta_undestaged_seq: 1 = decide on the pair (default); 0 = on the LSNs, the
+ * rule before it, kept as the same-build control.  agmeta_unwritten_ail_n counts
+ * decisions about a buffer in the AIL, unpinned, with a change not yet written
+ * (a lap in which it stays 0 asked nothing).  agmeta_lsn_false_clean_n
+ * counts decisions where the LSNs call an unwritten buffer written, and
+ * agmeta_lsn_false_owed_n those where they call a written one unwritten, in
+ * either setting.  Each is zeroed by writing 0 to it.
  */
+static int mxfs_agmeta_undestaged_seq = 1;
+module_param_named(agmeta_undestaged_seq, mxfs_agmeta_undestaged_seq, int, 0644);
+MODULE_PARM_DESC(agmeta_undestaged_seq,
+	"whether an AG-metadata buffer still has unwritten changes is decided by 1 = this node's own logged/written counters (default), 0 = the LSN in its header, which a peer may have stamped (same-build control)");
+static atomic_t mxfs_agmeta_unwritten_ail_n = ATOMIC_INIT(0);
+module_param_named(agmeta_unwritten_ail_n,
+		   mxfs_agmeta_unwritten_ail_n.counter, int, 0644);
+MODULE_PARM_DESC(agmeta_unwritten_ail_n,
+	"keep-or-drop decisions about an AG-metadata buffer in the AIL whose last change has not been written");
+static atomic_t mxfs_agmeta_lsn_false_clean_n = ATOMIC_INIT(0);
+module_param_named(agmeta_lsn_false_clean_n,
+		   mxfs_agmeta_lsn_false_clean_n.counter, int, 0644);
+MODULE_PARM_DESC(agmeta_lsn_false_clean_n,
+	"AG-metadata buffers with committed, unwritten changes that their header LSN calls written");
+static atomic_t mxfs_agmeta_lsn_false_owed_n = ATOMIC_INIT(0);
+module_param_named(agmeta_lsn_false_owed_n,
+		   mxfs_agmeta_lsn_false_owed_n.counter, int, 0644);
+MODULE_PARM_DESC(agmeta_lsn_false_owed_n,
+	"AG-metadata buffers with every change written that their header LSN calls unwritten");
+
 static xfs_lsn_t
 mxfs_ag_meta_payload_lsn(struct xfs_buf *bp)
 {
@@ -545,19 +591,21 @@ mxfs_ag_meta_payload_lsn(struct xfs_buf *bp)
 bool
 mxfs_buf_is_undestaged(struct xfs_buf *bp)
 {
-	struct xfs_buf_log_item	*bip;
+	unsigned long		li_flags;
 	xfs_lsn_t		bli_lsn, payload_lsn;
+	bool			by_lsn, by_seq;
 
 	if (!bp)
 		return false;
 	/* In the CIL: pinned, not yet even in the AIL — definitely un-destaged. */
 	if (xfs_buf_ispinned(bp))
 		return true;
-	bip = bp->b_log_item;
-	if (!bip)
+	/* callers include lock-free walks: read the log item under RCU
+	 * (mxfs_buf_bli_peek), never through a held pointer */
+	if (!mxfs_buf_bli_peek(bp, &li_flags, &bli_lsn))
 		return false;		/* no log item ever, or freed at write
 					 * completion — content is on disk */
-	if (!test_bit(XFS_LI_IN_AIL, &bip->bli_item.li_flags))
+	if (!test_bit(XFS_LI_IN_AIL, &li_flags))
 		/*
 		 * (b62r4 ROOT, PROVEN by
 		 * P110@18:11:38.727064): a BLI exists from first modification
@@ -576,11 +624,33 @@ mxfs_buf_is_undestaged(struct xfs_buf *bp)
 		 * report undestaged.
 		 */
 		return true;
-	bli_lsn = bip->bli_item.li_lsn;
 	payload_lsn = mxfs_ag_meta_payload_lsn(bp);
 	/* li_lsn strictly newer than the LSN last stamped at write-submit => the
-	 * current content has not been written since it was last modified. */
-	return XFS_LSN_CMP(bli_lsn, payload_lsn) > 0;
+	 * current content has not been written since it was last modified, if this
+	 * node stamped it */
+	by_lsn = XFS_LSN_CMP(bli_lsn, payload_lsn) > 0;
+	if (!mxfs_buf_is_ag_metadata(bp))
+		return by_lsn;
+	by_seq = READ_ONCE(bp->b_mxfs_logged_seq) !=
+		 READ_ONCE(bp->b_mxfs_written_seq);
+	if (by_seq)
+		atomic_inc(&mxfs_agmeta_unwritten_ail_n);
+	if (by_seq != by_lsn) {
+		atomic_inc(by_seq ? &mxfs_agmeta_lsn_false_clean_n :
+				    &mxfs_agmeta_lsn_false_owed_n);
+		if (by_seq)
+			mxfs_probe_ratelimited("mxfs: P-AGMETA-LSN-FALSE-CLEAN daddr=%lld ops=%s li_lsn=%llx header_lsn=%llx lseq=%u wseq=%u used=%s comm=%s -- the header LSN calls an unwritten change written: another node's journal stamped it\n",
+				(long long)xfs_buf_daddr(bp),
+				bp->b_ops && bp->b_ops->name ?
+					bp->b_ops->name : "?",
+				(unsigned long long)bli_lsn,
+				(unsigned long long)payload_lsn,
+				READ_ONCE(bp->b_mxfs_logged_seq),
+				READ_ONCE(bp->b_mxfs_written_seq),
+				READ_ONCE(mxfs_agmeta_undestaged_seq) ?
+					"counters" : "lsn", current->comm);
+	}
+	return READ_ONCE(mxfs_agmeta_undestaged_seq) ? by_seq : by_lsn;
 }
 
 /*
@@ -745,7 +815,7 @@ mxfs_dir_bmbt_invalidate_stale(struct xfs_inode *dp, xfs_daddr_t d, int len)
 	if (!dp)
 		return;
 	mp = dp->i_mount;
-	if (!mp->m_mxfs_dlm || mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm) ||
+	if (!mp->m_mxfs_dlm || mxfs_v5_dlm_alone_skips(mp->m_mxfs_dlm, MXFS_SS_DIR_BMBT_INVAL) ||
 	    !S_ISDIR(VFS_I(dp)->i_mode) || dp->i_dlm_dir_gen == 0)
 		return;
 	/*
@@ -823,14 +893,777 @@ mxfs_dir_bmbt_invalidate_stale(struct xfs_inode *dp, xfs_daddr_t d, int len)
  * the write verifier).  Mirrors xfs_da_read_buf's i_dlm_dir_gen invalidation.
  * Multi-node only; no-op single-node or when nothing is cached.
  */
+/*
+ * THE AGFL GETS THE SAME READ-TIME TENURE CHECK AS THE AGF.
+ *
+ * A fresh AG grant makes holders visible (xfs_mxfs_ag_lock.c) before the
+ * acquirer's invalidation walk runs, and a local sibling can nest on the grant
+ * in between.  xfs_read_agf / xfs_read_agi and every AG btree block read call
+ * mxfs_ag_meta_invalidate_stale first, so a prior-tenure copy is re-read; the
+ * AGFL read did not, so such a sibling read the fresh AGF but the AGFL cached
+ * from the earlier tenure, with XBF_DONE, and indexed the fresh
+ * agf_flfirst/agf_fllast into free-list entries a peer may have consumed and
+ * replaced -- then logged an AGF/AGFL change computed from that mix, and the
+ * walk cannot make that holder re-read.  agfl_read_gen_hook=1 (default) runs
+ * the hook before the AGFL read; 0 = no check, as before (the same-build
+ * control).  agfl_read_prior_n counts, at either setting, AGFL reads that
+ * found a cached copy from an earlier tenure, behind the AG's meta generation,
+ * with XBF_DONE -- the copy the control trusts and the hook re-reads.
+ */
+/*
+ * (D-SOLE-SURVIVOR-AG-META-READS-SKIP-THE-READ-TIME-CHECK-IN-THE-FRESH-GRANT-
+ * WINDOW) Who may skip the AG-metadata read-time check (mxfs_agfl_read_gen,
+ * mxfs_ag_meta_invalidate_stale) because it is alone?  A mount that has never
+ * had a peer holds nothing but its own images.  A SOLE SURVIVOR -- alone now,
+ * multi-node earlier in this mount -- holds copies it cached before a departed
+ * peer's last tenure on the AG: a clean departure runs no cached-view
+ * invalidation, so they stay stale until its next fresh grant's walk, and a
+ * sibling nested on that grant before the walk read them unchecked.
+ * ag_meta_sole_survivor_check=1 (the default): only a never-multi mount skips;
+ * a sole survivor runs the check (the window drop and the generation test) as a
+ * multi-node mount does.  0 = every single-node mount skips, as before (the
+ * same-build control).  Read at each check.  Default 1 after the A/B on the
+ * three-departure shape (lapq_sol5: controls read stale AG headers in the
+ * window in 3 of 3 exposed laps, the switch in 0 of 3).
+ */
+static int mxfs_ag_meta_sole_survivor_check = 1;
+module_param_named(ag_meta_sole_survivor_check, mxfs_ag_meta_sole_survivor_check, int, 0644);
+MODULE_PARM_DESC(ag_meta_sole_survivor_check,
+	"a sole survivor (alone now, multi-node earlier in this mount) runs the AG-metadata read-time check: 1=on (default), 0=every single-node mount skips it (the control)");
+static atomic_t mxfs_ag_meta_sole_checked_n = ATOMIC_INIT(0);
+module_param_named(ag_meta_sole_checked_n, mxfs_ag_meta_sole_checked_n.counter, int, 0644);
+MODULE_PARM_DESC(ag_meta_sole_checked_n,
+	"AG-metadata read-time checks a sole survivor ran that the control would have skipped (ag_meta_sole_survivor_check=1)");
+
+/* may this single-node mount skip the read-time check?  Only one that never
+ * had a peer, with the switch on; every single-node mount with it off */
+static bool
+mxfs_ag_meta_alone_skips(struct xfs_mount *mp)
+{
+	if (!READ_ONCE(mxfs_ag_meta_sole_survivor_check) ||
+	    !mxfs_v5_dlm_sole_survivor(mp->m_mxfs_dlm))
+		return true;
+	atomic_inc(&mxfs_ag_meta_sole_checked_n);
+	return false;
+}
+
+static int mxfs_agfl_read_gen_hook = 1;
+module_param_named(agfl_read_gen_hook, mxfs_agfl_read_gen_hook, int, 0644);
+MODULE_PARM_DESC(agfl_read_gen_hook,
+	"the AGFL read re-reads a cached AGFL from an earlier AG tenure, as the AGF/AGI/btree reads do (1, default); 0 = it trusts the cached copy, as before (same-build control)");
+static atomic_t mxfs_agfl_read_prior_n = ATOMIC_INIT(0);
+module_param_named(agfl_read_prior_n, mxfs_agfl_read_prior_n.counter, int, 0644);
+MODULE_PARM_DESC(agfl_read_prior_n,
+	"AGFL reads that found a cached AGFL from an earlier AG tenure, behind the AG's meta generation, with XBF_DONE (either setting of agfl_read_gen_hook; a copy the walk already re-read also counts, its generation stamp is not advanced by that path)");
+/* the hole itself: such a read made while a fresh grant's walk is pending
+ * (pag_mxfs_walk_pending), i.e. by a sibling nested before the walk */
+static atomic_t mxfs_agfl_read_prewalk_n = ATOMIC_INIT(0);
+module_param_named(agfl_read_prewalk_n, mxfs_agfl_read_prewalk_n.counter, int, 0644);
+MODULE_PARM_DESC(agfl_read_prewalk_n,
+	"of agfl_read_prior_n, reads made while a fresh grant's invalidation walk had not finished: a sibling about to use an earlier tenure's AGFL (trusted with agfl_read_gen_hook=0, re-read with 1)");
+
+/*
+ * INSIDE A FRESH GRANT'S PRE-WALK WINDOW, AN AG-METADATA READ DROPS AN EARLIER
+ * TENURE'S COPY ON THE WALK'S OWN TERMS.
+ *
+ * Every AG-metadata read (AGF, AGI, AGFL, AG btree blocks) runs
+ * mxfs_ag_meta_invalidate_stale first, whose test is the buffer's generation
+ * stamp against the AG's.  That stamp read current on copies that differed
+ * from the platter (lapq_agt9: 15-34 such AGFLs a node a lap) whenever a CAW
+ * fresh grant found its lock slot generation unchanged and so did not advance
+ * the meta generation (ag_fresh_gen_bump, below, now advances it), and a
+ * sibling nested on the grant before the walk would use it.  The walk about to
+ * run drops every cached AG-metadata buffer it can lock; while it is pending
+ * (pag_mxfs_walk_pending), a read drops the buffer it is about to read on the
+ * same terms -- clean (not dirty, pinned, in the AIL, delwri-queued or under
+ * write), XBF_DONE, and not modified by this node in this tenure (b_tenure_id,
+ * stamped when a transaction logs it) -- with no generation test at all.  At
+ * worst a current copy is read again.  ag_window_drop=0 restores the
+ * generation test alone (the same-build control); ag_window_drop_n counts.
+ */
+static int mxfs_ag_window_drop = 1;
+module_param_named(ag_window_drop, mxfs_ag_window_drop, int, 0644);
+MODULE_PARM_DESC(ag_window_drop,
+	"inside a fresh AG grant's pre-walk window, an AG-metadata read drops a clean cached copy not modified in this tenure, as the walk would (1, default); 0 = the generation test alone (same-build control)");
+static atomic_t mxfs_ag_window_drop_n = ATOMIC_INIT(0);
+module_param_named(ag_window_drop_n, mxfs_ag_window_drop_n.counter, int, 0644);
+MODULE_PARM_DESC(ag_window_drop_n,
+	"AG-metadata copies (AGF/AGI/AGFL/btree) a read dropped inside a fresh grant's pre-walk window");
+
+/*
+ * A dropped AGF or AGI is re-read from the platter, but the in-core summary
+ * built from it (pagf_*, pagi_*) is rebuilt only while XFS_AGSTATE_AGF_INIT /
+ * AGI_INIT is clear.  The fresh grant clears them when it bumps the meta
+ * generation; in the generation-current case (a CAW grant whose slot
+ * generation read unchanged, with ag_fresh_gen_bump=0) they are
+ * still set, so the reader would get the platter's header beside the previous
+ * tenure's summary -- the desync the walk clears both bits for
+ * (xfs_mxfs_buf.c, P15).  So the fresh grant clears both bits after its
+ * generation check whatever it found (mxfs_ag_grant_summary_reset,
+ * xfs_mxfs_ag_lock.c, under pag_dlm_lock before the grant's holders are
+ * visible: what the walk does a moment later, done before any sibling can
+ * read -- this also covers a header not in the buffer cache at all, which
+ * has no drop), and dropping the header clears its bit again under the
+ * header's buffer lock.  The read that follows rebuilds the summary from what
+ * it read; the rebuild folds only the difference into the counters
+ * (mxfs_pag_agf_reinit / mxfs_pag_agi_reinit), so a summary that already
+ * agreed moves nothing.  ag_window_drop_summary=0 leaves the summary at both
+ * points (same-build control).
+ */
+static int mxfs_ag_window_drop_summary = 1;
+module_param_named(ag_window_drop_summary, mxfs_ag_window_drop_summary, int, 0644);
+MODULE_PARM_DESC(ag_window_drop_summary,
+	"a fresh AG grant clears the AGF/AGI summary init bits whatever the generation says, and a pre-walk window drop of the AGF/AGI clears its bit, as the walk does, so a window read rebuilds pagf/pagi from the header it reads (1, default); 0 = the summary is left as it was (same-build control)");
+static atomic_t mxfs_ag_window_drop_summary_n = ATOMIC_INIT(0);
+module_param_named(ag_window_drop_summary_n, mxfs_ag_window_drop_summary_n.counter, int, 0644);
+MODULE_PARM_DESC(ag_window_drop_summary_n,
+	"AGF/AGI window drops that cleared a summary init bit that was set");
+static atomic_t mxfs_ag_grant_summary_reset_n = ATOMIC_INIT(0);
+module_param_named(ag_grant_summary_reset_n, mxfs_ag_grant_summary_reset_n.counter, int, 0644);
+MODULE_PARM_DESC(ag_grant_summary_reset_n,
+	"fresh AG grants whose AGF/AGI summary init bits were still set after the generation check and were cleared by ag_window_drop_summary");
+/* window reads of the AGF/AGI that found the header not cached (no drop to
+ * make; the grant's reset is what rebuilds the summary for these) */
+static atomic_t mxfs_ag_window_hdr_uncached_n = ATOMIC_INIT(0);
+module_param_named(ag_window_hdr_uncached_n, mxfs_ag_window_hdr_uncached_n.counter, int, 0644);
+MODULE_PARM_DESC(ag_window_hdr_uncached_n,
+	"AGF/AGI reads inside a fresh grant's pre-walk window that found the header not in the buffer cache");
+
+/* caller holds pag_dlm_lock, at a fresh grant before its holders are visible */
+void
+mxfs_ag_grant_summary_reset(struct xfs_perag *pag)
+{
+	bool	f, i;
+
+	if (!READ_ONCE(mxfs_ag_window_drop_summary))
+		return;
+	f = test_and_clear_bit(XFS_AGSTATE_AGF_INIT, &pag->pag_opstate);
+	i = test_and_clear_bit(XFS_AGSTATE_AGI_INIT, &pag->pag_opstate);
+	if (f || i)
+		atomic_inc(&mxfs_ag_grant_summary_reset_n);
+}
+
+/*
+ * A FRESH CAW GRANT ADVANCES THE AG'S META GENERATION EVEN WHEN THE SLOT'S
+ * GENERATION READS UNCHANGED.
+ *
+ * Every AG-metadata read trusts a cached copy whose b_mxfs_ag_gen is not
+ * behind pag_dlm_meta_gen (mxfs_ag_meta_invalidate_stale), on the premise that
+ * a fresh grant advances the meta generation whenever a peer may have changed
+ * the AG.  On CAW the fresh grant advanced it only when the AG lock slot's
+ * on-disk generation differed from the one this node last saw.  That counter
+ * is the slot's ABA counter, and a slot claim writes it as 1 (dlm_caw.c), so a
+ * grant that claims the slot afresh reads 1 again after a peer's whole tenure:
+ * the meta generation stayed put and earlier-tenure copies that differed from
+ * the platter read current (lapq_agt9: why=gen, buf_tenure < tenure, meta_gen
+ * unchanged over three fresh grants in a row,
+ * D-AG-META-GEN-STAMPED-CURRENT-ON-A-COPY-THAT-DIFFERS-FROM-THE-PLATTER).
+ * A fresh grant follows this node's release of the slot, after which a peer
+ * may have held the AG, so it advances the generation as the TCP and
+ * read-failure branches always have.  The fresh walk re-reads every cached
+ * AG-metadata buffer at a fresh grant anyway, so the advance costs no more
+ * reads than the walk makes; what it adds is the generation guard for reads
+ * the walk does not cover -- a sibling's read before the walk reaches the
+ * buffer, and the discard of an earlier tenure's in-AIL log-tail artifact.
+ * ag_fresh_gen_bump=0 keeps the slot-generation test alone (the same-build
+ * control).  The counters say how each CAW fresh grant's check came out.
+ * With the window drop off and the bump off, 12-21 window reads a node a lap
+ * returned an AGFL, AGF or AGI that differed from the platter, every one
+ * stamped by a platter read one tenure back; with the bump, none over the
+ * same number of reads (lapq_ggs1).
+ */
+static int mxfs_ag_fresh_gen_bump = 1;
+module_param_named(ag_fresh_gen_bump, mxfs_ag_fresh_gen_bump, int, 0644);
+MODULE_PARM_DESC(ag_fresh_gen_bump,
+	"a CAW fresh AG grant whose lock slot generation reads unchanged still advances the AG's meta generation (1, default); 0 = the slot-generation test alone (same-build control)");
+static atomic_t mxfs_ag_grant_gen_n[3];
+module_param_named(ag_grant_gen_advanced_n, mxfs_ag_grant_gen_n[0].counter, int, 0644);
+module_param_named(ag_grant_gen_same_n, mxfs_ag_grant_gen_n[1].counter, int, 0644);
+module_param_named(ag_grant_gen_noread_n, mxfs_ag_grant_gen_n[2].counter, int, 0644);
+MODULE_PARM_DESC(ag_grant_gen_same_n,
+	"fresh AG grants whose lock slot generation read unchanged (ag_grant_gen_advanced_n: it moved; ag_grant_gen_noread_n: no slot generation, TCP or a failed read -- these always advance)");
+static atomic_t mxfs_ag_fresh_gen_bump_n = ATOMIC_INIT(0);
+module_param_named(ag_fresh_gen_bump_n, mxfs_ag_fresh_gen_bump_n.counter, int, 0644);
+MODULE_PARM_DESC(ag_fresh_gen_bump_n,
+	"fresh AG grants with an unchanged slot generation whose meta generation ag_fresh_gen_bump advanced");
+
+/* caller holds pag_dlm_lock, at a fresh grant before its holders are visible */
+bool
+mxfs_ag_fresh_gen_outcome(struct xfs_perag *pag, int outcome, u64 disk_gen)
+{
+	int	n;
+
+	if (outcome < 0 || outcome > 2)
+		return false;
+	n = atomic_inc_return(&mxfs_ag_grant_gen_n[outcome]);
+	if (outcome != 1)
+		return false;
+	if (n <= 16 || (n & 1023) == 0)
+		mxfs_probe("mxfs: P-AG-GRANT-GEN-SAME agno=%u disk_gen=%llu seen=%llu meta_gen=%llu tenure=%llu bump=%d n=%d -- fresh grant read the lock slot generation unchanged\n",
+			pag_agno(pag), (unsigned long long)disk_gen,
+			(unsigned long long)pag->pag_dlm_disk_gen_seen,
+			(unsigned long long)pag->pag_dlm_meta_gen,
+			(unsigned long long)pag->ag_dlm_tenure_id,
+			READ_ONCE(mxfs_ag_fresh_gen_bump), n);
+	if (!READ_ONCE(mxfs_ag_fresh_gen_bump))
+		return false;
+	atomic_inc(&mxfs_ag_fresh_gen_bump_n);
+	return true;
+}
+
+static void
+mxfs_ag_meta_window_drop(struct xfs_mount *mp, struct xfs_perag *pag,
+			 xfs_daddr_t d, int len)
+{
+	struct xfs_buf		*cbp = NULL;
+	struct xfs_buf_log_item	*bip;
+	bool			in_ail, pinned;
+	int			err;
+
+	if (!READ_ONCE(mxfs_ag_window_drop) ||
+	    !READ_ONCE(pag->pag_mxfs_walk_pending))
+		return;
+	err = xfs_buf_incore(mp->m_ddev_targp, d, len, XBF_TRYLOCK, &cbp);
+	if (err || !cbp) {
+		xfs_agnumber_t	agno = pag_agno(pag);
+
+		if (err != -EAGAIN &&
+		    (d == XFS_AG_DADDR(mp, agno, XFS_AGF_DADDR(mp)) ||
+		     d == XFS_AG_DADDR(mp, agno, XFS_AGI_DADDR(mp))))
+			atomic_inc(&mxfs_ag_window_hdr_uncached_n);
+		return;
+	}
+	bip = cbp->b_log_item;
+	pinned = mxfs_buf_read_pin_then_ail(cbp, &in_ail);
+	if ((cbp->b_flags & XBF_DONE) && !pinned && !in_ail &&
+	    !(cbp->b_flags & (_XBF_DELWRI_Q | XBF_WRITE)) &&
+	    !(bip && test_bit(XFS_LI_DIRTY, &bip->bli_item.li_flags)) &&
+	    !(pag->ag_dlm_tenure_id &&
+	      cbp->b_tenure_id == pag->ag_dlm_tenure_id)) {
+		cbp->b_flags &= ~(XBF_DONE | _XBF_FUA_FRESH);
+		cbp->b_mxfs_ag_gen = pag->pag_dlm_meta_gen;
+		cbp->b_mxfs_ag_gen_tenure = pag->ag_dlm_tenure_id;
+		cbp->b_mxfs_ag_gen_site = MXFS_AG_GEN_SITE_WINDOW;
+		atomic_inc(&mxfs_ag_window_drop_n);
+		if (READ_ONCE(mxfs_ag_window_drop_summary)) {
+			xfs_agnumber_t	agno = pag_agno(pag);
+			int		bit = -1;
+
+			if (d == XFS_AG_DADDR(mp, agno, XFS_AGF_DADDR(mp)))
+				bit = XFS_AGSTATE_AGF_INIT;
+			else if (d == XFS_AG_DADDR(mp, agno, XFS_AGI_DADDR(mp)))
+				bit = XFS_AGSTATE_AGI_INIT;
+			if (bit >= 0 && test_and_clear_bit(bit, &pag->pag_opstate))
+				atomic_inc(&mxfs_ag_window_drop_summary_n);
+		}
+	}
+	xfs_buf_relse(cbp);
+}
+/* of agfl_read_prewalk_n, reads after which the hook had dropped the copy
+ * (XBF_DONE cleared, generation advanced): the read went to the platter */
+static atomic_t mxfs_agfl_prewalk_reread_n = ATOMIC_INIT(0);
+module_param_named(agfl_prewalk_reread_n, mxfs_agfl_prewalk_reread_n.counter, int, 0644);
+MODULE_PARM_DESC(agfl_prewalk_reread_n,
+	"of agfl_read_prewalk_n, reads whose earlier-tenure copy the hook dropped so the read went to the platter (0 with agfl_read_gen_hook=0)");
+/* TEST ONLY: sibling AGFL tenure checks made by dbg_fresh_walk_agfl_read */
+static atomic_t mxfs_dbg_agfl_window_read_n = ATOMIC_INIT(0);
+module_param_named(dbg_agfl_window_read_n, mxfs_dbg_agfl_window_read_n.counter, int, 0644);
+MODULE_PARM_DESC(dbg_agfl_window_read_n,
+	"TEST ONLY: AGFL tenure checks dbg_fresh_walk_agfl_read made inside a fresh grant's pre-walk window");
+
+void
+mxfs_agfl_read_gen(struct xfs_mount *mp, struct xfs_perag *pag,
+		   xfs_daddr_t d, int len)
+{
+	struct xfs_buf	*cbp = NULL;
+	bool		prewalk = false;
+
+	if (!mp->m_mxfs_dlm || (mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm) &&
+				mxfs_ag_meta_alone_skips(mp)))
+		return;
+	/* the witness: the same tests the hook's discard arm starts from
+	 * (needs a meta generation to compare against; the check below does
+	 * not -- mxfs_ag_meta_invalidate_stale's window drop runs without one) */
+	if (pag->pag_dlm_meta_gen &&
+	    !xfs_buf_incore(mp->m_ddev_targp, d, len, XBF_TRYLOCK, &cbp) && cbp) {
+		if ((cbp->b_flags & XBF_DONE) &&
+		    pag->ag_dlm_tenure_id &&
+		    cbp->b_tenure_id != pag->ag_dlm_tenure_id &&
+		    cbp->b_mxfs_ag_gen < pag->pag_dlm_meta_gen) {
+			int	n = atomic_inc_return(&mxfs_agfl_read_prior_n);
+
+			if (READ_ONCE(pag->pag_mxfs_walk_pending)) {
+				int	w = atomic_inc_return(
+						&mxfs_agfl_read_prewalk_n);
+
+				prewalk = true;
+				if (w <= 64 || (w & 1023) == 0)
+					pr_warn("mxfs: P-AGFL-READ-PREWALK agno=%u daddr=%lld buf_tenure=%llu tenure=%llu hook=%d n=%d comm=%s -- a sibling reads the AGFL before the fresh grant's walk; the cached copy is from an earlier tenure\n",
+						pag_agno(pag), (long long)d,
+						(unsigned long long)cbp->b_tenure_id,
+						(unsigned long long)pag->ag_dlm_tenure_id,
+						READ_ONCE(mxfs_agfl_read_gen_hook), w,
+						current->comm);
+			}
+			if (n <= 32 || (n & 1023) == 0)
+				mxfs_probe("mxfs: P-AGFL-READ-PRIOR agno=%u daddr=%lld buf_tenure=%llu tenure=%llu buf_gen=%llu gen=%llu hook=%d n=%d comm=%s -- the cached AGFL is from an earlier tenure\n",
+					pag_agno(pag), (long long)d,
+					(unsigned long long)cbp->b_tenure_id,
+					(unsigned long long)pag->ag_dlm_tenure_id,
+					(unsigned long long)cbp->b_mxfs_ag_gen,
+					(unsigned long long)pag->pag_dlm_meta_gen,
+					READ_ONCE(mxfs_agfl_read_gen_hook), n,
+					current->comm);
+		}
+		xfs_buf_relse(cbp);
+	}
+	if (!READ_ONCE(mxfs_agfl_read_gen_hook))
+		return;
+	/* the AGF's check, its pre-walk window drop included */
+	mxfs_ag_meta_invalidate_stale(mp, pag, d, len);
+	/* did the hook drop the copy the window read would have used */
+	if (prewalk && !xfs_buf_incore(mp->m_ddev_targp, d, len, XBF_TRYLOCK,
+				       &cbp) && cbp) {
+		if (!(cbp->b_flags & XBF_DONE) &&
+		    cbp->b_mxfs_ag_gen == pag->pag_dlm_meta_gen)
+			atomic_inc(&mxfs_agfl_prewalk_reread_n);
+		xfs_buf_relse(cbp);
+	}
+}
+
+/*
+ * TEST ONLY (dbg_fresh_walk_agfl_read, xfs_mxfs_ag_lock.c): inside a fresh
+ * grant's pre-walk window, run the tenure check a nested sibling's
+ * xfs_alloc_read_agfl runs before its read -- trylocks only, so it cannot wait
+ * on a buffer the acquiring task's caller holds.
+ */
+/*
+ * TEST ONLY instrument for the window read: is the cached AGFL a copy that
+ * differs from the platter?  At a fresh grant this node holds the AG and the
+ * peer's changes were drained before it gave the AG up, so the platter is the
+ * current AGFL.  Compares only a clean copy (XBF_DONE, not pinned, not in the
+ * AIL, not dirty): one carrying this node's own committed change differs from
+ * the platter legitimately.  1 = differs (stale), 0 = same, -1 = not compared
+ * (not cached, not DONE, held, carrying our change, or the read failed).
+ */
+static atomic_t mxfs_agfl_window_cmp_n = ATOMIC_INIT(0);
+module_param_named(agfl_window_cmp_n, mxfs_agfl_window_cmp_n.counter, int, 0644);
+MODULE_PARM_DESC(agfl_window_cmp_n,
+	"TEST ONLY: window AGFL copies compared with the platter (dbg_fresh_walk_agfl_read)");
+static atomic_t mxfs_agfl_window_stale_before_n = ATOMIC_INIT(0);
+module_param_named(agfl_window_stale_before_n, mxfs_agfl_window_stale_before_n.counter, int, 0644);
+MODULE_PARM_DESC(agfl_window_stale_before_n,
+	"TEST ONLY: window AGFL copies that differed from the platter before the tenure check (either setting)");
+static atomic_t mxfs_agfl_window_stale_after_n = ATOMIC_INIT(0);
+module_param_named(agfl_window_stale_after_n, mxfs_agfl_window_stale_after_n.counter, int, 0644);
+MODULE_PARM_DESC(agfl_window_stale_after_n,
+	"TEST ONLY: window AGFL copies still XBF_DONE after the tenure check and different from the platter -- what a sibling's read would use (the control keeps them; the fix must leave none)");
+
+int mxfs_dbg_agfl_cycle_every;
+module_param_named(dbg_agfl_cycle_every, mxfs_dbg_agfl_cycle_every, int, 0644);
+MODULE_PARM_DESC(dbg_agfl_cycle_every,
+	"TEST ONLY (default 0): every Nth xfs_alloc_fix_freelist takes one block off the AG free list and puts it straight back, so the AGFL sector changes in that node's tenure");
+atomic_t mxfs_dbg_agfl_cycle_seq = ATOMIC_INIT(0);
+atomic_t mxfs_dbg_agfl_cycle_n = ATOMIC_INIT(0);
+module_param_named(dbg_agfl_cycle_n, mxfs_dbg_agfl_cycle_n.counter, int, 0644);
+MODULE_PARM_DESC(dbg_agfl_cycle_n,
+	"TEST ONLY: free-list get/put cycles dbg_agfl_cycle_every made");
+atomic_t mxfs_agfl_put_n = ATOMIC_INIT(0);
+module_param_named(agfl_put_n, mxfs_agfl_put_n.counter, int, 0644);
+MODULE_PARM_DESC(agfl_put_n,
+	"AGFL entries written by xfs_alloc_put_freelist on this node (what changes the AGFL sector a peer may have cached)");
+/* why a window copy was not compared: not cached / held by another task /
+ * not XBF_DONE / carrying this node's change (pinned, in the AIL, dirty,
+ * delwri) / the platter read failed */
+static atomic_t mxfs_agfl_window_skip_n[5];
+module_param_named(agfl_window_skip_uncached_n, mxfs_agfl_window_skip_n[0].counter, int, 0644);
+module_param_named(agfl_window_skip_held_n, mxfs_agfl_window_skip_n[1].counter, int, 0644);
+module_param_named(agfl_window_skip_notdone_n, mxfs_agfl_window_skip_n[2].counter, int, 0644);
+module_param_named(agfl_window_skip_own_n, mxfs_agfl_window_skip_n[3].counter, int, 0644);
+module_param_named(agfl_window_skip_readerr_n, mxfs_agfl_window_skip_n[4].counter, int, 0644);
+MODULE_PARM_DESC(agfl_window_skip_uncached_n,
+	"TEST ONLY: window AGFL checks that found no cached AGFL (the others: _held_n, _notdone_n, _own_n, _readerr_n)");
+
+/* TEST ONLY: why a stale window AGFL survived the tenure check: stamped this
+ * tenure / generation not behind / neither */
+static atomic_t mxfs_agfl_window_kept_why_n[3];
+module_param_named(agfl_window_kept_tenure_n, mxfs_agfl_window_kept_why_n[0].counter, int, 0644);
+module_param_named(agfl_window_kept_gen_n, mxfs_agfl_window_kept_why_n[1].counter, int, 0644);
+module_param_named(agfl_window_kept_other_n, mxfs_agfl_window_kept_why_n[2].counter, int, 0644);
+MODULE_PARM_DESC(agfl_window_kept_gen_n,
+	"TEST ONLY: stale window AGFLs the tenure check kept because their generation stamp was not behind the AG's (the others: _tenure_n, _other_n)");
+
+static int
+mxfs_agfl_window_compare(struct xfs_mount *mp, xfs_daddr_t d, int len)
+{
+	struct xfs_buf	*cbp = NULL;
+	struct xfs_buf	*pbp = NULL;
+	int		rc = -1;
+	int		why = -1;
+
+	{
+		/* trylock only: -EAGAIN = cached and held, anything else with
+		 * no buffer = not cached */
+		int	err = xfs_buf_incore(mp->m_ddev_targp, d, len,
+					     XBF_TRYLOCK, &cbp);
+
+		if (err || !cbp) {
+			cbp = NULL;
+			why = err == -EAGAIN ? 1 : 0;
+		}
+	}
+	if (cbp) {
+		if (!(cbp->b_flags & XBF_DONE) || !cbp->b_addr) {
+			why = 2;
+		} else {
+			struct xfs_buf_log_item	*bip = cbp->b_log_item;
+			bool			in_ail;
+			bool			pinned = mxfs_buf_read_pin_then_ail(cbp, &in_ail);
+
+			if (pinned || in_ail || (cbp->b_flags & _XBF_DELWRI_Q) ||
+			    (bip && test_bit(XFS_LI_DIRTY, &bip->bli_item.li_flags))) {
+				why = 3;
+			} else if (xfs_buf_read_uncached(mp->m_ddev_targp, d, len,
+							 &pbp, NULL)) {
+				why = 4;
+			} else {
+				/* the free-block entries only: the header's
+				 * agfl_lsn/agfl_crc differ whenever another
+				 * node last wrote the sector, with the same
+				 * free list (lapq_agt8: first_diff=30, in
+				 * agfl_lsn) -- that copy is not stale */
+				size_t	hdr = sizeof(struct xfs_agfl);
+
+				rc = memcmp((char *)cbp->b_addr + hdr,
+					    (char *)pbp->b_addr + hdr,
+					    BBTOB(len) - hdr) ? 1 : 0;
+				xfs_buf_relse(pbp);
+			}
+		}
+		xfs_buf_relse(cbp);
+	}
+	if (rc < 0 && why >= 0)
+		atomic_inc(&mxfs_agfl_window_skip_n[why]);
+	return rc;
+}
+
+/*
+ * TEST ONLY: perform the read a sibling makes in the window (the ordinary read
+ * path, trylock) and compare bytes [from, to) of what it returned with an
+ * uncached platter read.  A result carrying this node's own change in this
+ * tenure (dirty, pinned, in the AIL, or stamped this tenure) differs from the
+ * platter legitimately and is counted apart.  which: 0 AGFL, 1 AGF, 2 AGI.
+ */
+static atomic_t mxfs_window_read_n[3];
+static atomic_t mxfs_window_read_stale_n[3];
+static atomic_t mxfs_window_read_own_n[3];
+module_param_named(agfl_window_read_n, mxfs_window_read_n[0].counter, int, 0644);
+module_param_named(agfl_window_read_stale_n, mxfs_window_read_stale_n[0].counter, int, 0644);
+module_param_named(agfl_window_read_own_n, mxfs_window_read_own_n[0].counter, int, 0644);
+module_param_named(agf_window_read_n, mxfs_window_read_n[1].counter, int, 0644);
+module_param_named(agf_window_read_stale_n, mxfs_window_read_stale_n[1].counter, int, 0644);
+module_param_named(agf_window_read_own_n, mxfs_window_read_own_n[1].counter, int, 0644);
+module_param_named(agi_window_read_n, mxfs_window_read_n[2].counter, int, 0644);
+module_param_named(agi_window_read_stale_n, mxfs_window_read_stale_n[2].counter, int, 0644);
+module_param_named(agi_window_read_own_n, mxfs_window_read_own_n[2].counter, int, 0644);
+/* TEST ONLY: of window_read_stale_n, reads the generation guard judged current
+ * (b_mxfs_ag_gen not behind pag_dlm_meta_gen), and of those, stamped in the
+ * current tenure */
+static atomic_t mxfs_window_read_stale_gen_n[3];
+static atomic_t mxfs_window_read_stale_gen_now_n[3];
+module_param_named(agfl_window_read_stale_gen_n, mxfs_window_read_stale_gen_n[0].counter, int, 0644);
+module_param_named(agf_window_read_stale_gen_n, mxfs_window_read_stale_gen_n[1].counter, int, 0644);
+module_param_named(agi_window_read_stale_gen_n, mxfs_window_read_stale_gen_n[2].counter, int, 0644);
+module_param_named(agfl_window_read_stale_gen_now_n, mxfs_window_read_stale_gen_now_n[0].counter, int, 0644);
+module_param_named(agf_window_read_stale_gen_now_n, mxfs_window_read_stale_gen_now_n[1].counter, int, 0644);
+module_param_named(agi_window_read_stale_gen_now_n, mxfs_window_read_stale_gen_now_n[2].counter, int, 0644);
+MODULE_PARM_DESC(agf_window_read_stale_gen_n,
+	"TEST ONLY: stale window reads (agfl_/agf_/agi_window_read_stale_n) whose generation stamp was not behind the AG's; *_stale_gen_now_n: of those, stamped in the current tenure");
+MODULE_PARM_DESC(agfl_window_read_stale_n,
+	"TEST ONLY: window reads of the AGFL whose returned free-block entries differed from the platter (agfl_window_read_n made, agfl_window_read_own_n this node's own change; agf_window_read_* and agi_window_read_* the same for the AGF and AGI, read through xfs_alloc_read_agf / xfs_ialloc_read_agi)");
+/* TEST ONLY: a window read of the AGF/AGI whose in-core summary differed from
+ * the header it returned (the reader would size allocations from the summary) */
+static atomic_t mxfs_window_summary_bad_n[2];
+module_param_named(agf_window_summary_bad_n, mxfs_window_summary_bad_n[0].counter, int, 0644);
+module_param_named(agi_window_summary_bad_n, mxfs_window_summary_bad_n[1].counter, int, 0644);
+MODULE_PARM_DESC(agf_window_summary_bad_n,
+	"TEST ONLY: window reads through xfs_alloc_read_agf whose pagf summary (freeblks/flcount/longest/btreeblks/bno_level/cnt_level) differed from the AGF returned (agi_window_summary_bad_n: xfs_ialloc_read_agi, pagi count/freecount)");
+
+/* compare a window read's returned, locked buffer with the platter */
+static void
+mxfs_window_buf_check(struct xfs_mount *mp, struct xfs_perag *pag,
+		      struct xfs_buf *rbp, xfs_daddr_t d, int len,
+		      size_t from, size_t to, int which)
+{
+	static const char * const	name[] = { "agfl", "agf", "agi" };
+	struct xfs_buf			*pbp = NULL;
+
+	atomic_inc(&mxfs_window_read_n[which]);
+	{
+		struct xfs_buf_log_item	*bip = rbp->b_log_item;
+		bool			in_ail;
+		bool			pinned = mxfs_buf_read_pin_then_ail(rbp, &in_ail);
+
+		if (pinned || in_ail || (rbp->b_flags & _XBF_DELWRI_Q) ||
+		    (bip && test_bit(XFS_LI_DIRTY, &bip->bli_item.li_flags)) ||
+		    (pag->ag_dlm_tenure_id &&
+		     rbp->b_tenure_id == pag->ag_dlm_tenure_id)) {
+			atomic_inc(&mxfs_window_read_own_n[which]);
+		} else if (!xfs_buf_read_uncached(mp->m_ddev_targp, d, len,
+						  &pbp, NULL)) {
+			if (memcmp((char *)rbp->b_addr + from,
+				   (char *)pbp->b_addr + from, to - from)) {
+				atomic_inc(&mxfs_window_read_stale_n[which]);
+				/* the generation guard judged it current; and of
+				 * those, stamped in this tenure (after this grant's
+				 * generation check: the falsifier) */
+				if (rbp->b_mxfs_ag_gen >= pag->pag_dlm_meta_gen) {
+					atomic_inc(&mxfs_window_read_stale_gen_n[which]);
+					if (rbp->b_mxfs_ag_gen_tenure ==
+					    pag->ag_dlm_tenure_id)
+						atomic_inc(&mxfs_window_read_stale_gen_now_n[which]);
+				}
+				pr_warn_ratelimited("mxfs: P-AG-WINDOW-READ-STALE %s agno=%u daddr=%lld buf_tenure=%llu tenure=%llu buf_gen=%llu gen_site=%u gen_tenure=%llu meta_gen=%llu disk_gen_seen=%llu bli=%d hook=%d drop=%d bump=%d -- a window read returned an image that differs from the platter\n",
+					name[which], pag_agno(pag),
+					(long long)d,
+					(unsigned long long)rbp->b_tenure_id,
+					(unsigned long long)pag->ag_dlm_tenure_id,
+					(unsigned long long)rbp->b_mxfs_ag_gen,
+					rbp->b_mxfs_ag_gen_site,
+					(unsigned long long)rbp->b_mxfs_ag_gen_tenure,
+					(unsigned long long)pag->pag_dlm_meta_gen,
+					(unsigned long long)pag->pag_dlm_disk_gen_seen,
+					bip ? 1 : 0,
+					READ_ONCE(mxfs_agfl_read_gen_hook),
+					READ_ONCE(mxfs_ag_window_drop),
+					READ_ONCE(mxfs_ag_fresh_gen_bump));
+			}
+			xfs_buf_relse(pbp);
+		}
+	}
+}
+
+/* the ordinary read path, trylock, then the platter comparison */
+static void
+mxfs_window_read_check(struct xfs_mount *mp, struct xfs_perag *pag,
+		       xfs_daddr_t d, int len, const struct xfs_buf_ops *ops,
+		       size_t from, size_t to, int which)
+{
+	struct xfs_buf	*rbp = NULL;
+
+	if (xfs_trans_read_buf(mp, NULL, mp->m_ddev_targp, d, len, XBF_TRYLOCK,
+			       &rbp, ops) || !rbp)
+		return;
+	mxfs_window_buf_check(mp, pag, rbp, d, len, from, to, which);
+	xfs_buf_relse(rbp);
+}
+
+/*
+ * TEST ONLY: the AGF and AGI reads a window sibling makes, through the same
+ * functions (xfs_alloc_read_agf, xfs_ialloc_read_agi: the generation test, the
+ * window drop and the summary rebuild all as shipped), trylock so the acquiring
+ * task cannot wait on a header its caller holds.  Each returned header is
+ * compared with the platter, and the in-core summary with the header: both are
+ * read under the header's buffer lock, which every summary update holds.
+ */
+static void
+mxfs_window_hdr_check(struct xfs_mount *mp, struct xfs_perag *pag, int len)
+{
+	xfs_agnumber_t	agno = pag_agno(pag);
+	struct xfs_buf	*bp = NULL;
+
+	if (!xfs_alloc_read_agf(pag, NULL, XFS_ALLOC_FLAG_TRYLOCK, &bp) && bp) {
+		struct xfs_agf	*agf = bp->b_addr;
+
+		mxfs_window_buf_check(mp, pag, bp,
+				XFS_AG_DADDR(mp, agno, XFS_AGF_DADDR(mp)), len,
+				0, offsetof(struct xfs_agf, agf_lsn), 1);
+		if (xfs_perag_initialised_agf(pag) &&
+		    (pag->pagf_freeblks != be32_to_cpu(agf->agf_freeblks) ||
+		     pag->pagf_flcount != be32_to_cpu(agf->agf_flcount) ||
+		     pag->pagf_longest != be32_to_cpu(agf->agf_longest) ||
+		     pag->pagf_btreeblks != be32_to_cpu(agf->agf_btreeblks) ||
+		     pag->pagf_bno_level != be32_to_cpu(agf->agf_bno_level) ||
+		     pag->pagf_cnt_level != be32_to_cpu(agf->agf_cnt_level))) {
+			atomic_inc(&mxfs_window_summary_bad_n[0]);
+			pr_warn_ratelimited("mxfs: P-AG-WINDOW-SUMMARY-BAD agf agno=%u pagf_freeblks=%u agf_freeblks=%u pagf_flcount=%u agf_flcount=%u pagf_longest=%u agf_longest=%u drop=%d summary=%d -- a window read's pagf differs from the AGF it returned\n",
+				agno, pag->pagf_freeblks,
+				be32_to_cpu(agf->agf_freeblks),
+				pag->pagf_flcount, be32_to_cpu(agf->agf_flcount),
+				pag->pagf_longest, be32_to_cpu(agf->agf_longest),
+				READ_ONCE(mxfs_ag_window_drop),
+				READ_ONCE(mxfs_ag_window_drop_summary));
+		}
+		xfs_buf_relse(bp);
+	}
+	bp = NULL;
+	if (!xfs_ialloc_read_agi(pag, NULL, XFS_IALLOC_FLAG_TRYLOCK, &bp) && bp) {
+		struct xfs_agi	*agi = bp->b_addr;
+
+		mxfs_window_buf_check(mp, pag, bp,
+				XFS_AG_DADDR(mp, agno, XFS_AGI_DADDR(mp)), len,
+				0, offsetof(struct xfs_agi, agi_uuid), 2);
+		if (xfs_perag_initialised_agi(pag) &&
+		    (pag->pagi_count != be32_to_cpu(agi->agi_count) ||
+		     pag->pagi_freecount != be32_to_cpu(agi->agi_freecount))) {
+			atomic_inc(&mxfs_window_summary_bad_n[1]);
+			pr_warn_ratelimited("mxfs: P-AG-WINDOW-SUMMARY-BAD agi agno=%u pagi_count=%u agi_count=%u pagi_freecount=%u agi_freecount=%u drop=%d summary=%d -- a window read's pagi differs from the AGI it returned\n",
+				agno, pag->pagi_count,
+				be32_to_cpu(agi->agi_count),
+				pag->pagi_freecount,
+				be32_to_cpu(agi->agi_freecount),
+				READ_ONCE(mxfs_ag_window_drop),
+				READ_ONCE(mxfs_ag_window_drop_summary));
+		}
+		xfs_buf_relse(bp);
+	}
+}
+
+/*
+ * TEST ONLY: before the window's AGF and AGI reads (which run the read-time
+ * check as shipped), is the cached copy a sibling would be handed one that
+ * differs from the platter?  The AGFL has this "before" measure
+ * (agfl_window_stale_before_n); the AGF and AGI had only the "after" one, so a
+ * fix arm could show no exposure on them even when it removed a stale copy
+ * (lapq_sol1/sol2: control laps whose only stale window reads were the AGF or
+ * the AGI).  Clean copies only (XBF_DONE, not pinned, not in the AIL, not dirty,
+ * not delwri, not stamped this tenure); trylock only.  which: 0 AGF, 1 AGI.
+ */
+static atomic_t mxfs_hdr_window_stale_before_n[2];
+module_param_named(agf_window_stale_before_n, mxfs_hdr_window_stale_before_n[0].counter, int, 0644);
+module_param_named(agi_window_stale_before_n, mxfs_hdr_window_stale_before_n[1].counter, int, 0644);
+MODULE_PARM_DESC(agf_window_stale_before_n,
+	"TEST ONLY: window AGF copies (agi_window_stale_before_n: AGI) that differed from the platter before the read-time check (dbg_fresh_walk_agfl_read)");
+
+static void
+mxfs_hdr_window_before(struct xfs_mount *mp, struct xfs_perag *pag,
+		       xfs_daddr_t d, int len, size_t to, int which)
+{
+	struct xfs_buf	*cbp = NULL;
+	struct xfs_buf	*pbp = NULL;
+
+	if (xfs_buf_incore(mp->m_ddev_targp, d, len, XBF_TRYLOCK, &cbp) || !cbp)
+		return;
+	if ((cbp->b_flags & XBF_DONE) && cbp->b_addr &&
+	    !(pag->ag_dlm_tenure_id && cbp->b_tenure_id == pag->ag_dlm_tenure_id)) {
+		struct xfs_buf_log_item	*bip = cbp->b_log_item;
+		bool			in_ail;
+		bool			pinned = mxfs_buf_read_pin_then_ail(cbp, &in_ail);
+
+		if (!pinned && !in_ail && !(cbp->b_flags & _XBF_DELWRI_Q) &&
+		    !(bip && test_bit(XFS_LI_DIRTY, &bip->bli_item.li_flags)) &&
+		    !xfs_buf_read_uncached(mp->m_ddev_targp, d, len, &pbp, NULL)) {
+			if (memcmp(cbp->b_addr, pbp->b_addr, to))
+				atomic_inc(&mxfs_hdr_window_stale_before_n[which]);
+			xfs_buf_relse(pbp);
+		}
+	}
+	xfs_buf_relse(cbp);
+}
+
+void
+mxfs_dbg_agfl_window_read(struct xfs_perag *pag)
+{
+	struct xfs_mount	*mp = pag_mount(pag);
+	xfs_daddr_t		d = XFS_AG_DADDR(mp, pag_agno(pag),
+						 XFS_AGFL_DADDR(mp));
+	int			len = XFS_FSS_TO_BB(mp, 1);
+	int			before, after;
+
+	atomic_inc(&mxfs_dbg_agfl_window_read_n);
+	before = mxfs_agfl_window_compare(mp, d, len);
+	if (before >= 0)
+		atomic_inc(&mxfs_agfl_window_cmp_n);
+	if (before == 1)
+		atomic_inc(&mxfs_agfl_window_stale_before_n);
+	mxfs_agfl_read_gen(mp, pag, d, len);
+	after = mxfs_agfl_window_compare(mp, d, len);
+	if (after == 1) {
+		struct xfs_buf	*cbp = NULL;
+
+		atomic_inc(&mxfs_agfl_window_stale_after_n);
+		/* which of the tenure check's guards kept it */
+		if (!xfs_buf_incore(mp->m_ddev_targp, d, len, XBF_TRYLOCK,
+				    &cbp) && cbp) {
+			int	why;
+
+			if (pag->ag_dlm_tenure_id &&
+			    cbp->b_tenure_id == pag->ag_dlm_tenure_id)
+				why = 0;	/* stamped this tenure */
+			else if (cbp->b_mxfs_ag_gen >= pag->pag_dlm_meta_gen)
+				why = 1;	/* generation not behind */
+			else
+				why = 2;	/* neither: the check skipped it */
+			struct xfs_buf	*pbp = NULL;
+			long long	clsn = -1, plsn = -1;
+			int		diff_at = -1;
+
+			atomic_inc(&mxfs_agfl_window_kept_why_n[why]);
+			/* which side is newer: each copy's agfl_lsn (the log
+			 * position of the last write of the sector), and where
+			 * they first differ */
+			if (cbp->b_addr)
+				clsn = be64_to_cpu(((struct xfs_agfl *)cbp->b_addr)->agfl_lsn);
+			if (!xfs_buf_read_uncached(mp->m_ddev_targp, d, len, &pbp,
+						   NULL)) {
+				int	k;
+
+				plsn = be64_to_cpu(((struct xfs_agfl *)pbp->b_addr)->agfl_lsn);
+				for (k = 0; k < BBTOB(len); k++)
+					if (((u8 *)cbp->b_addr)[k] !=
+					    ((u8 *)pbp->b_addr)[k]) {
+						diff_at = k;
+						break;
+					}
+				xfs_buf_relse(pbp);
+			}
+			pr_warn_ratelimited("mxfs: P-AGFL-WINDOW-STALE-KEPT agno=%u why=%s buf_tenure=%llu tenure=%llu buf_gen=%llu gen_site=%u gen_tenure=%llu meta_gen=%llu disk_gen_seen=%llu cache_lsn=0x%llx platter_lsn=0x%llx first_diff=%d hook=%d -- a stale AGFL survived the tenure check\n",
+				pag_agno(pag),
+				why == 0 ? "tenure" : why == 1 ? "gen" : "other",
+				(unsigned long long)cbp->b_tenure_id,
+				(unsigned long long)pag->ag_dlm_tenure_id,
+				(unsigned long long)cbp->b_mxfs_ag_gen,
+				cbp->b_mxfs_ag_gen_site,
+				(unsigned long long)cbp->b_mxfs_ag_gen_tenure,
+				(unsigned long long)pag->pag_dlm_meta_gen,
+				(unsigned long long)pag->pag_dlm_disk_gen_seen,
+				clsn, plsn, diff_at,
+				READ_ONCE(mxfs_agfl_read_gen_hook));
+			xfs_buf_relse(cbp);
+		}
+	}
+	if (before == 1 || after == 1)
+		pr_warn_ratelimited("mxfs: P-AGFL-WINDOW-STALE agno=%u daddr=%lld before=%d after=%d hook=%d comm=%s -- the cached AGFL a sibling would read before the walk differs from the platter (after: once its tenure check has run)\n",
+			pag_agno(pag), (long long)d, before, after,
+			READ_ONCE(mxfs_agfl_read_gen_hook), current->comm);
+	/* the sibling's actual reads, AGFL then AGF and AGI, each against the
+	 * platter (the AGFL's check ran above, as xfs_alloc_read_agfl runs it;
+	 * the AGF's and AGI's run inside their read functions, as shipped) */
+	mxfs_window_read_check(mp, pag, d, len, &xfs_agfl_buf_ops,
+			       sizeof(struct xfs_agfl), BBTOB(len), 0);
+	/* the AGF's and AGI's "before" measure, on the bytes mxfs_window_hdr_check
+	 * compares after */
+	mxfs_hdr_window_before(mp, pag,
+			XFS_AG_DADDR(mp, pag_agno(pag), XFS_AGF_DADDR(mp)), len,
+			offsetof(struct xfs_agf, agf_lsn), 0);
+	mxfs_hdr_window_before(mp, pag,
+			XFS_AG_DADDR(mp, pag_agno(pag), XFS_AGI_DADDR(mp)), len,
+			offsetof(struct xfs_agi, agi_uuid), 1);
+	mxfs_window_hdr_check(mp, pag, len);
+}
+
 void
 mxfs_ag_meta_invalidate_stale(struct xfs_mount *mp, struct xfs_perag *pag,
 			      xfs_daddr_t d, int len)
 {
 	struct xfs_buf	*cbp = NULL;
 
-	if (!mp->m_mxfs_dlm || mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm) ||
-	    !pag->pag_dlm_meta_gen)
+	if (!mp->m_mxfs_dlm || (mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm) &&
+				mxfs_ag_meta_alone_skips(mp)))
+		return;
+	/* before the generation gate: the window drop does not use it */
+	mxfs_ag_meta_window_drop(mp, pag, d, len);
+	if (!pag->pag_dlm_meta_gen)
 		return;
 	if (xfs_buf_incore(mp->m_ddev_targp, d, len, XBF_TRYLOCK, &cbp) != 0 ||
 	    !cbp)
@@ -860,8 +1693,9 @@ mxfs_ag_meta_invalidate_stale(struct xfs_mount *mp, struct xfs_perag *pag,
 		 * durable on disk (Invariant #1 drained them before we yielded), so
 		 * re-reading the peer's image is correct (preserves the
 		 * bnobt-double-free fix).  b_tenure_id is stamped to the current
-		 * tenure by the AG-meta read sites (xfs_read_agi / xfs_read_agf /
-		 * xfs_btree read) after each successful read under the hold.
+		 * tenure when a transaction logs the buffer (xfs_trans_log_buf ->
+		 * mxfs_ag_meta_track), not by the read sites: a copy only read in
+		 * this tenure keeps its earlier tenure and is re-checked here.
 		 */
 		if (pag->ag_dlm_tenure_id &&
 		    cbp->b_tenure_id == pag->ag_dlm_tenure_id) {
@@ -940,6 +1774,8 @@ mxfs_ag_meta_invalidate_stale(struct xfs_mount *mp, struct xfs_perag *pag,
 			 */
 			cbp->b_flags &= ~(XBF_DONE | _XBF_FUA_FRESH);
 			cbp->b_mxfs_ag_gen = pag->pag_dlm_meta_gen;
+			cbp->b_mxfs_ag_gen_tenure = pag->ag_dlm_tenure_id;
+			cbp->b_mxfs_ag_gen_site = MXFS_AG_GEN_SITE_HOOK;
 		} else if ((cbp->b_ops == &xfs_bnobt_buf_ops ||
 			    cbp->b_ops == &xfs_cntbt_buf_ops ||
 			    cbp->b_ops == &xfs_agf_buf_ops ||
@@ -1093,6 +1929,10 @@ mxfs_ag_meta_invalidate_stale(struct xfs_mount *mp, struct xfs_perag *pag,
 			 */
 			if (in_ail && !dirty && !xfs_buf_ispinned(cbp) &&
 			    !(cbp->b_flags & _XBF_DELWRI_Q) &&
+			    /* a reclaim advances the generation inside one
+			     * tenure: this tenure's own unwritten change is
+			     * expected here */
+			    cbp->b_tenure_id != pag->ag_dlm_tenure_id &&
 			    mxfs_buf_is_undestaged(cbp)) {
 				static atomic_t ptu_n = ATOMIC_INIT(0);
 				int ptu_seq = atomic_inc_return(&ptu_n);
@@ -1137,6 +1977,179 @@ mxfs_ag_meta_invalidate_stale(struct xfs_mount *mp, struct xfs_perag *pag,
 }
 
 /*
+ * The cold-read discard's keep-or-drop reads, in the order they are taken.
+ *
+ * Checkpoint completion inserts a buffer's log item into the AIL and then
+ * unpins the buffer (xlog_cil_ail_insert_batch), without the buffer lock, so
+ * the lock the discard holds does not stop it.  Reading AIL membership first
+ * and the pin count second can land between the two and see a buffer whose
+ * change sits in a just-finished checkpoint, unwritten, as neither in the AIL
+ * nor pinned, i.e. clean; staling it then hands the next reader the platter's
+ * older image over a committed AGF/AGI/btree change.  Pin first, then AIL
+ * membership (mxfs_buf_read_pin_then_ail), and the non-artifact arm also keeps
+ * a buffer whose last local change has not left for disk
+ * (mxfs_buf_is_undestaged).
+ *
+ * coldread_pin_then_ail: 1 = that order and guard (default); 0 = AIL then pin,
+ * no guard, the order before it, kept as the same-build control.  Writing it
+ * resets the counters below.
+ *
+ * coldread_pta_refused_n: discards the old order would have made and this one
+ * refused (switch 1).  coldread_pta_staled_n: discards the old order made that
+ * the new one would have refused (switch 0).  coldread_pta_lost_n: of those,
+ * buffers re-read later from the platter while their log item was still in the
+ * AIL with unwritten content: the committed change replaced.
+ *
+ * coldread_pta_window_us is TEST ONLY (default 0): the natural window is a few
+ * instructions, so a lap can widen it.  When set, the prefilter lets pinned
+ * buffers through, and the locked re-check, on a buffer pinned and not in the
+ * AIL at its first AIL read, kicks the log worker and spins up to that many
+ * microseconds for the unpin before reading the pin count, in either setting.
+ * coldread_pta_window_n counts those spins and coldread_pta_window_hit_n the
+ * ones that saw the unpin.  With the window set, the cached fast-path adopt
+ * (mxfs_ag_dlm_lock's re-adoption of this node's own cached EX, which follows
+ * every local release while the released tenure's commits are still in the
+ * CIL) also runs this discard with fresh_peer=false, the arguments of the
+ * slow-path cached adopt: that caller needs two local threads racing a fresh
+ * acquire and a lap of shell loops almost never meets it (lapq_pta1: no
+ * pinned first-insert buffer in front of any walk).  coldread_pta_calls_n
+ * counts discard walks.  Each counter is also zeroed by writing 0 to it.
+ */
+static int mxfs_coldread_pin_then_ail = 1;
+static atomic_t mxfs_coldread_pta_refused_n = ATOMIC_INIT(0);
+static atomic_t mxfs_coldread_pta_staled_n = ATOMIC_INIT(0);
+static atomic_t mxfs_coldread_pta_lost_n = ATOMIC_INIT(0);
+static atomic_t mxfs_coldread_pta_window_n = ATOMIC_INIT(0);
+static atomic_t mxfs_coldread_pta_window_hit_n = ATOMIC_INIT(0);
+static atomic_t mxfs_coldread_pta_calls_n = ATOMIC_INIT(0);
+static unsigned int mxfs_coldread_pta_window_us;
+
+/* TEST ONLY: the cached fast-path adopt runs the discard too (see above) */
+bool
+mxfs_coldread_pta_forced(void)
+{
+	return READ_ONCE(mxfs_coldread_pta_window_us) != 0;
+}
+
+static int coldread_pin_then_ail_set(const char *val,
+				     const struct kernel_param *kp)
+{
+	int rc = param_set_int(val, kp);
+
+	if (!rc) {
+		atomic_set(&mxfs_coldread_pta_refused_n, 0);
+		atomic_set(&mxfs_coldread_pta_staled_n, 0);
+		atomic_set(&mxfs_coldread_pta_lost_n, 0);
+		atomic_set(&mxfs_coldread_pta_window_n, 0);
+		atomic_set(&mxfs_coldread_pta_window_hit_n, 0);
+		atomic_set(&mxfs_coldread_pta_calls_n, 0);
+	}
+	return rc;
+}
+
+static const struct kernel_param_ops coldread_pin_then_ail_ops = {
+	.set = coldread_pin_then_ail_set,
+	.get = param_get_int,
+};
+module_param_cb(coldread_pin_then_ail, &coldread_pin_then_ail_ops,
+		&mxfs_coldread_pin_then_ail, 0644);
+MODULE_PARM_DESC(coldread_pin_then_ail,
+	"1 = the AG cold-read discard reads the pin count before AIL membership and keeps undestaged buffers (default); 0 = AIL then pin, the prior order (control); writing it resets the coldread_pta_* counters");
+module_param_named(coldread_pta_refused_n,
+		   mxfs_coldread_pta_refused_n.counter, int, 0644);
+MODULE_PARM_DESC(coldread_pta_refused_n,
+	"AG cold-read discards the AIL-then-pin order would have made and the pin-then-AIL order refused");
+module_param_named(coldread_pta_staled_n,
+		   mxfs_coldread_pta_staled_n.counter, int, 0644);
+MODULE_PARM_DESC(coldread_pta_staled_n,
+	"AG cold-read discards made under coldread_pin_then_ail=0 that the pin-then-AIL order would have refused");
+module_param_named(coldread_pta_lost_n,
+		   mxfs_coldread_pta_lost_n.counter, int, 0644);
+MODULE_PARM_DESC(coldread_pta_lost_n,
+	"buffers counted in coldread_pta_staled_n later re-read from disk with their log item in the AIL and content unwritten");
+module_param_named(coldread_pta_window_n,
+		   mxfs_coldread_pta_window_n.counter, int, 0644);
+MODULE_PARM_DESC(coldread_pta_window_n,
+	"TEST ONLY: re-checks that spun in the coldread_pta_window_us window");
+module_param_named(coldread_pta_window_hit_n,
+		   mxfs_coldread_pta_window_hit_n.counter, int, 0644);
+MODULE_PARM_DESC(coldread_pta_window_hit_n,
+	"TEST ONLY: window spins that saw the buffer unpinned");
+module_param_named(coldread_pta_calls_n,
+		   mxfs_coldread_pta_calls_n.counter, int, 0644);
+MODULE_PARM_DESC(coldread_pta_calls_n,
+	"AG cold-read discard walks (multi-node mounts)");
+module_param_named(coldread_pta_window_us, mxfs_coldread_pta_window_us,
+		   uint, 0644);
+MODULE_PARM_DESC(coldread_pta_window_us,
+	"TEST ONLY (default 0): microseconds the AG cold-read re-check spins between its AIL and pin reads waiting for a checkpoint to unpin the buffer; capped at 100000");
+
+/*
+ * Buffers coldread_pta_staled_n counted, so the read path can tell when one of
+ * them is re-read with its committed change still unwritten.  A small ring:
+ * the control arm of a lap, not a cache; an entry is dropped when matched or
+ * overwritten.
+ */
+#define MXFS_PTA_RING	64
+static DEFINE_SPINLOCK(mxfs_pta_ring_lock);
+static struct {
+	struct xfs_buf	*bp;
+	xfs_daddr_t	daddr;
+} mxfs_pta_ring[MXFS_PTA_RING];
+static unsigned int mxfs_pta_ring_next;
+atomic_t mxfs_coldread_pta_ring_n = ATOMIC_INIT(0);
+
+static void
+mxfs_coldread_pta_ring_add(struct xfs_buf *bp)
+{
+	unsigned int	i;
+
+	spin_lock(&mxfs_pta_ring_lock);
+	i = mxfs_pta_ring_next++ % MXFS_PTA_RING;
+	if (!mxfs_pta_ring[i].bp)
+		atomic_inc(&mxfs_coldread_pta_ring_n);
+	mxfs_pta_ring[i].bp = bp;
+	mxfs_pta_ring[i].daddr = xfs_buf_daddr(bp);
+	spin_unlock(&mxfs_pta_ring_lock);
+}
+
+/*
+ * Called by the buffer read path before it reads a buffer that lacks
+ * XBF_DONE, when the ring is not empty.  A match whose log item is still in
+ * the AIL with content not yet written means the read replaces a committed
+ * change with the platter's image.
+ */
+void
+mxfs_coldread_pta_reread(struct xfs_buf *bp)
+{
+	unsigned int	i;
+	bool		hit = false;
+	bool		in_ail;
+
+	spin_lock(&mxfs_pta_ring_lock);
+	for (i = 0; i < MXFS_PTA_RING; i++) {
+		if (mxfs_pta_ring[i].bp == bp &&
+		    mxfs_pta_ring[i].daddr == xfs_buf_daddr(bp)) {
+			mxfs_pta_ring[i].bp = NULL;
+			atomic_dec(&mxfs_coldread_pta_ring_n);
+			hit = true;
+			break;
+		}
+	}
+	spin_unlock(&mxfs_pta_ring_lock);
+	if (!hit)
+		return;
+	mxfs_buf_read_pin_then_ail(bp, &in_ail);
+	if (in_ail && mxfs_buf_is_undestaged(bp)) {
+		atomic_inc(&mxfs_coldread_pta_lost_n);
+		pr_warn_ratelimited("mxfs: P-COLDREAD-PTA-LOST daddr=%lld ops=%s comm=%s -- a buffer the AIL-then-pin discard staled is re-read from disk while its committed change is unwritten in the AIL\n",
+			(long long)xfs_buf_daddr(bp),
+			bp->b_ops && bp->b_ops->name ? bp->b_ops->name : "?",
+			current->comm);
+	}
+}
+
+/*
  * ACQUIRE-SIDE COLD-READ (the second half of design review's design:
  * "pair release-discard + acquire-cold-read; one without the other fails").
  *
@@ -1168,15 +2181,22 @@ mxfs_ag_meta_coldread_discard(struct xfs_perag *pag, bool fresh_peer)
 	struct xfs_buf		*bp;
 	unsigned int		discarded = 0;
 	unsigned int		ail_discarded = 0;
+	bool			pta = READ_ONCE(mxfs_coldread_pin_then_ail) != 0;
+	unsigned int		window_us = min_t(unsigned int,
+					READ_ONCE(mxfs_coldread_pta_window_us),
+					100000);
 
-	if (!mp->m_mxfs_dlm || mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm))
+	if (!mp->m_mxfs_dlm || mxfs_v5_dlm_alone_skips(mp->m_mxfs_dlm, MXFS_SS_AG_COLDREAD_DISCARD))
 		return;
+	atomic_inc(&mxfs_coldread_pta_calls_n);
 
 	rhashtable_walk_enter(&pag->pag_bcache.bc_hash, &iter);
 	do {
 		rhashtable_walk_start(&iter);
 		while ((bp = rhashtable_walk_next(&iter))) {
 			struct xfs_buf_log_item *bip;
+			unsigned long pf_li_flags;
+			bool pf_bip;
 			bool got = false;
 			bool ail_artifact = false;
 
@@ -1211,7 +2231,17 @@ mxfs_ag_meta_coldread_discard(struct xfs_perag *pag, bool fresh_peer)
 				continue;
 			if (!(bp->b_flags & XBF_DONE))
 				continue;
-			bip = bp->b_log_item;
+			/* unlocked prefilter: the log item read lock-free under
+			 * RCU (mxfs_buf_bli_peek); the decision is re-checked
+			 * under the buffer lock below.  Pin count first, then the
+			 * log item's flags (see coldread_pin_then_ail); the test
+			 * window lets pinned buffers through to the re-check. */
+			if (pta && !window_us) {
+				if (xfs_buf_ispinned(bp))
+					continue;
+				smp_rmb();
+			}
+			pf_bip = mxfs_buf_bli_peek(bp, &pf_li_flags, NULL);
 			/*
 			 * — close the xfsaild
 			 * P93-REVERT-CLOBBER gap.  The OLD coldread skipped EVERY
@@ -1241,7 +2271,7 @@ mxfs_ag_meta_coldread_discard(struct xfs_perag *pag, bool fresh_peer)
 			 * in-AIL skip to preserve the AGI unlinked-list
 			 * protection.
 			 */
-			if (bip && test_bit(XFS_LI_IN_AIL, &bip->bli_item.li_flags)) {
+			if (pf_bip && test_bit(XFS_LI_IN_AIL, &pf_li_flags)) {
 				/*
 				 * Inv-2 fix: on a GENUINE fresh-from-peer
 				 * grant (fresh_peer), a lingering in-AIL bnobt/cntbt is
@@ -1260,16 +2290,20 @@ mxfs_ag_meta_coldread_discard(struct xfs_perag *pag, bool fresh_peer)
 				 */
 				if ((bp->b_ops == &xfs_bnobt_buf_ops ||
 				     bp->b_ops == &xfs_cntbt_buf_ops) &&
-				    (fresh_peer || !mxfs_buf_is_undestaged(bp)))
+				    (fresh_peer ||
+				     /* reads the payload's LSN, and the walk
+				      * holds no reference yet: under b_lock */
+				     MXFS_WALK_PAYLOAD_TEST(bp,
+					!mxfs_buf_is_undestaged(bp))))
 					ail_artifact = true;
 				else
 					continue;
 			} else if (!list_empty_careful(&bp->b_li_list)) {
 				continue;
 			}
-			if (bip && test_bit(XFS_LI_DIRTY, &bip->bli_item.li_flags))
+			if (pf_bip && test_bit(XFS_LI_DIRTY, &pf_li_flags))
 				continue;
-			if (xfs_buf_ispinned(bp))
+			if (!window_us && xfs_buf_ispinned(bp))
 				continue;
 			if (bp->b_flags & (_XBF_DELWRI_Q | XBF_WRITE))
 				continue;
@@ -1286,36 +2320,102 @@ mxfs_ag_meta_coldread_discard(struct xfs_perag *pag, bool fresh_peer)
 				xfs_buf_rele(bp);
 				continue;
 			}
-			/* re-check under the buffer lock — state may have changed */
+			/* re-check under the buffer lock — state may have changed.
+			 * The buffer lock does not stop checkpoint completion
+			 * (AIL insert, then unpin): AIL membership is read once
+			 * before the pin count (in_ail_a, the old order) and
+			 * once after it (in_ail_c, pin-then-AIL), and the two
+			 * verdicts are compared for the witness counters. */
 			bip = bp->b_log_item;
+			/* logged under the grant this walk follows: a sibling's
+			 * commit, never an earlier tenure's leftover
+			 * (mxfs_ag_buf_this_tenure) */
+			if (fresh_peer && ail_artifact &&
+			    mxfs_ag_buf_this_tenure(pag, bp)) {
+				mxfs_ag_walk_kept_note();
+				xfs_buf_unlock(bp);
+				xfs_buf_rele(bp);
+				continue;
+			}
 			{
-			bool in_ail_now = bip &&
+			bool in_ail_a = bip &&
 				test_bit(XFS_LI_IN_AIL, &bip->bli_item.li_flags);
 			bool dirty_now = bip &&
 				test_bit(XFS_LI_DIRTY, &bip->bli_item.li_flags);
+			bool in_ail_c;
+			bool pinned_now;
+			bool type_ok = bp->b_ops == &xfs_bnobt_buf_ops ||
+				       bp->b_ops == &xfs_cntbt_buf_ops;
+			bool common_ok;
+			bool old_ok, new_ok;
+
+			if (window_us && bip && !in_ail_a &&
+			    xfs_buf_ispinned(bp)) {
+				ktime_t	until = ktime_add_us(ktime_get(),
+							     window_us);
+
+				atomic_inc(&mxfs_coldread_pta_window_n);
+				mxfs_xfs_log_work_kick(mp);
+				while (xfs_buf_ispinned(bp) &&
+				       ktime_before(ktime_get(), until))
+					udelay(10);
+				if (!xfs_buf_ispinned(bp))
+					atomic_inc(&mxfs_coldread_pta_window_hit_n);
+			}
+			pinned_now = mxfs_buf_read_pin_then_ail(bp, &in_ail_c);
+			common_ok = (bp->b_flags & XBF_DONE) && !dirty_now &&
+				    !pinned_now &&
+				    !(bp->b_flags & (_XBF_DELWRI_Q | XBF_WRITE));
 			/* a destaged in-AIL bnobt/cntbt log-tail artifact
 			 * (ail_artifact) is also discardable — re-validate it is
 			 * still in-AIL + still destaged under the lock. */
-			bool ail_ok = ail_artifact && in_ail_now &&
-				(bp->b_ops == &xfs_bnobt_buf_ops ||
-				 bp->b_ops == &xfs_cntbt_buf_ops) &&
-				(fresh_peer || !mxfs_buf_is_undestaged(bp));
-			if ((bp->b_flags & XBF_DONE) &&
-			    (ail_ok ||
-			     (list_empty_careful(&bp->b_li_list) && !in_ail_now)) &&
-			    !dirty_now &&
-			    !xfs_buf_ispinned(bp) &&
-			    !(bp->b_flags & (_XBF_DELWRI_Q | XBF_WRITE))) {
+			old_ok = common_ok &&
+				 ((ail_artifact && in_ail_a && type_ok &&
+				   (fresh_peer || !mxfs_buf_is_undestaged(bp))) ||
+				  (list_empty_careful(&bp->b_li_list) &&
+				   !in_ail_a));
+			new_ok = common_ok &&
+				 ((ail_artifact && in_ail_c && type_ok &&
+				   (fresh_peer || !mxfs_buf_is_undestaged(bp))) ||
+				  (list_empty_careful(&bp->b_li_list) &&
+				   !in_ail_c && !mxfs_buf_is_undestaged(bp)));
+			if (old_ok && !new_ok) {
+				if (pta)
+					atomic_inc(&mxfs_coldread_pta_refused_n);
+				else
+					atomic_inc(&mxfs_coldread_pta_staled_n);
+				mxfs_probe_ratelimited("mxfs: P-COLDREAD-PTA-%s agno=%u daddr=%lld ops=%s fresh_peer=%d in_ail_a=%d in_ail_c=%d undestaged=%d -- the AIL-then-pin re-check calls this committed buffer clean\n",
+					pta ? "REFUSED" : "STALED",
+					pag_agno(pag),
+					(long long)xfs_buf_daddr(bp),
+					bp->b_ops && bp->b_ops->name ?
+						bp->b_ops->name : "?",
+					fresh_peer ? 1 : 0,
+					in_ail_a ? 1 : 0, in_ail_c ? 1 : 0,
+					mxfs_buf_is_undestaged(bp) ? 1 : 0);
+			}
+			if (pta ? new_ok : old_ok) {
+				bool ail_ok = ail_artifact &&
+					(pta ? in_ail_c : in_ail_a);
+
+				if (!pta && !new_ok)
+					mxfs_coldread_pta_ring_add(bp);
 				xfs_buf_stale(bp);
 				bp->b_flags &= ~XBF_DONE;
 				discarded++;
 				if (ail_ok) {
 					ail_discarded++;
-					pr_warn_ratelimited("mxfs: P121-COLDREAD-AIL-ARTIFACT agno=%u daddr=%lld %s -- discarded destaged prev-epoch in-AIL free-space buf (xfsaild revert-clobber prevented)\n",
+					pr_warn_ratelimited("mxfs: P121-COLDREAD-AIL-ARTIFACT agno=%u daddr=%lld %s buf_tenure=%llu tenure=%llu undestaged=%d fresh_peer=%d lseq=%u wseq=%u -- discarded destaged prev-epoch in-AIL free-space buf (xfsaild revert-clobber prevented)\n",
 						pag_agno(pag),
 						(long long)bp->b_maps[0].bm_bn,
 						bp->b_ops == &xfs_bnobt_buf_ops ?
-							"bnobt" : "cntbt");
+							"bnobt" : "cntbt",
+						(unsigned long long)bp->b_tenure_id,
+						(unsigned long long)pag->ag_dlm_tenure_id,
+						mxfs_buf_is_undestaged(bp) ? 1 : 0,
+						fresh_peer ? 1 : 0,
+						bp->b_mxfs_logged_seq,
+						bp->b_mxfs_written_seq);
 				}
 			}
 			}

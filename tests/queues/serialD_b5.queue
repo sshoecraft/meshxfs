@@ -1,0 +1,19 @@
+# build F6DB8C864811D09DAE5AF9C: chattr, then the surrender integrity-half rows (they freeze a guest), after the
+# TCP suite (bound: serialA 15375 s + the suite's 1800 s).
+scripts/lane_after.sh serialBb5 2 17175
+export MXFS_CONFIG_LOCK_WAIT_S=600
+export GROUP=g2e
+export CONFIG=2/net/mesh/direct4k
+tests/chattr_flags_lap.sh cf5
+export MXFS_TEST_ENV=PF_THAW_AFTER_RECOVERY=60
+./run.sh 2/disk/caw/mpath --group g2e prep_cluster
+./run.sh 2/disk/caw/mpath --group g2e path_fenced_return
+./run.sh 2/disk/caw/mpath --group g2e prep_cluster
+./run.sh 2/disk/caw/mpath --group g2e path_fenced_return
+./run.sh 2/disk/caw/mpath --group g2e prep_cluster
+./run.sh 2/disk/caw/mpath --group g2e path_fenced_return
+export MXFS_EXTRA_MODARGS=pr_surrender_resident=0
+./run.sh 2/disk/caw/mpath --group g2e prep_cluster
+./run.sh 2/disk/caw/mpath --group g2e path_fenced_return
+./run.sh 2/disk/caw/mpath --group g2e prep_cluster
+./run.sh 2/disk/caw/mpath --group g2e path_fenced_return

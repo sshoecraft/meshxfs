@@ -60,8 +60,6 @@ cd "$(dirname "$0")" || exit 2
 HERE=$(pwd)
 while { [ ! -f run.sh ] || [ ! -f tests/lib/rig.sh ]; } && [ "$(pwd)" != / ]; do cd ..; done
 [ -f run.sh ] || { echo "ABORT: no tree root above $0"; exit 2; }
-LB=$HERE/../tools/lap_bounded.py
-[ -f "$LB" ] || LB=tools/lap_bounded.py
 export MXFS_NODE_LIST=${MXFS_NODE_LIST:-test17,test18}
 export MXFS_CONFIG=${MXFS_CONFIG:-2/net/mesh/direct}
 V=${MXFS_NODE_LIST%%,*}
@@ -76,7 +74,7 @@ SHUT_S=${SHUT_S:-30}
 HB_PAUSE_MS=${HB_PAUSE_MS:-60000}
 case $COVER_HOLD in 0|1) ;; *) echo "COVER_HOLD must be 0 or 1"; exit 2;; esac
 case $INJECT in preempt|hbpause) ;; *) echo "INJECT must be preempt or hbpause"; exit 2;; esac
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_sbcover_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_sbcover_$LABEL
 mkdir -p "$OUT"
 fails=0
 . tests/lib/rig.sh
@@ -91,7 +89,7 @@ field(){ grep -aoE "(^| )$2=[^ ]*" "$1" | head -1 | cut -d= -f2; }
 
 GROUPARG=()
 [ -n "${MXFS_GROUP:-}" ] && GROUPARG=(--group "$MXFS_GROUP")
-MXFS_FORCE_PREP=1 python3 "$LB" 120 -- ./run.sh "$MXFS_CONFIG" "${GROUPARG[@]}" prep_cluster > "$OUT/prep.log" 2>&1
+MXFS_FORCE_PREP=1 timeout -k 10 120 ./run.sh "$MXFS_CONFIG" "${GROUPARG[@]}" prep_cluster > "$OUT/prep.log" 2>&1
 prc=$?
 echo "STAGE prep rc=$prc wall=$(el)s"
 [ $prc = 0 ] || { echo "RESULT: ABORT label=$LABEL stage=prep wall=$(el)s evidence=$OUT"; exit 2; }
@@ -115,7 +113,11 @@ stop_all() {
     for n in "${wedged[@]}"; do
         echo "  LEFT-WEDGED: $n did not release $MNT at the lap's end ($(tr '\n' ' ' < "$OUT/${n}_release.txt" | cut -c1-120))"
         rs 30 "$n" "echo w > /proc/sysrq-trigger 2>/dev/null; for p in /proc/[0-9]*; do s=\$(awk '{print \$3}' \$p/stat 2>/dev/null); [ \"\$s\" = D ] || [ \"\$(cat \$p/comm 2>/dev/null)\" = umount ] || continue; echo \"== \${p#/proc/} \$(cat \$p/comm 2>/dev/null) state=\$s\"; cat \$p/stack 2>/dev/null; done; dmesg | tail -150" > "$OUT/${n}_wedged_stacks.txt" 2>&1
-        ( timeout 20 virsh -c qemu:///system destroy "$n" > /dev/null 2>&1; timeout 92 scripts/lab_power.sh up "$n" > "$OUT/${n}_power_cycle.txt" 2>&1; echo "  INFO $n power-cycled at the lap's end rc=$?" ) &
+        # the host power lock another lane's (or another node's) power-up holds is
+        # waited out by lab_power.sh (at most its BOOT_S, 240 s) and recorded;
+        # lap_wait_bounded takes that wait out of the 92 s
+        # (D-LAB-POWER-HOST-LOCK-WAIT-COUNTED-AGAINST-LAP-POWER-UP-BOUNDS)
+        ( . tests/lib/lap_wait_bound.sh; timeout 20 virsh -c qemu:///system destroy "$n" > /dev/null 2>&1; lap_wait_bounded 92 $((92 + 240)) "$OUT/${n}_power_cycle.waits" scripts/lab_power.sh up "$n" > "$OUT/${n}_power_cycle.txt" 2>&1; echo "  INFO $n power-cycled at the lap's end rc=$? waited=$(lap_wait_total "$OUT/${n}_power_cycle.waits")s" ) &
     done
     wait
 }

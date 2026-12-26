@@ -59,7 +59,7 @@ ARMS=${ARMS:-1,2,3}
 arm() { case ",$ARMS," in *",$1,"*) return 0;; *) return 1;; esac; }
 KO=/root/mxfs.ko.prep
 JOIN_BOUND=20
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_sameboot_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_sameboot_$LABEL
 mkdir -p "$OUT"
 fails=0
 ck() { if [ "$2" = "$3" ]; then echo "  PASS $1 ($2)"; else echo "  FAIL $1 got=$2 want=$3"; fails=$((fails+1)); fi; }

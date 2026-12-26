@@ -1029,6 +1029,185 @@ int main(int argc, char **argv)
         free(raw);
     }
 
+    /* 21 a departed authority's page taken over to this node in ONE transition
+     * (mxfs_tauth_ledger_takeover_self, dl_takeover_self_direct): ACTIVE(victim)
+     * -> ACTIVE(self), one store write, records untouched; PREPARED(victim -> a
+     * gone target) only with retarget; PREPARED(victim -> self) consumed; a
+     * repeat adopts; wrong victim, UNOWNED and a stale gen refused. */
+    {
+        struct mxfs_resource_id tr[4];
+        uint32_t tp[4];
+        struct mxfs_tauth_page_auth pa;
+        uint64_t aseq = 0, aseq2 = 0, w0, act0, dir0;
+        int nt = 0, k;
+        uint64_t ino;
+
+        /* four pages nobody has owned yet, as master 9/900 */
+        mxfs_tauth_ledger_set_owner_gen(&L, 7);
+        for (ino = 6000001; nt < 4 && ino < 6100000; ino++) {
+            struct mxfs_resource_id r = mkres(ino, MXFS_LTYPE_INODE, 0);
+            uint32_t pgid = tl_page(&r);
+            int dup = 0;
+
+            for (k = 0; k < nt; k++)
+                if (tp[k] == pgid)
+                    dup = 1;
+            if (dup || mxfs_tauth_ledger_page_auth(&L, pgid, true, &pa) != 0 ||
+                pa.state != MXFS_TAUTH_PG_UNOWNED)
+                continue;
+            tr[nt] = r;
+            tp[nt++] = pgid;
+        }
+        CHECK(nt == 4, "21 found 4 UNOWNED pages (%d)", nt);
+        rc = 0;
+        for (k = 0; k < 3; k++) {
+            rc |= page_bootstrap(&L, tp[k], 7);
+            ops[0] = mkop(MXFS_TAUTH_OP_GRANT_EX, &tr[k], 9, 900, 11, MXFS_LOCK_EX);
+            rc |= mxfs_tauth_ledger_commit(&L, ops, 1, 7, 95);
+        }
+        CHECK(rc == 0, "21 pages %u %u %u ACTIVE(9/900), each with an EX record of 9/900 (rc=%d)",
+              tp[0], tp[1], tp[2], rc);
+
+        /* 9/900 departs; 21/2100 takes over */
+        mxfs_tauth_ledger_close(&L);
+        rc = mxfs_tauth_ledger_open(&L, dev, base, MXFS_TAUTH_REGION_BYTES, uuid, 21, 2100, 12);
+        mxfs_tauth_ledger_set_owner_gen(&L, 1);
+        for (k = 0; k < 4; k++)
+            rc |= mxfs_tauth_ledger_ensure(&L, tp[k], 1);
+        CHECK(rc == 0, "21 reopened as 21/2100 (rc=%d)", rc);
+
+        rc = mxfs_tauth_ledger_takeover_self(&L, tp[0], 2, 9, 900, false, &aseq);
+        CHECK(rc == -ESTALE, "21 takeover_self under a gen that is not current = -ESTALE (rc=%d)", rc);
+        rc = mxfs_tauth_ledger_takeover_self(&L, tp[0], 1, 9, 901, false, &aseq);
+        CHECK(rc == -EPERM, "21 takeover_self naming the wrong victim inc = -EPERM (rc=%d)", rc);
+        {
+            uint64_t ar0 = L.authority_refusals;
+
+            rc = mxfs_tauth_ledger_takeover_self(&L, tp[3], 1, 9, 900, false, &aseq);
+            CHECK(rc == -EPERM && L.authority_refusals == ar0,
+                  "21 takeover_self of an UNOWNED page = -EPERM, not an authority refusal (rc=%d)", rc);
+        }
+
+        w0 = L.store.writes;
+        act0 = L.activates;
+        dir0 = L.takeovers_direct;
+        rc = mxfs_tauth_ledger_takeover_self(&L, tp[0], 1, 9, 900, false, &aseq);
+        rc |= mxfs_tauth_ledger_page_auth(&L, tp[0], true, &pa);
+        CHECK(rc == 0 && pa.state == MXFS_TAUTH_PG_ACTIVE && pa.auth_node == 21 &&
+              pa.auth_inc == 2100 && pa.target_node == 0 && pa.seq == aseq &&
+              L.store.writes == w0 + 1 && L.activates == act0 + 1 &&
+              L.takeovers_direct == dir0 + 1 && mxfs_tauth_ledger_page_mine(&L, tp[0]),
+              "21 ACTIVE(9/900) -> ACTIVE(21/2100) in one store write (writes +%llu seq=%llu rc=%d)",
+              (unsigned long long)(L.store.writes - w0), (unsigned long long)aseq, rc);
+        rc = mxfs_tauth_ledger_lookup(&L, &tr[0], 1, &e);
+        CHECK(rc == 0 && e.state == MXFS_TAUTH_ST_ACTIVE && e.ex_node == 9 && e.ex_inc == 900,
+              "21 the departed authority's record is untouched by the transition (ex=%u/%llu)",
+              e.ex_node, (unsigned long long)e.ex_inc);
+        w0 = L.store.writes;
+        rc = mxfs_tauth_ledger_takeover_self(&L, tp[0], 1, 9, 900, false, &aseq2);
+        CHECK(rc == 1 && aseq2 == aseq && L.store.writes == w0,
+              "21 a repeat adopts the image and says so (rc=1), nothing written (seq=%llu rc=%d)",
+              (unsigned long long)aseq2, rc);
+
+        /* PREPARED(9/900 -> 30/3000): refused without retarget, taken with it */
+        rc = mxfs_tauth_ledger_prepare(&L, tp[1], 1, 30, 3000, 9, 900, false, NULL);
+        CHECK(rc == 0, "21 page %u PREPARED 9/900 -> 30/3000 (rc=%d)", tp[1], rc);
+        rc = mxfs_tauth_ledger_takeover_self(&L, tp[1], 1, 9, 900, false, &aseq);
+        CHECK(rc == -EPERM, "21 PREPARED to another target without retarget = -EPERM (rc=%d)", rc);
+        rc = mxfs_tauth_ledger_takeover_self(&L, tp[1], 1, 9, 900, true, &aseq);
+        rc |= mxfs_tauth_ledger_page_auth(&L, tp[1], true, &pa);
+        CHECK(rc == 0 && pa.state == MXFS_TAUTH_PG_ACTIVE && pa.auth_node == 21 && pa.target_node == 0,
+              "21 PREPARED to a gone target, retarget: ACTIVE(21/2100) (rc=%d)", rc);
+
+        /* PREPARED(9/900 -> 21/2100): consumed */
+        rc = mxfs_tauth_ledger_prepare(&L, tp[2], 1, 21, 2100, 9, 900, false, NULL);
+        rc |= mxfs_tauth_ledger_takeover_self(&L, tp[2], 1, 9, 900, false, &aseq);
+        rc |= mxfs_tauth_ledger_page_auth(&L, tp[2], true, &pa);
+        CHECK(rc == 0 && pa.state == MXFS_TAUTH_PG_ACTIVE && pa.auth_node == 21 && pa.seq == aseq,
+              "21 PREPARED to this node consumed: ACTIVE(21/2100) (rc=%d)", rc);
+        ops[0] = mkop(MXFS_TAUTH_OP_GRANT_EX, &tr[2], 21, 2100, 12, MXFS_LOCK_EX);
+        rc = mxfs_tauth_ledger_commit(&L, ops, 1, 1, 96);
+        CHECK(rc == -EBUSY, "21 the new authority honours the departed EX record until purged (rc=%d)", rc);
+    }
+
+    /* 22 a commit whose base read of ONE copy fails, the other copy valid
+     * (D-TAUTH-COMMIT-PROCEEDS-PAST-AN-UNREADABLE-COPY-AND-TARGETS-IT).
+     * Writer X commits a transition, which lands on the page's spare copy.
+     * Writer Y still holds the image X started from and commits its own
+     * transition from it.  With both copies read, Y is refused -ESTALE.  With
+     * the read of the copy holding X's transition failing AFTER its data
+     * arrived (the store's test knob: the buffer keeps the copy's bytes):
+     *   control (mxfs_tauth_unreadable_copy_refuse = 0): Y's base check passes
+     *     against the older copy, the unread copy is taken as the spare, the
+     *     swap's compare is that copy's real bytes, and Y lands OVER X's
+     *     transition: X's committed transition is gone from the platter;
+     *   fix (= 1, the default): Y is refused -EIO, nothing is written, the
+     *     platter still holds X's transition.
+     * The control arm showing the loss is what makes the fix arm non-vacuous. */
+    {
+        struct mxfs_tauth_page *t0 = calloc(1, sizeof(*t0));
+        struct mxfs_tauth_page *x = calloc(1, sizeof(*x));
+        struct mxfs_tauth_page *y = calloc(1, sizeof(*y));
+        struct mxfs_tauth_page *now = calloc(1, sizeof(*now));
+        const unsigned E = MXFS_TAUTH_ENTRIES_PER_PAGE - 1;
+        const uint64_t markx = 0x5858585858585858ULL, marky = 0x5959595959595959ULL;
+        uint32_t p;
+        int c0 = -1, cx = -1, cn = -1, arm, rcx, rcy, rcs;
+
+        for (p = 0; p < L.store.npages; p++)
+            if (mxfs_tauth_page_read(&L.store, p, t0, &c0) == 0)
+                break;
+        CHECK(t0 && x && y && now && p < L.store.npages, "22 a page with a committed image (page %u)", p);
+
+        for (arm = 0; arm < 2 && p < L.store.npages; arm++) {
+            rc = mxfs_tauth_page_read(&L.store, p, t0, &c0);
+            memcpy(x, t0, sizeof(*x));
+            memcpy(y, t0, sizeof(*y));
+            x->ent[E].dir_epoch = markx + (uint64_t)arm;
+            y->ent[E].dir_epoch = marky + (uint64_t)arm;
+
+            rcx = mxfs_tauth_page_write(&L.store, x, x->hdr.authority_epoch, 1, 0);
+            rc |= mxfs_tauth_page_read(&L.store, p, now, &cx);
+            CHECK(rc == 0 && rcx == 0 && cx != c0 && now->hdr.seq == t0->hdr.seq + 1 &&
+                  now->ent[E].dir_epoch == markx + (uint64_t)arm,
+                  "22 %s: X's transition is committed on copy %d, seq %llu -> %llu (rc=%d)",
+                  arm ? "fix" : "control", cx, (unsigned long long)t0->hdr.seq,
+                  (unsigned long long)now->hdr.seq, rcx);
+
+            /* both copies read: the older image is refused, nothing written */
+            memcpy(now, y, sizeof(*now));
+            rcs = mxfs_tauth_page_write(&L.store, now, now->hdr.authority_epoch, 1, 0);
+            CHECK(rcs == -ESTALE, "22 %s: with both copies read, Y's older image is refused "
+                  "-ESTALE (rc=%d)", arm ? "fix" : "control", rcs);
+
+            mxfs_tauth_unreadable_copy_refuse = arm;
+            L.store.base_read_fail_once_rc = -EIO;
+            L.store.base_read_fail_copy = (unsigned)cx;
+            rcy = mxfs_tauth_page_write(&L.store, y, y->hdr.authority_epoch, 1, 0);
+            mxfs_tauth_unreadable_copy_refuse = 1;
+            rc = mxfs_tauth_page_read(&L.store, p, now, &cn);
+            if (arm == 0)
+                CHECK(rc == 0 && rcy == 0 && L.store.base_read_fail_once_rc == 0 &&
+                      now->ent[E].dir_epoch == marky,
+                      "22 control: the read of copy %d fails after its data arrived and Y "
+                      "LANDS over X's committed transition (rc=%d, platter mark %#llx, X's "
+                      "was %#llx): the lost update", cx, rcy,
+                      (unsigned long long)now->ent[E].dir_epoch, (unsigned long long)markx);
+            else
+                CHECK(rc == 0 && rcy == -EIO && L.store.base_read_fail_once_rc == 0 &&
+                      now->hdr.seq == t0->hdr.seq + 1 &&
+                      now->ent[E].dir_epoch == markx + 1,
+                      "22 fix: the same commit is refused -EIO and X's transition stands "
+                      "(rc=%d, platter mark %#llx seq %llu)", rcy,
+                      (unsigned long long)now->ent[E].dir_epoch,
+                      (unsigned long long)now->hdr.seq);
+        }
+        free(t0);
+        free(x);
+        free(y);
+        free(now);
+    }
+
     mxfs_tauth_ledger_close(&L);
     mxfs_pal_bdev_close(dev);
     unlink(tl_path);

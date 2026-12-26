@@ -1,7 +1,7 @@
 <!-- sess404 RULE: CONSULT ANOTHER MODEL WHEN STUCK ruling (D-DEAD-WAITER-AG-TICKET-CREATE-ETIMEDOUT-404): extend sess31 fix A/B to AG; NOQUEUE -> -EAGAIN at once; DEMAND overrides ticke… -->
 # sess404 GPT ruling — AG courtesy ticket naming a DEAD registered waiter
 
-## Defect (PROVEN, 0.24.1 P-CAWEXH-AG on kill5d, tests/evidence/sess404_v0241/)
+## Defect (PROVEN, 0.24.1 P-CAWEXH-AG on kill5d, /mxfs/evidence/sess404_v0241/)
 AG co-owner V registers as EX waiter; C releases -> AG release builds batch ticket
 `yield_to = waiters` (dlm_caw.c ~10399; INODE uses fair/direct handoff, AG does not);
 V dies before claiming. Slot: holders=0 waiters=bit(V) yield_to=bit(V). sess299 rule:
@@ -40,4 +40,4 @@ last_waiters=last_yt=bit(dead)` x57 (test17/AG2 bit 2; test31/AG3 bit 28 = 0x100
 NOQUEUE check moved ahead of registration in the compatible-yield branch; A/B for
 INODE|AG; yreg_live + out: drop (property 4); counters caw_stat_ybound_ag/ino,
 ticket_noq_eagain, ticket_demand_override printed on P221-YIELD-BOUND-AG / P-CAWEXH-AG.
-Verification: kill5e auto:shared + kill4d auto:single (tests/evidence/sess404_v0242/).
+Verification: kill5e auto:shared + kill4d auto:single (/mxfs/evidence/sess404_v0242/).

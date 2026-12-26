@@ -42,6 +42,27 @@
 # therefore asserts what H's write does AFTER W has given up and WHICH
 # mechanism let it through.
 #
+# FAULT=hold_qack (D-UNRECEIPTED-ACQUIRE-GIVES-UP-AFTER-THREE-LADDERS-184S-OVER-
+# THE-STALL-LIMIT, the two arms its Part 2 design consult asked for beside the
+# request drop): the master REALLY has W's request queued.  Just before W's
+# operation is released, H takes EX on the target with a touch (timestamps
+# only, so every digest of the setup still holds), keeps a descriptor on it
+# open, and parks its own release drain for the target (hold_grant_fault_ino,
+# P384-HOLD-GRANT-FAULT), so the master queues W's request behind H's own
+# grant and receipts every attempt while H stays a healthy member.  What W
+# does with those receipts is QACK_FAULT (W's dl_qack_fault_* knobs):
+#   none   every receipt counts as it arrives; only counted (dl_qack_seen_n),
+#          the control that the master receipted at all;
+#   delay  each receipt counts QACK_DELAY_MS (default 14000) after it arrived,
+#          inside the 15 s response allowance: a slow master, whose wait must
+#          be kept (EXPECT=kept);
+#   once   the first receipt counts and every later one is dropped: a master
+#          that answered once and went silent, whose wait an early leave must
+#          end about acq_unconfirmed_leave_ms after its first attempt
+#          (EXPECT=bounded).
+# Disarming unparks H's drain and closes its descriptor: H releases, and the
+# master grants a request still queued, which a kept wait then completes on.
+#
 # THE LEASE ARM (LEASE_PARK_MS, 0.89.21).  Optional, off by default.  Once W is
 # confirmed blocked in a dropped request, park W's heartbeat so its authority
 # over the shared LUN expires UNDER the waiter, and measure one interval: from
@@ -57,10 +78,19 @@
 #
 # Usage: tests/tcp_lockreq_blackhole.sh <label> [W=test2] [H=test1]
 # Env:   MXFS_MNT (default /mnt/shared), ARMED_S (default 420),
+#        EARLY_SAMPLE_S (default 8; 0 = off): the armed window's first stack
+#        sample, ahead of the 60 s cadence, so a wait bounded under the stall
+#        limit is sampled while it is still blocked,
 #        LEASE_PARK_MS (0 = off), LEASE_WATCH_S (240),
 #        LEASE_ABORT_BOUND_S (10),
-#        FAULT=drop_req|drop_grant (default drop_req),
-#        EXPECT=observe|hang|bounded|degraded (default observe).  "hang"
+#        FAULT=drop_req|drop_grant|hold_qack (default drop_req), with
+#        hold_qack: QACK_FAULT=none|delay|once (default none) and
+#        QACK_DELAY_MS (default 14000),
+#        EXPECT=observe|hang|bounded|degraded|kept (default observe).  "kept"
+#        (FAULT=hold_qack) asserts that a receipted wait was NOT left: still
+#        waiting at the window's end, no early-leave or unreceipted refusal
+#        for the target, no shutdown, and the operation itself completing
+#        once H releases.  "hang"
 #        asserts the behaviour as measured on 0.80.x; "bounded" asserts that
 #        a fix ended the wait inside the window WITHOUT a self-shutdown (the
 #        fallible open() path); "degraded" asserts bounded DETECTION for a
@@ -128,7 +158,7 @@ LABEL=${1:?label}
 W=${2:-test2}; H=${3:-test1}
 ARMED_S=${ARMED_S:-420}
 WORKLOAD=${WORKLOAD:-open}
-case "$WORKLOAD" in open|held_fd|held_fd_read|held_fd_write|held_fd_dio_unaligned|held_fd_chmod|held_fd_fallocate|held_fd_truncate|held_fd_getxattr|held_fd_listxattr|held_fd_setxattr|held_fd_removexattr|held_fd_setxattr_nofork|held_fd_mmap_read|held_fd_mmap_write) ISDIR=0 ;; held_dir_readdir|leaf_midlist|dir_create|dir_unlink|dir_rename|dir_link|dir_symlink|dir_lookup) ISDIR=1 ;; *) echo "ABORT: WORKLOAD must be open, held_fd, held_fd_read, held_fd_write, held_fd_dio_unaligned, held_fd_chmod, held_fd_fallocate, held_fd_truncate, held_fd_getxattr, held_fd_listxattr, held_fd_setxattr, held_fd_removexattr, held_fd_setxattr_nofork, held_fd_mmap_read, held_fd_mmap_write, held_dir_readdir, leaf_midlist, dir_create, dir_unlink, dir_rename, dir_link, dir_symlink or dir_lookup"; exit 2;; esac
+case "$WORKLOAD" in open|held_fd|held_fd_read|held_fd_write|held_fd_dio_unaligned|held_fd_chmod|held_fd_fallocate|held_fd_truncate|held_fd_getxattr|held_fd_listxattr|held_fd_setxattr|held_fd_removexattr|held_fd_setxattr_nofork|held_fd_mmap_read|held_fd_mmap_write|held_fd_mmap_write_mapped) ISDIR=0 ;; held_dir_readdir|leaf_midlist|dir_create|dir_unlink|dir_rename|dir_link|dir_symlink|dir_lookup) ISDIR=1 ;; *) echo "ABORT: WORKLOAD must be open, held_fd, held_fd_read, held_fd_write, held_fd_dio_unaligned, held_fd_chmod, held_fd_fallocate, held_fd_truncate, held_fd_getxattr, held_fd_listxattr, held_fd_setxattr, held_fd_removexattr, held_fd_setxattr_nofork, held_fd_mmap_read, held_fd_mmap_write, held_fd_mmap_write_mapped, held_dir_readdir, leaf_midlist, dir_create, dir_unlink, dir_rename, dir_link, dir_symlink or dir_lookup"; exit 2;; esac
 # held_fd_setxattr_nofork: every new inode on this build carries an empty
 # extents-format attr fork from creation (the default attr offset), so a
 # plain setxattr never reaches xfs_attr_add_fork (s606i, s607b: stage=set on a
@@ -147,7 +177,15 @@ case "$WORKLOAD" in open|held_fd|held_fd_read|held_fd_write|held_fd_dio_unaligne
 # SIGBUS to the child, reported by the parent as `<op>_rc=-7 SIGBUS`; the
 # child's pid (in /tmp/bh_go.child) is the task sampled.  A refused store
 # must have changed no byte on either node.
-case "$WORKLOAD" in held_fd_mmap_read|held_fd_mmap_write) FAULTOP=${WORKLOAD#held_fd_} ;; *) FAULTOP="" ;; esac
+# held_fd_mmap_write_mapped: the same store from a child that mapped the page
+# into its own page tables with a read after W's re-cache and before the arm
+# (/tmp/bh_go.prefault, answered in /tmp/bh_go.prefault_ok), so the store is a
+# write-protect fault with no read fault before it: the first request is
+# page_mkwrite's (stage=timestamp, or write-hold when no update is due), the
+# fault path's entry to xfs_vn_update_time.  A direct write never reaches that
+# update with a request: on a clustered mount it retakes its iolock exclusive
+# first (xfs_file_write_checks) and the update's ILOCK_EXCL nests on that EX.
+case "$WORKLOAD" in held_fd_mmap_read|held_fd_mmap_write|held_fd_mmap_write_mapped) FAULTOP=${WORKLOAD#held_fd_} ;; *) FAULTOP="" ;; esac
 # held_fd_setxattr / held_fd_removexattr (0.84.20): the same driver.
 # setxattr sets nothing beforehand, so the file has no attr fork and the
 # change's first request is xfs_attr_add_fork's reservation
@@ -181,7 +219,7 @@ case "$WORKLOAD" in held_fd_mmap_read|held_fd_mmap_write) FAULTOP=${WORKLOAD#hel
 # fallocate's IOLOCK_EXCL take (P958-FALLOCATE-REFUSED).  A refused chmod
 # must have changed the mode on neither node; a refused fallocate must have
 # allocated nothing (size unchanged).
-case "$WORKLOAD" in held_fd_chmod|held_fd_fallocate|held_fd_truncate|held_fd_getxattr|held_fd_listxattr|held_fd_setxattr|held_fd_removexattr|held_fd_setxattr_nofork|held_fd_mmap_read|held_fd_mmap_write) ATTROP=${WORKLOAD#held_fd_} ;; *) ATTROP="" ;; esac
+case "$WORKLOAD" in held_fd_chmod|held_fd_fallocate|held_fd_truncate|held_fd_getxattr|held_fd_listxattr|held_fd_setxattr|held_fd_removexattr|held_fd_setxattr_nofork|held_fd_mmap_read|held_fd_mmap_write|held_fd_mmap_write_mapped) ATTROP=${WORKLOAD#held_fd_} ;; *) ATTROP="" ;; esac
 # The refusal line each xattr workload must produce, and the field on it (a
 # grep pattern; the trailing space anchors the value).  setxattr accepts
 # either reservation: addfork when the inode had no attr fork, set when it
@@ -232,7 +270,23 @@ DIR_ENTRIES=${DIR_ENTRIES:-400}
 # stretch the listing past the window.
 LEAF_PAUSE_MS=${LEAF_PAUSE_MS:-4000}
 FAULT=${FAULT:-drop_req}
-case "$FAULT" in drop_req|drop_grant) ;; *) echo "ABORT: FAULT must be drop_req or drop_grant"; exit 2;; esac
+case "$FAULT" in drop_req|drop_grant|hold_qack) ;; *) echo "ABORT: FAULT must be drop_req, drop_grant or hold_qack"; exit 2;; esac
+QACK_FAULT=${QACK_FAULT:-none}
+QACK_DELAY_MS=${QACK_DELAY_MS:-14000}
+case "$QACK_FAULT" in none|delay|once) ;; *) echo "ABORT: QACK_FAULT must be none, delay or once"; exit 2;; esac
+case "$QACK_DELAY_MS" in ''|*[!0-9]*) echo "ABORT: QACK_DELAY_MS must be a number of ms: $QACK_DELAY_MS"; exit 2;; esac
+[ "$QACK_FAULT" != none ] && [ "$FAULT" != hold_qack ] && { echo "ABORT: QACK_FAULT needs FAULT=hold_qack"; exit 2; }
+[ "${EXPECT:-observe}" = kept ] && [ "$FAULT" != hold_qack ] && { echo "ABORT: EXPECT=kept needs FAULT=hold_qack"; exit 2; }
+# hold_qack's arm is H's touch of the target, which revokes whatever W holds on
+# it; a workload that re-caches a grant on W before the arm (leaf_midlist, the
+# namespace and attribute workloads, the re-cached writes) would have its first
+# acquire, not the one it exists to reach, meet the queue.  The three below
+# take their acquire under test straight from nothing cached.
+if [ "$FAULT" = hold_qack ]; then
+    case "$WORKLOAD" in held_fd_read|dir_lookup|held_dir_readdir) ;; *) echo "ABORT: FAULT=hold_qack runs WORKLOAD=held_fd_read, dir_lookup or held_dir_readdir only, not $WORKLOAD"; exit 2;; esac
+fi
+# W's dl_qack_fault_mode for QACK_FAULT (dlm/dlm.c): 0 counts only, 1 delays, 2 lets the first through
+case "$QACK_FAULT" in none) QMODE=0 ;; delay) QMODE=1 ;; once) QMODE=2 ;; esac
 # CONTROL_NO_CANCEL=1 (drop_grant only): W abandons WITHOUT sending
 # LOCK_CANCEL (dl_no_cancel, the pre-0.84.1 behaviour) so the lap shows, on
 # the same build, that H's write of the file then blocks behind W's
@@ -244,7 +298,7 @@ cd "$(dirname "$0")/.." || exit 2
 SSH=tools/mxfs_sshpass.sh
 MNT=${MXFS_MNT:-/mnt/shared}
 P=/sys/module/mxfs/parameters
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_lockreqbh_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_lockreqbh_$LABEL
 mkdir -p "$OUT"
 # rs/rsx/capture_require (tests/lib/rig.sh): every capture a verdict is taken
 # from is proven to hold its tool's shape first; a failed acquisition is an
@@ -262,6 +316,12 @@ probe() { rsx "$2" "$1" "$6" > "$3"; capture_require "$3" "$4" "$5"; }
 disarm() {
     timeout 20 $SSH "$W" "echo 0 > $P/dl_drop_lockreq_ino; echo 0 > $P/dl_no_cancel; echo 0 > $P/readdir_leaf_pause_ms 2>/dev/null; echo 0 > $P/watch_ino" >/dev/null 2>&1
     timeout 20 $SSH "$H" "echo 0 > $P/dl_drop_grant_ino" >/dev/null 2>&1
+    if [ "$FAULT" = "hold_qack" ]; then
+        # W's receipts first (a grant is not a receipt, so the order changes
+        # nothing W can see), then H's park and its descriptor
+        timeout 20 $SSH "$W" "echo 0 > $P/dl_qack_fault_ino; echo 0 > $P/dl_qack_fault_mode" </dev/null >/dev/null 2>&1
+        timeout 20 $SSH "$H" "echo 0 > $P/hold_grant_fault_ino; : > /tmp/bh_hq.stop" </dev/null >/dev/null 2>&1
+    fi
     [ -n "$CR_SAVED" ] && cr_restore
 }
 # held_fd_dio_unaligned holds W's close_release at 0 across its re-cache
@@ -274,7 +334,15 @@ cr_restore() {
     timeout 20 $SSH "$W" "echo $v > $P/close_release" </dev/null >/dev/null 2>&1
     echo "  INFO close_release on $W put back to $v (reads $(timeout 15 $SSH "$W" "cat $P/close_release" </dev/null 2>/dev/null | filt | tr -dc '0-9')) at +$(el)s"
 }
-trap '[ -n "$CR_SAVED" ] && cr_restore' EXIT
+# FAULT=hold_qack parks H's release drain for the target: an exit that skips
+# disarm (an ABORT inside a capture helper) must not leave it parked, or the
+# next prep's unmount of H waits on the park
+hq_release() {
+    [ "$FAULT" = "hold_qack" ] || return 0
+    timeout 20 $SSH "$H" "echo 0 > $P/hold_grant_fault_ino; : > /tmp/bh_hq.stop" </dev/null >/dev/null 2>&1
+    timeout 20 $SSH "$W" "echo 0 > $P/dl_qack_fault_ino; echo 0 > $P/dl_qack_fault_mode" </dev/null >/dev/null 2>&1
+}
+trap '[ -n "$CR_SAVED" ] && cr_restore; hq_release' EXIT
 # The digest a node reports for the target: the file's bytes, or the sorted
 # names of the directory.  Both sides of every comparison use this.
 dig() { if [ "$ISDIR" = "1" ]; then echo "ls -1A '$1' | sort | md5sum | cut -d' ' -f1"; else echo "md5sum '$1' | cut -d' ' -f1"; fi; }
@@ -285,6 +353,16 @@ arm_fault() {
     if [ "$FAULT" = "drop_grant" ]; then
         timeout 20 $SSH "$H" "echo $1 > $P/dl_drop_grant_ino" </dev/null >/dev/null 2>&1
         timeout 20 $SSH "$W" "echo 3 > /proc/sys/vm/drop_caches; echo $CONTROL_NO_CANCEL > $P/dl_no_cancel" </dev/null >/dev/null 2>&1
+    elif [ "$FAULT" = "hold_qack" ]; then
+        # H: a descriptor held open (so no last close can release anything),
+        # EX by a touch (W's cached PR is revoked by it), then the drain
+        # parked; hq= answers whether all three happened
+        HQ=$(timeout 30 $SSH "$H" "rm -f /tmp/bh_hq.stop /tmp/bh_hq.open; nohup sh -c 'exec 9< \"$F\"; : > /tmp/bh_hq.open; while [ ! -e /tmp/bh_hq.stop ]; do sleep 1; done' < /dev/null > /dev/null 2>&1 & for i in 1 2 3 4 5 6 7 8 9 10; do [ -e /tmp/bh_hq.open ] && break; sleep 1; done; [ -e /tmp/bh_hq.open ] && touch '$F' && echo $1 > $P/hold_grant_fault_ino && echo hq=\$(cat $P/hold_grant_fault_ino)" </dev/null 2>/dev/null | filt | tr -d '\r')
+        echo "  INFO hold_qack: H holds the target ($HQ) at +$(el)s"
+        [[ "$HQ" == *"hq=$1"* ]] || { echo "ABORT: H did not take the hold on $1 (descriptor, touch and park: [$HQ])"; disarm; exit 2; }
+        # W: its receipts for the target as QACK_FAULT says; the inode is
+        # written last because each write restarts the knob's counters
+        timeout 20 $SSH "$W" "echo 3 > /proc/sys/vm/drop_caches; echo $QACK_DELAY_MS > $P/dl_qack_fault_delay_ms; echo $QMODE > $P/dl_qack_fault_mode; echo $1 > $P/dl_qack_fault_ino" </dev/null >/dev/null 2>&1
     else
         timeout 20 $SSH "$W" "echo 3 > /proc/sys/vm/drop_caches; echo $1 > $P/dl_drop_lockreq_ino" </dev/null >/dev/null 2>&1
     fi
@@ -318,6 +396,12 @@ done
 if [ "$FAULT" = "drop_grant" ]; then
     g=$(timeout 15 $SSH "$H" "test -w $P/dl_drop_grant_ino && echo 1 || echo 0" 2>/dev/null | filt | tr -dc '0-9')
     [ "${g:-0}" = "1" ] || { echo "ABORT: $H has no writable dl_drop_grant_ino knob (build older than 0.84.1)"; exit 2; }
+fi
+if [ "$FAULT" = "hold_qack" ]; then
+    g=$(timeout 15 $SSH "$H" "test -w $P/hold_grant_fault_ino && echo 1 || echo 0" 2>/dev/null | filt | tr -dc '0-9')
+    [ "${g:-0}" = "1" ] || { echo "ABORT: $H has no writable hold_grant_fault_ino knob"; exit 2; }
+    g=$(timeout 15 $SSH "$W" "test -w $P/dl_qack_fault_ino && test -r $P/dl_qack_seen_n && echo 1 || echo 0" 2>/dev/null | filt | tr -dc '0-9')
+    [ "${g:-0}" = "1" ] || { echo "ABORT: $W has no dl_qack_fault_ino / dl_qack_seen_n (a build without the receipt injector)"; exit 2; }
 fi
 MARK="LOCKREQBH-$LABEL-$$"
 for n in "$W" "$H"; do timeout 15 $SSH "$n" "echo '$MARK' > /dev/kmsg" >/dev/null 2>&1; done
@@ -481,7 +565,7 @@ if [ "$WORKLOAD" != "open" ]; then
     else
         RCMD='exec md5sum <&9'
     fi
-    timeout 20 $SSH "$W" "rm -f /tmp/bh_read.out /tmp/bh_read.pid /tmp/bh_fd.open /tmp/bh_go" >/dev/null 2>&1
+    timeout 20 $SSH "$W" "rm -f /tmp/bh_read.out /tmp/bh_read.pid /tmp/bh_fd.open /tmp/bh_go /tmp/bh_go.prefault /tmp/bh_go.prefault_ok" >/dev/null 2>&1
     if [ "$WORKLOAD" = "held_fd_dio_unaligned" ] || [ -n "$ATTROP" ]; then
         # The script opens, announces and parks by itself; exec keeps the
         # pid the shell wrote.
@@ -551,7 +635,8 @@ fi
 #    The candidate search already dropped requests for this inode; arming
 #    resets the counter, so every count from here is the armed read's alone.
 if [ "$WORKLOAD" != "open" ]; then
-    if [ "$WORKLOAD" = "held_fd_dio_unaligned" ] || [ "$WORKLOAD" = "held_fd_mmap_write" ]; then
+    if [ "$WORKLOAD" = "held_fd_dio_unaligned" ] || [ "$WORKLOAD" = "held_fd_mmap_write" ] ||
+       [ "$WORKLOAD" = "held_fd_mmap_write_mapped" ]; then
         # H's rewrite (2b) took W's PR on the file.  Re-cache it with a
         # plain read, so the armed pwrite's FIRST ride (shared) is a cached
         # fast path and its exclusive retry is the first request sent; for
@@ -574,6 +659,19 @@ if [ "$WORKLOAD" != "open" ]; then
         recache=$(timeout 30 $SSH "$W" "md5sum '$F' | cut -d' ' -f1" 2>/dev/null | filt | grep -aoE '^[0-9a-f]{32}' | head -1)
         echo "  INFO $WORKLOAD: W re-cached the file's PR (md5=${recache:-none}) at +$(el)s"
         [ "$recache" = "$MD5_H" ] || { echo "ABORT: W's re-cache read does not match H's rewrite"; disarm; exit 2; }
+        if [ "$WORKLOAD" = "held_fd_mmap_write_mapped" ]; then
+            # H's rewrite unmapped the page from every mapping; the child maps
+            # it again now, with a read and nothing armed, so the armed store
+            # finds its page-table entry present and read-only.
+            pf=""
+            for i in 1 2 3 4 5 6 7 8 9 10; do
+                pf=$(timeout 15 $SSH "$W" ": > /tmp/bh_go.prefault; cat /tmp/bh_go.prefault_ok 2>/dev/null" </dev/null 2>/dev/null | filt | grep -a '^prefault_ok=1')
+                [ -n "$pf" ] && break
+                sleep 1
+            done
+            echo "  INFO $WORKLOAD: the faulting child mapped the page with a read before the arm: [${pf:-none}] at +$(el)s"
+            [ -n "$pf" ] || { echo "ABORT: the driver's child did not map the page before the arm"; disarm; exit 2; }
+        fi
     fi
     if [ -n "$NSOP" ]; then
         # H's revoke (2b) took W's PR on the directory.  Re-cache it now, with
@@ -702,13 +800,18 @@ fi
 # 4. Sample the armed window.  Each sample answers three questions: is W's read
 #    still blocked and where, is W still classifying the wait as live, and is H
 #    still a healthy member that serves its own I/O promptly.
-tsample=0
-while [ "$tsample" -lt "$ARMED_S" ]; do
-    sleep 60
-    tsample=$(( tsample + 60 ))
+#    The first sample is taken EARLY_SAMPLE_S (8) into the window, then one
+#    every 60 s from its start as before.  A wait the stall limit bounds (part
+#    2 of D-UNRECEIPTED-ACQUIRE-GIVES-UP-AFTER-THREE-LADDERS-184S-OVER-THE-
+#    STALL-LIMIT leaves at ~21 s) has ended long before +60 s, and the
+#    call-site assertions below read the stacks these samples carry: with only
+#    the 60 s cadence every lap of lapq_unr1's bounded arms found the task gone
+#    at its first sample and failed them, though the kernel's own lines named
+#    the acquire.  0 turns the early sample off.
+armed_sample() {  # <seconds into the window, as scheduled>
     # each sample is validated on its own (the stack lines it carries are
     # what the verdict's call-site assertions count)
-    probe "$W" 25 "$OUT/w_sample_$tsample.txt" '^alive=[01] state=' "the armed-window sample on $W at +${tsample}s" "
+    probe "$W" 25 "$OUT/w_sample_$1.txt" '^alive=[01] state=' "the armed-window sample on $W at +${1}s" "
         alive=\$(test -d /proc/$RPID && echo 1 || echo 0)
         st=\$(awk '{print \$3}' /proc/$RPID/stat 2>/dev/null)
         echo alive=\$alive state=\$st
@@ -717,18 +820,46 @@ while [ "$tsample" -lt "$ARMED_S" ]; do
         echo --- stack ---; cat /proc/$RPID/stack 2>/dev/null | head -20
         echo --- acquire_degraded ---; cat /sys/kernel/debug/mxfs/*/acquire_degraded 2>&1 | head -14
       "
-    s=$(cat "$OUT/w_sample_$tsample.txt")
+    s=$(cat "$OUT/w_sample_$1.txt")
     echo "  SAMPLE +$(el)s $(echo "$s" | sed -n '1,3p' | tr '\n' ' ')"
     { echo "=== sample at +$(el)s ==="; echo "$s"; } >> "$OUT/w_samples.txt"
+}
+EARLY_SAMPLE_S=${EARLY_SAMPLE_S:-8}
+case "$EARLY_SAMPLE_S" in ''|*[!0-9]*) echo "ABORT: EARLY_SAMPLE_S must be a number of seconds: $EARLY_SAMPLE_S"; disarm; exit 2;; esac
+tsample=0
+if [ "$EARLY_SAMPLE_S" -gt 0 ] && [ "$EARLY_SAMPLE_S" -lt 60 ] && [ "$EARLY_SAMPLE_S" -lt "$ARMED_S" ]; then
+    sleep "$EARLY_SAMPLE_S"
+    tsample=$EARLY_SAMPLE_S
+    armed_sample "$tsample"
+fi
+while [ "$tsample" -lt "$ARMED_S" ]; do
+    nsample=$(( (tsample / 60 + 1) * 60 ))
+    sleep $(( nsample - tsample ))
+    tsample=$nsample
+    armed_sample "$tsample"
 done
 
 # 5. While W has been blocked past two budgets, prove H is not wedged: its own
 #    I/O on the same filesystem, including on the very file W cannot reach,
 #    must complete promptly.
+#    FAULT=hold_qack is the one exception to "the very file": H's release of
+#    the target is parked on purpose, and while a release is pending every new
+#    local acquire of that inode waits for it to end (mxfs_ilock_wait_for_
+#    transition, state BAST), so H's read of the target would measure the
+#    injected park and never H's health.  H reads another candidate it wrote
+#    instead, against that candidate's setup digest: nothing but W's probe
+#    reads have touched it since.
+HREAD_F=$F; HREAD_MD5=$MD5_H; HREAD_WHAT="the same file"
+if [ "$FAULT" = "hold_qack" ]; then
+    read -r hr_idx hr_ino hr_md5 < <(awk -v c="$CAND" '$1 != c { print; exit }' "$OUT/h_setup.txt")
+    [ -n "$hr_md5" ] || { echo "ABORT: no second candidate in h_setup.txt for H's health read"; disarm; exit 2; }
+    HREAD_F="$MNT/.lockreqbh_${LABEL}_$hr_idx"; HREAD_MD5=$hr_md5
+    HREAD_WHAT="another file it wrote (candidate $hr_idx ino=$hr_ino; its release of the target is parked)"
+fi
 # a hang here is the wedge under test: the status is the measurement, and
 # only a missing h_mounted= line WITHOUT a timeout is a failed instrument
 rsx 40 "$H" "
-    s=\$(date +%s%N); $(dig "$F"); e=\$(date +%s%N); echo h_read_ms=\$(( (e-s)/1000000 ))
+    s=\$(date +%s%N); $(dig "$HREAD_F"); e=\$(date +%s%N); echo h_read_ms=\$(( (e-s)/1000000 ))
     s=\$(date +%s%N); dd if=/dev/urandom of='$MNT/.lockreqbh_${LABEL}_probe' bs=4096 count=4 status=none && sync; e=\$(date +%s%N); echo h_write_ms=\$(( (e-s)/1000000 ))
     echo h_mounted=\$(grep -c ' mxfs ' /proc/mounts)
   " > "$OUT/h_while_blocked.txt"; hsrc=$?
@@ -772,6 +903,8 @@ probe "$W" 25 "$OUT/w_armed_totals.txt" '^alive=[01]$' "the armed-window totals 
     echo dropfirst_ts=\$($DM | grep -a 'P912-DROP-LOCKREQ n=1 ' | tail -1 | grep -ao '^\[ *[0-9]*' | tr -dc '0-9')
     echo deg_ts=\$($DM | grep -a 'P958-ACQ-DEGRADED ' | grep -a 'ino=$TARGET ' | head -1 | grep -ao '^\[ *[0-9]*' | tr -dc '0-9')
     echo degfile_lists_target=\$(grep -ac ' ino=$TARGET ' /sys/kernel/debug/mxfs/*/acquire_degraded 2>/dev/null | tail -1)
+    echo qseen=\$(cat $P/dl_qack_seen_n 2>/dev/null) qheld=\$(cat $P/dl_qack_held_n 2>/dev/null) qrel=\$(cat $P/dl_qack_released_n 2>/dev/null) qdropped=\$(cat $P/dl_qack_dropped_n 2>/dev/null) qpass=\$(cat $P/dl_qack_passed_n 2>/dev/null) qover=\$(cat $P/dl_qack_overflow_n 2>/dev/null)
+    echo leavet=\$($DM | grep -a 'P958-ACQ-UNCONFIRMED-LEAVE' | grep -ac 'ino=$TARGET ') wouldt=\$($DM | grep -a 'P958-ACQ-UNCONFIRMED-WOULD' | grep -ac 'ino=$TARGET ') falset=\$($DM | grep -a 'P958-ACQ-UNCONFIRMED-FALSE' | grep -ac 'ino=$TARGET ') unrect=\$($DM | grep -a 'P912-ACQ-UNRECEIPTED' | grep -ac 'ino=$TARGET ')
   "
 armed=$(cat "$OUT/w_armed_totals.txt")
 echo "  INFO armed-window totals: $(echo "$armed" | tr '\n' ' ')"
@@ -803,6 +936,11 @@ a_degtarget=$(fld degtarget)
 a_dropfirst_ts=$(fld dropfirst_ts)
 a_deg_ts=$(fld deg_ts)
 a_degfile=$(fld degfile_lists_target)
+# FAULT=hold_qack: W's receipt injector (dl_qack_*) and the target's early-leave
+# lines, read while armed; field names chosen so none contains another's
+a_qseen=$(fld qseen); a_qheld=$(fld qheld); a_qrel=$(fld qrel)
+a_qdropped=$(fld qdropped); a_qpass=$(fld qpass); a_qover=$(fld qover)
+a_leavet=$(fld leavet); a_wouldt=$(fld wouldt); a_falset=$(fld falset); a_unrect=$(fld unrect)
 
 # What the armed operation itself said, captured BEFORE the knob is cleared —
 # after the clear it is indistinguishable from a read that simply worked.
@@ -820,6 +958,15 @@ for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
     [ "${a:-1}" = "0" ] && { gone=$(( i * 5 )); break; }
     sleep 5
 done
+# hold_qack: what the armed operation itself returned in the end.  A kept wait
+# completes on the grant H's release lets the master give it; a wait that was
+# left returned its error before the disarm (w_armed_out.txt has it too).
+final_out=""
+if [ "$FAULT" = "hold_qack" ]; then
+    probe "$W" 20 "$OUT/w_final_out.txt" '^FINAL_OUT_END$' "the armed operation's final output on $W" "cat /tmp/bh_read.out 2>/dev/null; echo FINAL_OUT_END"
+    final_out=$(grep -av '^FINAL_OUT_END$' "$OUT/w_final_out.txt" | head -c 240 | tr '\n' ' ')
+    echo "  INFO hold_qack: the armed operation's final output [$final_out] at +$(el)s"
+fi
 # A FRESH read, so the result is the same question in both modes: with the
 # fault cleared, does this node read the file correctly again?  Reusing the
 # armed read's output cannot answer it — in the bounded mode that output is
@@ -929,12 +1076,24 @@ echo "  INFO abandonment: W cancel_sent=$w_cancel_sent suppressed=$w_cancel_supp
 echo "--- verdict ---"
 if [ "$FAULT" = "drop_grant" ]; then
     ck "the grant-drop instrument fired on the master for the target" "$([ "$h_grant_dropped" -ge 1 ] && echo 1 || echo 0)" "1"
+elif [ "$FAULT" = "hold_qack" ]; then
+    echo "  INFO hold_qack receipts for the target on W: seen=${a_qseen:-?} held=${a_qheld:-?} released=${a_qrel:-?} dropped=${a_qdropped:-?} passed=${a_qpass:-?} overflow=${a_qover:-?} (QACK_FAULT=$QACK_FAULT delay_ms=$QACK_DELAY_MS); early-leave lines: leave=${a_leavet:-?} would=${a_wouldt:-?} false=${a_falset:-?} unreceipted=${a_unrect:-?}"
+    ck "H parked its own release of the target (P384-HOLD-GRANT-FAULT for the target on H)" "$([ "$(grep -a 'P384-HOLD-GRANT-FAULT' "$OUT/dmesg_$H.txt" | grep -ac "ino=$TARGET ")" -ge 1 ] && echo 1 || echo 0)" "1"
+    ck "the master receipted W's request for the target (dl_qack_seen_n >= 1)" "$([ "${a_qseen:-0}" -ge 1 ] && echo 1 || echo 0)" "1"
+    case "$QACK_FAULT" in
+    delay)
+        ck "W held the target's receipts back and counted them late (held >= 1, released >= 1)" "$([ "${a_qheld:-0}" -ge 1 ] && [ "${a_qrel:-0}" -ge 1 ] && echo 1 || echo 0)" "1"
+        ck "no receipt was dropped for want of a hold slot (dl_qack_overflow_n 0)" "${a_qover:-1}" "0" ;;
+    once)
+        ck "W counted exactly one receipt for the target (dl_qack_passed_n 1)" "${a_qpass:-0}" "1"
+        ck "W dropped every later receipt for the target (dl_qack_dropped_n >= 1)" "$([ "${a_qdropped:-0}" -ge 1 ] && echo 1 || echo 0)" "1" ;;
+    esac
 else
     ck "the drop instrument fired DURING the armed read (counter reset at the arm)" "$([ "${a_drop:-0}" -ge 1 ] && echo 1 || echo 0)" "1"
 fi
 ck "H stayed mounted while W was blocked" "${h_mounted:-0}" "1"
-ck "H's own read of the same file completed promptly (< 15000 ms)" "$([ "${h_read_ms:-999999}" -lt 15000 ] && echo 1 || echo 0)" "1"
-ck "H read the same bytes H wrote (the master is serving correctly)" "$([ "$md5_h_live" = "$MD5_H" ] && echo same || echo differ)" "same"
+ck "H's own read of $HREAD_WHAT completed promptly (< 15000 ms)" "$([ "${h_read_ms:-999999}" -lt 15000 ] && echo 1 || echo 0)" "1"
+ck "H read the same bytes H wrote (the master is serving correctly)" "$([ "$md5_h_live" = "$HREAD_MD5" ] && echo same || echo differ)" "same"
 if [ "$LEASE_PARK_MS" = 0 ]; then
     ck "W read the file again once the requests flowed" "$([ -n "$md5_w" ] && echo 1 || echo 0)" "1"
     ck "W's recovered read returned the correct bytes" "$([ "$md5_w" = "$MD5_H_RECOVERED" ] && echo same || echo differ)" "same"
@@ -958,10 +1117,11 @@ if [ "$WORKLOAD" != "open" ]; then
     # the samples were each validated as they were taken; their aggregate is
     # what the call-site assertions below read
     # WHICH CAPTURE HOLDS THE STACK depends on when the task was still there.
-    # The armed-window sampler runs on a 60 s cadence; in the lease arm the
-    # waiter is ended by the closure within seconds, long before the first
-    # sample, so the only capture taken while it was genuinely blocked is the
-    # pre-close probe.  Reading the empty one would fail a call site that was
+    # The armed-window sampler takes its first sample EARLY_SAMPLE_S into the
+    # window and then one every 60 s, and in the lease arm it starts only
+    # after the lease watch; there the waiter is ended by the closure within
+    # seconds, long before the first sample, so the only capture taken while
+    # it was genuinely blocked is the pre-close probe.  Reading the empty one would fail a call site that was
     # measured, and reading it in the non-lease arms would lose the samples.
     if [ "$LEASE_PARK_MS" = 0 ]; then
         STACKSRC="$OUT/w_samples.txt"
@@ -1075,12 +1235,18 @@ bounded)
         ck "the refused chmod changed the mode on neither node (W cold == reference)" "$([ -n "$attr_on_w" ] && [ "$attr_on_w" = "$ATTR0" ] && echo same || echo differ)" "same"
         ck "no open, getattr or write refusal for the target (the driver reached the chmod)" "$(grep -a 'P912-OPEN-UNRECEIPTED\|P958-GETATTR-REFUSED\|P958-WRITE-REFUSED' "$OUT/dmesg_$W.txt" | grep -ac "ino=$TARGET ")" "0"
         ck "no 'Corruption of in-memory data' (a dirty cancel) on W" "$(grep -ac 'Corruption of in-memory' "$OUT/dmesg_$W.txt")" "0" ;;
-    held_fd_mmap_read|held_fd_mmap_write)
+    held_fd_mmap_read|held_fd_mmap_write|held_fd_mmap_write_mapped)
         fstages=$(grep -a 'P958-FAULT-REFUSED' "$OUT/dmesg_$W.txt" | grep -a "ino=$TARGET " | grep -ao 'stage=[a-z-]*' | sort | uniq -c | tr -s ' ' | tr '\n' ';')
         echo "  INFO fault refusals for the target by stage: [${fstages:-none}]"
         ck "the refusal was the page fault's own (P958-FAULT-REFUSED for the target)" "$([ -n "$fstages" ] && echo 1 || echo 0)" "1"
         if [ "$WORKLOAD" = "held_fd_mmap_read" ]; then
             ck "the refused acquire was the read fault's counted hold (stage=read-hold)" "$(echo "$fstages" | grep -aq 'stage=read-hold' && echo 1 || echo 0)" "1"
+        elif [ "$WORKLOAD" = "held_fd_mmap_write_mapped" ]; then
+            # The page was mapped before the arm, so no read fault ran: the
+            # refusal must be page_mkwrite's.
+            ck "the refused acquire was page_mkwrite's (stage=timestamp or write-hold)" "$(echo "$fstages" | grep -aq 'stage=timestamp\|stage=write-hold' && echo 1 || echo 0)" "1"
+            ck "no read-fault refusal (the store found its page mapped)" "$(echo "$fstages" | grep -ac 'stage=read-hold')" "0"
+            echo "  INFO held_fd_mmap_write_mapped: timestamp update reached: $(echo "$fstages" | grep -aq 'stage=timestamp' && echo yes || echo 'no (no update was due; the counted EX hold sent the request)')"
         else
             # The write fault's read half rides the cached PR only while
             # the inode's stale flag is clear, which a preceding read cannot
@@ -1093,7 +1259,7 @@ bounded)
         ck "the driver's mapping was made before the fault (mmap_ok=1)" "$(grep -ac '^mmap_ok=1' "$OUT/w_armed_out.txt")" "1"
         ck "the faulting child was killed by SIGBUS (${FAULTOP}_rc=-7 SIGBUS reported by the parent)" "$(grep -ac "^${FAULTOP}_rc=-7 SIGBUS" "$OUT/w_armed_out.txt")" "1"
         ck "the refused $FAULTOP returned nothing to the driver (no ${FAULTOP}_ok= line)" "$(grep -ac "${FAULTOP}_ok=" "$OUT/w_armed_out.txt")" "0"
-        if [ "$WORKLOAD" = "held_fd_mmap_write" ]; then
+        if [ "$WORKLOAD" = "held_fd_mmap_write" ] || [ "$WORKLOAD" = "held_fd_mmap_write_mapped" ]; then
             measure "$H" 20 "$OUT/rv_rv7_7.txt" '^READ_RC=[0-9]+$' "rv7 on $H" "echo 3 > /proc/sys/vm/drop_caches; head -c 4 '$F'; printf '\nREAD_RC=%s\n' \$?"; rv7=$(grep -av '^READ_RC=' "$OUT/rv_rv7_7.txt" | tr -d '\n' | grep -ac '^mmw!$')
             ck "the refused store changed no byte on the master (H's first bytes are not mmw!)" "$rv7" "0"
         fi
@@ -1134,8 +1300,16 @@ bounded)
         ck "no 'Corruption of in-memory data' (a dirty cancel) on W" "$(grep -ac 'Corruption of in-memory' "$OUT/dmesg_$W.txt")" "0" ;;
     dir_lookup)
         lk_stages=$(grep -a 'P958-LOOKUP-REFUSED' "$OUT/dmesg_$W.txt" | grep -a "ino=$TARGET " | grep -ao 'stage=[a-z-]*' | sort | uniq -c | tr '\n' ' ')
+        # Resolving the target's own name in its parent checks the target's
+        # incarnation under the target's PR: that refusal names the PARENT
+        # (stage=dirincarn), and the P-LKERR beside it names the target
+        # (inum=).  It is the lookup's own refusal of the target's acquire.
+        if [ "$(grep -a 'P-LKERR ' "$OUT/dmesg_$W.txt" | grep -ac " inum=$TARGET ")" -gt 0 ]; then
+            lk_parent=$(grep -a 'P958-LOOKUP-REFUSED' "$OUT/dmesg_$W.txt" | grep -ao 'stage=dirincarn' | sort | uniq -c | tr '\n' ' ')
+            [ -n "$lk_parent" ] && lk_stages="${lk_stages}parent:${lk_parent}"
+        fi
         echo "  INFO lookup refusals for the target by stage: [${lk_stages:-none}]"
-        ck "the refusal was the lookup's own (P958-LOOKUP-REFUSED for the target directory)" "$([ -n "$lk_stages" ] && echo 1 || echo 0)" "1"
+        ck "the refusal was the lookup's own (P958-LOOKUP-REFUSED for the target directory, or its parent's incarnation check of it)" "$([ -n "$lk_stages" ] && echo 1 || echo 0)" "1"
         ck "the refused lookup returned no inode (no lookup_ino= from the driver)" "$(grep -ac 'lookup_ino=' "$OUT/w_armed_out.txt")" "0"
         ck "no open, getattr or readdir refusal for the target (the driver reached the lookup)" "$(grep -a 'P912-OPEN-UNRECEIPTED\|P958-GETATTR-REFUSED\|P958-READDIR-REFUSED' "$OUT/dmesg_$W.txt" | grep -ac "ino=$TARGET ")" "0" ;;
     dir_*)
@@ -1210,11 +1384,39 @@ bounded)
             # to fire first: a lap where both retire the grant proves nothing
             # about which one the write waited on.
             ck "the orphan was retired by the cancel, not by W's phantom reconcile (no P-PHANTOM-RECONCILE-SENT for the target)" "$w_reconcile" "0"
+        elif [ "$FAULT" = "hold_qack" ]; then
+            # the master had W's request queued behind H's parked grant, so
+            # the cancel removes a waiter
+            ck "the master removed W's queued request on the cancel (outcome 2)" "$(echo "$h_cancel_rx" | grep -aq 'outcome=2' && echo 1 || echo 0)" "1"
+            ck "W received the cancel ack (outcome=2)" "$(echo "$w_cancel_ack" | grep -aq 'outcome=2' && echo 1 || echo 0)" "1"
         else
             ck "the master answered the cancel ABSENT (it never had the request) (outcome 1)" "$(echo "$h_cancel_rx" | grep -aq 'outcome=1' && echo 1 || echo 0)" "1"
             ck "W received the cancel ack (outcome=1)" "$(echo "$w_cancel_ack" | grep -aq 'outcome=1' && echo 1 || echo 0)" "1"
         fi
     fi
+    ;;
+kept)
+    # FAULT=hold_qack, a receipted wait: the master has the request queued and
+    # says so, promptly (QACK_FAULT=none) or late but inside the response
+    # allowance (delay).  Nothing may leave it: it is still waiting when the
+    # window closes, no early-leave, false-leave or unreceipted-refusal line
+    # names the target, nothing shut down, and once H released, the operation
+    # itself completed with its own success line and no error.
+    ck "W's operation was still waiting at the end of the armed window" "${a_alive:-0}" "1"
+    ck "W did not leave the receipted wait early (no P958-ACQ-UNCONFIRMED-LEAVE for the target)" "${a_leavet:-1}" "0"
+    ck "the early-leave predicate never held for the target (no P958-ACQ-UNCONFIRMED-WOULD)" "${a_wouldt:-1}" "0"
+    ck "no false early-leave was counted for the target (no P958-ACQ-UNCONFIRMED-FALSE)" "${a_falset:-1}" "0"
+    ck "W did not refuse the wait as unreceipted (no P912-ACQ-UNRECEIPTED for the target)" "${a_unrect:-1}" "0"
+    ck "W did not take the unrecoverable-timeout shutdown" "${a_unrec:-0}" "0"
+    ck "W did not shut its filesystem down" "${a_shut:-0}" "0"
+    case "$WORKLOAD" in
+    held_fd_read)                  kok='read_bytes=[0-9]' ;;
+    dir_lookup)                    kok='lookup_ino=[0-9]' ;;
+    held_dir_readdir|leaf_midlist) kok='names=[0-9]' ;;
+    *)                             kok='' ;;
+    esac
+    [ -n "$kok" ] && ck "the kept operation completed once H released (its own success line, $kok)" "$(echo "$final_out" | grep -aqE "$kok" && echo 1 || echo 0)" "1"
+    ck "the kept operation reported no error to userspace" "$(echo "$final_out" | grep -aqiE 'error|errno|Traceback|getdents_rc=-1' && echo 1 || echo 0)" "0"
     ;;
 hang)
     # Asserting the defect as it stands, for a build that is expected to

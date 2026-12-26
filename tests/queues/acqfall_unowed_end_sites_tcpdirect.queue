@@ -62,7 +62,7 @@
 # removal, the same again); audit 315 + 150 (run.sh alloc_witness 120 +
 # chk_clean 180 + preflight and marker check; measured 100-130 s on g2c).
 450 MXFS_FORCE_PREP=1 MXFS_CONFIG_LOCK_WAIT_S=150 ./run.sh 2/net/mesh/direct --group g2d prep_cluster
-60 tests/fleet_set_params.sh "acqfall_unowed_skip=0" test31,test32 tests/evidence/acqcv_c_before.txt
+60 tests/fleet_set_params.sh "acqfall_unowed_skip=0" test31,test32 /mxfs/evidence/acqcv_c_before.txt
 370 ARMED_S=180 EXPECT=bounded WORKLOAD=held_fd_dio_unaligned tests/tcp_lockreq_blackhole.sh acqcvc_dio test32 test31
 370 ARMED_S=180 EXPECT=bounded WORKLOAD=held_fd_chmod tests/tcp_lockreq_blackhole.sh acqcvc_chmod test32 test31
 370 ARMED_S=180 EXPECT=bounded WORKLOAD=held_fd_setxattr tests/tcp_lockreq_blackhole.sh acqcvc_setx test32 test31
@@ -71,10 +71,10 @@
 460 ARMED_S=180 EXPECT=bounded WORKLOAD=dir_rename tests/tcp_lockreq_blackhole.sh acqcvc_ren test32 test31
 460 ARMED_S=180 EXPECT=bounded WORKLOAD=dir_link tests/tcp_lockreq_blackhole.sh acqcvc_lnk test32 test31
 460 ARMED_S=180 EXPECT=bounded WORKLOAD=dir_lookup tests/tcp_lockreq_blackhole.sh acqcvc_lkp test32 test31
-60 tests/fleet_set_params.sh "acqfall_unowed_skip acqfall_unowed_skip_n" test31,test32 tests/evidence/acqcv_c_after.txt
+60 tests/fleet_set_params.sh "acqfall_unowed_skip acqfall_unowed_skip_n" test31,test32 /mxfs/evidence/acqcv_c_after.txt
 465 MXFS_CONFIG_LOCK_WAIT_S=150 ./run.sh 2/net/mesh/direct --group g2d chk_clean
 450 MXFS_FORCE_PREP=1 MXFS_CONFIG_LOCK_WAIT_S=150 ./run.sh 2/net/mesh/direct --group g2d prep_cluster
-60 tests/fleet_set_params.sh "acqfall_unowed_skip=1" test31,test32 tests/evidence/acqcv_f_before.txt
+60 tests/fleet_set_params.sh "acqfall_unowed_skip=1" test31,test32 /mxfs/evidence/acqcv_f_before.txt
 370 ARMED_S=180 EXPECT=bounded WORKLOAD=held_fd_dio_unaligned tests/tcp_lockreq_blackhole.sh acqcvf_dio test32 test31
 370 ARMED_S=180 EXPECT=bounded WORKLOAD=held_fd_chmod tests/tcp_lockreq_blackhole.sh acqcvf_chmod test32 test31
 370 ARMED_S=180 EXPECT=bounded WORKLOAD=held_fd_setxattr tests/tcp_lockreq_blackhole.sh acqcvf_setx test32 test31
@@ -83,5 +83,5 @@
 460 ARMED_S=180 EXPECT=bounded WORKLOAD=dir_rename tests/tcp_lockreq_blackhole.sh acqcvf_ren test32 test31
 460 ARMED_S=180 EXPECT=bounded WORKLOAD=dir_link tests/tcp_lockreq_blackhole.sh acqcvf_lnk test32 test31
 460 ARMED_S=180 EXPECT=bounded WORKLOAD=dir_lookup tests/tcp_lockreq_blackhole.sh acqcvf_lkp test32 test31
-60 tests/fleet_set_params.sh "acqfall_unowed_skip acqfall_unowed_skip_n" test31,test32 tests/evidence/acqcv_f_after.txt
+60 tests/fleet_set_params.sh "acqfall_unowed_skip acqfall_unowed_skip_n" test31,test32 /mxfs/evidence/acqcv_f_after.txt
 465 MXFS_CONFIG_LOCK_WAIT_S=150 ./run.sh 2/net/mesh/direct --group g2d chk_clean

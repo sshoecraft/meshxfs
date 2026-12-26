@@ -6,8 +6,8 @@
 # crash_consistency shape + fleet journal harvest); prep between runs (300 s).
 cd /src/mxfs || exit 1
 LABEL=${1:-s437b}
-LOG=tests/evidence/sess437_chain13_handoff_anatomy_$LABEL.log
-GATE=tests/evidence/sess437_chain12_04111_takeover_zeroinc_s437a.log
+LOG=/mxfs/evidence/sess437_chain13_handoff_anatomy_$LABEL.log
+GATE=/mxfs/evidence/sess437_chain12_04111_takeover_zeroinc_s437a.log
 {
   echo "=== sess437 chain13 start $(date -u +%FT%TZ) ==="
   for t in $(seq 1 900); do grep -q '^DONE' "$GATE" 2>/dev/null && break; sleep 10; done

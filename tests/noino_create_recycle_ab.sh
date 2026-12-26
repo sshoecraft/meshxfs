@@ -107,7 +107,7 @@ read -r A B rest <<< "$(tools/mxfs_lab.sh group "$GROUP")"
 . tests/lib/runlock.sh
 vmhold_take "noino_create_recycle_ab $LABEL" "$A" "$B" \
     || { echo "RESULT: ABORT label=$LABEL -- could not hold $A $B"; exit 2; }
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_noino_create_recycle_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_noino_create_recycle_$LABEL
 mkdir -p "$OUT"
 MARK="NOINO-CREATE-RECYCLE-$LABEL-$$"
 P=/sys/module/mxfs/parameters

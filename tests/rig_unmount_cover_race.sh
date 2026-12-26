@@ -26,7 +26,7 @@
 # Env:   NODE (test1), PARK_MS (20000), MNT (/mnt/shared)
 # Budget: arm ~5 s + the park's wait (the worker runs each second once the log
 # needs covering: <= 40 s) + the unmount (PARK_MS + 30 s) + reads.
-# Evidence: tests/evidence/rig_unmount_cover_race/<UTC stamp>[-label]/
+# Evidence: /mxfs/evidence/rig_unmount_cover_race/<UTC stamp>[-label]/
 set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 SSHP="$REPO/tools/mxfs_sshpass.sh"
@@ -34,10 +34,10 @@ NODE=${NODE:-test1}
 PARK_MS=${PARK_MS:-20000}
 MNT=${MNT:-/mnt/shared}
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-EVID="$REPO/tests/evidence/rig_unmount_cover_race/$STAMP${1:+-$1}"
+EVID="/mxfs/evidence/rig_unmount_cover_race/$STAMP${1:+-$1}"
 mkdir -p "$EVID" || exit 2
 MARK="mxfs-test: rig_unmount_cover_race $STAMP start"
-NETCON="$REPO/tests/evidence/netconsole.log"
+NETCON="/mxfs/evidence/netconsole.log"
 say() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$EVID/log"; }
 on() {  # <cmd> [timeout]
     timeout "${2:-30}" "$SSHP" "$NODE" "$1" </dev/null 2>&1 | grep -avE '^Warning:|^Unauthorized|^If you|^$'
@@ -78,7 +78,9 @@ else
     fail=1
 fi
 tail -c +"$(( net0 + 1 ))" "$NETCON" 2>/dev/null | tr -d '\r' > "$EVID/netconsole"
-if grep -qaE 'Oops|BUG:|Kernel panic' "$EVID/netconsole"; then
+# oopses per event, from any of their lines: a netconsole capture can lose the header
+. "$(dirname "$0")/lib/oops_count.sh"
+if [ "$(oops_events "$EVID/netconsole")" -gt 0 ]; then
     grep -aE 'Oops|BUG:|RIP:|Kernel panic' "$EVID/netconsole" | head -6 | sed 's/^/  netconsole: /' | tee -a "$EVID/log"
     fail=1
 fi

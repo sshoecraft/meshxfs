@@ -32,8 +32,8 @@ set -u
 cd /src/mxfs || exit 2
 LABEL=${1:?label}
 POISONS=${2:-8}
-NC=tests/evidence/netconsole.log
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_revdf_$LABEL
+NC=/mxfs/evidence/netconsole.log
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_revdf_$LABEL
 mkdir -p "$OUT"
 SSH=tools/mxfs_sshpass.sh
 PROBE=/src/mxfs/tools/handle_probe
@@ -87,7 +87,9 @@ rc=$?
 sleep 3
 timeout 20 "$SSH" test1 "dmesg" > "$OUT/test1_dmesg.txt" 2>&1
 tail -n +"$((nc_mark + 1))" "$NC" > "$OUT/netconsole_window.txt"
-panics=$(grep -ac 'invalid opcode\|Kernel panic\|BUG:\|Oops' "$OUT/netconsole_window.txt")
+# oopses per event, from any of their lines: a netconsole capture can lose the header
+. tests/lib/oops_count.sh
+panics=$(oops_events "$OUT/netconsole_window.txt")
 cnt() { awk -v p="$1" '$1=="count" && $2==p {print $3}' "$OUT/node_work.out" | tail -1; }
 inj=$(cnt P-DBG-POISON-DIRECT-FREE); unins=$(cnt P-POISON-UNINSERTED)
 dfree=$(cnt P-REVOKE-DIRECT-FREE); rlost=$(cnt P-REVOKE-REF-LOST)

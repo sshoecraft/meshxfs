@@ -1,0 +1,8 @@
+# power-cut lap control: reserve-ahead off (pcsmoke with RA=32 hit xfs_iunlink_remove corruption on the survivor)
+export GROUP=g2d
+export CONFIG=2/net/mesh/mpath
+export MODE=powercut
+export RA=0
+tests/resv_ahead_recovery_lap.sh pcctl0 2
+export RA=32
+tests/resv_ahead_recovery_lap.sh pcra32 2

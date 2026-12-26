@@ -6,9 +6,9 @@
 # for 7 rows on 0.54.0 -> 8 rows + rejoin bound 120 s; prep 300.  Gated on
 # chain 63 DONE.
 cd /src/mxfs || exit 1
-while ! grep -q "^DONE" tests/evidence/sess448_chain63_p6p8_rows_s448f.log 2>/dev/null; do sleep 30; done
+while ! grep -q "^DONE" /mxfs/evidence/sess448_chain63_p6p8_rows_s448f.log 2>/dev/null; do sleep 30; done
 LABEL=${1:-s448g}
-LOG=tests/evidence/sess448_chain64_matrix_r8_$LABEL.log
+LOG=/mxfs/evidence/sess448_chain64_matrix_r8_$LABEL.log
 {
   echo "=== sess448 chain64 start $(date -u +%FT%TZ) sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') VERSION=$(cat VERSION) modinfo_lab=$(modinfo mxfs.ko | grep -c '_lab') tcpstr=$(strings -a mxfs.ko | grep -c 'transport is not CAW') ==="
   T0=$(date +%s); timeout 120 tests/domain_admission_matrix.sh ${LABEL}m test32; echo "STAGE domain_matrix rc=$? wall=$(( $(date +%s) - T0 ))s"

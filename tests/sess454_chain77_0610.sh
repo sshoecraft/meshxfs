@@ -18,8 +18,8 @@
 cd /src/mxfs || exit 1
 LABEL=${1:-s454d}
 OLD_SV=${2:-0EB2C07B99A80502A11C6B1}
-GATE=tests/evidence/sess452_chain71_retire_pending_s454c.log
-LOG=tests/evidence/sess454_chain77_0610_$LABEL.log
+GATE=/mxfs/evidence/sess452_chain71_retire_pending_s454c.log
+LOG=/mxfs/evidence/sess454_chain77_0610_$LABEL.log
 while ! grep -q "^DONE" "$GATE" 2>/dev/null; do sleep 30; done
 lap() { # <budget_s> <label> <cmd...>
   local b="$1" l="$2"; shift 2
@@ -29,8 +29,8 @@ lap() { # <budget_s> <label> <cmd...>
 {
   echo "=== sess454 chain77 START $(date -u +%FT%TZ) tree VERSION=$(cat VERSION) old_sv=$OLD_SV ==="
   T0=$(date +%s)
-  timeout 900 make modules > tests/evidence/sess454_chain77_build_$LABEL.log 2>&1; brc=$?
-  echo "STAGE build rc=$brc wall=$(( $(date +%s) - T0 ))s errors=$(grep -c 'error:' tests/evidence/sess454_chain77_build_$LABEL.log) warnings=$(grep -c 'warning:' tests/evidence/sess454_chain77_build_$LABEL.log)"
+  timeout 900 make modules > /mxfs/evidence/sess454_chain77_build_$LABEL.log 2>&1; brc=$?
+  echo "STAGE build rc=$brc wall=$(( $(date +%s) - T0 ))s errors=$(grep -c 'error:' /mxfs/evidence/sess454_chain77_build_$LABEL.log) warnings=$(grep -c 'warning:' /mxfs/evidence/sess454_chain77_build_$LABEL.log)"
   NEW_SV=$(modinfo mxfs.ko | awk '/srcversion/{print $2}')
   echo "srcversion now $NEW_SV"
   if [ "$brc" != 0 ] || [ "$NEW_SV" = "$OLD_SV" ] || [ "$(strings -a mxfs.ko | grep -c 'P304-RETIRE-DRAIN-TIMEOUT')" = 0 ]; then

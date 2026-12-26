@@ -53,7 +53,7 @@ A=${1:?node A}; B=${2:?node B}; FILES=${3:-32}; LABEL=${4:-rgb}
 CTL=${CTL:-0}
 SSH=tools/mxfs_sshpass.sh
 MNT=${MXFS_MNT:-/mnt/shared}
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0532rgb_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0532rgb_$LABEL
 mkdir -p "$OUT"
 filt() { grep -av '^Unauthorized\|^Warning:\|^If you'; }
 rs() { timeout "$1" $SSH "$2" "$3" 2>/dev/null | filt; }

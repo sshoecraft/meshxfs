@@ -38,6 +38,60 @@ static struct mxfs_node_lease *lease_find(struct mxfs_lease_ctx *ctx,
 	return NULL;
 }
 
+/* MXFS_LEASE_GAP_BUCKETS: [0,1) [1,2) [2,4) [4,8) [8,16) [16,inf) seconds */
+static int lease_gap_bucket(uint64_t gap_ms)
+{
+	if (gap_ms < 1000)
+		return 0;
+	if (gap_ms < 2000)
+		return 1;
+	if (gap_ms < 4000)
+		return 2;
+	if (gap_ms < 8000)
+		return 3;
+	if (gap_ms < 16000)
+		return 4;
+	return 5;
+}
+
+/* one peer's received-beacon gaps; caller holds ctx->lock (the line is
+ * printed under it: the log call does not take the lease lock) */
+static void lease_rx_gap_summary(struct mxfs_lease_ctx *ctx,
+				 const struct mxfs_node_lease *nl,
+				 const char *why)
+{
+	const uint32_t *h = nl->rx_gap_hist;
+
+	if (!nl->rx_n)
+		return;
+	mxfs_pal_log(MXFS_LOG_INFO,
+		     "mxfs: P-LEASE-RX-GAP-SUMMARY local %u node %u why=%s "
+		     "beacons=%llu max_gap_ms=%llu hist_s=[<1:%u 1-2:%u 2-4:%u "
+		     "4-8:%u 8-16:%u >=16:%u] -- the gaps between this peer's "
+		     "lease beacons as received",
+		     ctx->local_node, nl->node_id, why,
+		     (unsigned long long)nl->rx_n,
+		     (unsigned long long)nl->rx_gap_max_ms,
+		     h[0], h[1], h[2], h[3], h[4], h[5]);
+}
+
+/* this node's sent-beacon gaps; after the renew thread has been joined */
+static void lease_tx_gap_summary(struct mxfs_lease_ctx *ctx)
+{
+	const uint32_t *h = ctx->tx_gap_hist;
+
+	if (!ctx->tx_n)
+		return;
+	mxfs_pal_log(MXFS_LOG_INFO,
+		     "mxfs: P-LEASE-TX-GAP-SUMMARY local %u beacons=%llu "
+		     "max_gap_ms=%llu hist_s=[<1:%u 1-2:%u 2-4:%u 4-8:%u "
+		     "8-16:%u >=16:%u] -- the gaps between this node's own "
+		     "lease beacon sends",
+		     ctx->local_node, (unsigned long long)ctx->tx_n,
+		     (unsigned long long)ctx->tx_gap_max_ms,
+		     h[0], h[1], h[2], h[3], h[4], h[5]);
+}
+
 /*
  * Renewal thread: sends a single UDP multicast heartbeat packet to
  * the lease multicast group, then sleeps for the renewal interval.
@@ -103,10 +157,37 @@ static void mxfs_lease_renew_fn(void *arg)
 		/* Single UDP multicast send — replaces N TCP unicast sends;
 		 * plus one unicast send per peer= address, or only those under
 		 * peers= */
-		if (ctx->udp_sock)
+		if (ctx->udp_sock) {
+			static int tx_logged;
+			uint64_t sent;
+
 			mxfs_static_peers_send(&ctx->peers, ctx->udp_sock, &msg,
 					       sizeof(msg), ctx->send_addr,
 					       ctx->udp_port);
+			/* the gap since this node's previous beacon (log-only,
+			 * MXFS_LEASE_GAP_LOG_MS in lease.h) */
+			sent = mxfs_pal_time_ms();
+			if (ctx->tx_last_ms) {
+				uint64_t gap = sent - ctx->tx_last_ms;
+
+				ctx->tx_gap_hist[lease_gap_bucket(gap)]++;
+				if (gap > ctx->tx_gap_max_ms)
+					ctx->tx_gap_max_ms = gap;
+				if (gap >= MXFS_LEASE_GAP_LOG_MS && tx_logged < 400) {
+					tx_logged++;
+					mxfs_pal_log(MXFS_LOG_WARN,
+						     "mxfs: P-LEASE-TX-GAP local %u gap_ms=%llu "
+						     "max_ms=%llu beacons=%llu -- this node's lease "
+						     "beacons went out that far apart",
+						     ctx->local_node,
+						     (unsigned long long)gap,
+						     (unsigned long long)ctx->tx_gap_max_ms,
+						     (unsigned long long)ctx->tx_n);
+				}
+			}
+			ctx->tx_last_ms = sent;
+			ctx->tx_n++;
+		}
 
 		/* Sleep for the remainder of the renewal interval.
 		 * Use condvar timed wait instead of sleep so that
@@ -210,7 +291,9 @@ static void mxfs_lease_udp_recv_fn(void *arg)
 			ctx->view_report_cb(ctx->view_report_cb_data,
 					    pkt.node_id,
 					    mxfs_le32_to_cpu(pkt.view_count),
-					    mxfs_le64_to_cpu(pkt.view_hash));
+					    mxfs_le64_to_cpu(pkt.view_hash),
+					    mxfs_le16_to_cpu(pkt.state) ==
+						MXFS_LEASE_STATE_WITHDRAWN);
 	}
 
 	mxfs_pal_log(MXFS_LOG_DEBUG, "lease: UDP recv thread exiting");
@@ -600,6 +683,18 @@ void mxfs_lease_stop(struct mxfs_lease_ctx *ctx)
 		ctx->udp_recv_thread = NULL;
 	}
 
+	/* every thread is joined: the beacon gaps of this lease's life */
+	lease_tx_gap_summary(ctx);
+	{
+		int i;
+
+		mxfs_pal_mutex_lock(ctx->lock);
+		for (i = 0; i < ctx->node_count; i++)
+			if (ctx->nodes[i].node_id != ctx->local_node)
+				lease_rx_gap_summary(ctx, &ctx->nodes[i], "stopped");
+		mxfs_pal_mutex_unlock(ctx->lock);
+	}
+
 	mxfs_pal_log(MXFS_LOG_DEBUG, "lease: stopped");
 }
 
@@ -683,6 +778,7 @@ int mxfs_lease_unregister_node(struct mxfs_lease_ctx *ctx,
 
 	for (i = 0; i < ctx->node_count; i++) {
 		if (ctx->nodes[i].node_id == node_id) {
+			lease_rx_gap_summary(ctx, &ctx->nodes[i], "unregistered");
 			/* Shift remaining entries down */
 			if (i < ctx->node_count - 1)
 				memmove(&ctx->nodes[i], &ctx->nodes[i + 1],
@@ -781,6 +877,34 @@ int mxfs_lease_process_renewal(struct mxfs_lease_ctx *ctx,
 	}
 	nl->sender_state = state;
 
+	/* the gap since this peer's previous beacon that carried liveness
+	 * (log-only, MXFS_LEASE_GAP_LOG_MS in lease.h) */
+	{
+		static int rx_logged;
+		uint64_t now = mxfs_pal_time_ms();
+
+		if (nl->rx_last_ms) {
+			uint64_t gap = now - nl->rx_last_ms;
+
+			nl->rx_gap_hist[lease_gap_bucket(gap)]++;
+			if (gap > nl->rx_gap_max_ms)
+				nl->rx_gap_max_ms = gap;
+			if (gap >= MXFS_LEASE_GAP_LOG_MS && rx_logged < 400) {
+				rx_logged++;
+				mxfs_pal_log(MXFS_LOG_WARN,
+					     "mxfs: P-LEASE-RX-GAP local %u node %u "
+					     "gap_ms=%llu max_ms=%llu beacons=%llu -- no "
+					     "lease beacon from this peer for that long",
+					     ctx->local_node, node_id,
+					     (unsigned long long)gap,
+					     (unsigned long long)nl->rx_gap_max_ms,
+					     (unsigned long long)nl->rx_n);
+			}
+		}
+		nl->rx_last_ms = now;
+		nl->rx_n++;
+	}
+
 	nl->last_renewal = mxfs_pal_time_ms();
 	nl->epoch = epoch;
 	nl->missed_renewals = 0;
@@ -847,6 +971,22 @@ bool mxfs_lease_is_valid(struct mxfs_lease_ctx *ctx, mxfs_node_id_t node_id)
 	return valid;
 }
 
+/* node_id is a member mxfs_lease_get_active_nodes would list: ACTIVE or JOINING */
+bool mxfs_lease_is_active(struct mxfs_lease_ctx *ctx, mxfs_node_id_t node_id)
+{
+	struct mxfs_node_lease *nl;
+	bool active;
+
+	if (!ctx)
+		return false;
+	mxfs_pal_mutex_lock(ctx->lock);
+	nl = lease_find(ctx, node_id);
+	active = nl && (nl->state == MXFS_NODE_ACTIVE ||
+			nl->state == MXFS_NODE_JOINING);
+	mxfs_pal_mutex_unlock(ctx->lock);
+	return active;
+}
+
 int mxfs_lease_get_active_nodes(struct mxfs_lease_ctx *ctx,
 				 mxfs_node_id_t *out, int max_count)
 {
@@ -903,7 +1043,8 @@ void mxfs_lease_set_view_provider(struct mxfs_lease_ctx *ctx,
 
 void mxfs_lease_set_view_report_cb(struct mxfs_lease_ctx *ctx,
 				   void (*cb)(void *data, mxfs_node_id_t node,
-					      uint32_t count, uint64_t hash),
+					      uint32_t count, uint64_t hash,
+					      bool withdrawn),
 								   void *data)
 {
 	if (!ctx)

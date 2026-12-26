@@ -99,7 +99,7 @@ UNHELD_ANSWER=${UNHELD_ANSWER:-1}
 case $UNHELD_ANSWER in 0|1) ;; *) echo "UNHELD_ANSWER must be 0 or 1"; exit 2 ;; esac
 case $INJECT_UNRESOLVABLE in ''|*[!0-9]*) echo "INJECT_UNRESOLVABLE must be a count"; exit 2 ;; esac
 RUNID=$(date -u +%Y%m%dT%H%M%SZ)
-OUT=tests/evidence/quiesce_remount_access/${LABEL}_$RUNID
+OUT=/mxfs/evidence/quiesce_remount_access/${LABEL}_$RUNID
 mkdir -p "$OUT"
 fails=0
 . "$(dirname "$0")/lib/rig.sh"

@@ -63,7 +63,7 @@
 #   ACTIVE (default: every node) names the nodes that run the workload; the
 #   rest stay mounted and idle and unmount once the active nodes have, so the
 #   active nodes' AGs are never wanted by a peer before put_super.
-#   Evidence: tests/evidence/unmount_agrelease/<stamp>_<LABEL>/.  Exit 0 PASS,
+#   Evidence: /mxfs/evidence/unmount_agrelease/<stamp>_<LABEL>/.  Exit 0 PASS,
 #   1 FAIL, 2 INFRA, 3 VACUOUS (pre_wr zero on both nodes).
 #
 set -u
@@ -80,7 +80,7 @@ cd "$HERE" || exit 2
 SSH="$HERE/tools/mxfs_sshpass.sh"
 MNT=/mnt/shared
 NODES=$(echo "${MXFS_NODE_LIST:-test1,test2}" | tr ',' ' ')
-EV="$HERE/tests/evidence/unmount_agrelease/$(date +%Y%m%dT%H%M%S)_$LABEL"
+EV="/mxfs/evidence/unmount_agrelease/$(date +%Y%m%dT%H%M%S)_$LABEL"
 mkdir -p "$EV"
 exec > >(tee -a "$EV/run.log") 2>&1
 t0=$(date +%s)

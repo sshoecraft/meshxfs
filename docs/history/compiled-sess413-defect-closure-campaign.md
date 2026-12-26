@@ -24,7 +24,7 @@ of the claude process (foreground OR `run_in_background`, direct or via a
 rig-runner agent) dies when the session tears down at a relay boundary. Fix:
 launch long rig work with `setsid nohup sh -c '...' &` — detaches from the
 session's process group so relay teardown can't kill it — and append per-stage
-`STAGE <name> rc=N` lines to an evidence chain-log under `tests/evidence/`
+`STAGE <name> rc=N` lines to an evidence chain-log under `/mxfs/evidence/`
 (never scratchpad — host reboots wipe /tmp) so the next session's harvest is
 trivial. At session start, before any rig work (especially rebuilds — srcversion
 split risk), check for a live orphan with `tools/mxfs_pgrep.sh` and confirm

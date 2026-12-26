@@ -61,7 +61,7 @@ ARM=${ARM:-1}
 MNT=/mnt/shared
 PARM=/sys/module/mxfs/parameters
 CTRS="typeflip_shell_dead_seen typeflip_shell_dead_relookups typeflip_estale"
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_tfshell_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_tfshell_$LABEL
 mkdir -p "$OUT"
 fails=0
 . tests/lib/rig.sh

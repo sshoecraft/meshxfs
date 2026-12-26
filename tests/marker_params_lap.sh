@@ -37,16 +37,19 @@
 # run 22 s from run.sh's start to its verdict), so 2x the lap, 178 s; each step
 # also stops at 2x its own measure: prep 88 s (38-58 s measured on the same rig
 # by tests/live_holder_shard_lap.sh, whose bound this is), each row 44 s, each
-# knob write 10 s.  An overrun is an ABORT, never a reason to raise it.
+# knob write 10 s.  An overrun is an ABORT, never a reason to raise it.  The
+# group's power-up before the prep has its own 102 s bound and is not inside the
+# 178 s (step 0 below): a caller's bound is 280 s.
 #
 # Usage: tests/marker_params_lap.sh <label> [config=2/net/mesh/direct] [group=g2]
 #        MXFS_MARKER_PARAMS=0 tests/marker_params_lap.sh <label> ...   (control)
+#        MKP_POWER_FIRST=0 leaves the pair's power-up inside the prep's bound
 # Exit: 0 PASS, 1 FAIL, 2 ABORT.
 LABEL=${1:?label}; CONFIG=${2:-2/net/mesh/direct}; GROUP=${3:-g2}
 HERE="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 . "$HERE/tools/mxfs_lab.sh"
 SSH="$HERE/tools/mxfs_sshpass.sh"
-OUT=$HERE/tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_markerparams_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_markerparams_$LABEL
 mkdir -p "$OUT"
 exec > >(tee -a "$OUT/lap.log") 2>&1
 cd "$HERE" || exit 2
@@ -62,12 +65,53 @@ knob() {  # knob <value|''>: write watch_ino on NODE when a value is given; prin
         </dev/null 2>&1 | grep -avE '^Warning:|^Unauthorized|^If you|^$' | tail -1
 }
 
-MXFS_FORCE_PREP=1 python3 tools/lap_bounded.py 88 -- ./run.sh "$CONFIG" --group "$GROUP" prep_cluster </dev/null > "$OUT/prep.log" 2>&1
+# 0. the pair is up before the bounded prep.  The prep's 88 s is twice a prep
+# measured on nodes already up, but run.sh powers off nodes up inside it, so a lap
+# that starts with its pair off spends its own power-up inside that bound (14-77 s
+# measured on 2026-11-04; D-LAP-PREP-BOUNDS-OMIT-THEIR-NODES-POWER-UP).  The lap
+# powers the group up first under a bound of its own, 102 s (twice the 51 s worst
+# group power-up of the 2026-10-24 lanes, as tests/live_holder_shard_lap.sh does);
+# nodes already up return at once, and the lap's 178 s starts after it, so a
+# caller bounds the lap at 102 + 178 = 280 s.  EXPOSED-OFF names the nodes that
+# were off when the lap started.  MKP_POWER_FIRST=0 leaves the power-up to run.sh
+# inside the prep's bound, as before: the control.  The host power lock another
+# lane's power-up holds is waited out by lab_power.sh (at most its BOOT_S, 240 s)
+# and recorded, and lap_wait_bounded takes that wait out of the 102 s
+# (D-LAB-POWER-HOST-LOCK-WAIT-COUNTED-AGAINST-LAP-POWER-UP-BOUNDS).
+off=""
+for n in $(lab_group "$GROUP" 2>/dev/null); do
+    st=$(timeout 15 virsh -c qemu:///system domstate "$n" 2>/dev/null | head -1)
+    [ "$st" = running ] || off="$off $n"
+done
+[ -n "$off" ] && echo "EXPOSED-OFF: members powered off at the lap's start:$off"
+if [ "${MKP_POWER_FIRST:-1}" != 0 ]; then
+    . tests/lib/lap_wait_bound.sh
+    lap_wait_bounded 102 $((102 + 240)) "$OUT/power_up.waits" scripts/lab_power.sh up "group:$GROUP" </dev/null > "$OUT/power_up.log" 2>&1
+    urc=$?
+    echo "STAGE power-up rc=$urc wall=$(( $(date +%s) - T0 ))s waited=$(lap_wait_total "$OUT/power_up.waits")s $(tail -1 "$OUT/power_up.log" | cut -c1-140)"
+    [ "$urc" = 0 ] || abort "power-up of group $GROUP rc=$urc ($OUT/power_up.log)"
+    T0=$(date +%s)
+fi
+
+MXFS_FORCE_PREP=1 timeout -k 10 88 ./run.sh "$CONFIG" --group "$GROUP" prep_cluster </dev/null > "$OUT/prep.log" 2>&1
 rc=$?
+echo "STAGE prep rc=$rc wall=$(( $(date +%s) - T0 ))s $(grep -am1 'prep OK\|FAIL' "$OUT/prep.log" | cut -c1-140)"
+# MKP_PREP_ONLY=1 grades that first prep alone and ends there, for the A/B of
+# D-LAP-PREP-BOUNDS-OMIT-THEIR-NODES-POWER-UP (MKP_POWER_FIRST=0 the control):
+# EXPOSED-OFF above is the exposure; 'LAP mkp_prep PASS' when the prep returned 0
+# inside its 88 s, 'LAP mkp_prep FAIL' when it did not (rc 124: it overran).
+if [ "${MKP_PREP_ONLY:-0}" = 1 ]; then
+    if [ "$rc" = 0 ] && grep -aq '^=== prep_cluster OK ' "$OUT/prep.log"; then
+        echo "LAP mkp_prep PASS: prep_cluster returned 0 inside its 88 s bound (power_first=${MKP_POWER_FIRST:-1}, evidence $OUT/prep.log)"
+        exit 0
+    fi
+    echo "LAP mkp_prep FAIL: prep_cluster rc=$rc inside its 88 s bound (124 = it overran; power_first=${MKP_POWER_FIRST:-1}, evidence $OUT/prep.log)"
+    exit 1
+fi
 [ "$rc" = 124 ] && abort "prep_cluster overran its 88 s bound"
 grep -aq '^=== prep_cluster OK ' "$OUT/prep.log" || abort "prep_cluster did not pass (rc=$rc, $OUT/prep.log)"
 
-python3 tools/lap_bounded.py 44 -- ./run.sh "$CONFIG" --group "$GROUP" precond_readiness </dev/null > "$OUT/row1.log" 2>&1
+timeout -k 10 44 ./run.sh "$CONFIG" --group "$GROUP" precond_readiness </dev/null > "$OUT/row1.log" 2>&1
 rc=$?
 grep -aq 'skipping prep' "$OUT/row1.log" \
     || abort "the untouched pair was not reused (rc=$rc): $(grep -a 'marker stale\|ERROR' "$OUT/row1.log" | head -3 | tr '\n' ' ')"
@@ -80,7 +124,7 @@ got=$(knob "$want")
 [ "$got" = "$want" ] || abort "watch_ino on $NODE read '$got' after writing $want"
 echo "EXPOSED: watch_ino on $NODE is $got, prepped $prepped"
 
-python3 tools/lap_bounded.py 44 -- ./run.sh "$CONFIG" --group "$GROUP" precond_readiness </dev/null > "$OUT/row2.log" 2>&1
+timeout -k 10 44 ./run.sh "$CONFIG" --group "$GROUP" precond_readiness </dev/null > "$OUT/row2.log" 2>&1
 rc2=$?
 restored=$(knob "$prepped")
 echo "STEP watch_ino restored on $NODE: $restored"

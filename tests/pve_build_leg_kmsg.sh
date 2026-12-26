@@ -21,7 +21,7 @@
 #        PROBES  dynamic-debug formats switched on in mxfs on both hosts before
 #                the leg (default: the no-queue and prepare-wanted probes); a module reload
 #                switches them off again
-# Output: tests/evidence/pve_build_leg_kmsg/<stamp>-<label>/: compare/ (the
+# Output: /mxfs/evidence/pve_build_leg_kmsg/<stamp>-<label>/: compare/ (the
 #         leg), kmsg-<host>.txt, verdict.txt.  Exit 0 = PASS, 1 = FAIL.
 set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
@@ -30,7 +30,7 @@ LABEL=${1:?label}
 read -r -a H <<<"${PVE_PAIR:-192.168.1.80 192.168.1.81}"
 export DISK=${DISK:-/dev/sdb} MODEL=${MODEL:-SVP100S}
 PROBES=${PROBES:-P-ACQ-NOQUEUE-PREPARE P-ACQ-NOQUEUE-LEDGER-NOTREADY P-PREPARE-WANTED P-ACQ-NOQUEUE-UNANSWERED P958-ACQ-GAVE-UP-RETIRED P-RREQ-NOQUEUE-SLOW P-RRQ-DROP-STALE-NOQUEUE P958-ACQ-GRANT- P-AGNB-MUTED P-ALLOC-WALK-SLOW}
-EVID="$REPO/tests/evidence/pve_build_leg_kmsg/$(date -u +%Y%m%dT%H%M%SZ)-$LABEL"
+EVID="/mxfs/evidence/pve_build_leg_kmsg/$(date -u +%Y%m%dT%H%M%SZ)-$LABEL"
 mkdir -p "$EVID" || exit 1
 say() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$EVID/verdict.txt"; }
 on() { timeout "${3:-60}" "$SSHP" "$1" "$2" </dev/null 2>&1 | grep -avE '^Warning:|^$'; }

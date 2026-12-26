@@ -61,7 +61,7 @@ INODE-CHUNK-KEEP).
   go through `xfs_imap_to_bp(tp)` so a cluster buffer already joined to the
   ICREATE transaction is found, not dead-locked on).
 
-Live proof (lap2, tests/evidence/sess409_cc/lap2/p77.txt):
+Live proof (lap2, /mxfs/evidence/sess409_cc/lap2/p77.txt):
 `ino=16777347 disk_cc=1539 log_cc=1546 disk_gen=2632946196 log_gen=2777566480 APPLY`
 — a different incarnation with a HIGHER count than the platter's freed core.
 
@@ -157,7 +157,7 @@ xlog_recover_buf_commit_pass2`) had kept upstream's stamp test unchanged:
     if (lsn && lsn != -1 && XFS_LSN_CMP(lsn, current_lsn) >= 0)  ->  SKIP
 
 On a shared disk the stamp is the LAST WRITER'S slice LSN.  Chain 80 lap 2
-(`tests/evidence/sess456_d0517lab_s456b/lap2/`): victim test3 (slot 6) died
+(`/mxfs/evidence/sess456_d0517lab_s456b/lap2/`): victim test3 (slot 6) died
 holding AG 6 right after freeing ino 25165953; the AG 6 AGI/inobt/finobt on
 the platter carried 0x100001183, written by the previous holder (slot 31),
 while slice 6's two admitted transactions were 0x100000e48 and 0x100000e4c.

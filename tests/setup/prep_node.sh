@@ -28,7 +28,9 @@ MXFS_MOUNT="${MXFS_MOUNT:-/mnt/shared}"
 NFS_SERVER="${NFS_SERVER:-192.168.120.1:/src}"
 NFS_MOUNT="${NFS_MOUNT:-/src}"
 SCSI_TIMEOUT="${SCSI_TIMEOUT:-180}"
-MODULE="$MXFS_REPO/mxfs.ko"
+# MXFS_KO: the module run.sh pinned for this run (a queue's own saved build, on a path
+# this node reads alike: /mxfs/evidence/modules/...); else the checkout's own build.
+MODULE="${MXFS_KO:-$MXFS_REPO/mxfs.ko}"
 
 fail() { echo "NODE_PREP_FAIL: $*" >&2; exit 1; }
 
@@ -62,6 +64,9 @@ if ! mountpoint -q "$NFS_MOUNT"; then
         -o rw,vers=4.1,hard,timeo=600,retrans=2,tcp,rsize=1048576,wsize=1048576 \
         || fail "NFS mount $NFS_SERVER -> $NFS_MOUNT failed"
 fi
+# 1b. The evidence store, at the path every harness writes it on host and node alike.
+ev=$("$MXFS_REPO/tools/node_evidence_mount.sh" 2>&1 | tail -1)
+case "$ev" in EVIDENCE_OK*) ;; *) fail "evidence store: $ev" ;; esac
 # 1a. Decide WHICH module this node loads.  The repo .ko is built on the dev
 #     host for ITS OWN kernel and NFS-shared to the fleet: on the test VMs
 #     (same kernel) that is precisely the build under test, so prefer it.  A
@@ -212,6 +217,26 @@ if [ -f /src/mxfs/packaging/61-mxfs-stranded-path.rules ] &&
 else
     echo "WARN: could not install $SRA_RULE — a reset another node issues leaves this node's unanswered commands to the initiator's timeout ladder"
 fi
+# Lap kernel-log followers left in /root.  Rig laps follow /dev/kmsg into /root/<lap>.<label>.<pid>.kmsg
+# and copy what they grade into the host's evidence directory.  A lap killed outright (its session
+# torn down, a SIGKILL) runs no exit trap, so its follower file stays, and on 2026-11-04 such files
+# filled test30's and test32's roots to 100%, after which the copy of mxfs.ko into /root below failed
+# on every prep there (D-LAP-FOLLOWER-FILES-NEVER-REMOVED-FILL-LAB-NODE-ROOTS-AND-ABORT-LAPS).  A
+# prep means no lap is using this node.  Every follower writes its pid to <file>.pid when it starts,
+# so a file whose .pid names no live process has no writer: it, its .pid and a gzipped copy of it
+# (<file>.gz) are removed here, whatever their age, and a live follower's are left.  Every lap that
+# starts one (fourteen of them, most removing it only on their normal path) is covered by this one
+# place.  MXFS_PREP_KEEP_FOLLOWERS=1 removes nothing, as before: the control.
+nfol=0; nlive=0
+for f in /root/*.kmsg /root/*.kmsg.gz /root/*.kmsg.pid; do
+    [ -e "$f" ] || continue
+    k=${f%.pid}; k=${k%.gz}
+    p=$(cat "$k.pid" 2>/dev/null)
+    if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then nlive=$((nlive + 1)); continue; fi
+    [ "${MXFS_PREP_KEEP_FOLLOWERS:-0}" = 1 ] && continue
+    rm -f -- "$f" && nfol=$((nfol + 1))
+done
+echo "MXFS_PREP_FOLLOWERS removed=$nfol live=$nlive left=$(ls /root/*.kmsg /root/*.kmsg.gz /root/*.kmsg.pid 2>/dev/null | wc -l) root=$(df --output=pcent / 2>/dev/null | tail -1 | tr -d ' ')${MXFS_PREP_KEEP_FOLLOWERS:+ keep=$MXFS_PREP_KEEP_FOLLOWERS}"
 [ "$KEEP" = 1 ] && MODULE_SOURCE_LOAD=kept || MODULE_SOURCE_LOAD=$MODULE_SOURCE
 case "$MODULE_SOURCE_LOAD" in
     kept) ;;
@@ -227,9 +252,23 @@ case "$MODULE_SOURCE_LOAD" in
         # re-copy until the local copy matches; then insmod the LOCAL file so
         # the running module can never be a mixed NFS view.
         LOCAL_KO=/root/mxfs.ko.prep
-        ko_ok=0
+        ko_ok=0; cperr=""
+        # Deployed by content (run.sh's prep pushed the bytes here and checked their md5): load that copy and never
+        # read the module through this node's NFS view of the tree, whose stale page cache handed it an old build
+        # (D-NODE-PREP-READ-A-STALE-NFS-COPY-OF-MXFS-KO-AND-ABORTED-THE-LAP).  The md5 is checked once more here.
+        if [ "${MXFS_KO_PUSHED:-0}" = 1 ]; then
+            lmd5=$(md5sum "$LOCAL_KO" 2>/dev/null | awk '{print $1}')
+            [ -n "${MXFS_KO_MD5:-}" ] && [ "$lmd5" = "$MXFS_KO_MD5" ] \
+                || fail "the module pushed to $LOCAL_KO has md5 ${lmd5:-none}, expected ${MXFS_KO_MD5:-?}"
+            echo "MXFS_KO_LOCAL pushed=1 md5=$lmd5"
+            ko_ok=1
+        fi
         for kt in 1 2 3 4 5 6; do
-            cp -f "$MODULE" "$LOCAL_KO" 2>/dev/null || { sleep 1; continue; }
+            [ "$ko_ok" = 1 ] && break
+            # a copy that fails is its own failure, not stale pages: with /root full every
+            # attempt failed here and the prep was reported as NFS staleness
+            cperr=$(cp -f "$MODULE" "$LOCAL_KO" 2>&1) || { echo "WARN: copying $MODULE to $LOCAL_KO failed: ${cperr:-no message} (root $(df --output=pcent,avail / 2>/dev/null | tail -1 | tr -s ' '))"; sleep 1; continue; }
+            cperr=""
             lmd5=$(md5sum "$LOCAL_KO" 2>/dev/null | awk '{print $1}')
             if [ -z "${MXFS_KO_MD5:-}" ] || [ "$lmd5" = "$MXFS_KO_MD5" ]; then
                 ko_ok=1; break
@@ -238,15 +277,20 @@ case "$MODULE_SOURCE_LOAD" in
             echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
             sleep 2
         done
+        [ "$ko_ok" = 1 ] || [ -z "$cperr" ] || fail "mxfs.ko could not be copied to $LOCAL_KO: $cperr (root $(df --output=pcent,avail / 2>/dev/null | tail -1 | tr -s ' '))"
         [ "$ko_ok" = 1 ] || fail "mxfs.ko content never matched expected md5 ${MXFS_KO_MD5:-?} after cache-drop retries (NFS staleness)"
-        insmod "$LOCAL_KO" $MODARGS ${MXFS_EXTRA_MODARGS:-} ${RETIRE_ARGS[@]+"${RETIRE_ARGS[@]}"} \
-            || fail "insmod $LOCAL_KO $MODARGS ${MXFS_EXTRA_MODARGS:-} ${RETIRE_ARGS[*]-} failed" ;;
+        # MXFS_ARM_MODARGS: a lap arm's switches, which no caller's own
+        # MXFS_EXTRA_MODARGS overrides (scripts/drbd_rig.sh exports it on every
+        # node command from DRBD_ARM_MODARGS; its call sites set
+        # MXFS_EXTRA_MODARGS themselves)
+        insmod "$LOCAL_KO" $MODARGS ${MXFS_EXTRA_MODARGS:-} ${MXFS_ARM_MODARGS:-} ${RETIRE_ARGS[@]+"${RETIRE_ARGS[@]}"} \
+            || fail "insmod $LOCAL_KO $MODARGS ${MXFS_EXTRA_MODARGS:-} ${MXFS_ARM_MODARGS:-} ${RETIRE_ARGS[*]-} failed" ;;
     installed)
         # /etc/modprobe.d/mxfs.conf may already carry options (force_transport=1
         # is mandatory on rigs whose LUN has no real SCSI CAW); passing MODARGS
         # explicitly is still correct — modprobe merges both.
-        modprobe mxfs $MODARGS ${MXFS_EXTRA_MODARGS:-} ${RETIRE_ARGS[@]+"${RETIRE_ARGS[@]}"} \
-            || fail "modprobe mxfs $MODARGS ${MXFS_EXTRA_MODARGS:-} ${RETIRE_ARGS[*]-} failed" ;;
+        modprobe mxfs $MODARGS ${MXFS_EXTRA_MODARGS:-} ${MXFS_ARM_MODARGS:-} ${RETIRE_ARGS[@]+"${RETIRE_ARGS[@]}"} \
+            || fail "modprobe mxfs $MODARGS ${MXFS_EXTRA_MODARGS:-} ${MXFS_ARM_MODARGS:-} ${RETIRE_ARGS[*]-} failed" ;;
 esac
 lsmod | grep -q '^mxfs' || fail "mxfs not loaded after load ($MODULE_SOURCE)"
 # 4a1. D-0924 instrument: SLUB allocation/free tracking on the buffer cache

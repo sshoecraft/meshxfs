@@ -68,7 +68,7 @@
 # Budget: arming 5 s + WORK_S + SETTLE_S + collection ~20 s; 100 s at the
 # defaults, so the outer timeout is WORK_S + SETTLE_S + 60.
 #
-# Evidence: tests/evidence/pve_append_release_race/<UTC stamp>[-label]/
+# Evidence: /mxfs/evidence/pve_append_release_race/<UTC stamp>[-label]/
 set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 SSHP="$REPO/tools/mxfs_sshpass.sh"
@@ -88,7 +88,7 @@ WRITERS=${WRITERS:-1}
 READERS=${READERS:-1}
 LABEL=${1:-}
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-EVID="$REPO/tests/evidence/pve_append_release_race/$STAMP${LABEL:+-$LABEL}"
+EVID="/mxfs/evidence/pve_append_release_race/$STAMP${LABEL:+-$LABEL}"
 mkdir -p "$EVID" || exit 2
 D=$MNT/appendrace-$STAMP
 F=$D/f

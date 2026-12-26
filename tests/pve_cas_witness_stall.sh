@@ -43,7 +43,7 @@
 # A participant 1 that withdraws is rejoined by its guard; the test waits for
 # that (REJOIN_BUDGET) so the pair is left mounted either way.
 #
-# Evidence: tests/evidence/pve_cas_witness_stall/<UTC stamp>-<addr>/ — both
+# Evidence: /mxfs/evidence/pve_cas_witness_stall/<UTC stamp>-<addr>/ — both
 # kernel logs since the start and summary.txt.
 set -u
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
@@ -60,7 +60,7 @@ REJOIN_BUDGET=300
 RES=${RES:-mxfs}
 MNT=${MNT:-/mnt/shared}
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-EVID="$REPO/tests/evidence/pve_cas_witness_stall/$STAMP-${PAIR[0]}"
+EVID="/mxfs/evidence/pve_cas_witness_stall/$STAMP-${PAIR[0]}"
 mkdir -p "$EVID" || exit 1
 SUM="$EVID/summary.txt"
 # Not /run: Proxmox mounts it noexec, and the upcall's exec then fails at once

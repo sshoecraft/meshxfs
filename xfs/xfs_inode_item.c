@@ -1193,19 +1193,38 @@ xfs_iflush_finish(
 		if (unlikely(xfs_iflags_test_and_clear(iip->ili_inode,
 						       MXFS_IF_CLMERGE_HIT)) &&
 		    iip->ili_inode->i_mxfs_pub_durable_seq !=
-		    iip->ili_inode->i_mxfs_pub_flush_seq)
+		    iip->ili_inode->i_mxfs_pub_flush_seq) {
+			struct xfs_inode *bd_ip = iip->ili_inode;
+
+			/* D-A-REGULAR-FILE-S-EX-RELEASE-CAN-FINISH-WITH witness: the
+			 * DLM state says whether this node's tenure was still in its
+			 * release (state 2 BAST / 3 DEMOTING: the unlock that follows
+			 * hands the older platter image to the peer) or already gone
+			 * (0 NONE: the overlay corrected a revoked image). */
+			if (S_ISREG(VFS_I(bd_ip)->i_mode) && !iip->ili_fields &&
+			    (bd_ip->i_dlm_state == MXFS_DLM_ISTATE_BAST ||
+			     bd_ip->i_dlm_state == MXFS_DLM_ISTATE_DEMOTING)) {
+				extern atomic_t mxfs_reg_blind_discharge;
+
+				atomic_inc(&mxfs_reg_blind_discharge);
+			}
 			mxfs_probe_ratelimited(
-			    "mxfs: P241-BLIND-DISCHARGE ino=%llu dur=%llu->%llu pend=%llu fields=0x%x icc=%llu%s realns=%llu\n",
-				(unsigned long long)iip->ili_inode->i_ino,
-				(unsigned long long)iip->ili_inode->i_mxfs_pub_durable_seq,
-				(unsigned long long)iip->ili_inode->i_mxfs_pub_flush_seq,
-				(unsigned long long)iip->ili_inode->i_mxfs_pub_pending_seq,
+			    "mxfs: P241-BLIND-DISCHARGE ino=%llu dur=%llu->%llu pend=%llu fields=0x%x icc=%llu reg=%d dlm_mode=%u dlm_state=%u relflush=%d%s realns=%llu\n",
+				(unsigned long long)bd_ip->i_ino,
+				(unsigned long long)bd_ip->i_mxfs_pub_durable_seq,
+				(unsigned long long)bd_ip->i_mxfs_pub_flush_seq,
+				(unsigned long long)bd_ip->i_mxfs_pub_pending_seq,
 				iip->ili_fields,
 				(unsigned long long)inode_peek_iversion(
-					VFS_I(iip->ili_inode)),
+					VFS_I(bd_ip)),
+				S_ISREG(VFS_I(bd_ip)->i_mode) ? 1 : 0,
+				(unsigned)bd_ip->i_dlm_mode,
+				(unsigned)bd_ip->i_dlm_state,
+				xfs_iflags_test(bd_ip, MXFS_IF_DLM_RELFLUSH) ? 1 : 0,
 				iip->ili_fields ? " (re-logged; will re-flush)"
 						: " (CLEAN DETACH -- in-core state now sole copy)",
 				(unsigned long long)ktime_get_real_ns());
+		}
 		/* step-5 F3 (ruling item C): stamp the flush_epoch
 		 * observed at this discharge BEFORE advancing durable_seq —
 		 * ticket readers load durable, smp_rmb, then the stamp, so a

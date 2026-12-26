@@ -105,7 +105,7 @@ Source: `trap-board-chain-reprep-drops-unexported-modargs`. Measured 2026-10-16.
 - Where to see it: `tests/evidence/board_<cfg>_<row>_<group>_<tag>.log` shows the chain's prep as `=== ... ./run.sh <cfg> --group <g> prep_cluster ===`.
 - Measured instance (D-FENCED-VICTIM-WITHDRAW, `scsi_tas_set` A/B): the control arm's prep logged `P303-FENCECAP-TAS set=0 tas_on=0`; 48 s later the chain's prep logged `set=1 set_now=1` and the row ran with TAS on - a vacuous control that read PASS.
 - Do: `export MXFS_EXTRA_MODARGS=...` for the whole arm (prep and lap). Grade the arm on the knob's EFFECT read inside the row's own window (here: the Control mode page read just before the freeze), never on the prep's read-back.
-- This resolves the "mechanism not established" in [[compiled-rig-prep-traps-nologin-banner-as-srcversion-and-knob-state-lost-before-the-board]] item 3 for chain runs.
+- This resolves the "mechanism not established" in `compiled-rig-prep-traps-nologin-banner-as-srcversion-and-knob-state-lost-before-the-board` item 3 for chain runs.
 - Related trap, same run: `ssh node "a && nohup setsid b > out 2>&1 &"` backgrounds the whole `a && b` list in a subshell whose stdout is the ssh channel, so ssh returns only when b exits. Group it: `a && { nohup setsid b </dev/null >out 2>&1 & }`.
 
 ### 2. iscsi-scst drops commands another initiator's TMF aborted; libiscsi holds each for 3 x its request timeout; fio's exit is not write return

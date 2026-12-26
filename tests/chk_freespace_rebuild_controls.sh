@@ -77,7 +77,9 @@ if [ -n "$DEV" ]; then
     [ -r /sys/module/mxfs/srcversion ] || { echo "ABORT: no mxfs module is loaded on $(hostname)"; exit 2; }
     awk -v d="$(readlink -f "$DEV")" '$1 == d' /proc/mounts | grep -q . && { echo "ABORT: $DEV is mounted"; exit 2; }
     echo "  INFO $(hostname): module $(cat /sys/module/mxfs/srcversion), $DEV of $(blockdev --getss "$DEV")-byte blocks"
-    timeout 5 "$MKFS" -f -d 4G "$DEV" > "$W/format.txt" 2>&1 || {
+    # 5 s for the format, + the run exclusion's fixed 10 s heartbeat window over the volume the pool LUN carries
+    # (mkfs_mxfs MXFS_OFF_HB_RECHECK_MS; measured +10.0 s)
+    timeout 15 "$MKFS" -f -d 4G "$DEV" > "$W/format.txt" 2>&1 || {
         echo "ABORT: the format failed: $(tail -3 "$W/format.txt" | tr '\n' ' ')"; exit 2; }
     fresh
 else

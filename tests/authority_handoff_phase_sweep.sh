@@ -17,13 +17,13 @@
 # because the next lap's own prep restores the fleet.
 #
 # Usage: nohup setsid tests/authority_handoff_phase_sweep.sh <label> [phase_ms...] \
-#            > tests/evidence/ahphase_sweep_<label>.out 2>&1 &
+#            > /mxfs/evidence/ahphase_sweep_<label>.out 2>&1 &
 #        (default phases: 0 500 1000 1500 — one heartbeat interval in quarters)
 set -u
 LABEL=${1:?label}; shift
 PHASES=${*:-0 500 1000 1500}
 cd "$(dirname "$0")/.." || exit 2
-LOG=tests/evidence/ahphase_sweep_$LABEL.log
+LOG=/mxfs/evidence/ahphase_sweep_$LABEL.log
 s0=$(date +%s); n=0; pass=0
 # the lap's own derived bound: 750 with boot; the SILENT arm adds its
 # log-settle wait (see the lap header) — 850
@@ -31,7 +31,7 @@ BOUND=720; [ "${SILENT:-0}" = 1 ] && BOUND=790
 echo "SWEEP START label=$LABEL phases=[$PHASES] silent=${SILENT:-0} $(date -u +%FT%TZ)" >> "$LOG"
 for p in $PHASES; do
     n=$((n+1)); s=$(date +%s)
-    con=tests/evidence/ahphase_${LABEL}_$p.console
+    con=/mxfs/evidence/ahphase_${LABEL}_$p.console
     timeout $BOUND tests/authority_handoff_phase.sh "$LABEL-p$p" "$p" > "$con" 2>&1
     rc=$?
     r=$(grep -a '^RESULT' "$con" | tail -1 | cut -c1-300)
@@ -41,8 +41,8 @@ done
 # THE MINIMUM IS THE RESULT.  It is computed from the MARGIN lines the laps
 # printed, and only from laps that produced one: a VACUOUS or ABORTed lap has
 # no margin and must not be read as a large one.
-MIN=$(grep -ah '^MARGIN ' tests/evidence/ahphase_${LABEL}_*.console 2>/dev/null \
+MIN=$(grep -ah '^MARGIN ' /mxfs/evidence/ahphase_${LABEL}_*.console 2>/dev/null \
       | sed -n 's/.*margin_s=\([-0-9.]*\).*/\1/p' \
       | sort -g | head -1)
-GOT=$(grep -ahc '^MARGIN ' tests/evidence/ahphase_${LABEL}_*.console 2>/dev/null | paste -sd+ - | bc 2>/dev/null)
+GOT=$(grep -ahc '^MARGIN ' /mxfs/evidence/ahphase_${LABEL}_*.console 2>/dev/null | paste -sd+ - | bc 2>/dev/null)
 echo "SWEEP DONE phases=$n pass=$pass margins=${GOT:-0} min_margin_s=${MIN:-none} wall=$(( $(date +%s) - s0 ))s $(date -u +%FT%TZ)" >> "$LOG"

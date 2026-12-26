@@ -16,9 +16,9 @@
 # peer to fence.  At 32 nodes on thirteen platforms the old rule was 416
 # guests; this one is 26.
 #
-# In order, each step logged into tests/evidence/full_verify_<VERSION>.log with
+# In order, each step logged into /mxfs/evidence/full_verify_<VERSION>.log with
 # its own "=== rc=N: <step> ===" line:
-#   1. a build from a clean copy of the tree (no objects), warnings counted;
+#   1. a clean build of the tree (make clean, then make modules), warnings counted;
 #      the userspace tools, the user-mode tests (tests/tauth) and the extern
 #      declaration audit
 #   2. the rig suite for every configuration of the release matrix at NODES
@@ -40,7 +40,7 @@
 # ~/.config/mxfslab/lab.<platform> is written from that allocation, so no set's
 # format touches another's.
 # Each platform's steps also go to
-# tests/evidence/full_verify_<VERSION>_<platform>.log and are copied into the
+# /mxfs/evidence/full_verify_<VERSION>_<platform>.log and are copied into the
 # main log when it finishes.
 #
 # PLATFORM_GROUPS (default: every released platform in one group, all
@@ -92,25 +92,17 @@ done
 PLATFORM_GROUPS="${PLATFORM_GROUPS:-$(echo $PLATFORMS | tr ' ' ',')}"
 [ "$(echo "$PLATFORM_GROUPS" | tr ', ' '\n\n' | awk 'NF' | sort | tr '\n' ' ')" = "$(echo $PLATFORMS | tr ' ' '\n' | sort | tr '\n' ' ')" ] \
     || { echo "PLATFORM_GROUPS must name each of [$PLATFORMS] exactly once (got '$PLATFORM_GROUPS')" >&2; exit 2; }
-# Every log is named by TAG: the version, or the release candidate this runs
-# for (tools/release_run.py sets MXFS_LOGTAG), so one candidate's platform
-# rounds are never graded on another's run of the same version.
-TAG="${MXFS_LOGTAG:-$V}"
-# GRADED is what the verdict reads: every released platform, except for a
-# dry-run candidate (tools/release_candidate.py create --dry-run), which can
-# never be qualified and may exercise a subset; it is graded on that subset.
+# Every log is named by TAG, the version.  The verdict reads every released
+# platform.
+TAG="$V"
 GRADED="$ALL_PLATFORMS"
-if [ -n "${MXFS_CANDIDATE:-}" ] && python3 -c 'import json, sys; sys.exit(0 if json.load(open(sys.argv[1])).get("dry_run") else 1)' \
-        "$(dirname "$0")/../data/candidates/$MXFS_CANDIDATE.json" 2>/dev/null; then
-    GRADED="$PLATFORMS"
-fi
 for k in $GRADED; do
-    [ -s "$(dirname "$0")/evidence/full_verify_${TAG}_$k.log" ] || case " $PLATFORMS " in *" $k "*) ;; *)
+    [ -s "/mxfs/evidence/full_verify_${TAG}_$k.log" ] || case " $PLATFORMS " in *" $k "*) ;; *)
         echo "PLATFORMS leaves out $k, which has no run of $TAG to be graded on" >&2; exit 2 ;; esac
 done
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$HERE" || exit 1
-L="$HERE/tests/evidence/full_verify_$TAG.log"
+L="/mxfs/evidence/full_verify_$TAG.log"
 # a run that resumes after the build keeps the log of the run it continues
 case ",${STEPS:-build}," in *,build,*) : > "$L" ;; esac
 SSH="$HERE/tools/mxfs_sshpass.sh"
@@ -171,9 +163,12 @@ pool_lab() {
 # platform <key> <steps...>: one platform's steps in order against its own
 # lab file, logged to its own file.  A step is "[VAR=value ...] command args".
 platform() {
-    local key=$1 lab="$HOME/.config/mxfslab/lab.$1" pl="$HERE/tests/evidence/full_verify_${TAG}_$1.log" pair step
+    local key=$1 lab="$HOME/.config/mxfslab/lab.$1" pl="/mxfs/evidence/full_verify_${TAG}_$1.log" pair step
     shift
     : > "$pl"
+    # the packages this round installs, by the hash of their SHA256SUMS:
+    # tools/release_status.py grades a round only against the dist it ran on
+    echo "=== dist $V sha256sums=$(sha256sum < "$D/SHA256SUMS" | cut -d' ' -f1) ===" >> "$pl"
     pool_lab "$key" "$lab" >> "$pl" 2>&1 || { echo "=== rc=2: $key: no pool LUN for its verification set ===" >> "$pl"; return; }
     pair=$(plat_set "$key")
     for step in "$@"; do
@@ -193,24 +188,24 @@ want() { case "$STEPS" in *",$1,"*) return 0 ;; esac; return 1; }
 echo "steps:${STEPS//,/ }" | tee -a "$L"
 
 # --- 1. clean build, tools, user-mode tests, audit
+# The tree itself is cleaned and built: the verification runs alone, so nothing
+# else is using its objects, and the module it builds is the one the later
+# steps deploy.  The logs go to a scratch directory.
 if want build; then
 B=$(mktemp -d) || exit 1
-timeout 300 rsync -a --exclude .git --exclude dist --exclude tests/evidence \
-    --exclude '*.o' --exclude '*.ko' --exclude '.*.cmd' ./ "$B/"
-( cd "$B" && timeout 540 make modules -j"$(nproc)" > "$B/build.log" 2>&1 )
+timeout 120 make clean > "$B/clean.log" 2>&1
+timeout 540 make modules -j"$(nproc)" > "$B/build.log" 2>&1
 brc=$?
-echo "clean_build_rc=$brc version=$(modinfo -F version "$B/mxfs.ko" 2>/dev/null) srcversion=$(modinfo -F srcversion "$B/mxfs.ko" 2>/dev/null) warnings=$(grep 'warning:' "$B/build.log" | grep -vc 'compiler differs\|Clock skew')" | tee -a "$L"
+echo "clean_build_rc=$brc version=$(modinfo -F version mxfs.ko 2>/dev/null) srcversion=$(modinfo -F srcversion mxfs.ko 2>/dev/null) warnings=$(grep 'warning:' "$B/build.log" | grep -vc 'compiler differs\|Clock skew')" | tee -a "$L"
 grep -E 'warning:|error:' "$B/build.log" | grep -v 'compiler differs\|Clock skew' | head -20 | tee -a "$L"
 [ $brc = 0 ] || { echo "clean build failed; stopping" | tee -a "$L"; exit 1; }
-( cd "$B" && timeout 120 make -C tools > "$B/tools.log" 2>&1; echo "tools_rc=$? tool_warn=$(grep -ci warning "$B/tools.log")"
+( timeout 120 make -C tools > "$B/tools.log" 2>&1; echo "tools_rc=$? tool_warn=$(grep -ci warning "$B/tools.log")"
   timeout 240 make -C tests/tauth clean test > "$B/tauth.log" 2>&1; echo "tauth_rc=$? $(grep -aoE '=== tauth_test: fails=[0-9]+' "$B/tauth.log")" ) | tee -a "$L"
 timeout 120 python3 scripts/extern_decl_audit.py >> "$L" 2>&1; echo "extern_audit_rc=$?" | tee -a "$L"
 timeout 60 python3 scripts/inode_flag_bits_audit.py >> "$L" 2>&1; echo "inode_flag_audit_rc=$?" | tee -a "$L"
 # the public text against the release data (scripts/release.sh stops on this;
 # here it is recorded with the build's other audits)
-timeout 120 python3 tools/release_text_check.py ${MXFS_CANDIDATE:+--before-build} >> "$L" 2>&1; echo "release_text_check_rc=$?" | tee -a "$L"
-# the clean copy has served its purpose: the tree's own module is what the
-# later steps deploy, and its srcversion is checked against this one's
+timeout 120 python3 tools/release_text_check.py --before-build >> "$L" 2>&1; echo "release_text_check_rc=$?" | tee -a "$L"
 rm -rf "$B"
 fi
 
@@ -248,7 +243,7 @@ for gi in "${!sgroups[@]}"; do
         for cfg in $MATRIX; do
             if [ $((i % ${#sgroups[@]})) = "$gi" ]; then
                 slug=${cfg//\//-}
-                sl="$HERE/tests/evidence/full_verify_${TAG}_suite_$slug.log"
+                sl="/mxfs/evidence/full_verify_${TAG}_suite_$slug.log"
                 ./run.sh "$cfg" --group "$g" > "$sl" 2>&1
                 echo "=== rc=$?: ./run.sh $cfg --group $g ===" >> "$sl"
             fi
@@ -260,20 +255,21 @@ done
 for p in "${pids[@]}"; do wait "$p"; done
 for cfg in $MATRIX; do
     slug=${cfg//\//-}
-    sl="$HERE/tests/evidence/full_verify_${TAG}_suite_$slug.log"
+    sl="/mxfs/evidence/full_verify_${TAG}_suite_$slug.log"
     cat "$sl" >> "$L"
     grep -a '^=== rc=' "$sl"
     echo "suite_${slug}_pass=$(grep -cE '^\s+PASS' "$sl") suite_${slug}_fail=$(grep -cE '^\s+(FAIL|TIMEOUT)' "$sl")" | tee -a "$L"
 done
 # the board is the verdict, not the run's own PASS lines: run.sh exits 0 with
-# rows failed, so each board is read back, graded for the candidate when there
-# is one, and a board that does not read green is a failed step
+# rows failed, so each board is read back, graded on the tree's build, and a
+# board that does not read green is a failed step
+WANT_SV=$(modinfo -F srcversion mxfs.ko 2>/dev/null)
 for cfg in $MATRIX; do
     echo "=== board $cfg ===" >> "$L"
-    # harness-lint: ok - graded for the candidate, a board this run did not record reads NOT RUN, never a previous run's PASS
-    python3 tools/criteria.py "$cfg" ${MXFS_CANDIDATE:+--candidate "$MXFS_CANDIDATE"} >> "$L" 2>&1
+    # harness-lint: ok - graded on the tree's build, a board this run did not record reads STALE, never a previous build's PASS
+    python3 tools/criteria.py "$cfg" ${WANT_SV:+--build "$WANT_SV"} >> "$L" 2>&1
     # harness-lint: ok - the same graded read-back, as the step's verdict
-    if python3 tools/criteria.py "$cfg" ${MXFS_CANDIDATE:+--candidate "$MXFS_CANDIDATE"} | grep -q 'VERDICT: every criterion green'; then
+    if python3 tools/criteria.py "$cfg" ${WANT_SV:+--build "$WANT_SV"} | grep -q 'VERDICT: every criterion green'; then
         echo "=== rc=0: board $cfg ===" >> "$L"
     else
         echo "=== rc=1: board $cfg ===" | tee -a "$L"
@@ -286,9 +282,25 @@ fi
 # writes that file last.  The directory alone is not one -- a release.sh
 # stopped part way leaves it behind, and 0.90.39's chain found it empty, built
 # nothing, and failed every packaged round on a missing .deb.
-D="${MXFS_DIST:-dist/$V}"
+D="dist/$V"
 if want packages && ! { [ -f "$D/SHA256SUMS" ] && (cd "$D" && sha256sum --quiet -c SHA256SUMS); }; then
     run scripts/release.sh || { echo "release.sh failed; stopping" | tee -a "$L"; exit 1; }
+fi
+# A SHA256SUMS proves the packages are release.sh's, not that release.sh built
+# them from this tree: a dist/0.90.134 four days older than its tree served the
+# platform rounds of 2026-10-25, its DKMS source 45 files behind
+# (D-FULL-VERIFY-REUSES-A-DIST-BUILT-FROM-ANOTHER-TREE-FOR-THE-PLATFORM-ROUNDS).
+# The platform rounds install those packages, so they run only on a dist whose
+# module source is this tree's.  A stale one is the operator's to move aside;
+# nothing here removes a build.
+if want packages || want platforms; then
+    echo "=== tools/dist_tree_check.sh $V ===" >> "$L"
+    if ! tools/dist_tree_check.sh "$V" >> "$L" 2>&1; then
+        echo "=== rc=1: tools/dist_tree_check.sh $V ===" >> "$L"
+        echo "$D was not built from this tree (tools/dist_tree_check.sh $V, in $L); move it aside and run the packages step again; stopping" | tee -a "$L"
+        exit 1
+    fi
+    echo "=== rc=0: tools/dist_tree_check.sh $V ===" >> "$L"
 fi
 want platforms || { echo "=== full_verify $V done (steps:${STEPS//,/ }) ===" | tee -a "$L"; exit 0; }
 
@@ -324,6 +336,11 @@ steps_of() {  # <platform>: that platform's steps, in order
 }
 for g in $PLATFORM_GROUPS; do
     gs=${g//,/ }
+    # The group runs in a subshell so its holds end with it: held by this
+    # script, every finished set's guests stayed up until the last group ended,
+    # and seven pairs are 44 GiB of guests beside whatever the rig is running.
+    (
+    gpid=$BASHPID
     # The sets are held in the VM pool while they verify, whichever way they
     # are powered: a node nobody holds is idle to the pool, and the release
     # helpers that scripts/release.sh's package builds and kernel build checks
@@ -348,21 +365,23 @@ for g in $PLATFORM_GROUPS; do
         # shellcheck disable=SC2046
         run tools/vm_pool.sh up $(for k in $gs; do plat_set "$k"; done)
         # shellcheck disable=SC2046
-        ( setsid tools/vm_pool.sh release --after $$ $(for k in $gs; do plat_set "$k"; done) </dev/null >/dev/null 2>&1 & )
+        ( setsid tools/vm_pool.sh release --after $gpid --grace 30 $(for k in $gs; do plat_set "$k"; done) </dev/null >/dev/null 2>&1 & )
     fi
     pids=()
     for k in $gs; do steps_of "$k" & pids+=($!); done
     for p in "${pids[@]}"; do wait "$p"; done
     # shellcheck disable=SC2086
     [ "$POWER" = 1 ] && run scripts/lab_power.sh down $gs
+    exit 0
+    ) || exit $?
 done
 # shellcheck disable=SC2046
 [ "$POWER" = 1 ] && run scripts/lab_power.sh up $(for g in $SUITE_GROUPS; do echo "group:$g"; done)
 failed=0
 for k in $GRADED; do
-    cat "$HERE/tests/evidence/full_verify_${TAG}_$k.log" >> "$L"
-    grep -a '^=== rc=' "$HERE/tests/evidence/full_verify_${TAG}_$k.log"
-    failed=$((failed + $(grep -ac '^=== rc=[1-9]' "$HERE/tests/evidence/full_verify_${TAG}_$k.log")))
+    cat "/mxfs/evidence/full_verify_${TAG}_$k.log" >> "$L"
+    grep -a '^=== rc=' "/mxfs/evidence/full_verify_${TAG}_$k.log"
+    failed=$((failed + $(grep -ac '^=== rc=[1-9]' "/mxfs/evidence/full_verify_${TAG}_$k.log")))
 done
 
 grep -E "=== rc=|RESULT|VERDICT|both nodes on kernel|suite_[0-9]+-|clean_build_rc|tools_rc|tauth_rc|extern_audit_rc|inode_flag_audit_rc|release_text_check_rc|all .* laps passed|STALL|STOP" "$L" | cut -c1-200

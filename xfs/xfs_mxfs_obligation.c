@@ -275,8 +275,8 @@ mxfs_icwr_submit(struct xfs_buf *bp)
 	struct mxfs_icwr_entry	*ent;
 
 	if (!(bp->b_flags & XBF_WRITE) || !mp || !mp->m_mxfs_dlm ||
-	    mxfs_v5_dlm_is_single_node(mp->m_mxfs_dlm) ||
-	    bp->b_ops != &xfs_inode_buf_ops)
+	    bp->b_ops != &xfs_inode_buf_ops ||
+	    mxfs_v5_dlm_alone_skips(mp->m_mxfs_dlm, MXFS_SS_ICWR_SUBMIT))
 		return;
 	reg = &mp->m_mxfs_icwr;
 	if (unlikely(bp->b_mxfs_iclus_wr_counted)) {
@@ -722,7 +722,7 @@ mxfs_oblf_recompute_locked(
 	WRITE_ONCE(mp->m_mxfs_oblf_fswide, fsw);
 }
 
-void
+bool
 mxfs_oblf_note(
 	struct xfs_mount	*mp,
 	int			slot,
@@ -731,19 +731,46 @@ mxfs_oblf_note(
 	uint64_t		victim_epoch,
 	uint32_t		pub_seq,
 	uint64_t		ag_mask,
-	bool			fswide)
+	bool			fswide,
+	uint64_t		obs_ms)
 {
-	bool			changed = false;
+	bool			changed = false, holds = true;
 	uint64_t		before, after;
 	bool			fsw_before, fsw_after;
 
 	if (slot < 0 || slot >= 64)
-		return;
+		return false;
 	spin_lock(&mp->m_mxfs_oblf_lock);
+	/*
+	 * A monitor report read no later than this node's last synchronous
+	 * setting of the slot is older than that setting: it neither lifts nor
+	 * installs.  The state it reported has been superseded here, so for the
+	 * freeze acknowledgment it holds.
+	 */
+	if (obs_ms && obs_ms <= mp->m_mxfs_oblf_sync_ms[slot]) {
+		spin_unlock(&mp->m_mxfs_oblf_lock);
+		return true;
+	}
+	if (!obs_ms)
+		mp->m_mxfs_oblf_sync_ms[slot] = mxfs_pal_time_ms();
 	before = mp->m_mxfs_oblf_mask;
 	fsw_before = mp->m_mxfs_oblf_fswide;
 	switch (state) {
 	case MXFS_OBL_OPEN:
+		/* a case settled before this mount's own log recovery stays
+		 * lifted here until the foreign-replay worker takes it up
+		 * (mxfs_oblf_unsettle); any other case of the slot ends that.
+		 * Nothing is installed for it, so this node cannot acknowledge
+		 * a scan that saw it */
+		if (mp->m_mxfs_oblf_settled_seq[slot]) {
+			if (mp->m_mxfs_oblf_settled_seq[slot] == pub_seq &&
+			    mp->m_mxfs_oblf_settled_epoch[slot] == victim_epoch) {
+				holds = false;
+				break;
+			}
+			mp->m_mxfs_oblf_settled_seq[slot] = 0;
+			mp->m_mxfs_oblf_settled_epoch[slot] = 0;
+		}
 		if (mp->m_mxfs_oblf_slot_mask[slot] != ag_mask ||
 		    mp->m_mxfs_oblf_slot_fswide[slot] != fswide ||
 		    mp->m_mxfs_oblf_slot_epoch[slot] != victim_epoch ||
@@ -757,6 +784,8 @@ mxfs_oblf_note(
 		break;
 	case MXFS_OBL_INVALID:
 		/* fail closed: the whole filesystem, for this slot */
+		mp->m_mxfs_oblf_settled_seq[slot] = 0;
+		mp->m_mxfs_oblf_settled_epoch[slot] = 0;
 		if (!mp->m_mxfs_oblf_slot_fswide[slot] ||
 		    mp->m_mxfs_oblf_slot_epoch[slot] != victim_epoch) {
 			mp->m_mxfs_oblf_slot_mask[slot] = 0;
@@ -767,6 +796,8 @@ mxfs_oblf_note(
 		}
 		break;
 	default:	/* MXFS_OBL_NONE */
+		mp->m_mxfs_oblf_settled_seq[slot] = 0;
+		mp->m_mxfs_oblf_settled_epoch[slot] = 0;
 		if (mp->m_mxfs_oblf_slot_mask[slot] ||
 		    mp->m_mxfs_oblf_slot_fswide[slot]) {
 			mp->m_mxfs_oblf_slot_mask[slot] = 0;
@@ -783,20 +814,138 @@ mxfs_oblf_note(
 	fsw_after = mp->m_mxfs_oblf_fswide;
 	spin_unlock(&mp->m_mxfs_oblf_lock);
 	if (!changed)
-		return;
-	mxfs_probe("mxfs: P-OBLF-%s slot=%d victim=%u/%llu seq=%u ag_mask=0x%llx fswide=%d -- obligation freeze union 0x%llx/%d -> 0x%llx/%d\n",
+		return holds;
+	mxfs_probe("mxfs: P-OBLF-%s slot=%d victim=%u/%llu seq=%u ag_mask=0x%llx fswide=%d sync=%d -- obligation freeze union 0x%llx/%d -> 0x%llx/%d\n",
 		state == MXFS_OBL_OPEN ? "INSTALL" :
 		state == MXFS_OBL_INVALID ? "INSTALL-INVALID" : "LIFT",
 		slot, victim_node, (unsigned long long)victim_epoch, pub_seq,
-		(unsigned long long)ag_mask, fswide ? 1 : 0,
+		(unsigned long long)ag_mask, fswide ? 1 : 0, obs_ms ? 0 : 1,
 		(unsigned long long)before, fsw_before ? 1 : 0,
 		(unsigned long long)after, fsw_after ? 1 : 0);
 	wake_up_all(&mp->m_mxfs_oblf_wq);
+	return holds;
+}
+
+/*
+ * (D-HANDED-OPEN-CASE-FREEZE-STALLS-THE-OWNERS-OWN-LOG-RECOVERY-IN-THE-FROZEN-AG)
+ * Lift this node's freeze for the case installed on `slot`, after
+ * mxfs_recov_obl_settle proved nothing of it can be freed twice by an
+ * allocation here, and keep it lifted against further OPEN reports of the
+ * same case.  Only the case the freeze holds (pub_seq, AG-scoped) is
+ * settled: anything else stays frozen.  The other nodes' freezes are their
+ * own; the engine re-freezes the case here when the worker takes it up.
+ *
+ * Nothing installed for the slot yet: on the bootstrap path the barrier hands
+ * the case without installing its freeze, and the disklock monitor installs
+ * it asynchronously from the case's sector -- measured 304 ms after the settle,
+ * inside the mount, ahead of this node's own log recovery.  With
+ * `mark_uninstalled` the case is marked settled anyway, keyed exactly as the
+ * monitor reports it (the descriptor's victim epoch from the sector the record
+ * was read from, and pub_seq), so that report leaves it lifted (mxfs_oblf_note)
+ * until the worker's unsettle.  The decision is under m_mxfs_oblf_lock, so an
+ * install that lands before it is lifted here and one after it is suppressed.
+ * Without it (the measurement control) nothing is marked and -ESTALE returns.
+ */
+int
+mxfs_oblf_settle(
+	struct xfs_mount	*mp,
+	int			slot,
+	uint64_t		victim_epoch,
+	uint32_t		pub_seq,
+	bool			mark_uninstalled)
+{
+	uint64_t		before, after, epoch = 0, mask = 0;
+
+	if (slot < 0 || slot >= 64)
+		return -EINVAL;
+	spin_lock(&mp->m_mxfs_oblf_lock);
+	if (!mp->m_mxfs_oblf_slot_seq[slot] &&
+	    !mp->m_mxfs_oblf_slot_fswide[slot] &&
+	    !mp->m_mxfs_oblf_slot_mask[slot]) {
+		if (!mark_uninstalled || !pub_seq || !victim_epoch) {
+			spin_unlock(&mp->m_mxfs_oblf_lock);
+			return -ESTALE;
+		}
+		mp->m_mxfs_oblf_settled_epoch[slot] = victim_epoch;
+		mp->m_mxfs_oblf_settled_seq[slot] = pub_seq;
+		mask = mp->m_mxfs_oblf_mask;
+		spin_unlock(&mp->m_mxfs_oblf_lock);
+		mxfs_probe("mxfs: P-OBLF-SETTLED slot=%d victim_epoch=%llu seq=%u installed=0 -- the case is settled before this mount's own log recovery with no freeze installed yet: the monitor's OPEN report of it installs nothing on this node until the foreign-replay worker takes it up; union 0x%llx\n",
+			slot, (unsigned long long)victim_epoch, pub_seq,
+			(unsigned long long)mask);
+		return 0;
+	}
+	if (!pub_seq || mp->m_mxfs_oblf_slot_seq[slot] != pub_seq ||
+	    mp->m_mxfs_oblf_slot_fswide[slot] ||
+	    !mp->m_mxfs_oblf_slot_mask[slot]) {
+		spin_unlock(&mp->m_mxfs_oblf_lock);
+		return -ESTALE;
+	}
+	before = mp->m_mxfs_oblf_mask;
+	epoch = mp->m_mxfs_oblf_slot_epoch[slot];
+	mask = mp->m_mxfs_oblf_slot_mask[slot];
+	mp->m_mxfs_oblf_settled_epoch[slot] = epoch;
+	mp->m_mxfs_oblf_settled_seq[slot] = pub_seq;
+	mp->m_mxfs_oblf_slot_mask[slot] = 0;
+	mp->m_mxfs_oblf_slot_epoch[slot] = 0;
+	mp->m_mxfs_oblf_slot_seq[slot] = 0;
+	mxfs_oblf_recompute_locked(mp);
+	after = mp->m_mxfs_oblf_mask;
+	spin_unlock(&mp->m_mxfs_oblf_lock);
+	mxfs_probe("mxfs: P-OBLF-SETTLED slot=%d victim_epoch=%llu seq=%u ag_mask=0x%llx installed=1 -- the case is settled before this mount's own log recovery: its freeze is lifted on this node until the foreign-replay worker takes it up; union 0x%llx -> 0x%llx\n",
+		slot, (unsigned long long)epoch, pub_seq,
+		(unsigned long long)mask, (unsigned long long)before,
+		(unsigned long long)after);
+	wake_up_all(&mp->m_mxfs_oblf_wq);
+	return 0;
+}
+
+/* Does this node's freeze hold exactly this case of the slot (or the whole
+ * filesystem for it), with nothing settled?  For the engine's first free. */
+bool
+mxfs_oblf_holds_case(
+	struct xfs_mount	*mp,
+	int			slot,
+	uint64_t		victim_epoch,
+	uint32_t		pub_seq,
+	uint64_t		ag_mask)
+{
+	bool			holds;
+
+	if (slot < 0 || slot >= 64)
+		return false;
+	spin_lock(&mp->m_mxfs_oblf_lock);
+	holds = !mp->m_mxfs_oblf_settled_seq[slot] &&
+		(mp->m_mxfs_oblf_slot_fswide[slot] ||
+		 (mp->m_mxfs_oblf_slot_epoch[slot] == victim_epoch &&
+		  mp->m_mxfs_oblf_slot_seq[slot] == pub_seq &&
+		  (mp->m_mxfs_oblf_slot_mask[slot] & ag_mask) == ag_mask));
+	spin_unlock(&mp->m_mxfs_oblf_lock);
+	return holds;
+}
+
+void
+mxfs_oblf_unsettle(
+	struct xfs_mount	*mp,
+	int			slot)
+{
+	uint32_t		seq;
+
+	if (slot < 0 || slot >= 64)
+		return;
+	spin_lock(&mp->m_mxfs_oblf_lock);
+	seq = mp->m_mxfs_oblf_settled_seq[slot];
+	mp->m_mxfs_oblf_settled_seq[slot] = 0;
+	mp->m_mxfs_oblf_settled_epoch[slot] = 0;
+	spin_unlock(&mp->m_mxfs_oblf_lock);
+	if (seq)
+		mxfs_probe("mxfs: P-OBLF-UNSETTLE slot=%d seq=%u -- the foreign-replay worker takes the settled case up; the ladder's OPEN branch freezes it again for the engine\n",
+			slot, seq);
 }
 
 /* the v5 layer's observer (disklock monitor thread / registration scan /
  * the ladder's own publication) — must not sleep on cluster locks */
-void
+bool
 mxfs_dlm_obl_cb(
 	void			*data,
 	int			slot,
@@ -805,10 +954,11 @@ mxfs_dlm_obl_cb(
 	uint64_t		victim_epoch,
 	uint32_t		pub_seq,
 	uint64_t		ag_mask,
-	bool			fswide)
+	bool			fswide,
+	uint64_t		obs_ms)
 {
-	mxfs_oblf_note((struct xfs_mount *)data, slot, state, victim_node,
-		       victim_epoch, pub_seq, ag_mask, fswide);
+	return mxfs_oblf_note((struct xfs_mount *)data, slot, state, victim_node,
+			      victim_epoch, pub_seq, ag_mask, fswide, obs_ms);
 }
 
 int

@@ -78,14 +78,39 @@ candidate slot — kprobe-measured at 9.2 FUA reads per file CREATE under
 chain in `MXFS_CAW_PROBE_SPAN`-slot (16) spans via `read_slot_span()` (one
 larger `READ(16)` covering up to 16 contiguous slots), falling back to the
 old per-slot `read_slot()` for the corrupt-looking-slot repair path and on
-any span I/O error. Walk order and the claim-race protocol (CAW against
-live content, post-claim `skip_idx` re-walk) are unchanged.
+any span I/O error.
+
+**One live record per resource (`claim_pending`, switch `caw_claim_confirm`).**
+A walk is not atomic: between two nodes' walks for the same unlocked resource a
+slot can be released, so they can choose different free slots, and two CAWs on
+two slots never conflict. A claim therefore lands *unconfirmed*
+(`claim_pending` = claimer's node slot + 1) and grants nothing. The claimer
+then reads the whole chain (`caw_claim_others`) and, only if no other live
+record names the resource, clears the byte with a second CAW
+(`caw_claim_settle`); otherwise it makes its own claim a tombstone
+(`caw_claim_retire`) and probes again after a random pause.
+
+- *Why it excludes:* each claimer writes its record before it reads the chain,
+  so of any two claims whose lives overlap at least one claimer sees the other.
+  Both may back out; both can never confirm.
+- *Who sees an unconfirmed record:* every lookup passes over it
+  (`caw_slot_names`), so no node adds a bit to it. A claimer that meets one
+  waits (`caw_claim_pend_wait`). The recovery manifest leaves it out: nothing
+  was written under it, and the resource may be held in another slot.
+- *Death of the claimer:* the recovery purge strips the dead node's bits. A
+  record without its claimer's bit is void; the purge or the next claimer makes
+  it a tombstone. A claimer that finds its own bit gone never confirms.
+- *Without the second CAW:* a claim on the home slot of a chain whose probe
+  bound is 0 in the very image the CAW compares. No record of the resource has
+  been placed off its home, and placing one must first raise that bound by a CAW
+  on the home, where the claim is found (`caw_probe_bound_raise`).
 
 ### Lock
 
 1. `find_slot()` — hash + linear probe (span-read, see above) to locate an
    existing slot or the first empty one
-2. If not found: CAW an empty slot with the new resource and our holder bit
+2. If not found: CAW an empty slot with the new resource and our holder bit,
+   then confirm the claim (see "One live record per resource")
 3. If found and compatible: CAW to add our bit to the appropriate holder bitmap
 4. If found and incompatible:
    - `NOQUEUE`/`TRYLOCK`: return immediately

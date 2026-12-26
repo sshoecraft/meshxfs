@@ -26,7 +26,11 @@
  * Distinct from the VFS MXFS_SUPER_MAGIC (0x4D584653)
  * used for statfs f_type. */
 #define MXFS_FORMAT_MAGIC       0x5346584D
+/*
+ * The envelope version mkfs writes and the oldest a reader accepts.
+ */
 #define MXFS_FORMAT_VERSION     1
+#define MXFS_FORMAT_VERSION_MIN 1
 #define MXFS_SUPER_SIZE         4096
 
 /*
@@ -154,12 +158,33 @@
  * translate record regions would read and write the wrong blocks.
  */
 #define MXFS_FORMAT_F_LBS       0x00000100u
+/*
+ * The zero heartbeat records mkfs left carry the clean-table certificate
+ * (struct mxfs_hb_clean_cert below).  Incompatible on purpose: a kernel that
+ * does not know the certificate reads a never-claimed certified record as an
+ * unrecognised sector, and its fence-holder judge (v5_holder_slot_state) then
+ * cannot prove a dead prover's tenancy over, so it must not mount the volume.
+ * Set only when mkfs wrote the certificates.
+ */
+#define MXFS_FORMAT_F_HBCERT    0x00000200u
+/*
+ * Every CAW lock-slot record carries the probe bound of the chain it is the
+ * home of (struct mxfs_caw_lock_slot.probe_bound, dlm/dlm_caw.h), and an
+ * absence proof stops once it has passed that bound and seen an insertion
+ * point instead of walking to a never-used slot.  Set by mkfs (an all-zero
+ * table has every bound 0, which is true of it) and by chk_mxfs, which
+ * computes every bound from the table.  Incompatible on purpose: a kernel
+ * that does not raise the bound before placing an entry past it would put
+ * entries the bounded walks of this build never reach, and two nodes would
+ * then hold one lock through two slots.
+ */
+#define MXFS_FORMAT_F_PROBEBOUND 0x00000400u
 #define MXFS_FORMAT_F_KNOWN     (MXFS_FORMAT_F_PROTOGATE | MXFS_FORMAT_F_RMAN | \
 								 MXFS_FORMAT_F_TAUTH | MXFS_FORMAT_F_PRKEY64 | \
 								 MXFS_FORMAT_F_BOOTSTRAP | MXFS_FORMAT_F_DIRSHARD_VALUE | \
 								 MXFS_FORMAT_F_SLIFE | MXFS_FORMAT_F_CLUSTER_NAME | \
-								 MXFS_FORMAT_F_LBS)
-
+								 MXFS_FORMAT_F_LBS | MXFS_FORMAT_F_HBCERT | \
+								 MXFS_FORMAT_F_PROBEBOUND)
 /* The unit a record region is addressed in, whatever the device's block. */
 #define MXFS_REC_UNIT           512u
 /* The logical block sizes a volume may be formatted for. */
@@ -441,7 +466,20 @@ struct mxfs_slife_record {
  * incarnation that is already live.  No new on-disk region; re-mkfs (prep
  * does) or `chk_mxfs --upgrade-protogate` stamps the generation.
  */
-#define MXFS_PROTO_GEN          22u  /* 0.89.23 (gen 22): fence-class revocation cutover.
+/*
+ * 0.90.138 (gen 23): THE OBLIGATION-FREEZE ACKNOWLEDGMENT
+ * (docs/rulings/obligation-freeze-scan-acknowledgment.md).  Every ACTIVE
+ * heartbeat record carries a count of the complete freeze scans its
+ * incarnation finished (mxfs_hb_oblack, the 16 bytes after an evict ring cut
+ * from 19 to 18 entries), and a custodian frees nothing of an OPEN obligation
+ * case until every live peer's count has moved on by two.  A gen-22 node
+ * publishes no count, so a gen-23 custodian could never prove it and would
+ * hold the case forever, and it would read the acknowledgment bytes as a
+ * nineteenth ring entry.  Excluded cluster-wide.  No new on-disk region;
+ * re-mkfs (prep does) or `chk_mxfs --upgrade-protogate` stamps the generation.
+ */
+#define MXFS_PROTO_GEN          23u  /* 0.90.138 (gen 23): obligation-freeze acknowledgment.
+									 * 0.89.23 (gen 22): fence-class revocation cutover.
 									 * 0.89.0 (gen 21): open-holder marks on the ledger.
 									 * 0.88.0 (gen 20): slice lifecycle region.
 									 * 0.75.0 (gen 19): transport bit in the feature word.
@@ -551,6 +589,65 @@ static inline uint64_t mxfs_rec_units(uint64_t span_bytes, uint32_t lbs)
 	return span_bytes / lbs * MXFS_REC_UNIT;
 }
 
+/*
+ * THE CLEAN-TABLE CERTIFICATE (docs/dlm-protocol.md, "Own-slot reclaim and the
+ * clean-table certificate").  A mount that claims disklock heartbeat slot k
+ * reads the whole CAW lock table (65,536 records, 256 MiB on a 4K-native LUN)
+ * to drop bits of index k an earlier tenant left.  The zero record mkfs_mxfs
+ * leaves in each slot carries this block at the start of its 320-byte body
+ * (offset MXFS_HB_CLEAN_CERT_OFF; the body is the evict ring only while the
+ * record is ACTIVE, and no reader looks at it otherwise), written after the
+ * zeroed disklock region was read back whole, saying that no bit of index k is
+ * in the table.  Every other byte of the record stays zero.  The crc binds the
+ * block to {slot, fs_gen} and a zero identity (node_id = epoch = slot_seq = 0),
+ * and it is honoured only in a record that is zero but for the block: a claim
+ * (which memsets its record) and every zero-record writer (which memsets the
+ * whole record) destroy it, and no record a node wrote can carry it.
+ */
+#define MXFS_HB_CLEAN_CERT_MAGIC        0x54434C4Du     /* "MLCT" LE */
+#define MXFS_HB_CLEAN_CERT_OFF          40              /* the heartbeat body */
+#define MXFS_HB_CLEAN_CERT_KIND_MKFS    1u
+
+struct mxfs_hb_clean_cert {
+	uint32_t    magic;              /* MXFS_HB_CLEAN_CERT_MAGIC */
+	uint32_t    kind;               /* MXFS_HB_CLEAN_CERT_KIND_* */
+	uint32_t    slot;               /* heartbeat slot index k */
+	uint32_t    fs_gen;             /* the record's fs_gen */
+	uint32_t    node_id;            /* 0 */
+	uint32_t    reserved;           /* 0 */
+	uint64_t    epoch;              /* 0 */
+	uint64_t    slot_seq;           /* 0 */
+	uint32_t    crc32c;             /* raw crc32c(~0U) over bytes [0, 40) */
+	uint32_t    pad;
+};                                      /* 48 bytes */
+
+#define MXFS_HB_CLEAN_CERT_CRC_LEN      40
+
+/* Fill a certificate for a record identity; the caller sets crc32c from
+ * crc32c(~0U, cert, MXFS_HB_CLEAN_CERT_CRC_LEN) with its own crc32c. */
+static inline void mxfs_hb_clean_cert_fill(struct mxfs_hb_clean_cert *c,
+					   uint32_t kind, uint32_t slot,
+					   uint32_t fs_gen, uint32_t node_id,
+					   uint64_t epoch, uint64_t slot_seq)
+{
+	c->magic = MXFS_HB_CLEAN_CERT_MAGIC;
+	c->kind = kind;
+	c->slot = slot;
+	c->fs_gen = fs_gen;
+	c->node_id = node_id;
+	c->reserved = 0;
+	c->epoch = epoch;
+	c->slot_seq = slot_seq;
+	c->crc32c = 0;
+	c->pad = 0;
+}
+
+#if !defined(__cplusplus)
+/* both builds: the module and the tools must agree on the block byte for byte */
+_Static_assert(sizeof(struct mxfs_hb_clean_cert) == 48,
+	       "mxfs_hb_clean_cert is a 48-byte block in the heartbeat body");
+#endif
+
 #ifdef __KERNEL__
 #define MXFS_BUILD_CHECK_SLIFE() \
 	BUILD_BUG_ON(sizeof(struct mxfs_slife_record) != MXFS_SLIFE_RECORD_SIZE)
@@ -566,6 +663,27 @@ _Static_assert(sizeof(struct mxfs_slife_record) == MXFS_SLIFE_RECORD_SIZE,
 #elif !defined(__cplusplus)
 _Static_assert(sizeof(struct mxfs_ondisk_super) == MXFS_SUPER_SIZE,
 	       "mxfs_ondisk_super must be exactly 4096 bytes");
+#endif
+
+/*
+ * Every field of the envelope super, the crc with them, lies in its first 512
+ * bytes, and reserved[] (bytes 264..4095) holds nothing but mkfs's zero fill.
+ * That is what makes the in-place envelope rewrites (resize_mxfs, mxfs_admin,
+ * chk_mxfs's CRC repair, each a read of the whole 4 KiB, a change of fields, one
+ * write back) crash-safe on a LUN with 512-byte logical blocks: the eight sector
+ * writes of one envelope write differ from what is on disk in sector 0 alone, so
+ * whatever subset of them a power loss persists is byte for byte the old envelope
+ * or the new one, never a mix whose CRC fails.  (docs/envelope-format.md; measured by
+ * tests/envelope_torn_mix_lap.sh, D-ENVELOPE-4K-WRITE-CAN-TEAR-ON-POWER-LOSS-AT-
+ * 512-BYTE-LUNS).  A field placed at byte 512 or later would make a torn
+ * envelope possible again: it needs a crash-safe envelope write first, not a
+ * bigger number here.
+ */
+#define MXFS_SUPER_ATOMIC_BYTES 512
+#if !defined(__cplusplus)
+_Static_assert(__builtin_offsetof(struct mxfs_ondisk_super, reserved) <=
+	       MXFS_SUPER_ATOMIC_BYTES,
+	       "every envelope super field must lie in its first 512-byte sector");
 #endif
 
 #endif /* MXFS_SUPER_H */

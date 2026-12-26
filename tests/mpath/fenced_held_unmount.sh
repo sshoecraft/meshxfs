@@ -67,7 +67,7 @@ FREEZE_S=${FHU_FREEZE_S:-5}; WAIT_S=${FHU_WAIT_S:-600}; BOUND_S=${FHU_BOUND_S:-4
 cd "$(dirname "$0")/../.." || exit 2
 SSH=tools/mxfs_sshpass.sh
 VIRSH="virsh -c qemu:///system"
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_fenced_held_unmount_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_fenced_held_unmount_$LABEL
 mkdir -p "$OUT"
 KY=0x5a5a00000000b002
 MNT=/mnt/shared

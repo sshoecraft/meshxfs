@@ -9,10 +9,11 @@
 # platforms says whether a create there does more I/O and messages, or the
 # same I/O and messages at a higher price each.
 #
-# Usage: create_cost_probe.sh <dir on the mount> <block device> <count> [<kb>]
+# Usage: [FSYNC=0] create_cost_probe.sh <dir on the mount> <block device> <count> [<kb>]
 #   each create: open(O_CREAT|O_EXCL) a new name in <dir>, write <kb> KiB
 #   (default 0: an empty file), fsync the file, close.  The directory is made
-#   first and fsynced, so its own creation is not counted.
+#   first and fsynced, so its own creation is not counted.  FSYNC=0 leaves out
+#   the fsync, so a create is open and close alone, as mdtest's file create is.
 #
 # Prints:
 #   COST n=<count> wall_ms_per=<..> create_ms_p50=<..> p90=<..> reads_per=<..>
@@ -29,9 +30,9 @@ blk() { awk '{print $1, $5, ($15 == "" ? 0 : $15)}' "/sys/block/$d/stat"; }
 tcp() { awk '/^Tcp:/ && $2 ~ /^[0-9]/ {print $12, $11}' /proc/net/snmp; }
 s=$(mktemp -d)
 read -r r0 w0 f0 < <(blk); read -r o0 i0 < <(tcp)
-python3 - "$dir" "$n" "$kb" > "$s/lat" <<'PY' &
+python3 - "$dir" "$n" "$kb" "${FSYNC:-1}" > "$s/lat" <<'PY' &
 import os, sys, time
-d, n, kb = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+d, n, kb, sync = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4] != "0"
 data = os.urandom(kb * 1024) if kb else b""
 time.sleep(0.2)   # let the sampler find this thread first
 for i in range(n):
@@ -40,7 +41,9 @@ for i in range(n):
     b = time.monotonic()
     if data:
         os.write(fd, data)
-    os.fsync(fd); os.close(fd)
+    if sync:
+        os.fsync(fd)
+    os.close(fd)
     print("%.3f %.3f" % ((b - a) * 1000, (time.monotonic() - a) * 1000), flush=True)
 PY
 pid=$!

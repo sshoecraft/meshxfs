@@ -42,7 +42,7 @@ MXFS_CONFIG=$(python3 tools/configuration.py parse "$MXFS_CONFIG") || exit 2
 mxfs_dev_resolve "${MXFS_NODE_LIST%%,*}"; export MXFS_DEV=$MXFS_DEV_RESOLVED
 W=${MXFS_NODE_LIST%%,*}
 V=${MXFS_NODE_LIST##*,}
-LOG=tests/evidence/tcp${N}dc_${LABEL}.log
+LOG=/mxfs/evidence/tcp${N}dc_${LABEL}.log
 : > "$LOG"
 echo "=== tcp_2node_death_chain label=$LABEL laps=$LAPS n=$N nodes=$MXFS_NODE_LIST W=$W V=$V probes=${TDR_PROBE_NODES:-none} dev=$MXFS_DEV sv=$(modinfo mxfs.ko | sed -n 's/^srcversion: *//p') $(date -u +%FT%TZ) ===" | tee -a "$LOG"
 fails=0

@@ -36,10 +36,20 @@ Usage:
 Env (run): PATHLOAD_VERIFY=1  check each churn file before unlinking it
 """
 import errno
+import gzip
 import hashlib
 import os
 import sys
 import time
+
+
+def opentext(path):
+    """A log for reading: the file, or its .gz once tests/lib/queue_compress.sh
+    (after the queue's end) or tools/compress_evidence.py replaced it losslessly.
+    A missing file raises FileNotFoundError as before."""
+    if not os.path.exists(path) and os.path.exists(path + ".gz"):
+        return gzip.open(path + ".gz", "rt", errors="replace")
+    return open(path)
 
 
 def now_ms():
@@ -91,15 +101,29 @@ def run(node, mnt, outdir, stopfile, size):
                 os.fsync(f.fileno())
             last_sync[0] = now_ms()
 
+    # The system call an operation is in, and its path.  An operation is
+    # several calls (the mutex is mkdir, open, listdir, unlink, rmdir), and an
+    # error line that names only the operation cannot say which call the
+    # filesystem refused: four rows of 'mutex ERR ESTALE' were spent that way.
+    # Logged after the errno as 'at=<call> path=<path>', so every reader that
+    # takes the first four fields or greps ' ERR ' reads the line as before.
+    where = ["", ""]
+
+    def call(name, path, fn, *args):
+        where[0], where[1] = name, path
+        return fn(path, *args)
+
     def op(name, fn):
         t0 = now_ms()
+        where[0] = where[1] = ""
         try:
             r = fn()
             ops.write(f"{t0} {now_ms()} {name} ok\n")
             counts["ok"] += 1
             return r
         except OSError as e:
-            ops.write(f"{t0} {now_ms()} {name} ERR {errno.errorcode.get(e.errno, e.errno)}\n")
+            at = f" at={where[0]} path={where[1]}" if where[0] else ""
+            ops.write(f"{t0} {now_ms()} {name} ERR {errno.errorcode.get(e.errno, e.errno)}{at}\n")
             counts["err"] += 1
             return None
         finally:
@@ -169,25 +193,48 @@ def run(node, mnt, outdir, stopfile, size):
 
     def mutex(lap):
         try:
-            os.mkdir(lockdir)
+            call("mkdir", lockdir, os.mkdir)
         except FileExistsError:
             counts["mutex_busy"] += 1
             return
         mine = os.path.join(lockdir, node)
+        failed = None
         try:
-            fd = os.open(mine, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            fd = call("open", mine, os.open, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
             os.close(fd)
-            inside = os.listdir(lockdir)
+            inside = call("listdir", lockdir, os.listdir)
             if inside != [node]:
                 counts["double_grant"] += 1
                 ops.write(f"{now_ms()} {now_ms()} mutex DOUBLE_GRANT inside={','.join(sorted(inside))}\n")
             counts["mutex_held"] += 1
+        except OSError:
+            # the cleanup below makes calls of its own; keep the one that failed
+            failed = list(where)
+            raise
         finally:
+            # an unlink the filesystem refuses is an error of the operation
+            # too, not something to swallow: log it, then still remove the
+            # lock so the other nodes are not shut out for the rest of the run
             try:
-                os.unlink(mine)
-            except OSError:
+                call("unlink", mine, os.unlink)
+            except FileNotFoundError:
                 pass
-            os.rmdir(lockdir)
+            except OSError as e:
+                t = now_ms()
+                ops.write(f"{t} {t} mutex ERR {errno.errorcode.get(e.errno, e.errno)} at=unlink path={mine}\n")
+                counts["err"] += 1
+            try:
+                call("rmdir", lockdir, os.rmdir)
+            except OSError as e:
+                if failed is None:
+                    raise
+                # the body's failure is the operation's error; this one is
+                # a second, logged on its own line
+                t = now_ms()
+                ops.write(f"{t} {t} mutex ERR {errno.errorcode.get(e.errno, e.errno)} at=rmdir path={lockdir}\n")
+                counts["err"] += 1
+            if failed is not None:
+                where[0], where[1] = failed
 
     lap = 0
     while not os.path.exists(stopfile):
@@ -217,7 +264,7 @@ def verify(manifest, workers=16):
     at a time made the read-back of a long run take minutes."""
     from concurrent.futures import ThreadPoolExecutor
     want = {}
-    with open(manifest) as f:
+    with opentext(manifest) as f:
         for line in f:
             line = line.replace("\x00", "")
             if not line.strip():
@@ -254,7 +301,10 @@ def verify(manifest, workers=16):
     for line in sorted(detail)[:200]:
         print(line)
     ok, bad, missing = res.count("ok"), res.count("bad"), res.count("missing")
-    print(f"VERIFY files={len(res)} ok={ok} bad={bad} missing={missing} ms={ms} workers={workers}")
+    # bad= counts both kinds; read_errors= is the part of it whose read failed (the detail
+    # lines above are capped at 200, so a grader cannot count the kinds from them)
+    rerr = sum(1 for line in detail if line.startswith("BAD ") and " read_error=" in line)
+    print(f"VERIFY files={len(res)} ok={ok} bad={bad} missing={missing} ms={ms} workers={workers} read_errors={rerr}")
 
 
 def stall(opslog, lo, hi):
@@ -267,7 +317,7 @@ def stall(opslog, lo, hi):
     """
     ends = []
     errs = 0
-    with open(opslog) as f:
+    with opentext(opslog) as f:
         for line in f:
             # a log still being appended over NFS can show a run of NULs
             # where a later write reached the server first
@@ -306,14 +356,14 @@ def leftovers(node, shared, outdirs):
     for d in outdirs:
         failed = set()
         try:
-            with open(os.path.join(d, "verify.log")) as f:
+            with opentext(os.path.join(d, "verify.log")) as f:
                 for line in f:
                     p = line.split()
                     if len(p) >= 3 and p[1] == "VERIFY_FAIL":
                         failed.add(os.path.basename(p[2]))
         except FileNotFoundError:
             pass
-        with open(os.path.join(d, "inos.log")) as f:
+        with opentext(os.path.join(d, "inos.log")) as f:
             for line in f:
                 p = line.replace("\x00", "").split()
                 if len(p) != 3 or os.path.dirname(p[1]) != shared:

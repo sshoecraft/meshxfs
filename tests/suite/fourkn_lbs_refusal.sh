@@ -31,7 +31,7 @@ cd /src/mxfs || { echo "RESULT: FAIL src=test | measured=setup | reason=not-on-c
 . tests/lib/rig.sh
 NODES_CSV=${MXFS_NODE_LIST:-$(seq -f 'test%g' 1 "$N" | paste -sd,)}
 N1=${NODES_CSV%%,*}
-OUT=tests/evidence/board_${RUN}_fourkn_lbs_refusal
+OUT=/mxfs/evidence/board_${RUN}_fourkn_lbs_refusal
 mkdir -p "$OUT"
 IMG=/root/lbs_refusal.img
 MNT=/mnt/lbs_refusal

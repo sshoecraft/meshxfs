@@ -127,7 +127,7 @@ Absorbed from `compiled-ccloop-run-never-ask-owner-questions` (assorted tail gro
 
 ### The correction
 
-- Owner, 2026-10-23, after an AskUserQuestion dialog about two DRBD release decisions (an exception, and pace grading) appeared on the screen mid-run: "OMG WTF IS THIS????? I AM FUCKING AFK ... DO NOT ASK ME ANY STUPID FUCKING QUESTIONS". `never-ask-the-owner-questions-in-a-ccloop-run`
+- Owner, 2026-10-23, after an AskUserQuestion dialog about two DRBD release decisions (an exception, and pace grading) appeared on the screen mid-run: the owner objected strongly, stated they were AFK, and directed that no questions be asked of them. `never-ask-the-owner-questions-in-a-ccloop-run`
 - Context: the owner had sent short remarks into the running turn ("at this rate you'll never do another release", "did you even check ccusage?"). Those are comments typed in passing, not an open channel. The owner is still AFK, and a dialog left on the screen stalls the loop. `never-ask-the-owner-questions-in-a-ccloop-run`
 
 ### What to do

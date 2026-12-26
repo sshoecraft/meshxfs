@@ -6,7 +6,7 @@
 # WHY.  The ledger store now commits a page in one 8-block COMPARE AND WRITE
 # on a SCSI device whose Block Limits page allows it (module knob caw_span,
 # default 1).  The first rig runs of a build carrying it (2026-10-19
-# 04:09-04:30Z, ~/src/mxfs-e E9B83D5632B58D3C14FDF5A) saw 4 of 6 preps hang in
+# 04:09-04:30Z, build E9B83D5632B58D3C14FDF5A) saw 4 of 6 preps hang in
 # the first node's mount, each with that node's iSCSI session reset about 60 s
 # after the prep began (host kernel log: 'Connection ... unexpectedly closed',
 # then NEXUS_LOSS_SESS and a new session), and the one prep that passed had no
@@ -39,7 +39,7 @@ NODE=${2:?node}
 WWID=${3:?wwid}
 ROUNDS=${4:-5}
 REPO=$(cd -- "$(dirname -- "$0")/.." && pwd)
-OUT=$REPO/tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_caw_span_probe_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_caw_span_probe_$LABEL
 mkdir -p "$OUT"
 . "$REPO/tests/lib/rig.sh"
 . "$REPO/tests/lib/runlock.sh"

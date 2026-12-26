@@ -83,7 +83,7 @@
 #   Exceeding either budget is a FAILURE, not a slow pass.
 #
 # EVIDENCE
-#   tests/evidence/<UTC>_incmis_<arm>/ — inject (the injector's transcript),
+#   /mxfs/evidence/<UTC>_incmis_<arm>/ — inject (the injector's transcript),
 #   pre.bin (the victim's 512B record before injection), v.<node> (EVERY
 #   mxfs:/disklock: kernel line on that survivor since the marker — not just
 #   the census patterns; chain 61's sweep kept only 15 patterns and the whole
@@ -123,7 +123,7 @@ if [ "$VICTIM" = "$WRITER" ]; then
 fi
 
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-EV="tests/evidence/${STAMP}_incmis_${ARM}"
+EV="/mxfs/evidence/${STAMP}_incmis_${ARM}"
 mkdir -p "$EV"
 MARK="INCMIS-$ARM-$$-$(date -u +%s)"
 echo "probe: arm=$ARM victim=$VICTIM writer=$WRITER dev=$DEV mark=$MARK evidence=$EV"

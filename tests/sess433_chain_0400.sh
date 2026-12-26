@@ -12,19 +12,19 @@
 # node_death_replay's 470 s budget + sweep 60 s from its start.
 cd /src/mxfs || exit 1
 LABEL=${1:-s433a}
-LOG=tests/evidence/sess433_chain_0400_$LABEL.log
-BOARD=tests/evidence/sess432_board_03913_s432b.log
+LOG=/mxfs/evidence/sess433_chain_0400_$LABEL.log
+BOARD=/mxfs/evidence/sess432_board_03913_s432b.log
 {
   echo "=== sess433 chain start $(date -u +%FT%TZ) ==="
   for t in $(seq 1 60); do grep -q '^DONE' "$BOARD" && break; sleep 10; done
   grep -q '^DONE' "$BOARD" || { echo "ABORT: board not DONE after 600 s"; echo "DONE $(date -u +%FT%TZ)"; exit 1; }
   echo "board DONE seen $(date -u +%FT%TZ)"
   OLD=$(modinfo mxfs.ko | awk '/srcversion/{print $2}')
-  timeout 500 make modules > tests/evidence/sess433_build_$LABEL.txt 2>&1; brc=$?
-  timeout 120 make tools >> tests/evidence/sess433_build_$LABEL.txt 2>&1; trc=$?
+  timeout 500 make modules > /mxfs/evidence/sess433_build_$LABEL.txt 2>&1; brc=$?
+  timeout 120 make tools >> /mxfs/evidence/sess433_build_$LABEL.txt 2>&1; trc=$?
   NEW=$(modinfo mxfs.ko | awk '/srcversion/{print $2}')
   echo "BUILD_RC=$brc TOOLS_RC=$trc VERSION=$(cat VERSION) sv_old=$OLD sv_new=$NEW"
-  grep -c 'error:' tests/evidence/sess433_build_$LABEL.txt | sed 's/^/build errors=/'
+  grep -c 'error:' /mxfs/evidence/sess433_build_$LABEL.txt | sed 's/^/build errors=/'
   if [ "$brc" -ne 0 ] || [ "$NEW" = "$OLD" ]; then echo "ABORT: build failed or srcversion unchanged"; echo "DONE $(date -u +%FT%TZ)"; exit 1; fi
   timeout 300 ./run.sh 32/disk/caw/mpath prep_cluster; echo "STAGE prep rc=$?"
   timeout 60  tests/lone_mount_create.sh ${LABEL}_fixed test1 32 fixed;             echo "STAGE fixed rc=$?"

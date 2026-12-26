@@ -131,10 +131,10 @@ Reason (user): "both GFS2 and OCFS2 have negative connotations in the mind of ev
 `compiled-public-text-states-positives-never-negatives-or-open-defects`, `feedback-outreach-text-states-what-it-is-never-what-it-is-not` (press emails, forum posts, HN, social). Rule: outreach states what MeshXFS is and what it has passed. It never volunteers a negative the owner did not ask for: "not proposed for upstream", "not a production release / use disposable data", open defects, "not yet X". It never says anything about the owner that the owner has not stated: no persona, background, fandom or listener status.
 
 Evidence:
-- LWN pitch (2026-10-16) carried an added line "It is not proposed for upstream and is not a patch series against it today". The editor's refusal quoted it back as one of the two reasons not to cover it. Owner: "You really shouldn't have put the upstream shit into the post."
+- LWN pitch (2026-10-16) carried an added line "It is not proposed for upstream and is not a patch series against it today". The editor's refusal quoted it back as one of the two reasons not to cover it. The owner directed that the upstream disclaimer should never have been put into the post.
 - Same session added, unasked, a "not yet a production release" section to the Proxmox forum post and README exception paragraphs for open defects; the owner rejected each.
 - Not claiming something does not claim its opposite, so a disclaimer adds nothing true and hands the reader a reason to stop.
-- 2.5 Admins draft: opening "Long-time storage nerd here" invented a persona for the owner; the owner removed it ("wtf").
+- 2.5 Admins draft: opening "Long-time storage nerd here" invented a persona for the owner; the owner removed it.
 
 Apply:
 - Draft only positive, verifiable facts about the project; facts about the owner only as the owner gave them (goal and bar set; did not write, edit or review the code).

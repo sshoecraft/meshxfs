@@ -59,4 +59,4 @@ for f in "${files[@]}"; do
       }
       body=""
     }' "$f"
-done | tee /dev/stderr | awk -v NF_="${#files[@]}" '/^FAIL/{f++} /^OK|^FAIL/{s++} END{printf("FILES=%d SITES=%d FAILS=%d\n", NF_, s, f+0); exit (f>0)}'
+done | tee -a /dev/stderr | awk -v NF_="${#files[@]}" '/^FAIL/{f++} /^OK|^FAIL/{s++} END{printf("FILES=%d SITES=%d FAILS=%d\n", NF_, s, f+0); exit (f>0)}'

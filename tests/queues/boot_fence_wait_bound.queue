@@ -1,0 +1,74 @@
+# D-BOOTSTRAP-FENCE-WAIT-UNBOUNDED-WHEN-PROVE-RETURNS-PENDING-NONPROVING: the
+# whole-cluster bootstrap's phase-3 wait for a victim's fence certificate
+# (dlm/v5_mount.c, the loop after P-BOOT-FENCE-WAIT) ends only on BLOCKED or a
+# lost record heartbeat, and a prove that returns pending having proved nothing
+# (P238-FENCE-NOINTENT, P-PRKEY-FENCE-REFUSED, own authority closed) re-arms the
+# retry without advancing the series, so mount(2) can wait for ever.
+#
+# The build (line 1, the tree at the time this queue starts; 0.90.138) carries
+# two switches and an injector.  AMENDED 2026-11-14 before any line ran: both
+# switches now DEFAULT OFF (0 / 0, the behaviour before the fix; director's
+# ruling: an unreviewed, unverified fix ships default off), verified with
+# tools/ko_param_default.py on a fresh object build.  The control loads them at
+# that default; blocked, deadline and off set them explicitly through
+# MXFS_EXTRA_MODARGS on their lines, and the harness refuses an arm whose
+# switches are not as stated and reads both back after its insmod.  The
+# acceptance below is unchanged.
+#   boot_fence_np_count     1: such a return advances the bounded series
+#   boot_fence_wait_max_ms  the wait's own bound, -1 derived (the longer of
+#                           fence_blocked_after_ms and the backoff table at
+#                           its jitter ceiling, + 15.6 s, + two of the longest
+#                           observed re-drives), 0 = none
+#   dbg_boot_fence_np=1     each bootstrap victim's first prove lays its intent
+#                           and returns as a pre-command attempt that proved
+#                           nothing (no command issued); every re-driven prove
+#                           then reports its intent not durable (NOINTENT)
+# and a witness at the wait's end: P-BOOT-FENCE-WAIT-END reason=proved|hb_lost|
+# deadline|blocked|busy|disarmed elapsed_ms= bound_ms=.
+#
+# Cell: 2/net/mesh/direct, a '#@pool 2' pair; each lap preps, writes 8 fsynced
+# files per node, destroys both VMs and mounts A alone (a whole-cluster
+# bootstrap with two victims).  Bounds derive from the measured lone bootstrap
+# mount after a total outage, 65.3 s / 65.6 s (lapq_smob1 / lapq_smob2
+# MOUNT1); see tests/boot_fence_wait_bound_lap.sh's header for every term.
+#
+# READ (frozen before any line runs; graded by these rules and no others):
+#   build    line 1 PASS, its RESULT naming the srcversion every later lap's
+#            insmod reports; otherwise nothing below is graded.
+#   control  (switches 0, injector on, fence_blocked_after_ms=30000)
+#            REPRODUCED when its console says REPRODUCED: 62 s after
+#            P-BOOT-FENCE-WAIT (past the 45.6 s bound the fix derives for this
+#            threshold plus two retry intervals), mount(2) has not returned, no
+#            P-BOOT-FENCE-WAIT-END is logged, and >= 2 re-driven proves took the
+#            non-proving return.  Not reproduced, or VACUOUS (ABORT), means the
+#            defect is not shown by this build's control and the record is NOT
+#            removed; the next step is the injector or the cell, not the fix.
+#            Its release (injector cleared) must end the wait reason=proved and
+#            mount; a failure there is recorded on the record as its own finding.
+#   blocked  (switches 1, injector on, fence_blocked_after_ms=30000)
+#            HOLDS when mount(2) returns a refusal within 177 s, the witness says
+#            reason=blocked elapsed_ms <= bound_ms=45600, P-BOOT-FENCE-BLOCKED
+#            and P-BOOT-FENCE-NP-COUNTED are logged, nothing says
+#            P-BOOT-FENCE-UNPROVEN / P-BOOT-REFUSING / P-BOOT-PHASE3-COMPLETE,
+#            the resume after the injector is cleared re-drives its own attempts
+#            (P-BOOT-FENCE-RESUME-OWN), never refuses the volume, mounts within
+#            62 s, all 16 acked files read back, and A shows no BUG/Oops/hung
+#            task/filesystem shutdown.
+#   deadline (switches 1, injector on, fence_blocked_after_ms=0)
+#            HOLDS as blocked, but reason=deadline with bound_ms=135600 and
+#            135600 <= elapsed_ms <= 145600, P-BOOT-FENCE-DEADLINE, mount(2)
+#            refused within 267 s.
+#   off      (switches 1, injector off, defaults) HOLDS when the bootstrap
+#            certifies and mounts within 137 s (P-BOOT-PHASE3-COMPLETE, no wait
+#            ending other than proved, no injector line) and all 16 acked
+#            files read back, no fault on A.
+#   VERDICT  FIXED AND VERIFIED (remove the record --fixed) only when control
+#            REPRODUCED and blocked, deadline and off all HOLD.  Any FIX arm
+#            failing: the record stays; its verdict and the failing clause are
+#            written on it.  No lap is re-run with a wider bound.
+#@pool 2
+300 scripts/queue_build_module.sh < /dev/null
+1684 tests/boot_fence_wait_bound_lap.sh control bfwc1
+1619 MXFS_EXTRA_MODARGS="boot_fence_np_count=1 boot_fence_wait_max_ms=-1" tests/boot_fence_wait_bound_lap.sh blocked bfwb1
+1709 MXFS_EXTRA_MODARGS="boot_fence_np_count=1 boot_fence_wait_max_ms=-1" tests/boot_fence_wait_bound_lap.sh deadline bfwd1
+1557 MXFS_EXTRA_MODARGS="boot_fence_np_count=1 boot_fence_wait_max_ms=-1" tests/boot_fence_wait_bound_lap.sh off bfwo1

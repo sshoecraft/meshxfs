@@ -39,7 +39,7 @@ STEP_TIMEOUT_S=60
 
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 SSH="$HERE/tools/mxfs_sshpass.sh"
-EV="$HERE/tests/evidence/dio_stable_writes_read/$(date +%Y%m%dT%H%M%S)"
+EV="/mxfs/evidence/dio_stable_writes_read/$(date +%Y%m%dT%H%M%S)"
 mkdir -p "$EV"
 exec > >(tee -a "$EV/run.log") 2>&1
 say() { echo "[$(date +%T)] $*"; }

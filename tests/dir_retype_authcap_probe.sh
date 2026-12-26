@@ -5,7 +5,7 @@
 # Why: on the two-node TCP rig, the foreign replay of a dead node's slice was
 # terminally refused — 'P227-FR-TORN-UNPUBLISHED slot 1: replay refused 1
 # committed unauthorized image(s)', AG quarantined, both mounts then dead on the
-# root inode (tests/evidence/20260909T153444Z_ghost_s571a).  The two offending
+# root inode (/mxfs/evidence/20260909T153444Z_ghost_s571a).  The two offending
 # tokens were 'P227-TOKEN blkno=4332056 len=8 blft=13 v=3 class=0 st=4' and the
 # same at blkno=4332064 blft=11 — DIR_LEAF1 and DIR_DATA, class NONE, status 4
 # (MISLABELLED).  That status is written by pal/linux/xfs_buf_item.c
@@ -33,7 +33,7 @@ A=${MXFS_NODE_LIST%%,*}
 B=${MXFS_NODE_LIST##*,}
 SSH=tools/mxfs_sshpass.sh
 MNT=${MNT:-/mnt/shared}
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_authcap_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_authcap_$LABEL
 mkdir -p "$OUT"
 fails=0
 ck() { if [ "$2" = "$3" ]; then echo "  PASS $1 ($2)"; else echo "  FAIL $1 got=$2 want=$3"; fails=$((fails+1)); fi; }

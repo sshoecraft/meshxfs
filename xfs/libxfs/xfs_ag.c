@@ -33,6 +33,101 @@
 #include "xfs_icache.h"
 #include "xfs_group.h"
 
+#ifdef __KERNEL__
+/*
+ * A cluster mount recounts the summary counters from every AG's AGF and AGI
+ * (xfs_mountfs, see the MXFS comment there), and each such read without an AG
+ * tenure is refreshed from the platter.  One after another that was ~40 reads
+ * at 0.1-0.4 s each under the host write storm on the 2-node TCP rig (lapq_vf2
+ * vf2_s1: 1449.1-1463.8 s of an 89 s remount,
+ * D-2TCP-REMOUNT-ROOT-INODE-EIO-AT-25S-DEADLINE).  1 = the AGF/AGI reads of
+ * every AG are issued at once, one work item per AG on the unbound workqueue,
+ * and the recount then sums the values those reads returned, in AG order, with
+ * the same stale-summary check and rebase as before.  0 = one AG after another,
+ * as before (the same-build control).  Default 1 since lapq_mnt3 (storm: the
+ * recount 295-379 ms against 7.8-10.5 s for the control on the same build, with
+ * the other mount-path read cuts).  P-MOUNT-RECOUNT names the recount's wall in
+ * both settings.
+ */
+static int mxfs_mount_recount_parallel = 1;
+module_param_named(mount_recount_parallel, mxfs_mount_recount_parallel, int, 0644);
+MODULE_PARM_DESC(mount_recount_parallel,
+	"a cluster mount's summary recount reads every AG's AGF and AGI at once (1, default); 0 = one AG after another (the control)");
+
+struct mxfs_recount_read {
+	struct work_struct	work;
+	struct xfs_mount	*mp;
+	xfs_agnumber_t		agno;
+	atomic_t		*left;
+	struct completion	*done;
+	int			error;
+	uint64_t		ifree, icount, bfree, flcount, btree;
+};
+
+static void
+mxfs_recount_read_fn(
+	struct work_struct	*work)
+{
+	struct mxfs_recount_read *r = container_of(work, struct mxfs_recount_read,
+						    work);
+	struct xfs_perag	*pag = xfs_perag_get(r->mp, r->agno);
+	struct xfs_buf		*agfbp = NULL, *agibp = NULL;
+	unsigned int		nofs = memalloc_nofs_save();
+
+	r->error = xfs_alloc_read_agf(pag, NULL, 0, &agfbp);
+	if (!r->error)
+		r->error = xfs_ialloc_read_agi(pag, NULL, 0, &agibp);
+	if (!r->error) {
+		struct xfs_agf	*agf = agfbp->b_addr;
+		struct xfs_agi	*agi = agibp->b_addr;
+
+		r->ifree = be32_to_cpu(agi->agi_freecount);
+		r->icount = be32_to_cpu(agi->agi_count);
+		r->bfree = be32_to_cpu(agf->agf_freeblks);
+		r->flcount = be32_to_cpu(agf->agf_flcount);
+		r->btree = be32_to_cpu(agf->agf_btreeblks);
+	}
+	if (agibp)
+		xfs_buf_relse(agibp);
+	if (agfbp)
+		xfs_buf_relse(agfbp);
+	xfs_perag_put(pag);
+	memalloc_nofs_restore(nofs);
+	if (atomic_dec_and_test(r->left))
+		complete(r->done);
+}
+
+/* every AG's header values read at once; NULL when not wanted or not possible
+ * (the recount then reads one AG after another, as before) */
+static struct mxfs_recount_read *
+mxfs_recount_read_all(
+	struct xfs_mount	*mp,
+	xfs_agnumber_t		agcount)
+{
+	struct mxfs_recount_read *r;
+	DECLARE_COMPLETION_ONSTACK(done);
+	atomic_t		left;
+	xfs_agnumber_t		i;
+
+	if (!READ_ONCE(mxfs_mount_recount_parallel) || !mp->m_mxfs_dlm || !agcount)
+		return NULL;
+	r = kcalloc(agcount, sizeof(*r), GFP_NOFS);
+	if (!r)
+		return NULL;
+	atomic_set(&left, agcount);
+	for (i = 0; i < agcount; i++) {
+		INIT_WORK(&r[i].work, mxfs_recount_read_fn);
+		r[i].mp = mp;
+		r[i].agno = i;
+		r[i].left = &left;
+		r[i].done = &done;
+		queue_work(system_unbound_wq, &r[i].work);
+	}
+	wait_for_completion(&done);
+	return r;
+}
+#endif
+
 /*
  * xfs_initialize_perag_data
  *
@@ -56,6 +151,21 @@ xfs_initialize_perag_data(
 	uint64_t		btree = 0;
 	uint64_t		fdblocks;
 	int			error = 0;
+#ifdef __KERNEL__
+	struct mxfs_recount_read *pre;	/* mount_recount_parallel */
+	unsigned long		t_recount = jiffies;
+
+	pre = mxfs_recount_read_all(mp, agcount);
+	if (pre) {
+		/* the first failed AG in AG order, as the serial reads report */
+		for (index = 0; index < agcount; index++)
+			if (pre[index].error) {
+				error = pre[index].error;
+				kfree(pre);
+				return error;
+			}
+	}
+#endif
 
 	for (index = 0; index < agcount; index++) {
 		struct xfs_buf	*agfbp = NULL, *agibp = NULL;
@@ -63,11 +173,21 @@ xfs_initialize_perag_data(
 		struct xfs_agi	*agi;
 		uint64_t	a_ifree, a_icount, a_bfree, a_flcount, a_btree;
 
+		pag = xfs_perag_get(mp, index);
+#ifdef __KERNEL__
+		if (pre) {
+			a_ifree = pre[index].ifree;
+			a_icount = pre[index].icount;
+			a_bfree = pre[index].bfree;
+			a_flcount = pre[index].flcount;
+			a_btree = pre[index].btree;
+			goto summed;
+		}
+#endif
 		/*
 		 * Read the AGF and AGI buffers to populate the per-ag
 		 * structures for us.
 		 */
-		pag = xfs_perag_get(mp, index);
 		error = xfs_alloc_read_agf(pag, NULL, 0, &agfbp);
 		if (!error)
 			error = xfs_ialloc_read_agi(pag, NULL, 0, &agibp);
@@ -84,6 +204,9 @@ xfs_initialize_perag_data(
 		a_bfree = be32_to_cpu(agf->agf_freeblks);
 		a_flcount = be32_to_cpu(agf->agf_flcount);
 		a_btree = be32_to_cpu(agf->agf_btreeblks);
+#ifdef __KERNEL__
+summed:
+#endif
 
 		/*
 		 * (D-0133, chain 115 s473c: sb icount 1856 vs inobt 2048
@@ -136,10 +259,20 @@ xfs_initialize_perag_data(
 			bfreelst += pag->pagf_flcount;
 			btree += pag->pagf_btreeblks;
 		}
-		xfs_buf_relse(agibp);
-		xfs_buf_relse(agfbp);
+		if (agibp)
+			xfs_buf_relse(agibp);
+		if (agfbp)
+			xfs_buf_relse(agfbp);
 		xfs_perag_put(pag);
 	}
+#ifdef __KERNEL__
+	if (mp->m_mxfs_dlm)
+		xfs_notice(mp,
+	"P-MOUNT-RECOUNT agcount=%u parallel=%d ms=%u -- the cluster mount's summary recount from every AGF and AGI (mount_recount_parallel)",
+			   agcount, pre ? 1 : 0,
+			   jiffies_to_msecs(jiffies - t_recount));
+	kfree(pre);
+#endif
 	fdblocks = bfree + bfreelst + btree;
 
 	/*
@@ -314,6 +447,7 @@ xfs_perag_alloc(
 	spin_lock_init(&pag->pag_resv_lock);	/* 0.23.0 */
 	pag->pag_resv_cursor = NULLAGINO;
 	pag->pag_resv_ahead_rec = NULLAGINO;	/* D-0349 reserve-ahead */
+	pag->pag_virgin_rec = NULLAGINO;	/* no carve this mount yet */
 	pag->pag_resv_ahead_mask = 0;
 	xa_init(&pag->pag_disklive_q);		/* D-0351 containment */
 	pag->pag_disklive_n = 0;

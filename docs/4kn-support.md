@@ -46,6 +46,13 @@ sits and how the PAL moves it.
 - mkfs supports L = 512 and L = 4096. It refuses anything else, naming the size: XFS's sector size
   cannot exceed the 4096-byte filesystem block, and no 1024- or 2048-byte device has been seen.
 
+## One envelope magic for every sector size
+
+A 4K-native volume carries the same envelope magic as every other MXFS volume, "MXFS". What makes it
+4K-native is `MXFS_FORMAT_F_LBS` and `logical_block_size`, as XFS records its sector size in
+`sb_sectsize` and ext4 its block size in `s_log_block_size`, each under one magic. A reader that does
+not know `MXFS_FORMAT_F_LBS` refuses the volume, as it refuses every envelope flag it does not know.
+
 ## Layout of a 4Kn volume, region by region
 
 Region order and the 4 KiB alignment between regions are unchanged. Sizes below are for L = 4096.

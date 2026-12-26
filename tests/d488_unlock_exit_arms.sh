@@ -41,7 +41,7 @@ X=${1:?X (holder node)}; Y=${2:?Y (contender node)}; ARM=${3:?arm}; LABEL=${4:-d
 SSH=tools/mxfs_sshpass.sh
 MNT=/mnt/shared
 TS=$(date -u +%Y%m%dT%H%M%SZ)
-OUT=tests/evidence/${TS}_d488_${ARM}_${LABEL}
+OUT=/mxfs/evidence/${TS}_d488_${ARM}_${LABEL}
 # the device under test by identity, not by path: the LUN this rig declares
 # (data/rigs.json), verified by its WWID on the node, and the node's live mxfs
 # mount when it has one; MXFS_DEV names a candidate that must be that LUN.

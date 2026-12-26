@@ -1,0 +1,15 @@
+# build 9CAF63701C3F50BBD7FB2CD: D-PR-SURRENDER-RE-REGISTERS-A-FENCED-KEY-AFTER-ITS-FENCE-CLEARED integrity half
+# (pr_surrender_resident=1), path_fenced_return at 2/disk/caw/mpath with the thaw after the survivor's recovery.
+sleep 300
+export MXFS_TEST_ENV=PF_THAW_AFTER_RECOVERY=60
+./run.sh 2/disk/caw/mpath --group g2b prep_cluster
+./run.sh 2/disk/caw/mpath --group g2b path_fenced_return
+./run.sh 2/disk/caw/mpath --group g2b prep_cluster
+./run.sh 2/disk/caw/mpath --group g2b path_fenced_return
+./run.sh 2/disk/caw/mpath --group g2b prep_cluster
+./run.sh 2/disk/caw/mpath --group g2b path_fenced_return
+export MXFS_EXTRA_MODARGS=pr_surrender_resident=0
+./run.sh 2/disk/caw/mpath --group g2b prep_cluster
+./run.sh 2/disk/caw/mpath --group g2b path_fenced_return
+./run.sh 2/disk/caw/mpath --group g2b prep_cluster
+./run.sh 2/disk/caw/mpath --group g2b path_fenced_return

@@ -181,20 +181,46 @@ mxfs_sb_summary_unlock(struct xfs_mount *mp)
 		mxfs_v5_dlm_inode_unlock(mp->m_mxfs_dlm, mxfs_sb_summary_key(mp));
 }
 
-static int
-mxfs_sb_summary_read_hdr(struct xfs_mount *mp, xfs_agnumber_t agno,
-			 xfs_daddr_t agdaddr, __be32 want_magic, u32 crc_off,
-			 struct xfs_buf **bpp, const char *what)
+/*
+ * sb_cover_carry_unmount: does this node's lock table still show the summary
+ * key granted to it at EX?  put_super's final sync asks before it takes a grant
+ * a runtime cover carried, and acquires afresh if not.
+ */
+bool
+mxfs_sb_summary_held_ex(struct xfs_mount *mp)
 {
-	struct xfs_buf	*bp = NULL;
-	__be32		*magicp;
-	int		error;
+	return mp->m_mxfs_dlm &&
+	       mxfs_v5_dlm_inode_granted_mode(mp->m_mxfs_dlm,
+					      mxfs_sb_summary_key(mp)) == MXFS_LOCK_EX;
+}
 
-	error = xfs_buf_read_uncached(mp->m_ddev_targp,
-				      XFS_AG_DADDR(mp, agno, agdaddr),
-				      XFS_FSS_TO_BB(mp, 1), &bp, NULL);
-	if (error)
-		return error;
+/*
+ * sb_recount_window: how many AGs' AGF and AGI reads the clean unmount's
+ * uncached recount (mxfs_sb_summary_recount_uncached) puts in the device queue
+ * at once before it waits for them.  The recount reads two sectors an AG, one
+ * after another, so on a busy disk it costs two device-queue waits an AG: on
+ * 2/disk/caw/mpath with the host disk saturated (lapq_rwl2) its 77 reads took
+ * 4.1 s, and 8.9 s when another lane's prep shared the disk, the larger part of
+ * a 32.4 s unmount outside the CAW release-all.  The reads, the checks and the
+ * totals are the same either way; only how many reads wait in the queue
+ * together changes.  32 (default, measured): in lapq_rwl3 (20 AGs, same
+ * forcing) the recount took 1.2-2.1 s one read at a time and 30-134 ms with
+ * the window.  0 or 1: one read at a time, as before (the control); at most 64.
+ */
+static int mxfs_sb_recount_window = 32;
+module_param_named(sb_recount_window, mxfs_sb_recount_window, int, 0644);
+MODULE_PARM_DESC(sb_recount_window,
+	"AGs whose AGF/AGI reads the unmount's uncached recount submits together before waiting (32, default; 0/1 = one read at a time, as before; at most 64)");
+#define MXFS_SB_RECOUNT_WINDOW_MAX	64
+
+/* an uncached AG header's magic and crc; releases the buffer when it fails */
+static int
+mxfs_sb_summary_check_hdr(struct xfs_mount *mp, xfs_agnumber_t agno,
+			  struct xfs_buf *bp, __be32 want_magic, u32 crc_off,
+			  const char *what)
+{
+	__be32		*magicp;
+
 	magicp = bp->b_addr;
 	if (*magicp != want_magic ||
 	    (xfs_has_crc(mp) &&
@@ -204,8 +230,105 @@ mxfs_sb_summary_read_hdr(struct xfs_mount *mp, xfs_agnumber_t agno,
 		xfs_buf_relse(bp);
 		return -EFSCORRUPTED;
 	}
+	return 0;
+}
+
+static int
+mxfs_sb_summary_read_hdr(struct xfs_mount *mp, xfs_agnumber_t agno,
+			 xfs_daddr_t agdaddr, __be32 want_magic, u32 crc_off,
+			 struct xfs_buf **bpp, const char *what)
+{
+	struct xfs_buf	*bp = NULL;
+	int		error;
+
+	error = xfs_buf_read_uncached(mp->m_ddev_targp,
+				      XFS_AG_DADDR(mp, agno, agdaddr),
+				      XFS_FSS_TO_BB(mp, 1), &bp, NULL);
+	if (error)
+		return error;
+	error = mxfs_sb_summary_check_hdr(mp, agno, bp, want_magic, crc_off,
+					  what);
+	if (error)
+		return error;
 	*bpp = bp;
 	return 0;
+}
+
+/*
+ * sb_recount_window > 1: the AGF and AGI reads of AGs [base, base + n) all in
+ * the device queue at once, then each waited for and checked in AG order.
+ * Fills agfbp[i]/agibp[i] for AG base + i.  On error every buffer submitted
+ * has been waited for and released and the arrays hold NULL.
+ */
+static int
+mxfs_sb_summary_read_hdr_window(struct xfs_mount *mp, xfs_agnumber_t base,
+				unsigned int n, struct xfs_buf **agfbp,
+				struct xfs_buf **agibp)
+{
+	unsigned int	i, started;
+	int		error = 0, werr;
+
+	for (started = 0; started < n; started++) {
+		error = xfs_buf_read_uncached_start(mp->m_ddev_targp,
+				XFS_AG_DADDR(mp, base + started, XFS_AGF_DADDR(mp)),
+				XFS_FSS_TO_BB(mp, 1), &agfbp[started], NULL);
+		if (error)
+			break;
+		error = xfs_buf_read_uncached_start(mp->m_ddev_targp,
+				XFS_AG_DADDR(mp, base + started, XFS_AGI_DADDR(mp)),
+				XFS_FSS_TO_BB(mp, 1), &agibp[started], NULL);
+		if (error) {
+			/* this AG's AGF is in flight: wait for it below */
+			started++;
+			break;
+		}
+	}
+	/* every buffer started is waited for, whatever happened */
+	for (i = 0; i < started; i++) {
+		if (agfbp[i]) {
+			werr = xfs_buf_read_uncached_wait(agfbp[i]);
+			if (werr) {
+				agfbp[i] = NULL;
+				if (!error)
+					error = werr;
+			} else if (!error) {
+				werr = mxfs_sb_summary_check_hdr(mp, base + i,
+						agfbp[i], cpu_to_be32(MXFS_AGF_MAGIC),
+						XFS_AGF_CRC_OFF, "AGF");
+				if (werr) {
+					agfbp[i] = NULL;
+					error = werr;
+				}
+			}
+		}
+		if (agibp[i]) {
+			werr = xfs_buf_read_uncached_wait(agibp[i]);
+			if (werr) {
+				agibp[i] = NULL;
+				if (!error)
+					error = werr;
+			} else if (!error) {
+				werr = mxfs_sb_summary_check_hdr(mp, base + i,
+						agibp[i], cpu_to_be32(MXFS_AGI_MAGIC),
+						XFS_AGI_CRC_OFF, "AGI");
+				if (werr) {
+					agibp[i] = NULL;
+					error = werr;
+				}
+			}
+		}
+	}
+	if (error) {
+		for (i = 0; i < n; i++) {
+			if (agfbp[i])
+				xfs_buf_relse(agfbp[i]);
+			if (agibp[i])
+				xfs_buf_relse(agibp[i]);
+			agfbp[i] = NULL;
+			agibp[i] = NULL;
+		}
+	}
+	return error;
 }
 
 int
@@ -215,28 +338,57 @@ mxfs_sb_summary_recount_uncached(struct xfs_mount *mp, unsigned int *ags_read)
 	uint64_t	ifree = 0, ialloc = 0, bfree = 0, bfreelst = 0, btree = 0;
 	uint64_t	fdblocks;
 	uint64_t	(*hdr)[3];	/* per AG: fd total, icount, ifree */
+	struct xfs_buf	**wbuf = NULL;	/* window: AGFs, then AGIs at +win */
+	unsigned int	win, n = 0, i = 0, j;
+	uint64_t	t0 = ktime_get_ns();
 	int		error;
 
 	*ags_read = 0;
 	hdr = kcalloc(mp->m_sb.sb_agcount, sizeof(*hdr), GFP_KERNEL);
 	if (!hdr)
 		return -ENOMEM;
+	win = clamp(READ_ONCE(mxfs_sb_recount_window), 1,
+		    MXFS_SB_RECOUNT_WINDOW_MAX);
+	if (win > 1) {
+		wbuf = kcalloc(2 * win, sizeof(*wbuf), GFP_KERNEL);
+		if (!wbuf)
+			win = 1;	/* one read at a time, as before */
+	}
 	for (agno = 0; agno < mp->m_sb.sb_agcount; agno++) {
 		struct xfs_buf	*agfbp, *agibp;
 		struct xfs_agf	*agf;
 		struct xfs_agi	*agi;
 
-		error = mxfs_sb_summary_read_hdr(mp, agno, XFS_AGF_DADDR(mp),
-				cpu_to_be32(MXFS_AGF_MAGIC), XFS_AGF_CRC_OFF,
-				&agfbp, "AGF");
-		if (error)
-			goto out_free;
-		error = mxfs_sb_summary_read_hdr(mp, agno, XFS_AGI_DADDR(mp),
-				cpu_to_be32(MXFS_AGI_MAGIC), XFS_AGI_CRC_OFF,
-				&agibp, "AGI");
-		if (error) {
-			xfs_buf_relse(agfbp);
-			goto out_free;
+		if (win > 1) {
+			if (i == n) {
+				/* the next window's reads, all in the queue at once */
+				n = min_t(unsigned int, win,
+					  mp->m_sb.sb_agcount - agno);
+				memset(wbuf, 0, 2 * win * sizeof(*wbuf));
+				error = mxfs_sb_summary_read_hdr_window(mp, agno, n,
+						wbuf, wbuf + win);
+				if (error)
+					goto out_free;
+				i = 0;
+			}
+			agfbp = wbuf[i];
+			agibp = wbuf[win + i];
+			wbuf[i] = NULL;
+			wbuf[win + i] = NULL;
+			i++;
+		} else {
+			error = mxfs_sb_summary_read_hdr(mp, agno, XFS_AGF_DADDR(mp),
+					cpu_to_be32(MXFS_AGF_MAGIC), XFS_AGF_CRC_OFF,
+					&agfbp, "AGF");
+			if (error)
+				goto out_free;
+			error = mxfs_sb_summary_read_hdr(mp, agno, XFS_AGI_DADDR(mp),
+					cpu_to_be32(MXFS_AGI_MAGIC), XFS_AGI_CRC_OFF,
+					&agibp, "AGI");
+			if (error) {
+				xfs_buf_relse(agfbp);
+				goto out_free;
+			}
 		}
 		agf = agfbp->b_addr;
 		agi = agibp->b_addr;
@@ -290,7 +442,17 @@ mxfs_sb_summary_recount_uncached(struct xfs_mount *mp, unsigned int *ags_read)
 	xfs_reinit_percpu_counters(mp);
 	error = 0;
 out_free:
+	if (wbuf) {
+		/* a window left part-consumed by an error: release the rest */
+		for (j = 0; j < 2 * win; j++)
+			if (wbuf[j])
+				xfs_buf_relse(wbuf[j]);
+		kfree(wbuf);
+	}
 	kfree(hdr);
+	mxfs_probe("mxfs: P-SB-RECOUNT-WALL ags=%u of %u window=%u err=%d ms=%llu -- the clean unmount's uncached AGF/AGI recount (sb_recount_window AGs' reads in the queue at once; 1 = one read at a time)\n",
+		   *ags_read, mp->m_sb.sb_agcount, win, error,
+		   (unsigned long long)((ktime_get_ns() - t0) / NSEC_PER_MSEC));
 	return error;
 }
 
@@ -542,8 +704,14 @@ mxfs_freecount_statfs_work_fn(struct work_struct *work)
 
 	if (xfs_is_shutdown(mp) || !mxfs_freecount_cluster(mp))
 		return;
-	while ((pag = xfs_perag_next(mp, pag)))
+	while ((pag = xfs_perag_next(mp, pag))) {
+		if (READ_ONCE(mp->m_mxfs_cnt_statfs_stop)) {
+			/* the unmount is waiting for this work: stop */
+			xfs_perag_rele(pag);
+			break;
+		}
 		mxfs_freecount_fold_medium(mp, pag);
+	}
 }
 
 /*

@@ -62,7 +62,7 @@ case "$ARM" in
 esac
 SSH="$REPO/tools/mxfs_sshpass.sh"
 NODES=$("$REPO/tools/mxfs_lab.sh" group "$GROUP") || exit 2
-OUT="$REPO/tests/evidence/stress_rmrace_$(date -u +%Y%m%dT%H%M%SZ)-$GROUP-$ARM"
+OUT="/mxfs/evidence/stress_rmrace_$(date -u +%Y%m%dT%H%M%SZ)-$GROUP-$ARM"
 mkdir -p "$OUT"
 # A fresh format and a formed cluster: a board does not leave its group mounted.
 "$REPO/run.sh" "$CONFIG" --group "$GROUP" prep_cluster > "$OUT/prep.log" 2>&1 \

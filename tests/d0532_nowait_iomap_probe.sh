@@ -77,7 +77,7 @@ cd /src/mxfs || exit 1
 V=${1:?node}; OPS=${2:-200}; LABEL=${3:-nowait}
 SSH=tools/mxfs_sshpass.sh
 MNT=${MXFS_MNT:-/mnt/shared}
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0532nw_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d0532nw_$LABEL
 mkdir -p "$OUT"
 filt() { grep -av '^Unauthorized\|^Warning:\|^If you'; }
 rs() { timeout "$1" $SSH "$2" "$3" 2>/dev/null | filt; }

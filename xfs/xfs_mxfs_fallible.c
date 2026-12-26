@@ -106,6 +106,101 @@ static DEFINE_SPINLOCK(mxfs_acqfall_lock);
 static DEFINE_HASHTABLE(mxfs_acqfall_hash, 4);
 
 /*
+ * H-JMB2: how long after its start (fill_super's entry) a mount's root lookup
+ * may still wait.  Past it every wait of that lookup ends as a refusal: the
+ * membership-settle gate waits no longer, a fallible acquire's transition wait
+ * ends -EREMCHG, the DLM retry loop returns -EAGAIN as when its budget is
+ * spent, the untrusted iget takes no further budget, and the root inode
+ * lock's parking arms give up.  The mount then fails through its ordinary
+ * unwind.  Without it a joiner whose incumbent cannot install the two-node
+ * view was refused 31-36 s after its mount began (the bounds were counted
+ * from the root lookup, after ~5 s of mount phases), or not at all when the
+ * root inode's master stayed unreachable.  25 s: the 30 s stall limit less the
+ * measured unwind (0.9 s) and room for a loaded host.  0 = no deadline, the
+ * waits as before (the same-build control).
+ */
+static int mxfs_mount_root_deadline_ms = 25000;
+module_param_named(mount_root_deadline_ms, mxfs_mount_root_deadline_ms, int, 0644);
+MODULE_PARM_DESC(mount_root_deadline_ms,
+		 "ms after a mount's start past which its root lookup stops waiting and the mount is refused (25000, default); 0 = no deadline (test control)");
+
+/*
+ * D-DEPARTED-NODE-DID-NOT-MOUNT-AGAIN-AFTER-A-CLEAN-UNMOUNT-CAUSE-UNREAD.  The
+ * root lookup's deadline counted from fill_super's entry, but the mount's
+ * admission barrier, which runs before the root lookup, has its own and longer
+ * bound (MXFS_BARRIER_ADMISSION_WAIT_MS, 30 s, extended up to 72 s).  A barrier
+ * that waited out an explained condition -- a recovery or a departure still
+ * settling -- left the root lookup a deadline already past, and the mount
+ * failed EIO on its first RETRY answer: measured, a remount 17.4 s in the
+ * barrier reached the root lookup 26.9 s after its start and was refused 146 ms
+ * later (P-MOUNT-ROOT-DEADLINE since_mount_ms=27018, lapq_sgd7 line 2).  With
+ * this on, the deadline counts from the barrier's admission: each wait is held
+ * to its own bound, and what follows the barrier gets the whole root-lookup
+ * budget.  A mount whose barrier did not run (no admission stamp) counts from
+ * its start as before.  1 = so; 0 = from the mount's start (the same-build
+ * control).
+ *
+ * D-MOUNT-PARKED-ON-UNGRANTABLE-ROOT-LOCK-WAITS-INDEFINITELY.  Counted from the
+ * admit, a mount whose admission took its ordinary ~5 s (fill_super's phases
+ * plus a barrier that waited on nothing: wait_ms ~2100, rounds=2) and whose
+ * root inode's master stayed unreachable was refused 25 s after the admit and
+ * returned 30.2-31.6 s after it began (lapq_dsc3 f1/f2, lapq_rjd1 c1/f1/c2/f2:
+ * P-MOUNT-ROOT-DEADLINE since_mount_ms 29962-30188, then ~1.4 s of unwind),
+ * past the 30 s stall limit by construction.  2 (default): the deadline is
+ * the later of the mount's start + mount_root_deadline_ms and the admit +
+ * mount_root_floor_ms.  An ordinary admission keeps the mount's own 25 s
+ * (refused ~26.4 s after it began); a barrier that waited out an explained
+ * condition still leaves the root lookup the floor after it, which is what
+ * the admit clock was added for (lapq_sgd7: reached the root lookup 26.9 s in
+ * and was refused 146 ms later).  1 and 0 stay as same-build controls.
+ */
+static int mxfs_mount_root_deadline_from_admit = 2;
+module_param_named(mount_root_deadline_from_admit, mxfs_mount_root_deadline_from_admit, int, 0644);
+MODULE_PARM_DESC(mount_root_deadline_from_admit,
+		 "where the root lookup's deadline (mount_root_deadline_ms) counts from: 2 (default) = the later of the mount's start + mount_root_deadline_ms and the admission barrier's admit + mount_root_floor_ms; 1 = from the admit (test control); 0 = from the mount's start (test control)");
+
+/* with mount_root_deadline_from_admit=2: the least a root lookup gets after
+ * the admission barrier's admit, however long the barrier waited.  10 s: the
+ * root lookup after a barrier that waited out a departure met RETRY answers
+ * for longer than 146 ms (lapq_sgd7) and a 25 s floor is the 30 s overrun
+ * itself; past the floor the mount is refused and may be retried. */
+static int mxfs_mount_root_floor_ms = 10000;
+module_param_named(mount_root_floor_ms, mxfs_mount_root_floor_ms, int, 0644);
+MODULE_PARM_DESC(mount_root_floor_ms,
+		 "with mount_root_deadline_from_admit=2, the least time the root lookup gets after the admission barrier's admit (10000, default)");
+/*
+ * D-2TCP-REMOUNT-ROOT-INODE-EIO-AT-25S-DEADLINE.  The mount's root lookup was
+ * an untrusted iget, whose "is this number allocated?" walk of AG 0's inode
+ * btree is bracketed by AG 0's cluster lock (xfs_iget_cache_miss).  For a
+ * joining mount that lock is the longest wait of its mount: in lapq_ldc1 (5 s
+ * ledger-commit stand-in, both nodes remounting after both unmounted) every
+ * remount whose joiner masters AG 0's ledger page took 33.5-36.3 s (8 of 8:
+ * the page, taken over by the first node back from its own previous
+ * incarnation, is handed to the joiner, activated there and then granted,
+ * three serial commits) and every one where it does not took 18.1-18.6 s (4
+ * of 4).  The walk proves nothing the root inode needs: sb_rootino is a
+ * superblock field, the inode is read under its own cluster lock (taken
+ * before the read, below the imap), and the v5 inode verifier refuses a
+ * buffer whose di_ino is not this number; xfs_mountfs then refuses a root
+ * that is not a directory.  1 = the root lookup is a trusted iget when
+ * xfs_imap places the inode arithmetically (one block per cluster, or aligned
+ * inode chunks), so no inode btree is read and AG 0's lock is not taken;
+ * otherwise the untrusted lookup as before.  0 = the untrusted lookup always
+ * (the control).  Default 1 since lapq_rmt1/lapq_rmt2 (no mount took AG 0's
+ * lock with it on; worst joiner remount 25.8 s against 33.5-36.3 s whenever the
+ * joiner mastered AG 0 with it off) and lapq_rmv1 (the 2-node TCP integrity
+ * rows all PASS with P-MOUNT-ROOT-TRUSTED on every mount).
+ */
+static int mxfs_mount_root_trusted_imap = 1;
+module_param_named(mount_root_trusted_imap, mxfs_mount_root_trusted_imap, int, 0644);
+MODULE_PARM_DESC(mount_root_trusted_imap,
+		 "1 (default) = the mount's root inode lookup places the inode arithmetically (no inode btree walk, no AG 0 lock) where the geometry allows; 0 = an untrusted lookup under AG 0's lock (the control)");
+
+/* live registrations that carry a deadline: the lookups below take the
+ * registry's lock only while there is one */
+static atomic_t mxfs_acqfall_deadlines = ATOMIC_INIT(0);
+
+/*
  * 0.90.131: ends owed to no begin (struct mxfs_acqfallible unowed[]), summed
  * over every live registration.  mxfs_dlm_ilock_end reads only this on its
  * fast path and looks a registration up only while it is non-zero.
@@ -130,7 +225,8 @@ mxfs_acqfall_mode_ix(uint8_t mode)
 }
 
 static void
-mxfs_acqfall_enter_kind(struct mxfs_acqfallible *e, u64 id, bool ag)
+mxfs_acqfall_enter_kind(struct mxfs_acqfallible *e, u64 id, bool ag,
+			u64 deadline_ns)
 {
 	e->task = current;
 	e->ino = id;
@@ -138,6 +234,15 @@ mxfs_acqfall_enter_kind(struct mxfs_acqfallible *e, u64 id, bool ag)
 	e->gave_up = false;
 	e->rc = 0;
 	e->unowed[0] = e->unowed[1] = 0;
+	e->deadline_ns = deadline_ns;
+	e->lookup = false;
+	e->evict_owed = false;
+	e->grant_lost = false;
+	e->dropped = false;
+	e->epoch_set = false;
+	e->epoch = 0;
+	if (deadline_ns)
+		atomic_inc(&mxfs_acqfall_deadlines);
 	spin_lock(&mxfs_acqfall_lock);
 	hash_add(mxfs_acqfall_hash, &e->node, (unsigned long)current);
 	spin_unlock(&mxfs_acqfall_lock);
@@ -146,7 +251,67 @@ mxfs_acqfall_enter_kind(struct mxfs_acqfallible *e, u64 id, bool ag)
 void
 mxfs_acqfall_enter(struct mxfs_acqfallible *e, u64 ino)
 {
-	mxfs_acqfall_enter_kind(e, ino, false);
+	mxfs_acqfall_enter_kind(e, ino, false, 0);
+}
+
+/*
+ * The earliest deadline among the current task's registrations for `id` (an
+ * AG number when `ag`): an enclosing registration's deadline binds the
+ * acquires nested in it.  0 for none.
+ */
+static u64
+mxfs_acqfall_deadline_of(u64 id, bool ag)
+{
+	struct mxfs_acqfallible *e;
+	u64 deadline = 0;
+
+	if (!atomic_read(&mxfs_acqfall_deadlines))
+		return 0;
+	spin_lock(&mxfs_acqfall_lock);
+	hash_for_each_possible(mxfs_acqfall_hash, e, node,
+			       (unsigned long)current) {
+		if (e->task == current && e->ag == ag && e->ino == id &&
+		    e->deadline_ns && (!deadline || e->deadline_ns < deadline))
+			deadline = e->deadline_ns;
+	}
+	spin_unlock(&mxfs_acqfall_lock);
+	return deadline;
+}
+
+/* ms left before that deadline (0 once it has passed), or -1 for none */
+static int
+mxfs_acqfall_deadline_left_ms(u64 id, bool ag)
+{
+	u64 deadline = mxfs_acqfall_deadline_of(id, ag);
+	u64 now;
+
+	if (!deadline)
+		return -1;
+	now = ktime_get_ns();
+	if (now >= deadline)
+		return 0;
+	return (int)min_t(u64, (deadline - now) / NSEC_PER_MSEC, INT_MAX);
+}
+
+/* Has the deadline of the current task's registered acquire of this inode
+ * passed?  False when it carries none. */
+bool
+mxfs_acqfall_past_deadline(u64 ino)
+{
+	return mxfs_acqfall_deadline_left_ms(ino, false) == 0;
+}
+
+/* The DLM engine's question (acq_deadline_cb): ms left, or -1 for none. */
+int
+mxfs_acq_task_deadline_left_ms(uint64_t ino)
+{
+	return mxfs_acqfall_deadline_left_ms(ino, false);
+}
+
+int
+mxfs_acq_task_deadline_left_ms_ag(uint32_t agno)
+{
+	return mxfs_acqfall_deadline_left_ms(agno, true);
 }
 
 /* noinline: the dropped-count line names its caller by return address */
@@ -165,6 +330,10 @@ mxfs_acqfall_exit(struct mxfs_acqfallible *e)
 	n = pr + ex;
 	e->unowed[0] = e->unowed[1] = 0;
 	spin_unlock(&mxfs_acqfall_lock);
+	if (e->deadline_ns) {
+		e->deadline_ns = 0;
+		atomic_dec(&mxfs_acqfall_deadlines);
+	}
 	if (n) {
 		atomic_sub(n, &mxfs_acqfall_unowed_total);
 		/*
@@ -272,7 +441,9 @@ mxfs_ag_dlm_lock_fallible_for(struct xfs_mount *mp, struct xfs_perag *pag,
 
 	if (!mxfs_acqfall_armed_for(ino))
 		return mxfs_ag_dlm_lock(mp, pag);
-	mxfs_acqfall_enter_kind(&acqfall, pag_agno(pag), true);
+	/* the AG acquire waits no longer than the lookup it serves (H-JMB2) */
+	mxfs_acqfall_enter_kind(&acqfall, pag_agno(pag), true,
+				mxfs_acqfall_deadline_of(ino, false));
 	error = mxfs_ag_dlm_lock(mp, pag);
 	mxfs_acqfall_exit(&acqfall);
 	if (error == -EREMCHG)
@@ -324,18 +495,67 @@ mxfs_iget_root_fallible(struct xfs_mount *mp, xfs_ino_t ino,
 			struct xfs_inode **ipp)
 {
 	struct mxfs_acqfallible	acqfall;
+	int			dl_ms = READ_ONCE(mxfs_mount_root_deadline_ms);
+	int			mode = READ_ONCE(mxfs_mount_root_deadline_from_admit);
+	int			floor_ms = READ_ONCE(mxfs_mount_root_floor_ms);
+	u64			deadline = 0;
+	u64			base = mp->m_mxfs_mount_t0_ns;
+	u64			admit = mp->m_mxfs_barrier_admit_ns;
+	const char		*from = "mount";
+	int			iget_flags = XFS_IGET_UNTRUSTED;
 	int			error;
 
-	mxfs_acqfall_enter(&acqfall, ino);
-	error = xfs_iget(mp, NULL, ino, XFS_IGET_UNTRUSTED, 0, ipp);
-	mxfs_acqfall_exit(&acqfall);
-	if (error)
-		return error;
-	error = mxfs_ilock_fallible(*ipp, XFS_ILOCK_EXCL);
-	if (error) {
-		xfs_irele(*ipp);
-		*ipp = NULL;
+	/* mount_root_trusted_imap: only where xfs_imap would not walk the
+	 * inode btree for a trusted number either */
+	if (READ_ONCE(mxfs_mount_root_trusted_imap) &&
+	    ino == mp->m_sb.sb_rootino &&
+	    (M_IGEO(mp)->blocks_per_cluster == 1 || M_IGEO(mp)->inoalign_mask)) {
+		iget_flags = 0;
+		pr_info("mxfs: P-MOUNT-ROOT-TRUSTED ino=%llu bpc=%u inoalign_mask=%u comm=%s -- the root lookup places the inode arithmetically; AG 0's lock is not taken (mount_root_trusted_imap)\n",
+			(unsigned long long)ino, M_IGEO(mp)->blocks_per_cluster,
+			M_IGEO(mp)->inoalign_mask, current->comm);
 	}
+
+	/*
+	 * H-JMB2: one deadline for the whole lookup, counted from the mount's
+	 * start -- or, with mount_root_deadline_from_admit, from the admission
+	 * barrier's admit (see the switch).  The registration stays open across
+	 * the inode lock below, whose own registration (mxfs_ilock_fallible)
+	 * carries none: the earliest deadline of the task's registrations for
+	 * the inode binds.
+	 */
+	if (dl_ms > 0 && base) {
+		deadline = base + (u64)dl_ms * NSEC_PER_MSEC;
+		if (mode == 1 && admit > base) {
+			deadline = admit + (u64)dl_ms * NSEC_PER_MSEC;
+			from = "admit";
+		} else if (mode == 2 && admit > base && floor_ms > 0 &&
+			   admit + (u64)floor_ms * NSEC_PER_MSEC > deadline) {
+			deadline = admit + (u64)floor_ms * NSEC_PER_MSEC;
+			from = "admit-floor";
+		}
+	}
+	mxfs_acqfall_enter_kind(&acqfall, ino, false, deadline);
+	error = xfs_iget(mp, NULL, ino, iget_flags, 0, ipp);
+	if (!error) {
+		error = mxfs_ilock_fallible(*ipp, XFS_ILOCK_EXCL);
+		if (error) {
+			xfs_irele(*ipp);
+			*ipp = NULL;
+		}
+	}
+	mxfs_acqfall_exit(&acqfall);
+	if (error && deadline && ktime_get_ns() >= deadline)
+		pr_warn("mxfs: P-MOUNT-ROOT-DEADLINE ino=%llu rc=%d deadline_ms=%d since_mount_ms=%llu since_admit_ms=%llu from=%s comm=%s -- the mount's root lookup was refused at its deadline; the mount fails rather than wait on\n",
+			(unsigned long long)ino, error, dl_ms,
+			(unsigned long long)((ktime_get_ns() -
+					      mp->m_mxfs_mount_t0_ns) /
+					     NSEC_PER_MSEC),
+			mp->m_mxfs_barrier_admit_ns ?
+			(unsigned long long)((ktime_get_ns() -
+					      mp->m_mxfs_barrier_admit_ns) /
+					     NSEC_PER_MSEC) : 0ULL,
+			from, current->comm);
 	return error;
 }
 
@@ -419,6 +639,85 @@ mxfs_acqfall_refused(u64 ino)
 EXPORT_SYMBOL(mxfs_acqfall_refused);
 
 /*
+ * The acquire under the current task's lookup of this directory completed on a
+ * grant that a release of this node had already given away (P-ACQ-MODE-LOWERED).
+ * The epoch moved before the lookup samples it, so an epoch that stays where the
+ * sample found it would prove nothing.
+ */
+void
+mxfs_acqfall_grant_lost(u64 ino)
+{
+	struct mxfs_acqfallible *e;
+
+	spin_lock(&mxfs_acqfall_lock);
+	hash_for_each_possible(mxfs_acqfall_hash, e, node,
+			       (unsigned long)current) {
+		if (e->task == current && !e->ag && e->ino == ino) {
+			if (e->lookup)
+				e->grant_lost = true;
+			break;
+		}
+	}
+	spin_unlock(&mxfs_acqfall_lock);
+}
+
+/*
+ * xfs_dir_lookup's question right after it has locked the directory; on an error
+ * the caller must read nothing.  -EIO: the acquire under that lock was refused
+ * (as mxfs_acqfall_refused).  For the name lookup that registered the directory
+ * (mxfs_dir_lookup_fallible) also:
+ *   -ESTALE when the reload under that acquire found another incarnation on the
+ *   platter: the fork in hand is a dead directory's.  xfs_lookup asks that at its
+ *   start, before any acquire, and with dir_lookup_one_lock this is the first;
+ *   a sample of i_dlm_epoch, and the drop of the cached blocks the refresh left
+ *   to it.  The caller holds the directory's lock and grant from before this call
+ *   until it has read the entry, so the sample is of the tenure the entry is read
+ *   under and every block the read finds cached was read under that lock, unless
+ *   the drop had to leave one: `dropped` says that it did not.
+ */
+int
+mxfs_dir_lookup_granted(struct xfs_inode *dp)
+{
+	struct mxfs_acqfallible *e;
+	struct mxfs_acqfallible *mine = NULL;	/* this task's, no other's */
+	bool refused = false;
+	bool evict = false;
+
+	spin_lock(&mxfs_acqfall_lock);
+	hash_for_each_possible(mxfs_acqfall_hash, e, node,
+			       (unsigned long)current) {
+		if (e->task == current && !e->ag && e->ino == dp->i_ino) {
+			refused = e->gave_up;
+			if (!refused && e->lookup) {
+				mine = e;
+				e->epoch = READ_ONCE(dp->i_dlm_epoch);
+				/* the loss is behind the sample: name an
+				 * epoch that is over, and the entry is read
+				 * again */
+				if (unlikely(e->grant_lost))
+					e->epoch--;
+				e->epoch_set = true;
+				evict = e->evict_owed;
+				e->evict_owed = false;
+			}
+			break;
+		}
+	}
+	spin_unlock(&mxfs_acqfall_lock);
+	if (refused)
+		return -EIO;
+	if (!mine)
+		return 0;
+	if (mxfs_incarn_map_refused(dp, "dir_lookup"))
+		return -ESTALE;
+	smp_rmb();	/* the epoch before the entry, as a seqlock reader */
+	if (evict)
+		mine->dropped = mxfs_dir_lookup_evict_owed(dp);
+	return 0;
+}
+EXPORT_SYMBOL(mxfs_dir_lookup_granted);
+
+/*
  * THE EXPLICIT, ERROR-RETURNING ACQUIRE for an audited call site.
  *
  * xfs_ilock returns void and always takes the local lock components it is
@@ -478,9 +777,9 @@ mxfs_readdir_refused(struct xfs_inode *dp, const char *stage, int rc)
  * transaction is open; the VFS holds the parent's i_rwsem and a refused
  * lookup fails the path walk with the refusal's errno, which is what every
  * syscall that resolves a name reports.  Two acquires: the consumer refresh
- * (stage=refresh) and the directory read inside xfs_dir_lookup (stage=dir),
- * which asks mxfs_acqfall_refused right after its lock so a refused acquire
- * reads no directory block.
+ * (stage=refresh; not taken with dir_lookup_one_lock) and the directory read
+ * inside xfs_dir_lookup (stage=dir), which asks mxfs_dir_lookup_granted right
+ * after its lock so a refused acquire reads no directory block.
  */
 int
 mxfs_lookup_refused(struct xfs_inode *dp, const char *stage, int rc)
@@ -680,16 +979,31 @@ EXPORT_SYMBOL(mxfs_fault_refused);
 int
 mxfs_dir_lookup_fallible(struct xfs_inode *dp, const struct xfs_name *name,
 			 xfs_ino_t *inum, struct xfs_name *ci_name,
-			 uint8_t *ftypep)
+			 uint8_t *ftypep, bool evict_owed,
+			 unsigned long *epoch)
 {
 	struct mxfs_acqfallible	acqfall;
 	int			error, rc = 0;
 
 	mxfs_acqfall_enter(&acqfall, dp->i_ino);
+	/* only this task reads these, through its own registration */
+	acqfall.lookup = true;
+	acqfall.evict_owed = evict_owed;
 	error = xfs_dir_lookup(NULL, dp, name, inum, ci_name, ftypep);
-	if (mxfs_acqfall_taken(&acqfall, &rc))
+	if (mxfs_acqfall_taken(&acqfall, &rc)) {
 		error = mxfs_lookup_refused(dp, "dir",
 				fatal_signal_pending(current) ? -EINTR : rc);
+	} else if (acqfall.epoch_set && acqfall.epoch != *epoch) {
+		/* counted in either setting: the grant the caller's sample was
+		 * taken under, or none, ended before the entry was read */
+		atomic_inc(&mxfs_dir_lookup_epoch_moved_n);
+		/* the new sample answers for the entry only when no block of an
+		 * earlier tenure can have been read; if one may have, the
+		 * caller's stands and sends the lookup round again */
+		if (acqfall.dropped && (READ_ONCE(mxfs_dir_lookup_one_lock) &
+					MXFS_DIR_LOOKUP_ONE_EPOCH))
+			*epoch = acqfall.epoch;
+	}
 	mxfs_acqfall_exit(&acqfall);
 	return error;
 }
@@ -778,8 +1092,16 @@ mxfs_lock_two_inodes_fallible(struct xfs_inode *ip0, uint ip0_mode,
 	return ret;
 }
 
+/*
+ * With @rd the set is taken by mxfs_lock_inodes_relock, which checks each
+ * member right after its grant: a dead member refused there (@rd->drop)
+ * returns -ESTALE with every grant already ended and no rwsem taken, so
+ * nothing is released here.  A given-up member's end inside that refusal
+ * consumes its registration's unowed count, as xfs_iunlock's would.
+ */
 int
-mxfs_lock_inodes_fallible(struct xfs_inode **ips, int n, uint lock_mode)
+mxfs_lock_inodes_fallible(struct xfs_inode **ips, int n, uint lock_mode,
+			  struct mxfs_relock_dead *rd)
 {
 	struct mxfs_acqfallible	f[5];
 	int			i, ret = 0;
@@ -791,7 +1113,13 @@ mxfs_lock_inodes_fallible(struct xfs_inode **ips, int n, uint lock_mode)
 			continue;
 		mxfs_acqfall_enter(&f[i], ips[i]->i_ino);
 	}
-	xfs_lock_inodes(ips, n, lock_mode);
+	if (rd) {
+		ret = mxfs_lock_inodes_relock(ips, n, lock_mode, rd);
+		if (ret)
+			goto out_exit;	/* -ESTALE, nothing held */
+	} else {
+		xfs_lock_inodes(ips, n, lock_mode);
+	}
 	for (i = 0; i < n; i++) {
 		int frc = 0;
 
@@ -809,6 +1137,7 @@ mxfs_lock_inodes_fallible(struct xfs_inode **ips, int n, uint lock_mode)
 		if (fatal_signal_pending(current))
 			ret = -EINTR;
 	}
+out_exit:
 	/* after the release, as mxfs_lock_two_inodes_fallible's */
 	for (i = 0; i < n; i++) {
 		if (!ips[i] || (i && ips[i] == ips[i - 1]))

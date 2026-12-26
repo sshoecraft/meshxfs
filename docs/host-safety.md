@@ -499,6 +499,39 @@ be silently "fixed".
 | `tests/scst_pr_bounds_check.sh` | proves the PR overflow is fixed and the installed modules match | exit 1 |
 | `tests/scst_pr_abort_shutdown_race.sh` | proves the PREEMPT-AND-ABORT / session-teardown race is handled on the installed `.5` (both windows, knob-driven) | exit 1 |
 | journald drop-in | bounds what a flood costs on disk | n/a |
+| `tools/clyde_io_census.py` (called by the preflight and by `tests/lap_queue.sh` before every lap) | records host I/O pressure as one `HOSTIO` line: PSI io, per-disk MB/s and %util, the top tasks by block I/O (comm and fd-255 script only), and I/O no task accounts for | the preflight WARNs at io full avg10 >= 10; never refuses |
+| `scripts/deny_evidence_tree_scan.py` (PreToolUse hook on Bash and Grep, `.claude/settings.json`) | refuses a session's recursive read of `/mxfs`, a top-level directory of it, or a glob directly under one (grep -r, rg/ag, find -exec/xargs grep, du, the Grep tool) | exit 2: the call is refused and the model is told what to do instead; a command it cannot parse is allowed |
+
+**Why host I/O pressure is recorded and not gated.** The pool LUNs and the guests' root images share
+one SATA SSD (sda), so anything on the host that reads or writes it hard (a recursive grep over the
+evidence tree, a LUN copy) slows every lap at once, and the lap reads as a slow MXFS. That is a
+confound in the measurement, not a hazard to the host, and a lane's own I/O is meant to load sda.
+So the census puts the host's state in every lap console, where a grader can see it and void a lap
+run under a non-lap load. It does not refuse a lap the way the safety checks above do.
+
+**An injected host load excludes every other lap: the host-load lock.** A lap that loads sda on
+purpose (`tests/with_host_load.sh LOAD=1`, a contention arm, a drive probe) is a different thing from
+a lane's own I/O: it is meant to make storage slow, so every other lane's lap beside it is measured
+under a condition nobody chose for it. Recording that in a console was not enough: on 2026-11-18 one
+write load voided or confounded laps of four other lanes on blocking records. So the harness keeps
+them apart with one host-wide reader/writer lock (`tests/lib/host_load_lock.sh`, flock on
+`/run/lock/mxfs-host-load.{gate,rw}`, never under `/mxfs/evidence`):
+
+- every lap `tests/lap_queue.sh` runs, and every bare `run.sh`, holds it **shared** for its run;
+- every injected load holds it **exclusive** from before its lap's prep to the lap's end; the scripts
+  that load sda from the host carry the line `# host_load_lock: self` and take it themselves
+  (exclusive when they load, shared when they do not), and the queue leaves the lock to them;
+- it is fair: a waiting loader holds a gate that stops new readers, so back-to-back laps cannot starve
+  it; an exclusive need under a shared hold is refused, never upgraded;
+- a wait is bounded by the holders' own recorded deadlines (each holder records its run ceiling),
+  counted as another lane's time in the lap's wait file, and a taker that outwaits it ends with
+  `RESULT: ABORT host_load_lock ...` naming the holders; it never runs unlocked;
+- the load itself starts only when the wrapped lap says its prep is done (`HOSTLOAD_START_MARK`),
+  because the preflight correctly refuses a loaded host and is never widened or reordered around.
+
+`HOSTLOAD_LOCK=0` is the control (no lock). The `clyde-sda` ccdirector lease stays: it keeps two loads
+apart; this lock keeps a load apart from everyone else. `tests/host_load_lock_selftest.sh` proves the
+properties off the rig.
 
 **What the guard deliberately does not do** (the never-reboot-the-host rule / the unkillable-wedge rule): it never
 reboots or sysrqs clyde, never `virsh destroy` (measured 2026-08-20: every one
@@ -583,6 +616,8 @@ The journal was vacuumed 2.8 G -> 415 M, which discarded most of the
 | wedge B boot journal, complete | `.evidence/wedges_202608/wedgeB_boot_20260821_full.klog.gz` |
 | wedge A boot journal, flood removed (80,785 of 1,075,008 lines kept) | `.evidence/wedges_202608/wedgeA_boot_20260820_deflooded.klog.gz` |
 | the actual oopses for both wedges | `/var/lib/systemd/pstore/*` (1.1 M, untouched — do not delete) |
+
+**Never scan the rig's evidence tree recursively, and say so in every agent prompt that touches it.** `/mxfs/evidence` (about 400 GB, on sda with every pool LUN and guest root image) is searched by locating first, with `ls -t /mxfs/evidence | head` or `find /mxfs/evidence -maxdepth 1 -name '*X*'`, then grepping the named files or one run's directory. Never `grep -r`/`rg`/`find -exec grep`/`du` over `/mxfs` or `/mxfs/evidence`. `scripts/deny_evidence_tree_scan.py` (a PreToolUse hook in `.claude/settings.json`) refuses those shapes in Bash and Grep calls. It cannot see a command an agent runs some other way, so a brief must carry the rule itself.
 
 A fourth harm of the trace flood turned up while doing this: journald's active
 journal at the moment wedge A killed it survived as a 40 MB corrupted file

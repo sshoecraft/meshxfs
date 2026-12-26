@@ -76,7 +76,7 @@ EXTEND=${EXTEND:-0}
 SPAN=16; [ "$EXTEND" = 1 ] && SPAN=${EXTSPAN:-256}
 SSH=tools/mxfs_sshpass.sh
 MNT=${MXFS_MNT:-/mnt/shared}
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_dwcd_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_dwcd_$LABEL
 mkdir -p "$OUT"
 filt() { grep -av '^Unauthorized\|^Warning:\|^If you'; }
 rs() { timeout "$1" $SSH "$2" "$3" 2>/dev/null | filt; }
@@ -175,7 +175,7 @@ for n in $A $B; do
 done
 if [ "$fail" = 0 ]; then
   ICK=; IT=20
-  [ "$EXTEND" = 1 ] && { ICK="--wrote /src/mxfs/$OUT/writer_$A.txt /src/mxfs/$OUT/writer_$B.txt"; [ -s "$OUT/prefill_$A.txt" ] && ICK="$ICK /src/mxfs/$OUT/prefill_$A.txt"; IT=120; }
+  [ "$EXTEND" = 1 ] && { ICK="--wrote $OUT/writer_$A.txt $OUT/writer_$B.txt"; [ -s "$OUT/prefill_$A.txt" ] && ICK="$ICK $OUT/prefill_$A.txt"; IT=120; }
   for n in $A $B; do rs $IT "$n" "sync; echo 3 > /proc/sys/vm/drop_caches; python3 /src/mxfs/tests/d0532_img_check.py $F $ICK" > "$OUT/img_$n.txt"; done
   ia=$(grep -a '^IMG' "$OUT/img_$A.txt"); ib=$(grep -a '^IMG' "$OUT/img_$B.txt")
   echo "  $A ${ia:0:300}"; echo "  $B ${ib:0:300}"

@@ -99,6 +99,13 @@ struct mxfs_bli_auth {
 struct xfs_buf_log_item {
 	struct xfs_log_item	bli_item;	/* common item structure */
 	struct xfs_buf		*bli_buf;	/* real buffer pointer */
+	/*
+	 * The struct's own free is deferred one RCU grace period (bli_rcu_free=1,
+	 * xfs_buf_item_free) so a lock-free reader inside rcu_read_lock --
+	 * mxfs_buf_bli_peek() -- never reads freed memory
+	 * (D-UNLOCKED-B-LOG-ITEM-DEREFS-IN-MXFS-BUFFER-WALKS-READ-FREEABLE-BLI).
+	 */
+	struct rcu_head		bli_mxfs_rcu;
 	unsigned int		bli_flags;	/* misc flags */
 	unsigned int		bli_recur;	/* lock recursion count */
 	atomic_t		bli_refcount;	/* cnt of tp refs */
@@ -120,6 +127,10 @@ struct xfs_buf_log_item {
 	unsigned int		bli_mxfs_refuse_count;
 	unsigned int		bli_mxfs_refuse_reported;
 	xfs_lsn_t		bli_mxfs_refuse_lsn;
+	/* TEST ONLY (dbg_symlink_aildefer): jiffies|1 at the first push the
+	 * injector refused for this item; it is held only for a bounded time
+	 * from then, so held items never pile past xfsaild's stuck limit */
+	unsigned long		bli_mxfs_aildefer_first;
 	struct xfs_buf_log_format __bli_format;	/* embedded in-log header */
 };
 
@@ -141,6 +152,53 @@ void	mxfs_bli_auth_capture(struct xfs_trans *tp, struct xfs_buf *bp);
 void	mxfs_dbg_cancel_token_forge_apply(struct xfs_buf *bp);
 void	mxfs_bli_auth_note_retype(struct xfs_trans *tp, struct xfs_buf *bp,
 				  uint16_t new_blft);
+/* type a block freed without being logged before xfs_trans_binval captures
+ * its CANCEL proof (pal/linux/xfs_buf_item.c) */
+void	mxfs_binval_type_freed_block(struct xfs_trans *tp, struct xfs_buf *bp,
+				     enum xfs_blft type);
+
+/*
+ * The CANCEL authority of a block its freeing path took with
+ * xfs_trans_get_buf, so the buffer carries no type and may never have been
+ * read (docs/rulings/getbuf-binval-operation-bound-cancel-authority.md).  The
+ * freeing operation names what it established about the exact range it
+ * retires, and mxfs_trans_binval_bound re-checks it at the invalidation, as the
+ * item's first capture in this transaction:
+ *   MXFS_BIND_INODE_FORK  the range is mapped at `fileoff` of `fork_ip`'s
+ *                         `whichfork` while that inode is ILOCK_EXCL, and
+ *                         `owner`'s EX authorizes the block (the fork's own
+ *                         inode, or the visible parent for a dirshard
+ *                         manifest block); a verified header of `ops` that is
+ *                         still cached must name `owner`
+ *   MXFS_BIND_AGFL_POP    the block is `agbno`, the one this transaction
+ *                         popped off the AGFL of `pag` under the AGF buffer
+ *                         `agbp` joined to it; the AG's grant authorizes it
+ */
+struct xfs_inode;
+struct xfs_perag;
+struct xfs_buf_ops;
+enum mxfs_binval_bind_kind {
+	MXFS_BIND_INODE_FORK = 1,
+	MXFS_BIND_AGFL_POP = 2,
+};
+struct mxfs_binval_bind {
+	enum mxfs_binval_bind_kind	kind;
+	uint16_t			blft;	/* the type the freeing path knows */
+	const struct xfs_buf_ops	*ops;	/* its family, for the header check */
+	struct xfs_inode		*owner;
+	struct xfs_inode		*fork_ip;
+	int				whichfork;
+	xfs_fileoff_t			fileoff;
+	struct xfs_perag		*pag;
+	struct xfs_buf			*agbp;
+	xfs_agblock_t			agbno;
+	const char			*site;	/* the caller, for the probes */
+	/* set by the capture */
+	struct xfs_buf			*bp;
+	int				used;	/* 1 consumed, 2 an earlier capture kept */
+};
+void	mxfs_trans_binval_bound(struct xfs_trans *tp, struct xfs_buf *bp,
+				struct mxfs_binval_bind *bind);
 
 /*
  * Whether the caller retiring a buf log item is the I/O-completion
@@ -167,6 +225,9 @@ enum xfs_bli_release_ctx {
 };
 
 int	xfs_buf_item_init(struct xfs_buf *, struct xfs_mount *);
+/* a lock-free snapshot of bp's log item flags/lsn (see xfs_buf_item.c) */
+bool	mxfs_buf_bli_peek(struct xfs_buf *bp, unsigned long *li_flags,
+			  xfs_lsn_t *li_lsn);
 void	xfs_buf_item_done(struct xfs_buf *bp, enum xfs_bli_release_ctx ctx);
 void	xfs_buf_item_put(struct xfs_buf_log_item *bip);
 void	xfs_buf_item_log(struct xfs_buf_log_item *, uint, uint);

@@ -25,7 +25,7 @@ LABEL=${1:?label}; NODE=${2:-test1}
 cd "$(dirname "$0")/.." || exit 2
 SSH=tools/mxfs_sshpass.sh
 MNT=${MXFS_MNT:-/mnt/shared}
-OUT=${D512_OUT:-tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d512}
+OUT=${D512_OUT:-/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_d512}
 mkdir -p "$OUT"
 filt() { grep -av '^Unauthorized\|^Warning:\|^If you'; }
 echo "=== d512_incarn_gate_verify label=$LABEL node=$NODE out=$OUT $(date -u +%FT%TZ) ==="
@@ -77,17 +77,31 @@ sed -n '/ASSERT\|MATRIX/p' "$OUT/matrix.txt"
 timeout 25 $SSH "$NODE" \
     "dmesg | sed -n \"/$MARK/,\\\$p\"" 2>/dev/null | filt > "$OUT/node_dmesg.txt"
 poisoned=$(grep -ac "P34H-DBG-POISON ino=$ino" "$OUT/node_dmesg.txt")
+refused=$(grep -ac "P34H-DBG-POISON-REFUSED ino=$ino" "$OUT/node_dmesg.txt")
 revoked=$(grep -ac "P34H-INCARN-REVOKED ino=$ino" "$OUT/node_dmesg.txt")
 splat=$(grep -aEc 'BUG:|Oops|WARNING:.*lockdep|possible circular' "$OUT/node_dmesg.txt")
-echo "dmesg: dbg_poison=$poisoned revoked=$revoked splats=$splat"
+# the eviction tripwire and any shutdown of this node's filesystem: either one
+# in the window is a failure whatever the matrix printed
+obligation=$(grep -ac "P237-EVICT-OBLIGATION ino=$ino" "$OUT/node_dmesg.txt")
+shutdown=$(grep -aEc 'Shutting down filesystem|P-SESSION-POISON' "$OUT/node_dmesg.txt")
+echo "dmesg: dbg_poison=$poisoned refused=$refused revoked=$revoked obligation=$obligation shutdown=$shutdown splats=$splat"
+grep -a "P34H-DBG-POISON" "$OUT/node_dmesg.txt" | head -2
 
 # scratch file cleanup (best effort; the fresh incarnation is mountable)
 timeout 20 $SSH "$NODE" "rm -f '$DATF' /tmp/d512.go /root/d512_ref_matrix" >/dev/null 2>&1
 
+if [ "$poisoned" = 0 ] && [ "$refused" -ge 1 ] && [ "$obligation" = 0 ] && \
+   [ "$shutdown" = 0 ] && [ "$splat" = 0 ]; then
+    # the injector could not land the shell and poisoned nothing: the matrix
+    # ran against a live file, so it says nothing either way
+    echo "VERDICT VOID: the injector refused the poison (shell not landed); mrc=${mrc:-none} fails=$fails"
+    exit 3
+fi
 if [ "${mrc:-2}" = 0 ] && [ "$fails" = 0 ] && [ "$passes" -ge 6 ] && \
-   [ "$poisoned" -ge 1 ] && [ "$revoked" -ge 1 ] && [ "$splat" = 0 ]; then
-    echo "VERDICT PASS: matrix rc=0 asserts=$passes/0fail poison+revoke observed, no splats"
+   [ "$poisoned" -ge 1 ] && [ "$revoked" -ge 1 ] && [ "$splat" = 0 ] && \
+   [ "$obligation" = 0 ] && [ "$shutdown" = 0 ]; then
+    echo "VERDICT PASS: matrix rc=0 asserts=$passes/0fail poison+revoke observed, no obligation, no shutdown, no splats"
     exit 0
 fi
-echo "VERDICT FAIL: mrc=${mrc:-none} fails=$fails passes=$passes poisoned=$poisoned revoked=$revoked splat=$splat"
+echo "VERDICT FAIL: mrc=${mrc:-none} fails=$fails passes=$passes poisoned=$poisoned refused=$refused revoked=$revoked obligation=$obligation shutdown=$shutdown splat=$splat"
 exit 1

@@ -16,16 +16,16 @@
 #   prep 32/disk/caw/mpath
 cd /src/mxfs || exit 1
 LABEL=${1:-s434i}
-LOG=tests/evidence/sess434_chain6_0411_$LABEL.log
+LOG=/mxfs/evidence/sess434_chain6_0411_$LABEL.log
 {
   echo "=== sess434 chain6 start $(date -u +%FT%TZ) ==="
   OLD=$(modinfo mxfs.ko | awk '/srcversion/{print $2}')
-  timeout 500 make modules > tests/evidence/sess434_build6_$LABEL.txt 2>&1; brc=$?
-  timeout 120 make tools >> tests/evidence/sess434_build6_$LABEL.txt 2>&1; trc=$?
-  ( cd tools && timeout 60 gcc -Wall -Wextra -O2 -I../include -o recov_forge recov_forge.c ) >> tests/evidence/sess434_build6_$LABEL.txt 2>&1; frc=$?
+  timeout 500 make modules > /mxfs/evidence/sess434_build6_$LABEL.txt 2>&1; brc=$?
+  timeout 120 make tools >> /mxfs/evidence/sess434_build6_$LABEL.txt 2>&1; trc=$?
+  ( cd tools && timeout 60 gcc -Wall -Wextra -O2 -I../include -o recov_forge recov_forge.c ) >> /mxfs/evidence/sess434_build6_$LABEL.txt 2>&1; frc=$?
   NEW=$(modinfo mxfs.ko | awk '/srcversion/{print $2}')
   echo "BUILD_RC=$brc TOOLS_RC=$trc FORGE_RC=$frc VERSION=$(cat VERSION) sv_old=$OLD sv_new=$NEW"
-  grep -c 'error:' tests/evidence/sess434_build6_$LABEL.txt | sed 's/^/build errors=/'
+  grep -c 'error:' /mxfs/evidence/sess434_build6_$LABEL.txt | sed 's/^/build errors=/'
   if [ "$brc" -ne 0 ] || [ "$NEW" = "$OLD" ]; then echo "ABORT: build failed or srcversion unchanged"; echo "DONE $(date -u +%FT%TZ)"; exit 1; fi
   timeout 90  tests/chk_guard_inprogress_verify.sh ${LABEL}_gip 5 test1 32;          echo "STAGE chk_guard_inprogress rc=$?"
   timeout 300 ./run.sh 32/disk/caw/mpath prep_cluster; echo "STAGE prep rc=$?"

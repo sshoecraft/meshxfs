@@ -16,8 +16,8 @@
 # budget: harness header derives ~115 s per arm, caller bound 180; prep 300.
 cd /src/mxfs || exit 1
 LABEL=${1:-s462b}
-GATE=${GATE:-tests/evidence/sess462_chain92_d0522_crashcuts_s462a.log}
-LOG=tests/evidence/sess462_chain93_intents_evidence_$LABEL.log
+GATE=${GATE:-/mxfs/evidence/sess462_chain92_d0522_crashcuts_s462a.log}
+LOG=/mxfs/evidence/sess462_chain93_intents_evidence_$LABEL.log
 SSH=tools/mxfs_sshpass.sh
 while ! grep -q "^DONE" "$GATE" 2>/dev/null; do sleep 30; done
 lap() { # <budget_s> <label> <cmd...>

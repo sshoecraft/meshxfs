@@ -75,10 +75,13 @@ void mxfs_pal_ioq_destroy(struct mxfs_ioq *q);
  * authority closed while a piece waited — the caller must complete the bio
  * with an error, never submit it.  A read, a bio of a mount with no bound or
  * for another device, or any operation other than a plain write is admitted
- * at once, unhooked.
+ * at once, unhooked -- except on a shared LUN's bound (lun_inflight_gate,
+ * pal/linux/drbd.c), which also holds reads and lets metadata writes pass.
  */
 int mxfs_pal_ioq_admit(struct mxfs_ioq *q, struct bio *bio,
 		       enum mxfs_ioq_class cls, unsigned int ahead);
+/* Whether `q` holds reads too (a shared LUN's bound); false for NULL or DRBD. */
+bool mxfs_pal_ioq_bounds_reads(const struct mxfs_ioq *q);
 /* Admit the bio's own size, then submit_bio — or end the bio with the
  * refusal's status.  For every submission site that calls submit_bio itself. */
 void mxfs_pal_ioq_submit(struct mxfs_ioq *q, struct bio *bio,

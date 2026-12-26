@@ -67,7 +67,7 @@ Substrate pre-flights that belong to **config/harness, not the FS suite**
 ## 4. Coordination primitive
 
 Coordinated tests call one harness-provided primitive (backed by MQTT, broker
-`192.168.1.149`, per the `docs/benchmark.md` `ready`/`go` protocol). Tests that
+`192.168.1.166`, mosquitto on clyde, per the `docs/benchmark.md` `ready`/`go` protocol). Tests that
 don't need coordination never call it.
 
 | Call | Purpose | Used by |

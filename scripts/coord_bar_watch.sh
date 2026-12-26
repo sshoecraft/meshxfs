@@ -13,7 +13,7 @@
 # recorded, so line time == the moment that rank reached that barrier.
 # Analyze with: awk of bar/<tag>/r/<rank> lines — per-tag min/max arrival =
 # phase skew; consecutive-tag deltas per rank = that node's phase wall.
-BROKER="${MXFS_COORD_BROKER:-192.168.1.149}"
+BROKER="${MXFS_COORD_BROKER:-192.168.120.1}"
 OUT="${1:?usage: coord_bar_watch.sh <outfile> [topic_filter]}"
 FILTER="${2:-mxfs/coord/#}"
 mosquitto_sub -h "$BROKER" -t "$FILTER" -v -q 1 -R 2>/dev/null | \

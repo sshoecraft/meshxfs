@@ -27,7 +27,7 @@ IMG=/var/tmp/iomst_$LABEL.img
 DEV=/dev/loop7
 MNT=/mnt/iomst
 TR=/sys/kernel/tracing
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_iomst_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_iomst_$LABEL
 mkdir -p "$OUT"
 fails=0
 . "$(dirname "$0")/lib/rig.sh"

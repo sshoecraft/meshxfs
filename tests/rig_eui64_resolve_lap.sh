@@ -31,7 +31,7 @@ NODES=${1:?usage: rig_eui64_resolve_lap.sh <node1,node2> <group>}
 GROUP=${2:?usage: rig_eui64_resolve_lap.sh <node1,node2> <group>}
 N=${NODES%%,*}
 . tests/lib/rig.sh
-OUT=tests/evidence/rig_eui64_resolve/$(date -u +%Y%m%dT%H%M%SZ)_$N
+OUT=/mxfs/evidence/rig_eui64_resolve/$(date -u +%Y%m%dT%H%M%SZ)_$N
 mkdir -p "$OUT" || exit 2
 LABEL=rig_eui64_resolve
 

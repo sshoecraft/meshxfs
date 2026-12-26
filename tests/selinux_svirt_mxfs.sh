@@ -40,7 +40,7 @@
 #   failed "not an MXFS mount" on every release run and was re-run by hand.
 #   Every other node on the LUN must be unmounted (the format needs the LUN
 #   free); the caller sees to that.
-#   Evidence: tests/evidence/selinux_svirt/<stamp>/.  Exit 0 only on PASS.
+#   Evidence: /mxfs/evidence/selinux_svirt/<stamp>/.  Exit 0 only on PASS.
 #
 set -u
 
@@ -64,7 +64,7 @@ RUN_S=60
 # format and lone mount at 120 s + 60 s on these LUNs (mkfs measured well
 # under it); the login is seconds when the session already exists
 PREP_S=180
-EV="$HERE/tests/evidence/selinux_svirt/$(date +%Y%m%dT%H%M%S)${PREP:+_$PREP}"
+EV="/mxfs/evidence/selinux_svirt/$(date +%Y%m%dT%H%M%S)${PREP:+_$PREP}"
 mkdir -p "$EV"
 exec > >(tee -a "$EV/run.log") 2>&1
 say() { echo "[$(date +%T)] $*"; }

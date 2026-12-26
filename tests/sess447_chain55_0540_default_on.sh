@@ -14,15 +14,15 @@
 # budget: build 300; matrix 240; prep 300; board ~12 min measured (900);
 # N x (prep 300 + row 500).
 cd /src/mxfs || exit 1
-while ! grep -q "^DONE" tests/evidence/sess447_chain54_0514_lapF2_s447d.log 2>/dev/null; do sleep 30; done
+while ! grep -q "^DONE" /mxfs/evidence/sess447_chain54_0514_lapF2_s447d.log 2>/dev/null; do sleep 30; done
 LABEL=${1:-s447e}; NLAPS=${2:-3}
-LOG=tests/evidence/sess447_chain55_0540_default_on_$LABEL.log
+LOG=/mxfs/evidence/sess447_chain55_0540_default_on_$LABEL.log
 {
   echo "=== sess447 chain55 start $(date -u +%FT%TZ) pre-build sv=$(modinfo mxfs.ko | awk '/srcversion/{print $2}') VERSION=$(cat VERSION) ==="
   OLD=$(modinfo mxfs.ko | awk '/srcversion/{print $2}')
-  timeout 300 make modules > tests/evidence/sess447_chain55_build_$LABEL.log 2>&1; brc=$?
+  timeout 300 make modules > /mxfs/evidence/sess447_chain55_build_$LABEL.log 2>&1; brc=$?
   NEW=$(modinfo mxfs.ko | awk '/srcversion/{print $2}')
-  echo "STAGE build rc=$brc old_sv=$OLD new_sv=$NEW errors=$(grep -c 'error:' tests/evidence/sess447_chain55_build_$LABEL.log) newstrings=$(strings -a mxfs.ko | grep -c 'P-DOMAIN-REFUSED\|enforce DEFAULT since\|truth=%s')"
+  echo "STAGE build rc=$brc old_sv=$OLD new_sv=$NEW errors=$(grep -c 'error:' /mxfs/evidence/sess447_chain55_build_$LABEL.log) newstrings=$(strings -a mxfs.ko | grep -c 'P-DOMAIN-REFUSED\|enforce DEFAULT since\|truth=%s')"
   echo "PARM $(modinfo mxfs.ko | grep 'parm:.*foreign_replay_token_enforce' | cut -c1-160)"
   if [ "$brc" -ne 0 ] || [ "$NEW" = "$OLD" ] || [ "$(strings -a mxfs.ko | grep -c 'P-DOMAIN-REFUSED')" -eq 0 ]; then echo "ABORT: build failed / srcversion unchanged / new strings missing"; echo "DONE $(date -u +%FT%TZ)"; exit 1; fi
   timeout 300 ./run.sh 32/disk/caw/mpath prep_cluster; prc=$?; echo "STAGE prep rc=$prc"
@@ -37,7 +37,7 @@ LOG=tests/evidence/sess447_chain55_0540_default_on_$LABEL.log
     timeout 300 ./run.sh 32/disk/caw/mpath prep_cluster; prc=$?; echo "STAGE prep_ndr$lap rc=$prc"
     if [ "$prc" -ne 0 ]; then echo "ABORT: prep failed"; break; fi
     T0=$(date +%s); timeout 500 ./run.sh 32/disk/caw/mpath node_death_replay; echo "STAGE node_death_replay$lap rc=$? wall=$(( $(date +%s) - T0 ))s"
-    D=$(ls -dt tests/evidence/board_*_node_death_replay | head -1); echo "EVIDENCE $D"
+    D=$(ls -dt /mxfs/evidence/board_*_node_death_replay | head -1); echo "EVIDENCE $D"
     for l in shared single; do echo "LAP$lap $l: $(grep -a '^VERDICT\|WAIT ' $D/$l.log 2>/dev/null | head -2 | cut -c1-160 | tr '\n' ' ')"; done
     echo "LAP$lap f4truth: $(cat $D/*/recov_test*.txt 2>/dev/null | grep -ao 'truth=[A-Z-]*' | sort | uniq -c | tr '\n' ' ')"
   done

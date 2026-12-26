@@ -14,8 +14,8 @@
 # prep2 300.
 cd /src/mxfs || exit 1
 LABEL=${1:-s441d}
-LOG=tests/evidence/sess441_chain27_0470_bootstrap_full_restart_$LABEL.log
-EV=tests/evidence/sess441_chain27_0470_bootstrap_full_restart_$LABEL
+LOG=/mxfs/evidence/sess441_chain27_0470_bootstrap_full_restart_$LABEL.log
+EV=/mxfs/evidence/sess441_chain27_0470_bootstrap_full_restart_$LABEL
 mkdir -p "$EV"
 {
   echo "=== sess441 chain27 start $(date -u +%FT%TZ) ==="

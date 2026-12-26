@@ -209,6 +209,13 @@ mxfs_stage_node_files() {
     install -m 644 "$pkgdir/mxfs-vcenter-tag.service" "$root/lib/systemd/system/mxfs-vcenter-tag.service"
     # fence=quorum: reports corosync's vote to the module while it runs
     install -m 644 "$pkgdir/mxfs-quorumd.service" "$root/lib/systemd/system/mxfs-quorumd.service"
+    # A live node the cluster fenced: the module reports it (MXFS_EVENT=fenced),
+    # 61-mxfs-rejoin.rules starts this unit, and the program mounts the
+    # filesystem again as a new incarnation once nothing holds the dead one.
+    # Without them a fenced node's mount stays shut down until an operator
+    # unmounts and mounts it.
+    install -m 755 "$SRCDIR/tools/mxfs_rejoin.sh" "$root/usr/sbin/mxfs_rejoin"
+    install -m 644 "$pkgdir/mxfs-rejoin@.service" "$root/lib/systemd/system/mxfs-rejoin@.service"
     # Where the operator writes per-resource mount settings and, optionally,
     # a node fence (drbd-setup.md writes here before anything else does).
     mkdir -p "$root/etc/mxfs"
@@ -238,16 +245,21 @@ mxfs_stage_node_files() {
         install -m 644 "$pkgdir/mxfs-modprobe.conf" "$root/etc/modprobe.d/mxfs.conf"
     fi
 
-    # udev rule: teach blkid/lsblk/mount to auto-detect MXFS by its on-disk
-    # magic, so `blkid`/`lsblk -f`/`mount` (no -t) recognize the fstype
-    # without needing it explicitly specified.
+    # udev rule: name a MeshXFS volume for udev, lsblk -f and /dev/disk/by-uuid
+    # from its own envelope (mxfs_admin -e), after the builtin blkid, which has
+    # no MXFS prober.  It replaces 60-mxfs-blkid.rules, which sorted before
+    # that builtin and so never corrected it; the old file is removed.
     mkdir -p "$root/etc/udev/rules.d"
-    install -m 644 "$pkgdir/60-mxfs-blkid.rules" "$root/etc/udev/rules.d/60-mxfs-blkid.rules"
+    rm -f "$root/etc/udev/rules.d/60-mxfs-blkid.rules"
+    install -m 644 "$pkgdir/61-mxfs-probe.rules" "$root/etc/udev/rules.d/61-mxfs-probe.rules"
     # udev rule: tell the module when another initiator resets the shared
     # logical unit, so the commands that reset left unanswered are aborted and
     # retried at once instead of holding the device for three expiries of the
     # command timeout (pal/linux/kern.c scsi_reset_seen).
     install -m 644 "$pkgdir/61-mxfs-stranded-path.rules" "$root/etc/udev/rules.d/61-mxfs-stranded-path.rules"
+    # udev rule: start mxfs-rejoin@<dev>.service when the module reports that
+    # the cluster fenced this node from the filesystem on <dev>.
+    install -m 644 "$pkgdir/61-mxfs-rejoin.rules" "$root/etc/udev/rules.d/61-mxfs-rejoin.rules"
 }
 
 # Print banner

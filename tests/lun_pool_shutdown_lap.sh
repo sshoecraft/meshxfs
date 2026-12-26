@@ -48,9 +48,20 @@
 #       NIC of its own: an mpath-capable group.  Exposure: the recordless boot
 #       with the unit inactive, as above, and after the bind /dev/mapper/mpatha
 #       present on both nodes with at least two paths under it.
+#       Grade: those 2 s timeouts fail a dead session's I/O within seconds, so
+#       a session left up at the network stop does not hang this shutdown (5
+#       of 5 unfixed shutdowns of test17/test18 on 2026-10-24 printed ' ping
+#       timeout of 2 secs expired' and 'rejecting I/O to offline device' on
+#       their serial consoles, then powered down in 5-7 s).  The lap grades
+#       what the fix changes on this login instead: FAIL when a node's serial
+#       console shows a session up at its network stop, PASS when neither does
+#       and the target logged each node's two sessions out ('Logout received
+#       from initiator <name>' in the host's kernel log), ABORT when the
+#       console missed the end of the shutdown or neither was seen.
 #       Bound: the same steps, the two-path login running inside the same 180 s
 #       ssh bound per node and its map read joining the state read after the
-#       bind: 1100 s.
+#       bind, and the shutdown reads (20 s per node before, 50 s per node
+#       after, one node after the other): 1100 + 40 + 100 = 1240 s.
 #
 #   LP_BIND=also    a plain bind, then a second LUN bound beside it with
 #       `alloc --also` by the same owner, the login real runs use to mount two
@@ -180,6 +191,27 @@ case "$BIND" in
         [ "$beside" = 1 ] || { echo "LAP lunpool_shutdown ABORT: the --also bind did not leave both nodes with two records and two sessions"; exit 2; } ;;
 esac
 
+# The paths2 lap also reads how each node's sessions ended.  On the multipath
+# login tools/mpath_settings.sh sets replacement_timeout and the NOP-out interval
+# and timeout to 2 s, so a session still up when the node's network stops fails
+# its I/O within seconds ('rejecting I/O to offline device') and the shutdown
+# finishes: the hang that grades the single-path lap cannot form there, and the
+# fix's effect on this login is whether the sessions are logged out before the
+# network goes.  Marks taken before the power-down: each node's initiator name,
+# the line count of its serial console (the host's
+# /var/log/libvirt/qemu/<node>-serial.log, kernel lines at the console's level),
+# and the host clock for the target's kernel log.
+SER=/var/log/libvirt/qemu
+if [ "$BIND" = paths2 ]; then
+    declare -A IQN SERL
+    for n in "$N1" "$N2"; do
+        IQN[$n]=$(rs 20 "$n" "sed -n 's/^InitiatorName=//p' /etc/iscsi/initiatorname.iscsi" | grep -a '^iqn\.' | tail -1)
+        SERL[$n]=$(timeout 20 sudo -n wc -l "$SER/$n-serial.log" 2>/dev/null | awk '{print $1}')
+        [ -n "${IQN[$n]}" ] && [ -n "${SERL[$n]}" ] || { echo "LAP lunpool_shutdown ABORT: could not read $n's initiator name or its serial console before the power-down"; exit 2; }
+    done
+    T_DOWN=$(date +%s)
+fi
+
 plog=$(timeout 200 $POWER down "$N1" "$N2" 2>&1)
 echo "$plog" | grep -a "$N1\|$N2" | sed 's/^/  POWER /'
 destroyed=$(echo "$plog" | grep -ac 'still up after .* destroying')
@@ -189,5 +221,37 @@ if [ "$destroyed" -gt 0 ]; then
     exit 1
 fi
 [ "$off" = 2 ] || { echo "LAP lunpool_shutdown ABORT: the power-down log shows $off node(s) off and none destroyed"; exit 2; }
+
+# paths2: per node, the target's 'Logout received from initiator <name>' lines
+# since the mark (one per session logged out cleanly), and in the node's serial
+# console since its mark the iSCSI NOP-out timeouts and offline-device rejects a
+# session left up at the network stop prints, and the 'reboot: Power down' that
+# shows the console captured the shutdown to its end.
+#   FAIL  a node's console shows a session up when its network stopped
+#   PASS  both off, no such line, every session of each node logged out (one
+#         Logout line per path under its map), each console to its end
+#   ABORT neither: a console missing its end, or no lost session and too few
+#         logouts (measured nothing)
+if [ "$BIND" = paths2 ]; then
+    lost=0; clean=1
+    for n in "$N1" "$N2"; do
+        tail_n=$(timeout 20 sudo -n tail -n +$(( ${SERL[$n]} + 1 )) "$SER/$n-serial.log" 2>/dev/null | tr -d '\r')
+        pt=$(printf '%s\n' "$tail_n" | grep -ac 'ping timeout of')
+        ro=$(printf '%s\n' "$tail_n" | grep -ac 'rejecting I/O to offline device')
+        pd=$(printf '%s\n' "$tail_n" | grep -ac 'reboot: Power down')
+        lo=$(timeout 30 sudo -n journalctl -k -q --no-pager --since "@$T_DOWN" 2>/dev/null | grep -aF -c "Logout received from initiator ${IQN[$n]}")
+        echo "  INFO $n shutdown: logouts=$lo ping_timeouts=$pt offline_rejects=$ro powerdown=$pd initiator=${IQN[$n]}"
+        [ $((pt + ro)) -gt 0 ] && lost=1
+        [ "$pd" -ge 1 ] && [ "$lo" -ge 2 ] || clean=0
+        [ "$pd" -ge 1 ] || { echo "LAP lunpool_shutdown ABORT: $n's serial console holds no 'reboot: Power down' after the mark (the shutdown was not captured)"; exit 2; }
+    done
+    if [ "$lost" = 1 ]; then
+        echo "LAP lunpool_shutdown FAIL: a node's iSCSI session was still up when its network stopped (not logged out at shutdown)"
+        exit 1
+    fi
+    [ "$clean" = 1 ] || { echo "LAP lunpool_shutdown ABORT: no session was seen lost, but a node shows fewer than two clean logouts on the target"; exit 2; }
+    echo "LAP lunpool_shutdown PASS: both nodes shut off within the bound, every session logged out first"
+    exit 0
+fi
 echo "LAP lunpool_shutdown PASS: both nodes shut off within the bound"
 exit 0

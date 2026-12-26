@@ -26,7 +26,7 @@
 #   ABORT    the pair could not be formed, or a node's parameters could not be read
 #
 # Why the hold and why a directory per worker (the prechecks of 2026-10-24,
-# tests/evidence/lanes/g2_pre_attempt15*): in one shared directory the parent's
+# /mxfs/evidence/lanes/g2_pre_attempt15*): in one shared directory the parent's
 # i_rwsem serialized each node's creates and no two scans overlapped in 4280
 # pairs; with a directory per worker, 1 overlap per node in about 2300 scans and
 # no inline drain, so every scan lasted microseconds and the save-restore never
@@ -60,7 +60,7 @@ WORKERS=${WORKERS:-8}
 WORK_S=${WORK_S:-20}
 HOLD_US=${HOLD_US:-2000}
 . tests/lib/rig.sh
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_yieldstall_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_yieldstall_$LABEL
 mkdir -p "$OUT"
 echo "LAP yield_stall_global start $(date -u +%FT%TZ) label=$LABEL at=$CONFIG nodes=$NODES workers=$WORKERS work_s=$WORK_S hold_us=$HOLD_US modargs=[${MXFS_EXTRA_MODARGS:-}] out=$OUT"
 prep=$(MXFS_FORCE_PREP=1 ./run.sh "$CONFIG" ${MXFS_GROUP:+--group "$MXFS_GROUP"} prep_cluster < /dev/null 2>&1)

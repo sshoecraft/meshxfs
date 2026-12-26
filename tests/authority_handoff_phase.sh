@@ -135,7 +135,7 @@ PAUSE_MS=${PAUSE_MS:-150000}
 ANCHOR_TOL_S=${ANCHOR_TOL_S:-3}
 PARM=/sys/module/mxfs/parameters
 MNT=/mnt/shared
-OUT=tests/evidence/$(date -u +%Y%m%dT%H%M%SZ)_ahphase_${PHASE_MS}_$LABEL
+OUT=/mxfs/evidence/$(date -u +%Y%m%dT%H%M%SZ)_ahphase_${PHASE_MS}_$LABEL
 mkdir -p "$OUT"
 fails=0
 . "$(dirname "$0")/lib/rig.sh"

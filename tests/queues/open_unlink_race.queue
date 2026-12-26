@@ -1,0 +1,4 @@
+# D-OPEN-OF-A-FILE-A-PEER-DELETED-RETURNS-ESTALE-NOT-ENOENT reproduction on the current build
+export GROUP=g2e
+export CONFIG=2/net/mesh/direct4k
+tests/open_unlink_race_lap.sh r1
